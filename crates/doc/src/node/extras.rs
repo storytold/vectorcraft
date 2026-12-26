@@ -162,8 +162,12 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This group holds a graph's generated axes.
+    pub graph_axes: bool,
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
+    /// A generated Filled Lines band (`Some(true)`) or another path in its series (`Some(false)`).
+    pub filled_line: Option<bool>,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
@@ -402,7 +406,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     auto_layer_name: None,
     graph: None,
     series_index: None,
+    graph_axes: false,
     graph_design_art: false,
+    filled_line: None,
     type_outlines: false,
     inline_art: false,
     converted_type: false,

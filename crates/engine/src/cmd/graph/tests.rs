@@ -214,6 +214,37 @@ fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph()
     }
 }
 
+/// Recoloring a gradient on a marker of a sheared graph keeps its placement and the band beside it keeps its fill.
+#[test]
+fn recoloring_a_sheared_graphs_marker_keeps_its_gradient_placement_and_band_fill() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = graph(&mut s, "line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "markPoints": true})).unwrap();
+    let part = |s: &Session, is_band| series_parts(s, id, 0).into_iter().find(|n| n.extras().filled_line == Some(is_band)).unwrap();
+    let mark = part(&s, false).id;
+    let band_fill = part(&s, true).appearance.fill_paint();
+    s.execute("paint.setStroke", &json!({"ids": [mark.0], "gradient": {"kind": "radial"}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 20})).unwrap();
+    let redraw = |s: &mut Session| {
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, 2], [3, 4], [6, 1]]})).unwrap();
+    };
+    redraw(&mut s);
+    let kept = |s: &Session| {
+        let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].stroke.clone() else { panic!("the marker keeps no gradient") };
+        g
+    };
+    let was = kept(&s);
+    let mark = part(&s, false).id;
+    s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+    let now = kept(&s);
+    assert_ne!(now.gradient.stops[0].color, was.gradient.stops[0].color);
+    assert_eq!(now.geom, was.geom);
+    redraw(&mut s);
+    assert_eq!(part(&s, true).appearance.fill_paint(), band_fill);
+}
+
 /// A gradient without a placement given to a mark of a rotated or sheared graph is kept without one, also after a stop
 /// gets another color: drawn again, each mark has it fitted to its own box along the graph's axes, and a linear one runs the
 /// same way on the page. A freeform one keeps no points until one of them is edited.

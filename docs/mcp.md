@@ -2469,9 +2469,17 @@ store the rest of a graphic style's look (more fill and stroke rows, effects, an
 loses it when the graph is drawn again. When the graph is drawn again, columns, bars, wedges, areas, markers and legend
 swatches take the stored fill and stroke. A thin line takes the stored stroke and has no fill. A Filled Lines band takes
 the stored fill, or the stored stroke when no fill is stored and that stroke has paint, and has a 0.25 pt black
-outline, so these commands do not store a stroke paint or weight for a series that draws a band. They do not store its
-caps, joins, miter limit or dashes either, and `stroke.set` and Global Edit store none of these. This also holds for a
-stroke set on a marker or the legend swatch of such a series, which loses it when the graph is drawn again. Except for
+outline, so these commands do not store a stroke paint or weight set on a band. They do not store its
+caps, joins, miter limit or dashes either, and `stroke.set` and Global Edit store none of these. A stroke set on a
+marker or the legend swatch beside a band is stored: the markers and the swatch take it when the graph is drawn again,
+and so does the series' line once Draw Filled Lines is turned off. The band keeps the fill it had, which the graph saves
+as `bandFill` in its series paints until the series stores a fill, or a stroke set while it draws no band.
+The graph saves the band's outline overprint as `bandOverprint` when a marker or swatch edit changes the shared stroke
+overprint. An outline edit updates `bandOverprint` if it exists, or creates it if the series keeps a painted stroke and
+the outline's new setting differs from the shared setting. Without a saved `bandOverprint` or a kept painted stroke,
+an outline edit sets the shared stroke overprint. Taking the marker's stroke away clears the stored one, and the line
+then has its default stroke. These are VectorCraft's own rules.
+Except for
 `paint.swap`, these commands still store a stroke opacity and blend mode set on a band, and the band's outline takes them. Graph
 designs keep their own paint. A row that had no
 paint before the command and has none after it does not change the paint the graph stores. `paint.setFill`,
@@ -29961,21 +29969,34 @@ the document lacks the role's swatch, the command makes it as a global spot swat
 magenta, Crease 100% cyan, Partial Cut 100% yellow and Perforation 50% magenta and 50% cyan (VectorCraft's own defaults).
 When a color group, or a swatch that can't carry a role such as a process color that is not global, has the swatch's
 name, the swatch is named "Cut 2" (and so on) and the role table names it. `none` takes the role away: the stroke keeps
-the color it shows, no longer linked to the swatch, and stops overprinting. Text, images, symbol instances and other
-objects are skipped and counted. The command fails with an unknown role and when the objects hold no path it can change. One undo
-step, none when nothing changes. Result: `{ids, changed, skipped}`.
+the color it shows, no longer linked to the swatch, and stops overprinting. On a mark of a graph series, the graph stores
+the stroke's paint and overprint for the whole series, with the mark's stroke weight, caps, joins, miter limit and
+dashes, as it does for `paint.setStroke`. On an axis line, tick mark or radar ring it stores the paint and overprint for
+every line of that kind, and a role given stores the line's stroke weight when the graph kept a weight of 0 for the kind.
+A role given or taken away is then there when the graph is drawn again. A role taken from a hidden stroke changes that
+object alone, as the graph stores the strokes that show. A graph stores no stroke for its Filled Lines bands and its drop
+shadows, so they lose the role when the graph is drawn again. When giving a role to these, the result includes their IDs
+in `notKept` and a `warning`, which the interface shows in the status bar. The markers and the legend swatch beside a band
+keep theirs, and the series' line takes it when Draw Filled Lines is turned off.
+Removing a role from a visible stroke also checks the role stored for its series or line kind, so a mark that still
+shows its earlier stroke can clear the stored role before the graph is drawn again. Text, images, symbol instances, the art
+of graph designs in a graph and other objects are skipped and counted. The command fails with an unknown role and when
+the objects hold no path it can change. One undo step, none
+when nothing changes. Result: `{ids, changed, storedChanged, skipped, notKept?, warning?}`. `changed` counts target nodes
+whose appearance changes; `storedChanged` reports whether stored graph strokes change, including when `changed` is 0.
 
 `addon.packaging.roles` (`{ids?}`) returns `{roles: [{role, name, swatch, exists, count}], scope, selected, foldLines,
 foldAngle, ownAngles, storedAngles}`: each role's swatch, whether the document has it, and how many of the objects have
 the role. It counts the selection, or every object of the document while nothing is selected and `ids` is left out
 (`scope` says which). Locked and hidden objects are counted in every scope, and an object is counted once when both it
 and its group are given. `foldLines` is how many of the Crease, Partial Cut and Perforation lines among them
-`addon.packaging.setFoldAngle` can change, which leaves out locked and hidden lines; it is 0 while nothing is selected
+`addon.packaging.setFoldAngle` can change, which leaves out locked and hidden lines and, in a graph, the drop shadows and
+the art of graph designs that have no stored angle; it is 0 while nothing is selected
 and `ids` is left out, and while the selection holds only a layer and objects in it. `foldAngle` is the angle in degrees
 those lines all fold at (see Fold angles), or null when they fold at different angles or there are none; `ownAngles` is
-how many of them have an angle of their own, and `storedAngles` how many hold stored angle text, an angle or not, which
-`reset: true` removes. The Fold Lines panel shows these counts; clicking a role gives the selected paths that role. With
-nothing selected the panel says so.
+how many of them have an angle of their own. `storedAngles` counts lines with angle text or a fold angle their graph stores
+for their series or line kind. `reset: true` clears both. The Fold Lines panel shows these counts; clicking a role gives
+the selected paths that role. With nothing selected the panel says so.
 
 `addon.packaging.setRoleSwatch` (`{role, swatch}`) makes another global or spot color swatch carry the role. Objects
 stroked with the old swatch keep their color and no longer have the role. It fails with a missing swatch, a gradient or
@@ -30053,9 +30074,16 @@ panel, whichever panel the window folds about.
 `addon.packaging.setFoldAngle` (`{angle?: -180..180, reset?: false, ids?}`) gives each Crease, Partial Cut and
 Perforation line among the objects (the selection by default), through groups and clip groups, the angle, or with
 `reset: true` takes the line's own angle away. Give exactly one of `angle` and `reset: true`. Locked and hidden objects
-are skipped as `addon.packaging.setRole` skips them; cut lines and objects without a role are skipped and counted. The
+are skipped as `addon.packaging.setRole` skips them; cut lines and objects without a role are skipped and counted. A
+graph stores the angle set on a mark for the whole series, and the one set on an axis line or tick mark, or on a radar
+ring, for every line of that kind, and gives it to them when the graph is drawn again. A reset clears the stored angle.
+The graph saves these as `foldAngle` in its series paints and as `axisFoldAngle` and `ringFoldAngle` in its label styles.
+Its drop shadows and the art of its designs are drawn again without an angle, so an angle for them is skipped and
+counted; `reset: true` takes away one they have. The
 command fails when the objects hold no Crease, Partial Cut or Perforation line it can change, and with an angle outside
-the range or one that is not a number. One undo step, none when nothing changes. Result: `{ids, changed, skipped}`.
+the range or one that is not a number. One undo step, none when nothing changes. Result:
+`{ids, changed, storedChanged, skipped}`, where `storedChanged` reports whether an angle a graph stores changes, including
+when `changed` is 0.
 
 Set Fold Angle… opens its options (`ui.menuDialog {command: "addon.packaging.setFoldAngle"}`, key `addon.packaging.setFoldAngle`) on the
 angle that the selected lines it can change fold at (90° when they differ), shown with every decimal place it has.

@@ -9,8 +9,8 @@ use super::labels::{
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
 use super::series::{
-    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_gradients, with_series_group_opacity, with_series_opacity,
-    with_series_overprint,
+    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_fold_angle, with_series_gradients,
+    with_series_group_opacity, with_series_opacity, with_series_overprint,
 };
 use super::{
     Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
@@ -569,7 +569,7 @@ impl<'a> Plot<'a> {
             let ring: Vec<Point> = (0..ncat).map(|c| at(c, v)).collect();
             axes.push(self.b.ring(polyline(&ring, true)));
         }
-        let ax = self.b.group("Axes", axes);
+        let ax = self.b.axes(axes);
         self.b.out.push(ax);
         for s in 0..self.series.len() {
             let pts: Vec<Point> = (0..ncat).map(|c| at(c, self.val(c, s))).collect();
@@ -622,7 +622,7 @@ impl<'a> Plot<'a> {
         } else {
             self.category_axis(&geo, &mut axes);
         }
-        let ax = self.b.group("Axes", axes);
+        let ax = self.b.axes(axes);
         self.b.out.push(ax);
         self.columns(&geo);
         self.areas(&geo);
@@ -1093,7 +1093,7 @@ impl<'a> Plot<'a> {
         }
         series.sort_by_key(|(s, _)| self.depth(*s));
         let mut layer = None;
-        for (s, items) in series {
+        for (s, mut items) in series {
             if items.is_empty() {
                 continue;
             }
@@ -1109,8 +1109,15 @@ impl<'a> Plot<'a> {
                     self.b.out.push(Arc::new(grp));
                 }
             }
+            if items.iter().any(|n| self.b.bands.contains(&n.id)) {
+                for n in items.iter_mut().filter(|n| matches!(n.kind, NodeKind::Path { .. })) {
+                    let is_band = self.b.bands.contains(&n.id);
+                    Arc::make_mut(n).extras_mut().filled_line = Some(is_band);
+                }
+            }
             let name = g.series.get(s).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Series {}", s + 1));
-            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)));
+            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)), &self.b.bands);
+            let marks = with_series_fold_angle(g, s, marks);
             let grp = with_series_group_opacity(g, s, self.b.series(&name, s, marks));
             self.b.out.push(grp);
         }

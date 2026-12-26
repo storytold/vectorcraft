@@ -1026,7 +1026,7 @@ impl Relink {
         }
         if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
             for s in &mut g.series_paints {
-                s.fill.iter_mut().chain(s.stroke.iter_mut()).for_each(|p| self.paint(p));
+                [&mut s.fill, &mut s.stroke, &mut s.band_fill].into_iter().flatten().for_each(|p| self.paint(p));
             }
             let l = &mut g.label_styles;
             for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {

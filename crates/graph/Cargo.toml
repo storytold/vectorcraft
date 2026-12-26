@@ -23,6 +23,7 @@ vectorcraft-engine-art = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
+vectorcraft-three-d = { workspace = true }
 
 [dev-dependencies]
 # The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).

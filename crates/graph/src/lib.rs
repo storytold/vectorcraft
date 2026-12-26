@@ -30,6 +30,9 @@ mod data;
 mod designs;
 mod edit;
 mod generate;
+
+/// Storage for the fold angles of packaging lines.
+pub mod fold_angle;
 mod labels;
 mod markers;
 mod series;
@@ -45,18 +48,19 @@ pub use designs::{
 };
 pub use edit::{draw_new_lines, drop_default_stroke_overprint, edit_graph_art, graphs_holding, keep_placed, regenerate};
 pub use generate::{calculated_axes, column_designs_fit};
-pub use labels::{Defaults, defaults_in_mode, each_kept_paint};
+pub use labels::{Defaults, Line, defaults_in_mode, each_kept_paint, kept_line_rows, line_slot};
 pub use markers::markers_fit;
 pub use series::{
-    LabelTextChange, RowWrites, SeriesRef, both_kinds, capture_label_anti_alias, capture_label_changes, capture_label_kind_rows,
-    capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes, capture_label_paragraphs, capture_label_rows,
-    capture_label_styles, capture_label_styles_given, capture_label_text, capture_line_changes, capture_line_fill_stroke_rows,
-    capture_line_kind_rows, capture_line_paint_writes, capture_line_row_writes, capture_line_rows, capture_series_object_opacity,
-    capture_series_opacity, capture_series_overprint, capture_series_top_paints, follow_wedge_shades, graph_labels_among, graph_part_members,
-    is_design_art, is_graph_line, is_series_group, kept_label_characters, kept_label_para_styles, label_object_opacity_differs, label_rows,
-    labels_in, paint_targets, plain_label_colors, plain_labels, recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks,
+    Bands, LabelTextChange, RowWrites, SeriesBands, SeriesCounts, SeriesRef, both_kinds, capture_fold_angle, capture_label_anti_alias,
+    capture_label_changes, capture_label_kind_rows, capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes,
+    capture_label_paragraphs, capture_label_rows, capture_label_styles, capture_label_styles_given, capture_label_text, capture_line_changes,
+    capture_line_fill_stroke_rows, capture_line_kind_rows, capture_line_paint_writes, capture_line_row_writes, capture_line_rows,
+    capture_series_object_opacity, capture_series_opacity, capture_series_overprint, capture_series_top_paints, follow_wedge_shades,
+    graph_labels_among, graph_line, graph_part_members, in_graph, is_design_art, is_graph_axes, is_graph_line, is_graph_mark, is_series_group,
+    kept_graph_fold_angle, kept_graph_stroke, kept_label_characters, kept_label_para_styles, label_object_opacity_differs, label_rows, labels_in,
+    paint_targets, plain_label_colors, plain_labels, recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks,
     series_group_marks_where, series_groups_among, series_marks_in, series_members, series_object_opacity_differs, shown_paint, shown_stroke_style,
-    switch_xy, top_overprint_changed, transpose, wedge_shades,
+    switch_xy, top_overprint_changed, transpose, wedge_shades, without_bands,
 };
 
 /// What the engine's tests of graphs read.
@@ -67,7 +71,7 @@ pub mod testing {
     pub use super::designs::DESIGN_WALKS;
     pub use super::edit::regenerate_detached;
     pub use super::generate::generate;
-    pub use super::series::{WEDGE_BUDGET, legend_on_dark};
+    pub use super::series::{SERIES_COUNT_SCANS, WEDGE_BUDGET, legend_on_dark};
 }
 
 #[cfg(test)]

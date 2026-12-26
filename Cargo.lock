@@ -10092,6 +10092,7 @@ dependencies = [
  "vectorcraft-graph",
  "vectorcraft-render",
  "vectorcraft-text",
+ "vectorcraft-three-d",
 ]
 
 [[package]]

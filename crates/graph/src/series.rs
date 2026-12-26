@@ -10,7 +10,7 @@ pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
+use super::labels::{Line, Role, filled_lines_on, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, default_black,
     default_white, refresh_bounds,
@@ -95,18 +95,79 @@ pub(super) fn with_series_opacity(g: &GraphSpec, i: usize, mut items: Vec<Arc<No
 
 /// The paths directly inside series `i`'s group (`items`) with the overprint the series keeps for its fill and stroke on
 /// their topmost fill and stroke. Other art, such as a graph design, keeps its own.
-pub(super) fn with_series_overprint(g: &GraphSpec, i: usize, mut items: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
-    let Some(slot) = g.series_paints.get(i).filter(|slot| slot.fill_overprint || slot.stroke_overprint) else { return items };
+pub(super) fn with_series_overprint(g: &GraphSpec, i: usize, mut items: Vec<Arc<Node>>, bands: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let Some(slot) = g.series_paints.get(i).filter(|slot| slot.fill_overprint || slot.stroke_overprint || slot.band_overprint == Some(true)) else {
+        return items;
+    };
     for item in items.iter_mut().filter(|item| matches!(item.kind, NodeKind::Path { .. })) {
+        let stroke = slot.band_overprint.filter(|_| bands.contains(&item.id)).unwrap_or(slot.stroke_overprint);
         let ap = &mut Arc::make_mut(item).appearance;
         if let Some(f) = ap.fill_mut() {
             f.overprint = slot.fill_overprint;
         }
         if let Some(st) = ap.stroke_mut() {
-            st.overprint = slot.stroke_overprint;
+            st.overprint = stroke;
         }
     }
     items
+}
+
+/// The fold angle an object's graph keeps for its series or line kind.
+pub fn kept_graph_fold_angle(doc: &Document, id: NodeId, counts: &mut SeriesCounts) -> Option<f64> {
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        return kept_line_angle(&spec.label_styles, line);
+    }
+    let r = series_group_or_mark(doc, id, counts).filter(|r| r.group != id)?;
+    doc.node(r.graph)?.extras().graph.as_deref()?.series_paints.get(r.index)?.fold_angle
+}
+
+/// The paths directly inside series `i`'s group (`items`) with the fold angle the series keeps for them. Other art, such
+/// as a graph design, has none.
+pub(super) fn with_series_fold_angle(g: &GraphSpec, i: usize, mut items: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let Some(angle) = g.series_paints.get(i).and_then(|slot| slot.fold_angle) else { return items };
+    for item in items.iter_mut().filter(|item| matches!(item.kind, NodeKind::Path { .. })) {
+        crate::fold_angle::draw(Arc::make_mut(item), angle);
+    }
+    items
+}
+
+/// Keep `angle` (`None`: no angle, so each folds at its role's) for the series of each of `ids` that is a graph mark and
+/// for the kind of each that is a graph line, so the graph gives it to them when it is drawn again. Called inside the
+/// document edit that set the angle, so both undo together. Returns whether an angle a graph keeps changed.
+pub fn capture_fold_angle(doc: &mut Document, ids: &[NodeId], angle: Option<f64>, counts: &mut SeriesCounts) -> bool {
+    let (mut series, mut lines) = (HashSet::new(), HashSet::new());
+    for id in ids {
+        if let Some(line) = graph_line(doc, *id) {
+            lines.insert(line);
+        } else if let Some(r) = series_group_or_mark(doc, *id, counts).filter(|r| r.group != *id) {
+            series.insert((r.graph, r.index));
+        }
+    }
+    // Read first: taking a graph to change it copies what it keeps.
+    let d: &Document = doc;
+    let spec = |graph: NodeId| d.node(graph).and_then(|n| n.extras().graph.as_deref());
+    lines.retain(|(graph, line)| spec(*graph).is_some_and(|g| kept_line_angle(&g.label_styles, *line) != angle));
+    series.retain(|(graph, i)| spec(*graph).is_some_and(|g| g.series_paints.get(*i).and_then(|slot| slot.fold_angle) != angle));
+    let changed = !lines.is_empty() || !series.is_empty();
+    for (graph, line) in lines {
+        let Some(g) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        match line {
+            Line::Axis => g.label_styles.axis_fold_angle = angle,
+            Line::Ring => g.label_styles.ring_fold_angle = angle,
+        }
+    }
+    for (graph, index) in series {
+        let Some(g) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        // `index` is below the graph's series count (`series_group_or_mark`).
+        if g.series_paints.len() <= index {
+            g.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
+        }
+        if let Some(slot) = g.series_paints.get_mut(index) {
+            slot.fold_angle = angle;
+        }
+    }
+    changed
 }
 
 /// Where a node inside a graph's generated series art belongs: the graph, the series group and
@@ -201,11 +262,10 @@ pub fn graph_part_members(doc: &Document, n: &Node) -> Option<Vec<NodeId>> {
     if !matches!(n.kind, NodeKind::Group { .. }) || n.extras().series_index.is_some() {
         return None;
     }
-    let axes = match n.name.as_deref() {
-        Some("Axes") => true,
-        Some("Legend") => false,
-        _ => return None,
-    };
+    let axes = is_axes_group(n);
+    if !axes && n.name.as_deref() != Some("Legend") {
+        return None;
+    }
     let spec = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref())?;
     let member = |c: &Node| matches!(c.kind, NodeKind::Text(_)) || (axes && line_in(spec, n, c).is_some());
     Some(n.children().into_iter().flatten().filter(|c| member(c)).map(|c| c.id).collect())
@@ -268,8 +328,9 @@ pub fn shown_stroke_style(node: &Node) -> Option<SeriesStrokeStyle> {
 /// Copy the paint of the topmost visible fill (`true`) or stroke (`false`), and a stroke's weight, caps, joins, miter
 /// limit and dashes, of generated series art just edited (`edited`: each object with the kind of row, later entries
 /// replacing earlier ones) into that series' fill or stroke; art left without such a row keeps no paint. Gradients,
-/// patterns and swatch links are kept as [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands
-/// stores no stroke: its bands keep their own outline. An edit that leaves a gradient where it was (`before`: the document
+/// patterns and swatch links are kept as [`Paint`], not reduced to a solid color. The stroke of a Filled Lines band is
+/// not stored, as bands keep their own outline; the one of a marker or legend swatch beside them is, and the bands keep
+/// the fill they have ([`store_series_paints`]). An edit that leaves a gradient where it was (`before`: the document
 /// before the edit) leaves the placement the series keeps ([`keep_unmoved_placement`]). Called inside the same document
 /// edit, so both undo together. Returns whether a series' captured fill or stroke changed.
 pub fn capture_series_top_paints(before: &Document, doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
@@ -280,16 +341,19 @@ pub fn capture_series_top_paints(before: &Document, doc: &mut Document, edited: 
     if members.is_empty() {
         return false;
     }
-    // Each series is checked once: the check reads the graph's whole grid.
-    let mut bands: HashMap<(NodeId, usize), bool> = HashMap::new();
+    let mut bands = SeriesBands::new();
     let mut captures = Vec::new();
     for (id, fill) in edited {
         // Only the paths the graph draws again, not the copy of a graph design.
         let Some(r) = members.get(id).filter(|r| doc.parent_of(*id) == Some(r.group)) else { continue };
         let Some(node) = doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Path { .. })) else { continue };
-        let drawn = || doc.node(r.graph).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| series_draws_bands(g, r.index));
-        if !*fill && *bands.entry((r.graph, r.index)).or_insert_with(drawn) {
-            continue;
+        let mut beside_bands = false;
+        if !*fill {
+            let bands = bands.entry(r.group).or_insert_with(|| bands_in(doc, r.group));
+            if bands.ids.contains(id) {
+                continue;
+            }
+            beside_bands = bands.draws_bands;
         }
         let framed = along_axes(doc, r.graph, node);
         let (on_page, _) = shown_paint(node, *fill);
@@ -301,7 +365,17 @@ pub fn capture_series_top_paints(before: &Document, doc: &mut Document, edited: 
         let style = if *fill { None } else { shown_stroke_style(node) };
         let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
         let overprint = row.is_some_and(vectorcraft_doc::AppearanceItem::overprint);
-        captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, overprint, width, style, from: paint_box(node, width) });
+        captures.push(Capture {
+            graph: r.graph,
+            index: r.index,
+            fill: *fill,
+            paint,
+            overprint,
+            width,
+            style,
+            from: paint_box(node, width),
+            beside_bands,
+        });
     }
     store_series_paints(doc, captures)
 }
@@ -373,28 +447,87 @@ fn keep_unmoved_placement(before: &Document, r: &SeriesRef, id: NodeId, fill: bo
     }
 }
 
-/// Does series `i` draw any Filled Lines band? A line needs two neighboring values, a scatter series two neighboring points
-/// in different places (its index counts pairs of columns), and a radar series two categories with a value plotted away
-/// from the center.
-fn series_draws_bands(g: &GraphSpec, i: usize) -> bool {
+/// The bands each series group holds and whether it draws bands on redraw.
+pub type SeriesBands = HashMap<NodeId, Bands>;
+
+/// The generated bands and whether the series draws bands on redraw.
+#[derive(Default)]
+pub struct Bands {
+    ids: HashSet<NodeId>,
+    draws_bands: bool,
+}
+
+/// The Filled Lines bands in graph series group `group` and whether redraw draws any. For untagged series, the graph
+/// draws bands before markers and legend swatches, so the lowest candidate IDs identify the bands even after Arrange.
+fn bands_in(doc: &Document, group: NodeId) -> Bands {
+    let bands = || {
+        let node = doc.node(group)?;
+        let children = node.children()?;
+        let mut tagged = children
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Path { .. }))
+            .filter_map(|n| n.extras().filled_line.map(|is_band| (n.id, is_band)))
+            .peekable();
+        if tagged.peek().is_some() {
+            let ids = tagged.filter_map(|(id, band)| band.then_some(id)).collect();
+            return Some(Bands { ids, draws_bands: true });
+        }
+        let index = node.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
+        let g = doc.parent_of(group).and_then(|graph| doc.node(graph))?.extras().graph.as_deref()?;
+        let count = lines_filled(g, index).into_iter().filter(|filled| *filled).count();
+        if count == 0 {
+            return Some(Bands::default());
+        }
+        let width = g.filled_line_width();
+        let mut marks: Vec<NodeId> = children.iter().filter(|n| may_be_band(n, width)).map(|n| n.id).collect();
+        marks.sort_unstable();
+        Some(Bands { ids: marks.into_iter().take(count).collect(), draws_bands: true })
+    };
+    bands().unwrap_or_default()
+}
+
+/// Whether series mark `n` may be a Filled Lines band. A square qualifies when its side matches the band width.
+fn may_be_band(n: &Node, width: f64) -> bool {
+    let NodeKind::Path { path, .. } = &n.kind else { return false };
+    if path.subpaths.is_empty() || path.subpaths.iter().any(|subpath| !subpath.closed) {
+        return false;
+    }
+    let [subpath] = path.subpaths.as_slice() else { return true };
+    if subpath.anchors.len() != 4 {
+        return true;
+    }
+    let anchors = subpath.anchors.contiguous();
+    let [a, b, c, d] = &*anchors else { return true };
+    let side = a.p.distance(b.p);
+    (side - width).abs() < 1e-6 || ![(b, c), (c, d), (d, a)].iter().all(|(from, to)| (from.p.distance(to.p) - side).abs() < 1e-6)
+}
+
+/// Which of the lines series `i` draws are Filled Lines bands, in drawing order; none while the graph fills no lines. A
+/// line or scatter series (whose index counts pairs of columns) draws a line through each run of two or more values
+/// between blank cells, and it is a band when two neighboring points of it are in different places. A radar series draws
+/// one line around two or more categories, a band when a value is plotted away from the center.
+fn lines_filled(g: &GraphSpec, i: usize) -> Vec<bool> {
     let series = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
     if !g.connect_points || !filled_lines_on(g, series) {
-        return false;
+        return Vec::new();
     }
     let cells = g.cells();
     let cell = |row: &[Option<f64>], s: usize| row.get(s).copied().flatten();
+    let runs = |points: Vec<Option<(f64, f64)>>| {
+        let lines = points.split(Option::is_none).filter(|run| run.len() > 1);
+        lines.map(|run| run.windows(2).any(|w| matches!(w, [a, b] if a != b))).collect()
+    };
     match g.series_kind(i) {
-        GraphKind::Line => cells.windows(2).any(|w| w.iter().all(|row| cell(row, i).is_some())),
-        GraphKind::Radar => {
+        GraphKind::Line => runs(cells.iter().enumerate().map(|(c, row)| Some((c as f64, cell(row, i)?))).collect()),
+        GraphKind::Radar if cells.len() > 1 => {
             let (lo, hi, _) = radar_axis(g);
-            cells.len() > 1 && cells.iter().any(|row| (cell(row, i).unwrap_or(0.0) - lo) / (hi - lo) > 0.0)
+            vec![cells.iter().any(|row| (cell(row, i).unwrap_or(0.0) - lo) / (hi - lo) > 0.0)]
         }
         GraphKind::Scatter => {
             let s = i.saturating_mul(2);
-            let point = |row: &[Option<f64>]| Some((cell(row, s)?, cell(row, s.saturating_add(1))?));
-            cells.windows(2).any(|w| matches!(w, [a, b] if point(a).is_some() && point(b).is_some() && point(a) != point(b)))
+            runs(cells.iter().map(|row| Some((cell(row, s)?, cell(row, s.saturating_add(1))?))).collect())
         }
-        _ => false,
+        _ => Vec::new(),
     }
 }
 
@@ -559,11 +692,15 @@ pub(super) fn with_series_gradients(g: &GraphSpec, i: usize, mut items: Vec<Arc<
         p.as_ref().filter(|p| unit && matches!(p, Paint::Gradient(_)))
     }
     let (fill, stroke) = (kept(&slot.fill, slot.fill_unit_box), kept(&slot.stroke, slot.stroke_unit_box));
-    if fill.is_none() && stroke.is_none() {
+    // A Filled Lines band takes the fill kept for the bands alone when no fill is kept, else the kept stroke.
+    let band_fill = match (&slot.fill, &slot.band_fill) {
+        (Some(_), _) => None,
+        (None, Some(_)) => kept(&slot.band_fill, slot.band_unit_box),
+        (None, None) => stroke,
+    };
+    if fill.is_none() && stroke.is_none() && band_fill.is_none() {
         return items;
     }
-    // A Filled Lines band takes the kept stroke as its fill when no fill is kept.
-    let band_fill = if slot.fill.is_none() { stroke } else { None };
     let fill_from_store = |p: &Paint| fill == Some(p) || band_fill == Some(p);
     let stroke_from_store = |p: &Paint| stroke == Some(p);
     for item in &mut items {
@@ -604,6 +741,8 @@ struct Capture {
     style: Option<SeriesStrokeStyle>,
     /// The mark's [`paint_box`].
     from: Option<Rect>,
+    /// The mark is a marker or legend swatch of a series that draws Filled Lines bands. Always false for a fill.
+    beside_bands: bool,
 }
 
 /// Does `slot` keep a fill (`fill`) or stroke of None, set by a command, and not just the default of its graph type?
@@ -612,11 +751,35 @@ fn keeps_none(slot: &vectorcraft_doc::SeriesPaint, fill: bool) -> bool {
     kept.as_ref().is_some_and(Paint::is_none)
 }
 
-/// Store each capture in its series; a gradient is kept relative to the unit box ([`unit_box_paint`]). Returns whether a
-/// series' captured fill or stroke differs from what the graph stored before the first capture.
+/// Keep in `slot`, of series `index` in a document of color mode `mode`, the fill its Filled Lines bands are drawn with, so
+/// a stroke stored for the markers and the legend swatch does not become the bands' fill.
+fn keep_band_fill(slot: &mut vectorcraft_doc::SeriesPaint, index: usize, mode: ColorMode) {
+    if slot.fill.is_some() || slot.band_fill.is_some() {
+        return;
+    }
+    (slot.band_fill, slot.band_unit_box) = match &slot.stroke {
+        Some(stroke) if !stroke.is_none() => (Some(stroke.clone()), slot.stroke_unit_box),
+        _ => (Some(default_series_paint(index, mode)), false),
+    };
+}
+
+/// Keep `on` as the stroke overprint of `slot`, taken from a mark beside Filled Lines bands. A change leaves the bands'
+/// outline the overprint it had.
+fn set_beside_overprint(slot: &mut vectorcraft_doc::SeriesPaint, on: bool) {
+    if slot.stroke_overprint != on {
+        slot.band_overprint = slot.band_overprint.or(Some(slot.stroke_overprint));
+        slot.stroke_overprint = on;
+    }
+}
+
+/// Store each capture in its series; a gradient is kept relative to the unit box ([`unit_box_paint`]). A stroke taken from
+/// a mark beside Filled Lines bands leaves the bands their fill ([`keep_band_fill`]), and one without paint takes the kept
+/// stroke away, so the series' line has its default stroke when the graph no longer fills lines. Returns whether a series'
+/// captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
+    let mode = doc.color_mode;
     let mut before = SeriesPaintsBefore::new();
-    for Capture { graph, index, fill, mut paint, overprint, width, style, from } in captures {
+    for Capture { graph, index, fill, mut paint, overprint, width, style, from, beside_bands } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let framed = spec.shear != 0.0 || spec.angle != 0.0;
         let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
@@ -626,6 +789,15 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
         }
         let Some(slot) = spec.series_paints.get_mut(index) else { continue };
+        let line_overprint = slot.stroke_overprint;
+        if beside_bands && paint.is_none() {
+            if slot.stroke.as_ref().is_some_and(|stroke| !stroke.is_none()) {
+                keep_band_fill(slot, index, mode);
+                (slot.stroke, slot.stroke_unit_box, slot.stroke_width, slot.stroke_style) = (None, false, None, None);
+                set_beside_overprint(slot, false);
+            }
+            continue;
+        }
         // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is, and one whose gradient
         // changed only its colors leaves the kept placement as it is.
         let drawn = kept_on(slot, fill, from).is_some_and(|kept| {
@@ -640,6 +812,8 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
         let kept_overprint = if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint };
         *kept_overprint = !paint.is_none() && if first_paint { overprint } else { *kept_overprint };
         if fill {
+            // The bands take the kept fill too.
+            (slot.band_fill, slot.band_unit_box) = (None, false);
             if !drawn {
                 (slot.fill, slot.fill_unit_box) = (Some(paint), unit);
             }
@@ -647,9 +821,21 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
             // A stroke drawn on the marks replaces the empty one the series' line had.
             slot.no_line &= paint.is_none();
             if !drawn {
+                if beside_bands {
+                    if slot.stroke.as_ref() != Some(&paint) {
+                        keep_band_fill(slot, index, mode);
+                    }
+                } else if slot.stroke.as_ref() != Some(&paint) {
+                    // The stroke is the series' line's as well, whose paint a band takes.
+                    (slot.band_fill, slot.band_unit_box) = (None, false);
+                }
                 (slot.stroke, slot.stroke_unit_box) = (Some(paint), unit);
             }
             (slot.stroke_width, slot.stroke_style) = (width, style);
+            if beside_bands {
+                let on = std::mem::replace(&mut slot.stroke_overprint, line_overprint);
+                set_beside_overprint(slot, on);
+            }
         }
     }
     settle_series_paints(doc, before)
@@ -660,36 +846,26 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
 /// without a row of that kind keeps neither. Called inside the same document edit, so both undo together. Returns
 /// whether a series' kept opacity or blend mode changed.
 pub fn capture_series_opacity(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
-    store_series_rows(doc, edited, |slot, fill, row| {
-        let opacity = row.map(vectorcraft_doc::AppearanceItem::opacity).filter(|o| *o < 1.0);
-        let blend = row.map(vectorcraft_doc::AppearanceItem::blend).filter(|b| *b != BlendMode::Normal);
-        if fill {
-            (slot.fill_opacity, slot.fill_blend) = (opacity, blend);
-        } else {
-            (slot.stroke_opacity, slot.stroke_blend) = (opacity, blend);
-        }
-    })
+    store_series_rows(doc, edited, SeriesRow::Opacity)
 }
 
 /// Copy the overprint of the topmost visible fill (`true`) or stroke (`false`) of generated series art just edited
 /// (`edited`: each object with the kind of row) into that series' fill or stroke overprint, as [`capture_series_opacity`]
-/// copies its opacity; art left without a row of that kind, or without paint in it, knocks out. Returns whether a series'
-/// kept overprint changed.
+/// copies its opacity. Rows without paint knock out. A stroke capture beside bands keeps their outline overprint apart
+/// from the series' stroke overprint. Returns whether a series' kept overprint changed.
 pub fn capture_series_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
-    store_series_rows(doc, edited, |slot, fill, row| {
-        let on = row.is_some_and(|it| it.overprint() && !it.paint().is_none());
-        *(if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint }) = on;
-    })
+    store_series_rows(doc, edited, SeriesRow::Overprint)
 }
 
-/// For each of `edited` (an object with a kind of row, fill `true` or stroke `false`) that is a path directly in a graph
-/// series group, let `store` write the object's topmost visible row of that kind, or `None` without one, to what the
-/// series keeps. Later entries replace earlier ones. Returns whether what a series keeps changed.
-fn store_series_rows(
-    doc: &mut Document,
-    edited: &[(NodeId, bool)],
-    store: impl Fn(&mut vectorcraft_doc::SeriesPaint, bool, Option<&vectorcraft_doc::AppearanceItem>),
-) -> bool {
+#[derive(Clone, Copy)]
+enum SeriesRow {
+    Opacity,
+    Overprint,
+}
+
+/// Store the requested properties of each edited mark's topmost visible fill (`true`) or stroke (`false`).
+/// Later entries replace earlier ones. Returns whether what a series keeps changed.
+fn store_series_rows(doc: &mut Document, edited: &[(NodeId, bool)], property: SeriesRow) -> bool {
     if edited.is_empty() {
         return false;
     }
@@ -697,6 +873,7 @@ fn store_series_rows(
     if members.is_empty() {
         return false;
     }
+    let mut bands = SeriesBands::new();
     let captures: Vec<_> = edited
         .iter()
         .filter_map(|(id, fill)| {
@@ -704,16 +881,46 @@ fn store_series_rows(
             let r = members.get(id).filter(|r| doc.parent_of(*id) == Some(r.group))?;
             let node = doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Path { .. }))?;
             let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
-            Some((r.graph, r.index, *fill, row.cloned()))
+            let opacity = row.map(vectorcraft_doc::AppearanceItem::opacity).filter(|o| *o < 1.0);
+            let blend = row.map(vectorcraft_doc::AppearanceItem::blend).filter(|b| *b != BlendMode::Normal);
+            let overprint = row.is_some_and(|it| it.overprint() && !it.paint().is_none());
+            let band = if matches!(property, SeriesRow::Overprint) && !*fill {
+                let drawn = bands.entry(r.group).or_insert_with(|| bands_in(doc, r.group));
+                drawn.draws_bands.then(|| drawn.ids.contains(id))
+            } else {
+                None
+            };
+            Some((r.graph, r.index, *fill, opacity, blend, overprint, band))
         })
         .collect();
     let mut before = SeriesPaintsBefore::new();
-    for (graph, index, fill, row) in captures {
+    for (graph, index, fill, opacity, blend, overprint, band) in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let mut slot = spec.series_paints.get(index).cloned().unwrap_or_default();
-        store(&mut slot, fill, row.as_ref());
-        // A row like the ones the graph draws, on a series the graph keeps nothing for, leaves the graph as it is.
-        if spec.series_paints.len() <= index && slot == vectorcraft_doc::SeriesPaint::default() {
+        match property {
+            SeriesRow::Opacity => {
+                if fill {
+                    (slot.fill_opacity, slot.fill_blend) = (opacity, blend);
+                } else {
+                    (slot.stroke_opacity, slot.stroke_blend) = (opacity, blend);
+                }
+            }
+            SeriesRow::Overprint => {
+                if fill {
+                    slot.fill_overprint = overprint;
+                } else if band == Some(true) && (slot.band_overprint.is_some() || slot.stroke.as_ref().is_some_and(|stroke| !stroke.is_none())) {
+                    if slot.band_overprint.is_some() || slot.stroke_overprint != overprint {
+                        slot.band_overprint = Some(overprint);
+                    }
+                } else if band == Some(false) {
+                    set_beside_overprint(&mut slot, overprint);
+                } else {
+                    slot.stroke_overprint = overprint;
+                }
+            }
+        }
+        // A capture that matches the stored or default slot leaves the graph as it is.
+        if spec.series_paints.get(index).map_or_else(|| slot == vectorcraft_doc::SeriesPaint::default(), |kept| *kept == slot) {
             continue;
         }
         before.entry(graph).or_insert_with(|| spec.series_paints.clone());
@@ -800,15 +1007,44 @@ struct ObjectOpacity {
     knockout_shape: bool,
 }
 
+/// Series counts for the graphs encountered during an operation that leaves their data rows unchanged.
+#[derive(Default)]
+pub struct SeriesCounts(HashMap<NodeId, usize>);
+
+#[cfg(feature = "test-access")]
+thread_local! {
+    /// The number of graph series counts computed on this thread.
+    pub static SERIES_COUNT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl SeriesCounts {
+    fn group_index(&mut self, group: &Node, graph: &Node) -> Option<usize> {
+        let index = group.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
+        let spec = graph.extras().graph.as_deref()?;
+        let count = self.0.entry(graph.id).or_insert_with(|| {
+            #[cfg(feature = "test-access")]
+            SERIES_COUNT_SCANS.update(|count| count + 1);
+            spec.series_count()
+        });
+        (index < *count).then_some(index)
+    }
+
+    /// Whether `group` belongs to a series in its parent graph.
+    pub fn is_group(&mut self, doc: &Document, group: &Node) -> bool {
+        group.extras().series_index.is_some()
+            && doc.parent_of(group.id).and_then(|id| doc.node(id)).is_some_and(|graph| self.group_index(group, graph).is_some())
+    }
+}
+
 /// The series `id` belongs to when it is a graph series group or a path directly in one, as [`series_members`] finds
 /// it. Looked up through its parents, with no pass over the document.
-fn series_group_or_mark(doc: &Document, id: NodeId) -> Option<SeriesRef> {
+fn series_group_or_mark(doc: &Document, id: NodeId, counts: &mut SeriesCounts) -> Option<SeriesRef> {
     let node = doc.node(id)?;
     let chain = doc.ancestry(id)?;
     let parent = doc.node(*chain.iter().rev().nth(1)?)?;
-    let in_graph = |group: &Node, graph: &Node| {
-        let index = group.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
-        graph.extras().graph.as_deref().filter(|spec| index < spec.series_count()).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
+    let mut in_graph = |group: &Node, graph: &Node| {
+        let index = counts.group_index(group, graph)?;
+        Some(SeriesRef { graph: graph.id, group: group.id, index })
     };
     if let Some(r) = in_graph(node, parent) {
         return Some(r);
@@ -824,10 +1060,11 @@ fn series_group_or_mark(doc: &Document, id: NodeId) -> Option<SeriesRef> {
 /// transparency of each of `edited` that is one of those, in order. Each object is looked up through its parents
 /// ([`series_group_or_mark`]), so an edit of a few objects does not read the rest of the document.
 fn object_opacity_captures(doc: &Document, edited: &[NodeId]) -> Vec<(NodeId, usize, bool, ObjectOpacity)> {
+    let mut counts = SeriesCounts::default();
     edited
         .iter()
         .filter_map(|id| {
-            let r = series_group_or_mark(doc, *id)?;
+            let r = series_group_or_mark(doc, *id, &mut counts)?;
             let group = r.group == *id;
             let node = doc.node(*id)?;
             let mut look = ObjectOpacity {
@@ -980,12 +1217,12 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
             (NodeKind::Text(_), _, _) if g.kind == GraphKind::Pie => {
                 out.push((c.id, Role::Category));
             }
-            (NodeKind::Group { .. }, Some("Legend"), None) => {
+            (NodeKind::Group { .. }, Some("Legend"), None) if !is_axes_group(c) => {
                 for t in c.children().into_iter().flatten().filter(|t| matches!(t.kind, NodeKind::Text(_))) {
                     out.push((t.id, Role::Legend));
                 }
             }
-            (NodeKind::Group { .. }, Some("Axes"), None) => {
+            (NodeKind::Group { .. }, _, None) if is_axes_group(c) => {
                 let texts: Vec<NodeId> = c.children().into_iter().flatten().filter(|t| matches!(t.kind, NodeKind::Text(_))).map(|t| t.id).collect();
                 let cats = match g.kind {
                     GraphKind::Scatter => 0,
@@ -1775,7 +2012,7 @@ pub fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
 
 /// The graph and kind of graph line `id`: a path directly in a graph's Axes group. Looked up through its parents, with no
 /// pass over the document.
-fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
+pub fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
     let line = doc.node(id)?;
     if !matches!(line.kind, NodeKind::Path { .. }) {
         return None;
@@ -1786,10 +2023,20 @@ fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
     Some((*graph, line_in(spec, doc.node(*axes)?, line)?))
 }
 
+/// Whether `n` is the Axes group directly inside a graph.
+pub fn is_graph_axes(doc: &Document, n: &Node) -> bool {
+    is_axes_group(n) && doc.parent_of(n.id).and_then(|id| doc.node(id)).is_some_and(|parent| parent.extras().graph.is_some())
+}
+
+/// Whether a graph child is its Axes group. Untagged groups use the generated name.
+fn is_axes_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && n.extras().series_index.is_none() && (n.extras().graph_axes || n.name.as_deref() == Some("Axes"))
+}
+
 /// The kind of graph line `line` is when `axes` is the Axes group of a graph drawn from `spec` and `line` a path directly
 /// in it. A radar graph's rings are its closed paths; its spokes, open, are axis lines.
 fn line_in(spec: &GraphSpec, axes: &Node, line: &Node) -> Option<Line> {
-    if axes.name.as_deref() != Some("Axes") || axes.extras().series_index.is_some() || !matches!(axes.kind, NodeKind::Group { .. }) {
+    if !is_axes_group(axes) {
         return None;
     }
     let NodeKind::Path { path, .. } = &line.kind else { return None };
@@ -2009,9 +2256,14 @@ impl RowWrites {
 /// place of what its kind keeps from another line.
 pub fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, usize)], fill: RowWrites, stroke: RowWrites) -> bool {
     let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let lines = lines_of(doc, &ids);
+    if lines.is_empty() {
+        return false;
+    }
+    let written: HashSet<(NodeId, usize)> = written.iter().copied().collect();
     let mut changed = false;
     let mode = doc.color_mode;
-    for (id, graph, line) in lines_of(doc, &ids) {
+    for (id, graph, line) in lines {
         let Some(n) = doc.node(id) else { continue };
         let items = &n.appearance.items;
         let wrote = |kind: bool| items.iter().rposition(|it| it.is_fill() == kind && it.visible()).is_some_and(|at| written.contains(&(id, at)));
@@ -2292,28 +2544,75 @@ fn is_converted(kept: &Paint, shown: &Paint) -> bool {
 /// The `rows` (a mark directly in a graph series group with a kind of row, fill `true` or stroke `false`) whose topmost
 /// visible row of that kind has the paint the series keeps, or whose series keeps none and draws its default one. A mark
 /// that shows another paint, left from before another mark set the kept one, takes the kept paint when the graph is drawn
-/// again. The black outline of a Filled Lines band counts only in a series whose own line is black: the series keeps one
-/// stroke overprint for its outlines and for the line it draws without bands.
+/// again. A Filled Lines band with its own outline overprint or a stored marker stroke uses the generated black outline.
+/// Otherwise the series' default line paint determines whether an overprinting outline counts.
 pub fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, bool)>) -> Vec<(NodeId, bool)> {
     if rows.is_empty() {
         return rows;
     }
     let members = series_members(doc);
-    // Each series is checked once: the check reads the graph's whole grid.
-    let mut bands: HashMap<(NodeId, usize), bool> = HashMap::new();
+    let mut bands = SeriesBands::new();
     rows.retain(|(id, fill)| {
         let Some((r, n)) = members.get(id).zip(doc.node(*id)) else { return false };
         let Some(g) = doc.node(r.graph).and_then(|g| g.extras().graph.as_deref()) else { return false };
-        let kept = g.series_paints.get(r.index).and_then(|slot| if *fill { slot.fill.clone() } else { slot.stroke.clone() });
-        let banded = !*fill && *bands.entry((r.graph, r.index)).or_insert_with(|| series_draws_bands(g, r.index));
+        let slot = g.series_paints.get(r.index);
+        let kept = slot.and_then(|slot| if *fill { slot.fill.as_ref() } else { slot.stroke.as_ref() });
+        let (band, banded) = if *fill {
+            (false, false)
+        } else {
+            let drawn = bands.entry(r.group).or_insert_with(|| bands_in(doc, r.group));
+            (drawn.ids.contains(id), drawn.draws_bands)
+        };
         // An outline that knocks out takes the kept overprint off, whatever color the line has.
-        if banded && n.appearance.items.iter().rev().find(|it| !it.is_fill() && it.visible()).is_some_and(|it| !it.overprint()) {
+        if band && n.appearance.items.iter().rev().find(|it| !it.is_fill() && it.visible()).is_some_and(|it| !it.overprint()) {
             return true;
         }
-        let kept = if banded { kept.or_else(|| Some(default_series_paint(r.index, doc.color_mode))) } else { kept };
-        kept.is_none_or(|kept| is_kept_paint(doc, &kept, &shown_paint(n, *fill).0))
+        let shown = || shown_paint(n, *fill).0;
+        if band && (kept.is_some_and(|paint| !paint.is_none()) || slot.is_some_and(|slot| slot.band_overprint.is_some())) {
+            return is_kept_paint(doc, &Paint::solid(default_black(doc.color_mode)), &shown());
+        }
+        match kept {
+            Some(kept) => is_kept_paint(doc, kept, &shown()),
+            None => !banded || is_kept_paint(doc, &default_series_paint(r.index, doc.color_mode), &shown()),
+        }
     });
     rows
+}
+
+/// `marks`, objects directly in graph series groups, without the Filled Lines bands: a series stores no stroke for its
+/// bands, which keep their own outline ([`capture_series_top_paints`]). `bands` keeps what each series group was found to
+/// draw.
+pub fn without_bands(doc: &Document, mut marks: Vec<NodeId>, bands: &mut SeriesBands, counts: &mut SeriesCounts) -> Vec<NodeId> {
+    marks.retain(|id| {
+        let Some(r) = series_group_or_mark(doc, *id, counts) else { return false };
+        !bands.entry(r.group).or_insert_with(|| bands_in(doc, r.group)).ids.contains(id)
+    });
+    marks
+}
+
+/// The stroke paint stored for a graph mark's series or a graph line's kind. None for a Filled Lines band and for an
+/// object that is neither ([`is_graph_mark`]). `bands` as in [`without_bands`].
+pub fn kept_graph_stroke<'a>(doc: &'a Document, id: NodeId, bands: &mut SeriesBands, counts: &mut SeriesCounts) -> Option<&'a Paint> {
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        return kept_line_rows(&spec.label_styles, line)?.paint.stroke.as_ref();
+    }
+    let r = series_group_or_mark(doc, id, counts).filter(|r| r.group != id)?;
+    if bands.entry(r.group).or_insert_with(|| bands_in(doc, r.group)).ids.contains(&id) {
+        return None;
+    }
+    doc.node(r.graph)?.extras().graph.as_deref()?.series_paints.get(r.index)?.stroke.as_ref()
+}
+
+/// Whether object `id` is inside a graph.
+pub fn in_graph(doc: &Document, id: NodeId) -> bool {
+    doc.ancestry(id).is_some_and(|chain| chain.iter().any(|id| doc.node(*id).is_some_and(|n| n.extras().graph.is_some())))
+}
+
+/// Whether object `id` is a mark or line its graph draws again with what it keeps for them: a path directly in one of its
+/// series groups or in its Axes group.
+pub fn is_graph_mark(doc: &Document, id: NodeId, counts: &mut SeriesCounts) -> bool {
+    graph_line(doc, id).is_some() || series_group_or_mark(doc, id, counts).is_some_and(|r| r.group != id)
 }
 
 /// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the

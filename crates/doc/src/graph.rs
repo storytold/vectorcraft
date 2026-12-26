@@ -125,6 +125,7 @@ impl GraphDesign {
             e.graph = None;
             e.series_index = None;
             e.graph_design_art = false;
+            e.filled_line = None;
         }
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
@@ -154,8 +155,13 @@ impl crate::Document {
     /// Whether a graph regenerates this object's appearance from a design.
     /// A path directly in a series group is a mark whose own paint can be edited.
     pub fn is_graph_design_art(&self, id: crate::NodeId) -> bool {
+        self.is_graph_design_art_with(id, |n| self.is_graph_series_group(n))
+    }
+
+    /// Whether `id` belongs to a generated design, with `is_series_group` available to reuse group checks in a batch.
+    pub fn is_graph_design_art_with(&self, id: crate::NodeId, mut is_series_group: impl FnMut(&crate::Node) -> bool) -> bool {
         let Some(chain) = self.ancestry(id) else { return false };
-        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(|n| self.is_graph_series_group(n))) else { return false };
+        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(&mut is_series_group)) else { return false };
         match chain.len() - at {
             1 => false,
             2 => self.node(id).is_some_and(|n| !matches!(n.kind, crate::NodeKind::Path { .. })),
@@ -233,6 +239,13 @@ pub struct LabelStyles {
     /// The object rows the rings of a radar graph keep, as [`Self::axis_rows`]. `None`: the default 0.25 pt gray stroke.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_rows: Option<LabelRows>,
+    /// The fold angle, in degrees from -180 to 180, of the axis lines and tick marks. `None`: each folds at its role's
+    /// angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_fold_angle: Option<f64>,
+    /// The fold angle of the rings of a radar graph, as [`Self::axis_fold_angle`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_fold_angle: Option<f64>,
 }
 
 impl LabelStyles {
@@ -552,6 +565,22 @@ pub struct SeriesPaint {
     /// the graph's type back to one with lines leaves the line empty.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line: bool,
+    /// The fill of the series' Filled Lines bands while [`Self::stroke`] is the stroke of its markers and legend swatch
+    /// alone and [`Self::fill`] is absent. Absent: the bands take [`Self::fill`], else [`Self::stroke`]. Graph labels and
+    /// lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_fill: Option<vectorcraft_color::Paint>,
+    /// A gradient in [`Self::band_fill`] is placed relative to the unit box, as [`Self::fill_unit_box`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub band_unit_box: bool,
+    /// Whether the outline of the series' Filled Lines bands overprints. Absent: the outline takes
+    /// [`Self::stroke_overprint`], like the markers and legend swatch. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_overprint: Option<bool>,
+    /// The fold angle, in degrees from -180 to 180, of each path directly in the series group, taken from the angle set on
+    /// one of them. Absent: each folds at its role's angle. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_angle: Option<f64>,
 }
 
 /// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity, blend mode

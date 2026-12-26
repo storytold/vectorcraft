@@ -68,6 +68,33 @@ fn a_kept_series_opacity_from_a_file_is_held_to_its_range() {
     }
 }
 
+/// Generated axes and series marks use the same fold angle rounding and range as packaging lines.
+#[test]
+fn redraw_writes_the_normalized_fold_angle_on_axes_and_series_marks() {
+    let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
+    let g = GraphSpec {
+        rows: vec![vec![35.0, 20.0]],
+        label_styles: vectorcraft_doc::LabelStyles { axis_fold_angle: Some(-0.000_000_1), ..Default::default() },
+        series_paints: vec![
+            vectorcraft_doc::SeriesPaint { fold_angle: Some(-0.000_000_1), ..Default::default() },
+            vectorcraft_doc::SeriesPaint { fold_angle: Some(181.0), ..Default::default() },
+        ],
+        ..GraphSpec::default()
+    };
+    let out = super::generate(&mut d, &g);
+    let axes = out.iter().find(|n| n.name.as_deref() == Some("Axes")).unwrap();
+    let series = |index| out.iter().find(|n| n.extras().series_index == Some(index)).unwrap();
+    for (group, expected) in [(axes, Some("0")), (series(0), Some("0")), (series(1), None)] {
+        let mut paths = 0;
+        for n in group.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })) {
+            paths += 1;
+            let angle = n.extras().attrs.as_deref().and_then(|a| a.data.iter().find(|(key, _)| key == super::fold_angle::KEY));
+            assert_eq!(angle.map(|(_, value)| value.as_str()), expected);
+        }
+        assert!(paths > 0);
+    }
+}
+
 #[test]
 fn csv_parsing() {
     let (s, c, r) = parse_csv("\t2024\t2025\nQ1\t1\t2\nQ2\t3\t4\n");

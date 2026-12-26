@@ -939,7 +939,8 @@ fn tick(t: TickLength) -> u8 {
 /// as the bands' outline ([`band_outline`]), which the reader reads as bands, a pie position and sort
 /// only on a pie graph (where the art gives them, [`pie_layout`]), column and cluster widths of 1% to
 /// 1000%, at most [`MAX_TICK_MARKS`] tick marks a division, and no category tick marks on a scatter graph,
-/// which draws none. `cmyk`: as [`paint_as_written`] takes it.
+/// which draws none. The records store a single stroke overprint per series, so filled bands share the
+/// overprint of the series' markers. `cmyk`: as [`paint_as_written`] takes it.
 fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
     let pie = if g.kind == GraphKind::Pie {
@@ -952,11 +953,15 @@ fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
         draws_lines(g.series_kind(s))
             && p.stroke.clone().zip(p.stroke_width).is_some_and(|(paint, width)| outlines_band(&paint_as_written(paint, cmyk), width, cmyk.is_some()))
     };
+    // A series drawn another way can still store the overprint of the bands it had as lines.
+    let own_band_overprint =
+        |(s, p): (usize, &SeriesPaint)| draws_lines(g.series_kind(s)) && p.band_overprint.is_some_and(|on| on != p.stroke_overprint);
     pie && (g.kind != GraphKind::Scatter || category_ticks)
         && g.series_kinds.iter().all(|k| k.is_none_or(|k| k.combines_with(g.kind)))
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(g.filled_lines && g.series_paints.iter().enumerate().any(outlined))
+        && !(g.filled_lines && g.series_paints.iter().enumerate().any(own_band_overprint))
         && percent(g.column_width)
         && percent(g.cluster_width)
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
@@ -964,10 +969,10 @@ fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
 
 /// Whether a graph draws labels and axis lines that keep `styles` as it draws those that keep none
 /// (9 pt black type, 0.5 pt black lines, in RGB black or, as in a CMYK document, in black ink),
-/// overprint aside. The records have no place for that overprint: the written art shows it, and the
-/// graph read back draws them without it once it is drawn again.
+/// overprint and fold angles aside. The records have no place for those: the written art shows the
+/// overprint, and the graph read back draws them without it once it is drawn again.
 fn default_labels(styles: &LabelStyles) -> bool {
-    let mut l = styles.clone();
+    let mut l = LabelStyles { axis_fold_angle: None, ring_fold_angle: None, ..styles.clone() };
     let blacks = [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].map(Paint::solid);
     let text = |st: &CharStyle| {
         let st = CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() };
@@ -1052,8 +1057,8 @@ fn held_by_series(p: &Node) -> bool {
 }
 
 /// Whether the fills (`fill`) or strokes that draw `marks`, the paths of one series, overprint: the
-/// graph keeps one value for the series, so `None` when some do and others don't. A band's outline
-/// counts as a stroke: the graph draws it with the series' overprint.
+/// live graph records keep one value for the series, so `None` when some do and others don't.
+/// A band's outline counts as a stroke.
 pub(crate) fn series_overprint(marks: &[std::sync::Arc<Node>], fill: bool) -> Option<bool> {
     let mut rows = marks.iter().flat_map(|p| drawn_items(p)).filter(|item| item.is_fill() == fill).map(AppearanceItem::overprint);
     let first = rows.next().unwrap_or(false);
@@ -2874,6 +2879,22 @@ mod tests {
         assert!(!written(&[over, plain.clone()]), "strokes that overprint and one that doesn't");
         let hidden = StrokeLayer { overprint: true, visible: false, ..plain };
         assert!(written(&[hidden]), "an overprinting stroke that is hidden");
+    }
+
+    /// A stored band overprint that differs from the stroke overprint stops the records only with Filled Lines on, and only
+    /// for a series drawn as lines.
+    #[test]
+    fn a_stored_band_overprint_stops_records_only_with_filled_lines() {
+        let written = |filled_lines, first: Option<GraphKind>| {
+            let mut g = sample::spec(GraphKind::Line);
+            g.filled_lines = filled_lines;
+            g.series_kinds = vec![first, None];
+            g.series_paints = vec![SeriesPaint { band_overprint: Some(true), stroke_overprint: false, ..SeriesPaint::default() }];
+            records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
+        };
+        assert!(written(false, None), "Filled Lines off");
+        assert!(!written(true, None), "Filled Lines on");
+        assert!(written(true, Some(GraphKind::Column)), "a column beside filled lines");
     }
 
     /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
