@@ -269,10 +269,11 @@ impl Exporter<'_> {
         match self.tagging {
             Tagging::Off => return None,
             Tagging::On => {
-                if !u32::try_from(self.tags.len()).ok().is_some_and(|index| crate::tags::mark(s, false, index)) {
+                let Some(index) = u32::try_from(self.tags.len()).ok().filter(|index| crate::tags::mark(s, false, *index)) else {
                     self.warn("some text couldn't be tagged and is left out of the structure tree");
                     return None;
-                }
+                };
+                self.linked.add_text(index);
                 self.tags.push(Tag { node: n.id, actual: None });
             }
             Tagging::Again(index) => {

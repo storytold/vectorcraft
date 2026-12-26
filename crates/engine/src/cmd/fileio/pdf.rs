@@ -114,7 +114,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "tagged",
         ty: "boolean",
         default: "false",
-        description: "a tagged PDF: a structure tree with one paragraph for each type object that draws content, in reading order, and everything else marked as an artifact (PDF 1.4 or later). PDF presets don't keep it; null is refused",
+        description: "a tagged PDF: a structure tree with one paragraph for each type object that draws content, in reading order, an element for each link, and everything else marked as an artifact (PDF 1.4 or later). PDF presets don't keep it; null is refused",
     },
     FormatOption {
         name: "flattenerPreset",

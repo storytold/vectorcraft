@@ -656,6 +656,10 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
+        // A clipping path is the lowest object of its group: its link is read before the art, whatever
+        // its paint and even with none.
+        let link = self.open_link(clip);
+        self.linked.close(link);
         let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
         if open {
             self.children(s, rest, page);
@@ -772,6 +776,7 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
+        let link = self.open_link(n);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), isolated_children);
@@ -797,6 +802,7 @@ impl Exporter<'_> {
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
+        self.linked.close(link);
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();

@@ -1,14 +1,29 @@
 //! The objects' URLs (Window › Attributes) as link annotations: a rectangle over each linked
 //! object's bounds on the page that opens its URL (ISO 32000-1 §12.5.6.5 Link Annotations, with a
-//! URI action, §12.6.4.7).
+//! URI action, §12.6.4.7). In a tagged file each one also has a `/Link` element in the structure
+//! tree ([`crate::tags`]), which names it in an object reference (§14.7.4.3).
 
-use super::{Affine, Exporter, Node, NodeKind, Rect, krilla};
+use std::collections::HashMap;
+
+use vectorcraft_doc::{NodeId, SliceKind};
+
+use super::{Affine, Exporter, Node, NodeKind, PdfVersion, Rect, krilla};
+use crate::tags::{LinkTag, PageLinks, Tagging};
 
 /// Most links written on one page: the rest are left out with a warning.
 pub(super) const MAX_LINKS: usize = 10_000;
 
 /// The warning for the links left out past [`MAX_LINKS`].
-pub(super) const TOO_MANY_LINKS: &str = "a page has more linked objects than a PDF page keeps links for: the rest aren't clickable";
+const TOO_MANY_LINKS: &str = "a page has more linked objects than a PDF page keeps links for: the rest aren't clickable";
+
+/// Most links in the structure tree of a PDF 1.4 file: its parent tree is one array with two values
+/// for each, and the PDF writer refuses an array longer than 8,191 there (the limit in the PDF
+/// Reference 1.4, Appendix C).
+const MAX_PDF14_TAGGED_LINKS: usize = 4_095;
+
+/// The warning for the links left out of the structure tree past [`MAX_PDF14_TAGGED_LINKS`].
+const TOO_MANY_TAGGED_LINKS: &str =
+    "the file has more links than the structure tree of a PDF 1.4 file holds: the rest are clickable, but aren't in the structure tree";
 
 /// Does a link open `uri`? Web and mail URLs only, the ones the app's Browser button opens: a URL
 /// can come from an imported file, and a `javascript:` or `file:` one has no place in a PDF.
@@ -17,28 +32,116 @@ fn opens(uri: &str) -> bool {
     ["http", "https", "mailto"].iter().any(|k| scheme.eq_ignore_ascii_case(k))
 }
 
-/// A link to write: the URI it opens, and the area it covers in page space (y down).
+/// A link to write: its object, the URI it opens, and the area it covers in page space (y down).
 pub(super) struct Link {
-    pub uri: String,
-    pub rect: Rect,
+    node: NodeId,
+    /// The innermost link around it, by its place in the page's links.
+    outer: Option<usize>,
+    uri: String,
+    /// The object's own description, in a tagged file ([`description`]).
+    description: Option<String>,
+    rect: Rect,
+}
+
+impl Link {
+    /// The link's alternate text: the object's own description, else the address. The order is
+    /// VectorCraft's own rule.
+    fn alternate(&self) -> &str {
+        self.description.as_deref().unwrap_or(&self.uri)
+    }
+}
+
+/// A link annotation with a place in the structure tree.
+pub(super) type TaggedLink = (krilla::tagging::Identifier, LinkTag);
+
+/// The links of a page ([`Exporter::links`]).
+#[derive(Default)]
+struct Found {
+    links: Vec<Link>,
+    /// Links were left out past [`MAX_LINKS`].
+    more: bool,
+    /// The innermost link around each member of the groups inside links that a knockout group can
+    /// draw as its own ([`Node::passes_knockout_through`]), in a tagged file.
+    members: HashMap<NodeId, usize>,
+}
+
+/// The most encoded bytes of a string the PDF writer accepts in a PDF/A file (ISO 32000-1, Annex C).
+const MAX_PDF_STRING_BYTES: usize = 32_767;
+
+/// The description of the image an object slice makes of `n` (Slice Options › Alt), when it fits a
+/// PDF string in UTF-16.
+fn description(n: &Node) -> Option<String> {
+    let options = n.extras().slice.as_deref()?;
+    // The UTF-16 byte order mark and each code unit take two bytes.
+    let max_units = (MAX_PDF_STRING_BYTES - 2) / 2;
+    (options.kind == SliceKind::Image && options.alt.encode_utf16().nth(max_units).is_none() && !options.alt.trim().is_empty())
+        .then(|| options.alt.clone())
 }
 
 impl Exporter<'_> {
+    /// [`Self::links`] of the page about to be drawn. In a tagged file, the type drawn on it is
+    /// then counted to the links it is in ([`Exporter::linked`]).
+    pub(super) fn start_links(&mut self, area: Rect, to_page: Affine) -> (Vec<Link>, bool) {
+        let Found { links, more, members } = self.links(area, to_page);
+        self.linked = if matches!(self.tagging, Tagging::On) {
+            PageLinks::new(links.iter().map(|l| (l.node, l.outer)), members)
+        } else {
+            PageLinks::default()
+        };
+        (links, more)
+    }
+
+    /// `n` is drawn next: [`PageLinks::open`].
+    pub(super) fn open_link(&mut self, n: &Node) -> (Option<usize>, bool) {
+        self.linked.open(n, matches!(self.tagging, Tagging::On).then_some(self.tags.len()))
+    }
+
+    /// Write the links [`Self::start_links`] gave onto their `page`, once it is drawn, and add the
+    /// ones with a place in the structure tree to `tagged`.
+    pub(super) fn write_links(
+        &mut self,
+        page: &mut krilla::page::Page<'_>,
+        (links, more): (Vec<Link>, bool),
+        version: PdfVersion,
+        tagged: &mut Vec<TaggedLink>,
+    ) {
+        let most = if version == PdfVersion::Pdf14 { MAX_PDF14_TAGGED_LINKS } else { usize::MAX };
+        let mut tags = std::mem::take(&mut self.linked).finish(self.tags.len()).into_iter();
+        for link in links {
+            let tag = tags.next();
+            let Some(annotation) = annotation(&link) else { continue };
+            match tag {
+                Some(tag) if tagged.len() < most => {
+                    let tag = LinkTag { alternate: link.alternate().to_owned(), ..tag };
+                    tagged.push((page.add_tagged_annotation(annotation), tag));
+                }
+                Some(_) => {
+                    self.warn(TOO_MANY_TAGGED_LINKS);
+                    page.add_annotation(annotation);
+                }
+                None => page.add_annotation(annotation),
+            }
+        }
+        if more {
+            self.warn(TOO_MANY_LINKS);
+        }
+    }
+
     /// The links of the art drawn on a page: each linked object that shows (on a layer that
     /// prints, or any layer when non-printing layers are written; not on a template layer), over
     /// its bounds within the clipping groups it is in and within `area` (document space, the art
     /// drawn), mapped onto the page by `to_page`. A group's link comes before its objects', so an
-    /// object's own link lies over it. The second value: links were left out past [`MAX_LINKS`].
-    pub(super) fn links(&self, area: Rect, to_page: Affine) -> (Vec<Link>, bool) {
-        let mut links = vec![];
-        let mut more = false;
+    /// object's own link lies over it.
+    fn links(&self, area: Rect, to_page: Affine) -> Found {
+        let mut found = Found::default();
         for layer in &self.doc.layers {
-            self.link_node(layer, area, to_page, &mut links, &mut more);
+            self.link_node(layer, area, to_page, None, &mut found);
         }
-        (links, more)
+        found
     }
 
-    fn link_node(&self, n: &Node, within: Rect, to_page: Affine, links: &mut Vec<Link>, more: &mut bool) {
+    /// Add the links of `n` to `found`; `around` is the innermost one it is in.
+    fn link_node(&self, n: &Node, within: Rect, to_page: Affine, mut around: Option<usize>, found: &mut Found) {
         if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return;
         }
@@ -47,6 +150,7 @@ impl Exporter<'_> {
         {
             return;
         }
+        let tagged = matches!(self.tagging, Tagging::On);
         // Only a link and a clipping group read the box.
         let uri = n.url().filter(|u| opens(u));
         let bounds = (uri.is_some() || n.clips()).then(|| self.measure_for_links(n)).flatten();
@@ -56,10 +160,12 @@ impl Exporter<'_> {
                 let rect = to_page.transform_rect_bbox(shown);
                 if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| !v.is_finite()) {
                     // Off any page a reader can show: no link.
-                } else if links.len() < MAX_LINKS {
-                    links.push(Link { uri: uri_bytes(uri), rect });
+                } else if found.links.len() < MAX_LINKS {
+                    let description = if tagged { description(n) } else { None };
+                    let outer = around.replace(found.links.len());
+                    found.links.push(Link { node: n.id, outer, uri: uri_bytes(uri), description, rect });
                 } else {
-                    *more = true;
+                    found.more = true;
                 }
             }
         }
@@ -72,8 +178,12 @@ impl Exporter<'_> {
         if within.width() <= 0.0 || within.height() <= 0.0 {
             return;
         }
+        let link = around.filter(|_| tagged && n.passes_knockout_through());
         for child in n.children().into_iter().flatten() {
-            self.link_node(child, within, to_page, links, more);
+            if let Some(link) = link {
+                found.members.insert(child.id, link);
+            }
+            self.link_node(child, within, to_page, around, found);
         }
     }
 
@@ -99,12 +209,28 @@ fn uri_bytes(uri: &str) -> String {
     out
 }
 
-/// The annotation of `link`: a borderless rectangle that opens its URI.
-pub(super) fn annotation(link: Link) -> Option<krilla::annotation::Annotation> {
+/// The annotation of `link`: a borderless rectangle that opens its URI, with the link's alternate
+/// text as its `/Contents`.
+fn annotation(link: &Link) -> Option<krilla::annotation::Annotation> {
     let r = link.rect;
     let rect = krilla::geom::Rect::from_ltrb(r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32)?;
     let target = krilla::annotation::Target::Action(krilla::action::LinkAction::new(link.uri.clone()).into());
-    Some(krilla::annotation::Annotation::new_link(krilla::annotation::LinkAnnotation::new(rect, target), Some(link.uri)))
+    Some(krilla::annotation::Annotation::new_link(krilla::annotation::LinkAnnotation::new(rect, target), Some(link.alternate().to_owned())))
+}
+
+/// The structure tree of `links`: for each one, a paragraph that holds its `/Link` element, as an
+/// inline element stands in a block (ISO 32000-1 §14.8.4.4). [`crate::tags::finish`] adds the type or
+/// the alternate text to it. Also what each link holds.
+pub(super) fn tree(links: Vec<TaggedLink>) -> (krilla::tagging::TagTree, Vec<LinkTag>) {
+    use krilla::tagging::{Tag, TagGroup, TagTree};
+    let mut tree = TagTree::new();
+    let mut tags = Vec::with_capacity(links.len());
+    for (id, tag) in links {
+        let link = TagGroup::with_children(Tag::Link, vec![id.into()]);
+        tree.push(TagGroup::with_children(Tag::P, vec![link.into()]));
+        tags.push(tag);
+    }
+    (tree, tags)
 }
 
 #[cfg(test)]

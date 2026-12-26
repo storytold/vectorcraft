@@ -219,6 +219,7 @@ fn export_with_report_inner(
     }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     let tags = std::mem::take(&mut ex.tags);
+    let link_tags = w.tag_links();
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
@@ -226,7 +227,7 @@ fn export_with_report_inner(
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
     // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
