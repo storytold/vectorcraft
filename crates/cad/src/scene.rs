@@ -557,8 +557,9 @@ pub(crate) struct Scene<'a> {
     style_names: Names,
     images: Vec<ImageDef>,
     files: Vec<DxfImage>,
-    /// Image keys → index into `images` (`None`: left out).
-    by_key: HashMap<String, Option<usize>>,
+    /// Image keys, and whether they show through the CMYK profile they embed → index into `images`
+    /// (`None`: left out).
+    by_key: HashMap<(String, bool), Option<usize>>,
     warnings: Vec<String>,
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
@@ -772,12 +773,15 @@ impl<'a> Scene<'a> {
                 // DXF clips nothing, so a distorted image is written at the affine placement nearest
                 // its corners, with the warning once it is written.
                 Some(xf) => {
-                    if self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() }) {
+                    if self.image(
+                        &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() },
+                        vectorcraft_render::shows_embedded_profile(self.doc, n),
+                    ) {
                         self.warn(DISTORTED_IMAGES);
                     }
                 }
                 None => {
-                    self.image(&self.doc.shown_image(n, im));
+                    self.image(&self.doc.shown_image(n, im), vectorcraft_render::shows_embedded_profile(self.doc, n));
                 }
             },
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1550,8 +1554,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image, linked to its file (written once per image). False when no `IMAGE` entity is
-    /// written.
-    fn image(&mut self, im: &ImageObject) -> bool {
+    /// written. `embedded` as in [`Self::encode_image`].
+    fn image(&mut self, im: &ImageObject, embedded: bool) -> bool {
         if !self.o.version.handles() {
             self.warn(NO_IMAGES);
             return false;
@@ -1560,7 +1564,7 @@ impl<'a> Scene<'a> {
             self.note_setting(IMAGES_OFF);
             return false;
         }
-        let Some(i) = self.image_def(im) else { return false };
+        let Some(i) = self.image_def(im, embedded) else { return false };
         let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return false };
         let (w, h) = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         let map = self.to_dxf * im.xf;
@@ -1604,17 +1608,20 @@ impl<'a> Scene<'a> {
     }
 
     /// The image file for image `im`, encoded once in the chosen format (`None`: left out).
-    fn image_def(&mut self, im: &ImageObject) -> Option<usize> {
-        let key = im.key.as_str();
-        if let Some(i) = self.by_key.get(key) {
+    fn image_def(&mut self, im: &ImageObject, embedded: bool) -> Option<usize> {
+        let key = (im.key.clone(), embedded);
+        if let Some(i) = self.by_key.get(&key) {
             return *i;
         }
-        let made = self.encode_image(im);
+        let made = self.encode_image(im, embedded);
         let i = match made {
             Ok((file, size)) => {
                 let handle = self.handle();
                 self.images.push(ImageDef { name: file.name.clone(), size, handle, reactors: vec![] });
-                self.files.push(file);
+                // Shown through its own profile or the document's, an image can come out the same.
+                if !self.files.iter().any(|f| f.name == file.name) {
+                    self.files.push(file);
+                }
                 Some(self.images.len() - 1)
             }
             Err(e) => {
@@ -1622,13 +1629,14 @@ impl<'a> Scene<'a> {
                 None
             }
         };
-        self.by_key.insert(key.to_string(), i);
+        self.by_key.insert(key, i);
         i
     }
 
     /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
-    /// the image shows, in sRGB, and carries no profile.
-    fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
+    /// the image shows, in sRGB, and carries no profile; a CMYK image shows through the profile its
+    /// file embeds with `embedded`.
+    fn encode_image(&self, im: &ImageObject, embedded: bool) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
         // The pixels it converts to (RGBA, 4 bytes each) are read from its header before decoding.
@@ -1636,9 +1644,16 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
-        let size = decoded.dimensions();
-        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&decoded);
+        let shown = vectorcraft_render::cmyk_rgba(blob, embedded);
+        let converted = shown.is_some();
+        let (w, h, mut rgba) = match shown {
+            Some(shown) => shown,
+            None => {
+                let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
+                (decoded.width(), decoded.height(), vectorcraft_doc::source_icc::shown_rgba8(&decoded))
+            }
+        };
+        let size = (w, h);
         let bytes = match self.o.raster {
             RasterFormat::Png => {
                 let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)
@@ -1660,7 +1675,10 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
+        // A CMYK image's pixels depend on the profile too, so its file is named after what is
+        // written: drawings with different profiles in one folder don't replace each other's.
+        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
+        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 

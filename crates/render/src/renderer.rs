@@ -28,7 +28,7 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
-pub(crate) use images::image_tint;
+pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
@@ -257,6 +257,8 @@ impl Renderer {
             hairline: 1.0,
             stacks: None,
             stacked: None,
+            piece_clip: None,
+            kept_tiles: Vec::new(),
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -699,6 +701,7 @@ impl Renderer {
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
+        self.kept_tiles.clear();
         self.stack_work = self.stack_spent;
         // Swept here because a frame can be started and never ended.
         self.sweep_blends();
@@ -762,6 +765,7 @@ impl Renderer {
     /// proofed placed art last used before frame `first`.
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        self.kept_tiles.clear();
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
@@ -1322,7 +1326,9 @@ impl Renderer {
                 images: self.host_outline_images.unwrap_or(doc.setup.outline_images),
             };
             let _mode = mode.enter();
-            brush_fx::cull_bounds(&doc.symbol_boxes(), n)?
+            let symbols = doc.symbol_boxes();
+            // Fitted to its brush art, and not to the room culling leaves for it. Outline view draws none.
+            if opts.outline { brush_fx::cull_bounds(&symbols, n)? } else { crate::painted_extent_with(&symbols, n)? }
         };
         let w = size.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
