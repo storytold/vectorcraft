@@ -264,7 +264,7 @@ impl Wide {
         Self { m: w.m, e: w.e.saturating_add(e) }
     }
 
-    pub fn div(self, o: Self) -> Self {
+    fn div(self, o: Self) -> Self {
         Self::new(self.m / o.m, self.e.saturating_sub(o.e))
     }
 

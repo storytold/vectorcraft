@@ -90,7 +90,7 @@ impl Session {
         if let Err(e) = self.settle_for_script() {
             return Some(Err(e));
         }
-        let (palette, mut queued) = self.script_palettes.next()?;
+        let (palette, mut queued) = self.script_palettes.take_next()?;
         self.script_palettes.started_ticket = Some(queued.ticket);
         queued.grants = Some(palette.grants.clone());
         let title = palette.dialog.title();

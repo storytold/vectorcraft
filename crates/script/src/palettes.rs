@@ -247,7 +247,7 @@ impl Palettes {
     /// as the runs since left it, and that palette. An event whose control the palette
     /// no longer has, or that the control can no longer take ([`scriptui::check_event`]), for
     /// example because a handler disabled or hid it, is dropped.
-    pub fn next(&mut self) -> Option<(ScriptPalette, Queued)> {
+    pub fn take_next(&mut self) -> Option<(ScriptPalette, Queued)> {
         while let Some(q) = self.waiting.pop_front() {
             if let Some(taken) = self.checked(q) {
                 return Some(taken);
@@ -256,7 +256,7 @@ impl Palettes {
         None
     }
 
-    /// Drops the events at the front of the line that [`Palettes::next`] would drop, so that the
+    /// Drops the events at the front of the line that [`Palettes::take_next`] would drop, so that the
     /// line is empty or starts with an event that can still run.
     pub fn drop_stale(&mut self) {
         while let Some(q) = self.waiting.front() {
@@ -267,7 +267,7 @@ impl Palettes {
         }
     }
 
-    /// As [`Palettes::next`], for the palettes of the engine `engine` only: the events of other
+    /// As [`Palettes::take_next`], for the palettes of the engine `engine` only: the events of other
     /// engines' palettes keep their places in line. Events whose file access scopes do not cover
     /// the run's scope wait for runs of their own ([`Queued::scope`]). Eligible events run oldest
     /// first, preserving the order within each scope.
@@ -282,7 +282,7 @@ impl Palettes {
     }
 
     /// The taken event `q` given to its control in its palette, and that palette, or `None` when it
-    /// is dropped ([`Palettes::next`]).
+    /// is dropped ([`Palettes::take_next`]).
     pub fn checked(&self, q: Queued) -> Option<(ScriptPalette, Queued)> {
         let (p, q) = self.resolved(q)?;
         Some((p.clone(), q))
