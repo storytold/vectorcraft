@@ -1626,6 +1626,12 @@ fn images_linked_from_filters_are_left_out_with_one_warning() {
         ("unused", filtered_by_image(fe, 0), 0, vec![]),
         ("in an embedded SVG", embedded, 0, vec![NOT_HELD]),
         ("missing ID in an embedded SVG", image_of("image/svg+xml", &svg(&filtered_by_image(r##"<feImage href="#missing"/>"##, 1))), 0, vec![]),
+        (
+            "blank image links in an embedded SVG",
+            image_of("image/svg+xml", &svg(r#"<image href="" width="9" height="9"/><image href=" " width="9" height="9"/>"#)),
+            0,
+            vec![],
+        ),
         ("a damaged data URL", damaged, 0, vec![UNREADABLE]),
     ] {
         let (d, w) = open_in(&dir, &body);
