@@ -1592,18 +1592,18 @@ fn draws_axes(art: &Node, (plot, needed): (Plot, Edges), series: &dyn Fn(&Node) 
     drawn.cover(needed)
 }
 
-/// The left, right and bottom edges of plot `plot` (the document's y runs down) and the line at the zero of its
-/// scale that path `p` has a straight line along. A side of a closed outline or of a filled shape, such as a box in
-/// the plot, isn't a line at that zero. A single line has no area to fill.
+/// Which left, right, and bottom edges of `plot` (the document's y runs down) path `p` has straight segments along,
+/// and whether it draws a line at the zero of the scale. The zero match excludes guides and sides of closed or filled
+/// subpaths taller than [`EDGE`]. Flat subpaths can count as lines at zero.
 pub(crate) fn edges_drawn(p: &Node, plot: Plot) -> Edges {
-    let NodeKind::Path { path, .. } = &p.kind else { return Edges::default() };
+    let NodeKind::Path { path, guide, .. } = &p.kind else { return Edges::default() };
     let filled = p.appearance.has_drawn_fill();
     path.subpaths.iter().fold(Edges::default(), |edges, sp| {
         let mut line = kurbo::BezPath::new();
         sp.to_bezpath_into(&mut line);
         let along = edges_along(line.segments(), plot);
-        let shape = closed_outline(sp) || (filled && sp.anchors.len() > 2);
-        edges.with(Edges { zero: along.zero && !shape, ..along })
+        let shape = (filled || closed_outline(sp)) && line.bounding_box().height() > EDGE;
+        edges.with(Edges { zero: along.zero && !guide && !shape, ..along })
     })
 }
 

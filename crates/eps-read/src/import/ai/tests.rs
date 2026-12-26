@@ -20893,6 +20893,8 @@ fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
     let left_limits = |limits: &str| live_graph().replace("%_0 14 0 0 0 2 0 ( units) GA", &format!("%_1 14 {limits} 2 0 ( units) GA"));
     let on_right = live_graph().replace("44 Gy", "45 Gy").replace("%_0 14 0 0 0 0 0 () GA", "%_1 14 -10 30 10 0 0 () GA");
     let painted = stroked_axes("%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n", "0.5 0 0 0 K\n2 w");
+    let closed_line = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\ns\n";
+    let guide = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\n(S) *\n";
     // A closed box around the part of the plot above 0.
     let boxed = format!("100 200 m\n100 100 L\nS\n{}s\n", rect_path(100.0, 140.0, 300.0, 200.0));
     // Three sides of that box, open on the right, with a fill.
@@ -20903,6 +20905,8 @@ fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
     for (what, text, plain) in [
         // From -5 to 7.5 in steps of 2.5.
         ("values below 0", with_edges(&below(&live_graph()), &left(140)), false),
+        ("values below 0, a closed line at zero", with_edges(&below(&live_graph()), closed_line), false),
+        ("values below 0, a guide at zero", with_edges(&below(&live_graph()), guide), true),
         ("values below 0, the line on the bottom edge", below(&live_graph()), false),
         ("values below 0, the line between the two", with_edges(&below(&live_graph()), &left(120)), true),
         ("values below 0, painted axis lines", with_edges(&below(&painted), &left(140)), false),
