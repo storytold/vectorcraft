@@ -1154,8 +1154,7 @@ pub fn type_rows_need_frame(n: &Node) -> bool {
         && crate::has_painted_type_frame(n)
         && !crate::below_only_from(n, crate::over_art_without_frame(n))
         && n.appearance.items.iter().any(|i| {
-            paints(i)
-                && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
+            paints(i) && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
         })
 }
 

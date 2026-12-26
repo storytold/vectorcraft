@@ -213,12 +213,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
     let under_type = outlined_for_rows(n) && !effects::has_painted_type_frame(n);
     let lowest = if under_type { n.appearance.contents_at() } else { 0 };
     on_path
-        || n.appearance
-            .items
-            .iter()
-            .take(rows)
-            .skip(lowest)
-            .all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
+        || n.appearance.items.iter().take(rows).skip(lowest).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?

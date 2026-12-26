@@ -2472,11 +2472,8 @@ fn outline_text_art<E>(
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
-    let layout = if matches!(paint, OutlinePaint::RowRasterProof) {
-        vectorcraft_text::layout_for_proof(db, t)
-    } else {
-        vectorcraft_text::layout(db, t)
-    };
+    let layout =
+        if matches!(paint, OutlinePaint::RowRasterProof) { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
     let (runs, all) = collect_glyph_outlines(t, db, &layout, false, &reserve)?;
     let row_raster = !matches!(paint, OutlinePaint::Standard);
     let strokes = if row_raster && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke())) {
