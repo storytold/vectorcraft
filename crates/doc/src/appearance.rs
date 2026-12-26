@@ -66,6 +66,19 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => s.blend,
         }
     }
+    /// Whether [`Self::blend`] is Darken in place of Normal because the item overprints
+    /// ([`FillLayer::darkened`]).
+    pub fn darkened(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.darkened,
+            AppearanceItem::Stroke(s) => s.darkened,
+        }
+    }
+    /// The blend mode the document gives the item: Normal for a [`Self::darkened`] one. Art made
+    /// from the item's paint that does not overprint, such as the faces of a 3D effect, takes it.
+    pub fn knockout_blend(&self) -> BlendMode {
+        if self.darkened() { BlendMode::Normal } else { self.blend() }
+    }
     /// The item's own live effects (applied to this fill or stroke only).
     pub fn effects(&self) -> &Vec<Effect> {
         match self {

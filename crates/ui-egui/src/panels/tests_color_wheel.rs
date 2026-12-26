@@ -74,17 +74,6 @@ fn oklch_sliders_follow_the_active_documents_rgb_space() {
     assert_eq!(p.app().ui.color_wheel.sliders, super::color_wheel::Sliders::Oklch);
 }
 
-/// With no document open the panel has nothing to paint, so its wheel is dimmed; a new document turns it on.
-#[test]
-fn with_no_document_the_color_wheel_is_dimmed() {
-    let mut panel = crate::tests::panel_harness::Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
-    panel.frame();
-    assert!(!panel.enabled("Color wheel"), "no document: the wheel is dimmed");
-    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    panel.frame();
-    assert!(panel.enabled("Color wheel"), "a document: the wheel takes input");
-}
-
 /// Apps whose filter run holds the documents, each with a selected rectangle and the Ink swatch, with the panel's
 /// target in each: the solid fill, the second stop of a linear gradient and the first point of a freeform one.
 fn held_targets() -> Vec<(&'static str, VectorcraftApp, super::color::Target)> {

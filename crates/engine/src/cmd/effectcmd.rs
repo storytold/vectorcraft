@@ -5,7 +5,7 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -1464,7 +1464,15 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     let below = fx.iter().all(effects::RasterFx::is_below);
     let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
     budget.take(images, pixels)?;
+    let contours = rasterfx::contour_counts();
     let mut image = rasterfx::raster_image(d, n, below, true);
+    if let Some(image) = &image {
+        let drawn = rasterfx::contour_counts();
+        let drawn = (drawn.0 - contours.0, drawn.1 - contours.1);
+        if drawn != (0, 0) {
+            budget.contours.push((rasterfx::image_keys(image), drawn));
+        }
+    }
     // Images that weren't made take nothing from the budget.
     let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
     budget.images += unmade;
@@ -1520,11 +1528,21 @@ pub(crate) struct RasterBudget {
     pub(crate) patterns_left: usize,
     /// Objects left as they are because a geometry effect could not be applied in full.
     pub(crate) effects_left: usize,
+    /// The keys of the images made of raster effects that drew a contour gradient with its first stop
+    /// or at a lower resolution, with how many of each they drew ([`rasterfx::contour_counts`]).
+    contours: Vec<(BTreeSet<String>, (usize, usize))>,
 }
 
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
+        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0, contours: vec![] }
+    }
+
+    /// How many contour gradients were drawn with their first stop, and at a lower resolution, for
+    /// the images with keys in `left_out`, but for those of which an image in `shown` remains.
+    pub(crate) fn contours_left_out(&self, left_out: &BTreeSet<String>, shown: &BTreeSet<String>) -> (usize, usize) {
+        let gone = self.contours.iter().filter(|(keys, _)| !keys.is_disjoint(left_out) && keys.is_disjoint(shown));
+        gone.fold((0, 0), |sum, (_, drawn)| (sum.0 + drawn.0, sum.1 + drawn.1))
     }
 
     fn left_counts(&self) -> (usize, usize, usize, usize) {
@@ -2633,7 +2651,7 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
         }),
         Some(ClipPlace::Inside) => {
             let items = !d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, items, seen, keep)
+            clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, items, false, seen, keep)
         }
         None => holds_plugin_effect(d, n, false, seen, keep),
     })
@@ -2641,24 +2659,131 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
 
 /// Check the clipping region and any paint expanded as ordinary art.
 fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
-    clip_region_holds_plugin_effect(d, clip, true, seen, keep) || (effects::clip_paints(clip) && holds_plugin_effect(d, clip, true, seen, keep))
+    clip_region_holds_plugin_effect(d, clip, true, false, seen, keep)
+        || (effects::clip_paints(clip) && holds_plugin_effect(d, clip, true, seen, keep))
 }
 
 /// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
 /// effect counts, the art that a clip group in it clips included, as that effect is baked into each
 /// member. A group that clips by the overlap of its members has the overlap reshaped instead. The
 /// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
-/// `items` unset (the paths of a compound path) they do not, nor do those of type.
-fn clip_region_holds_plugin_effect(d: &Document, clip: &Node, items: bool, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
-    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+/// `items` unset (the paths of a compound path) they do not, nor do those of type. The effects in a
+/// live object's contributing sources count when its own or an enclosing geometry effect bakes
+/// its region (`bakes_region` records an enclosing effect). Everything that a Pathfinder operation
+/// takes counts too ([`baked_art_holds_plugin_effect`]), as the shapes it leaves have the effects
+/// baked in.
+fn clip_region_holds_plugin_effect(
+    d: &Document,
+    clip: &Node,
+    items: bool,
+    bakes_region: bool,
+    seen: &mut HashSet<String>,
+    keep: &HashSet<NodeId>,
+) -> bool {
     let compound = matches!(clip.kind, NodeKind::Compound { .. });
-    clip.appearance.effects.iter().any(plugin)
-        || (items && (compound || matches!(clip.kind, NodeKind::Path { .. })) && clip.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
-        || (is_container(clip)
-            && effects::has_geometry(&clip.appearance.effects)
-            && !clip.clips_by_overlap()
-            && holds_plugin_effect(d, clip, true, seen, keep))
-        || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, seen, keep))
+    let geometry = effects::has_geometry(&clip.appearance.effects);
+    let bakes_region = bakes_region || geometry;
+    let cut = effects::cuts_members(clip);
+    // A Shaper group's first member holds its original shapes, which the operation leaves out.
+    let shaper = usize::from(is_container(clip) && clip.extras().shaper.is_some());
+    let blended = matches!(clip.kind, NodeKind::Blend { .. });
+    let hidden = takes_hidden_source(clip, false);
+    let enveloped = matches!(clip.kind, NodeKind::Envelope { .. });
+    let baked = |i: usize, c: &Node| {
+        (hidden || adds_to_region(clip, i, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped)
+    };
+    region_takes_plugin_effect(clip, items, false)
+        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
+            && clip.children().into_iter().flatten().enumerate().skip(shaper).any(|(i, c)| baked(i, c)))
+        || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
+        || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
+}
+
+/// Can a hidden object in the source of live object `n` change the region that `n` adds to? The steps
+/// of a blend with two or more keys can show a hidden key. The effects of a distorted Repeater measure its hidden copies.
+/// With `grouped`, for an operand of a Pathfinder operation and an object in an envelope, the geometry
+/// effects of `n` apply to a group of its art and measure the hidden art in it. Any other live object
+/// takes only the members that [`adds_to_region`] finds. `false` for an object that is not live.
+fn takes_hidden_source(n: &Node, grouped: bool) -> bool {
+    match &n.kind {
+        NodeKind::Blend { .. } if vectorcraft_doc::live::shows_hidden_members(n, false) => true,
+        NodeKind::Repeat(r) if r.distorted() => true,
+        _ => grouped && vectorcraft_doc::live::is_live(n) && effects::has_geometry(&n.appearance.effects),
+    }
+}
+
+/// Does `c`, member `i` of `n`, add to the region that `n` adds to: a visible member, or a hidden one
+/// that still shapes it, which is a path of a compound path, the clipping path of a clip group or the
+/// boundary of a Repeater? A Pathfinder operation leaves out the first two when it takes `c` as an
+/// `operand`.
+fn adds_to_region(n: &Node, i: usize, c: &Node, operand: bool) -> bool {
+    c.visible
+        || match &n.kind {
+            NodeKind::Compound { .. } => !operand,
+            NodeKind::Group { clip: true, .. } => i == 0 && !operand,
+            NodeKind::Repeat(r) => r.boundary().is_some_and(|b| std::ptr::eq(&**b, c)),
+            _ => false,
+        }
+}
+
+/// Does `n` have a visible plug-in effect of its own, or with `items` one on a fill or stroke, shown
+/// or hidden, that shapes a clipping region? The fills and strokes of a path or compound path do; an
+/// operand of a Pathfinder operation passes on those of type and of a compound shape as well. The
+/// copies of a distorted Repeater also take the effects stored with it.
+fn region_takes_plugin_effect(n: &Node, items: bool, operand: bool) -> bool {
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+    if let NodeKind::Repeat(r) = &n.kind
+        && r.distorted()
+        && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
+        && grid.boundary_distortion.iter().any(|stored| stored.effects.iter().any(plugin))
+    {
+        return true;
+    }
+    let shapes = match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Text(_) => operand,
+        _ => operand && n.is_compound_shape(),
+    };
+    n.appearance.effects.iter().any(plugin) || (items && shapes && n.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
+}
+
+/// Does `n`, art that is baked into a clipping region, or anything in it that adds to the region
+/// have a plug-in effect ([`region_takes_plugin_effect`])? A clip group adds its clipping path, and
+/// as an `operand` of a Pathfinder operation the art it clips too. A hidden member counts only when
+/// it shapes the region ([`adds_to_region`]) or with `hidden`: some live objects take it from their
+/// source ([`takes_hidden_source`]), and a geometry effect on a group measures its hidden members.
+/// The original shapes that a Shaper group keeps, and the source image of an Image Trace object that
+/// shows its result, are not in the region. They count only in an `operand`, whose operation takes
+/// every visible member, and with `originals`: under a group or layer with a geometry effect whose
+/// own fills or strokes paint all its visible members. A guide counts only in the key of a blend
+/// (`blended`), whose steps can be paths with the effects of the guide. The keys are not paired here,
+/// so a guide that stays one in the steps counts too. `enveloped` is set for the art in an envelope.
+/// The caller checks whether `n` itself is hidden.
+fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: bool, blended: bool, originals: bool, enveloped: bool) -> bool {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. }) && !blended {
+        return false;
+    }
+    let blended = match n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } => blended,
+        _ => false,
+    };
+    let reshapes = is_container(n) && effects::has_geometry(&n.appearance.effects);
+    let hidden = hidden || takes_hidden_source(n, operand || enveloped) || reshapes;
+    let enveloped = enveloped || matches!(n.kind, NodeKind::Envelope { .. });
+    let originals = originals || operand || (reshapes && !n.appearance.items.is_empty());
+    let takes_all = operand || effects::cuts_members(n);
+    let members = match &n.kind {
+        NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } if !originals => n.editing_children(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
+    region_takes_plugin_effect(n, items, operand)
+        || members.iter().enumerate().any(|(i, c)| {
+            (hidden || adds_to_region(n, i, c, takes_all))
+                && baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended, originals, enveloped)
+        })
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?

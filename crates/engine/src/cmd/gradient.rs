@@ -9,6 +9,7 @@ use vectorcraft_color::gradient::MAX_REPEATS;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeGradientMode};
+pub(crate) use vectorcraft_engine_art::unplaced;
 use vectorcraft_tools::params::color_json;
 
 use super::appearance::{ItemTarget, edit_items, edits_stroke, item_target};
@@ -994,29 +995,6 @@ fn no_focal(e: &GeomEdit) -> Parsed<()> {
     match e.focal {
         Some(Some(_)) => Err("`focal` applies to radial gradients".into()),
         _ => Ok(()),
-    }
-}
-
-/// `paint` without the placement it had on the art it came from (a swatch, or the default paint
-/// for new art): a placed gradient keeps its angle and fits each object it lands on (freeform
-/// points are placed afresh, coloured along the stops, which are given the points' colours).
-pub(crate) fn unplaced(paint: &Paint) -> Paint {
-    match paint {
-        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() => {
-            let mut out = GradientPaint { geom: None, freeform: None, ..(**g).clone() };
-            if let Some(f) = g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
-                // A stop with its point's color and opacity keeps its swatch, tint and plates.
-                let mut stops = f.stops();
-                for (new, old) in stops.iter_mut().zip(&g.gradient.stops) {
-                    if (new.color, new.opacity) == (old.color, old.opacity) {
-                        *new = GradientStop { offset: new.offset, ..old.clone() };
-                    }
-                }
-                out.gradient.stops = stops;
-            }
-            Paint::Gradient(Box::new(out))
-        }
-        _ => paint.clone(),
     }
 }
 

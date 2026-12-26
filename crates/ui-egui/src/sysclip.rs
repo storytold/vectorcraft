@@ -1,6 +1,6 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (FreeHand's own
+//! PDF, legacy paths and EMF on Windows, PNG), and a Paste first turns what another app copied (FreeHand's own
 //! data, SVG, PDF, EPS, an EMF, legacy `.ai` paths, text, a bitmap, or a copied file that is one of them or a DXF, DWG or HP-GL
 //! file) into the internal clipboard
 //! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
@@ -28,6 +28,7 @@ use vectorcraft_engine::cmd::clipboard::{
     AICB, ArtRead, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, art_command, read_art, types_after,
 };
 use vectorcraft_engine::cmd::clipboard::{Clipboard as InternalClipboard, ImportStamp};
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
@@ -98,7 +99,7 @@ pub(crate) struct CopyNotes {
 
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
 /// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
-/// ([`InternalClipboard::flavour_types`]: SVG, PDF, EMF and PNG, as Include SVG Code (`svg`), On
+/// ([`InternalClipboard::flavour_types`]: SVG, PDF, legacy paths, EMF and PNG, as Include SVG Code (`svg`), On
 /// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them, and text last: type's text, or
 /// the SVG markup). An app that pastes the first format it knows gets vector art before a picture,
 /// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
@@ -111,6 +112,9 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
+    // The worker must render with the same stroke geometry used to decide
+    // which formats this Copy can offer, even after a preference change.
+    let trim = trims_inner_lobes();
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
     for mime in clip.flavour_types(svg, pdf, emf) {
@@ -122,7 +126,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         }
         let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
         parts.push(CopyPart::later(mime, move || {
-            let made = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
+            let made = with_trim_inner_lobes(trim, || clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone()));
             let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             said.metafile_changes_look |= made.changes_look;
             for note in made.notes {
@@ -1706,12 +1710,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed.
-    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<(), String> {
-        if self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written {
+    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed. `false` when
+    /// injected input asked for the copy, which leaves the clipboard as it was.
+    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<bool, String> {
+        let written = self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written;
+        if written {
+            // The formats of an earlier Copy not written yet would replace the text. A failed write keeps them.
+            self.drop_unwritten_formats();
+            // The text is not the art in the internal clipboard: a paste takes it as another app's copy.
+            self.clipboard.forget_ours();
             self.clipboard_publishing.replace_import();
         }
-        Ok(())
+        Ok(written)
     }
 
     /// End of a frame: when something copied text or a picture through egui this frame (a text
