@@ -92,13 +92,17 @@ impl Default for Limits {
 /// Why a picture is left out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LeftOut {
+    /// Its file is outside the document.
     Linked,
+    /// Its file is in a format that isn't placed from a Word document.
     Format,
     /// It is repeated in the shape it fills.
     Tiled,
     /// It fills a shape in another way that isn't placed.
     Fitted,
+    /// Its file is missing from the document or damaged.
     Unreadable,
+    /// It is past the limits on a document's pictures.
     Limit,
 }
 

@@ -30,6 +30,7 @@ pub struct Metafile {
     pub frame: Rect,
     /// About how many bytes a copy of `nodes` takes.
     pub copy: u64,
+    /// What reading it left out or changed.
     pub warnings: Vec<String>,
 }
 
@@ -37,9 +38,11 @@ pub struct Metafile {
 pub enum Art {
     /// An image, with the clipping path its file names, in its pixel space.
     Image(RasterImage, Option<PathData>),
+    /// A metafile's objects.
     Vector {
         /// The source of the art's resources.
         src: Box<Document>,
+        /// The objects, from the bottom up.
         nodes: Vec<Node>,
         /// The frame the art is clipped to.
         clip: Rect,
@@ -50,7 +53,9 @@ pub enum Art {
 pub struct Loaded {
     /// The file name.
     pub name: String,
+    /// The file's format.
     pub format: &'static Format,
+    /// What the file shows.
     pub art: Art,
     /// The art's natural box.
     pub natural: Rect,
@@ -76,12 +81,13 @@ pub struct Picture {
 
 /// A file that pictures show.
 pub struct Source {
+    /// The file's art.
     pub loaded: Loaded,
     /// Turns the art, as it is loaded, the way the file stores it: a photo is loaded as its camera
     /// was held, and a document's sizes, crops and turns are of the pixels as they are stored.
     pub stored: Affine,
     /// About how many bytes a copy of the art takes. The copies of an image share its pixels.
-    pub copy: u64,
+    pub(crate) copy: u64,
 }
 
 /// The pictures of a text.

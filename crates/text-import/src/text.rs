@@ -28,14 +28,23 @@ pub enum CharacterSet {
     Unicode,
     /// The platform's 8-bit character set: Windows-1252, or Mac Roman on a Mac.
     Ansi,
+    /// Shift JIS.
     ShiftJis,
+    /// GB2312, read as GBK.
     Gb2312,
+    /// Big5.
     ChineseBig5,
+    /// Windows-1251, or x-mac-cyrillic on a Mac.
     Cyrillic,
+    /// GB18030.
     Gb18030,
+    /// Windows-1253.
     Greek,
+    /// Windows-1254.
     Turkish,
+    /// Windows-1257.
     Baltic,
+    /// Windows-1250.
     CentralEuropean,
 }
 
@@ -228,7 +237,7 @@ pub struct Story {
     /// The list markers that end where their paragraph's first line starts in the file, each with
     /// the index of its paragraph and in its formatting. That of a list's own marker is taken from
     /// `runs` instead, where a picture can have another than the file gives it.
-    pub right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
+    pub(crate) right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
     /// The pictures that the inline graphics in `runs` show.
     pub pictures: Pictures,
 }
