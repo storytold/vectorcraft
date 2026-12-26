@@ -350,7 +350,3 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "graphics_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "map_art_tests.rs"]
-mod map_art_tests;

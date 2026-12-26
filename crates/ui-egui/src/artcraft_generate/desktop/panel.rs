@@ -7,7 +7,7 @@ use craft::artcraft_account::generate::{Actor, Job, JobId, JobState};
 use craft::artcraft_account::{CreditNotice, WebPage, credit_notice};
 use craft::artcraft_ui::{
     CreditNews, CreditNewsKind, GenerateAction, GeneratePanel, GenerateView, Models, NewTryDialog, NewTryRequest, NotSaved, PictureId, Price,
-    Question as PanelQuestion, QuitDialog, QuitRequest, SendDialog, SendRequest, StopWaitingDialog, StopWaitingRequest, Work,
+    Question as PanelQuestion, QuitDialog, QuitRequest, Reach, SendDialog, SendRequest, StopWaitingDialog, StopWaitingRequest, Work,
 };
 use craft::host::{PickKind, PickRequest};
 use craft::i18n::{CalendarDate, DateTime, TimeZone};
@@ -21,8 +21,8 @@ use egui::{Context, Ui};
 use serde_json::Value;
 
 use super::{
-    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, Step, ask, balance, change, close_question, look_for, may_ask,
-    person_may, read_list, read_models, read_price, send, settle_front, shown_open, start, try_again,
+    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, Step, ask, balance, change, close_question, is_unsure,
+    look_for, may_ask, person_may, read_list, read_models, read_price, send, settle_front, shown_open, start, try_again,
 };
 use crate::VectorcraftApp;
 use crate::artcraft_account::{self, Place, by_person, host};
@@ -174,6 +174,11 @@ pub(super) fn view(app: &VectorcraftApp) -> GenerateView {
     };
     view.price = open.price;
     view.work = work(&runtime.front, open);
+    let waits = |id: &JobId| runtime.front == Front::Job(id.clone()) && open.job(id).is_some_and(is_unsure);
+    if open.question.as_ref().is_some_and(|asking| asking.service_failed && asking.is_lost() && waits(&asking.id)) {
+        // Try Again in the notice starts another search.
+        view.reach = Reach::NotResponding;
+    }
     let recent = |job: &Job| {
         let mut row = job.clone();
         if open.again.get(&job.id) == Some(&Again::Download) {
