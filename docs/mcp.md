@@ -3073,7 +3073,8 @@ art's bounds is measured without what the plot leaves out: non-printing layers, 
 gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
 A gradient whose every stop is at 0% opacity paints nothing. In a freeform gradient with points of its own, the opacity of
 the points decides instead, whatever its stops are: one point above 0% opacity makes it paint, and with every point at 0%
-opacity it paints nothing. A stroke with a scatter, art or pattern brush paints under any gradient. A layer or group whose
+opacity it paints nothing. A stroke with a scatter, art or pattern brush paints under any gradient. A stroke in a placed
+VectorCraft file is plotted by the brush of that file, also when the document has another brush of the same name. A layer or group whose
 own fill or stroke paints is measured with the paths and type in it that paint nothing, because that fill or stroke draws
 along them. One with a geometry, Pathfinder, 3D, Crop
 Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
