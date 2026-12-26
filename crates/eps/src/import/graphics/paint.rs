@@ -1,9 +1,10 @@
 use super::super::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
-    Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
-    LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
-    Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
+    Affine, Arc, CURVES_CUT, Color, Counted, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet,
+    Interp, Key, LIMIT, Live, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj,
+    Paint, PatternDef, Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2,
+    clamp_between, ps_err,
 };
 use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
@@ -16,7 +17,7 @@ const MAX_PLACEMENTS: usize = 16;
 thread_local! {
     /// How many patterns the lookups of tiling patterns on this thread compared with the pattern
     /// they looked for.
-    static TILINGS_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static TILINGS_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`TILINGS_COMPARED`] of this thread.
@@ -91,8 +92,12 @@ impl Interp<'_> {
                         None => names.push(name),
                     }
                 }
+                // The space can outlive the array the names came from. Each name counts once, whatever
+                // number of inks and spaces have it.
+                names.iter().for_each(|n| self.hold_name(n));
+                let live = Live::new(names.len() * std::mem::size_of::<Rc<str>>());
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
-                Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }
+                Space::Inks { names: Rc::new(Counted::new(names, live)), alt: Rc::new(alt), tint: arg(3)? }
             }
             "Indexed" => {
                 let base = self.space_of(&arg(1)?, depth + 1)?;
@@ -105,12 +110,16 @@ impl Interp<'_> {
                     Obj::Str(s) => {
                         self.spend_bytes(s.len())?;
                         self.alloc(s.len())?;
-                        Table::Bytes(Rc::from(&*s.borrow()))
+                        let live = Live::new(s.len());
+                        Counted::new(Table::Bytes(Rc::from(&*s.borrow())), live)
                     }
                     p @ Obj::Array { .. } => {
                         // An empty procedure runs no operation of its own.
                         self.spend(hival as u64 + 1)?;
-                        self.alloc((hival + 1) * n * std::mem::size_of::<f64>())?;
+                        let bytes = (hival + 1) * n * std::mem::size_of::<f64>();
+                        self.alloc(bytes)?;
+                        // Counted before the table is made: the procedure can make tables of its own.
+                        let live = Live::new(bytes);
                         let mut t = Vec::with_capacity((hival + 1) * n);
                         for i in 0..=hival {
                             self.push(Obj::Int(i as i64))?;
@@ -121,11 +130,11 @@ impl Interp<'_> {
                             }
                             t.extend(c);
                         }
-                        Table::Nums(t.into())
+                        Counted::new(Table::Nums(t.into()), live)
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table }
+                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
             }
             _ => return ps_err("undefined", &family),
         })
@@ -182,10 +191,14 @@ impl Interp<'_> {
                         Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0).tinted(t), swatch: Some(REGISTRATION.into()), tint: t }
                     }
                     [one] => {
+                        self.spend_bytes(one.len())?;
                         let full = match self.out.spot_colors.get(one) {
                             Some(c) => *c,
                             None => {
                                 let c = self.tint_color(alt, tint, &[1.0])?;
+                                // Both lists keep the name until the program ends.
+                                let entries = std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>();
+                                self.alloc(2 * one.len() + entries)?;
                                 self.out.spots.push((one.to_string(), c));
                                 // The tint transform may have listed this ink already: the color
                                 // listed first stays.
@@ -193,7 +206,6 @@ impl Interp<'_> {
                                 c
                             }
                         };
-                        self.spend_bytes(one.len())?;
                         Paint::Solid { color: full.tinted(t), swatch: Some(one.to_string()), tint: t }
                     }
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
@@ -338,6 +350,8 @@ impl Interp<'_> {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
+        // Where the pattern is listed, it is with a copy of the paint an uncolored one paints in.
+        let under_bytes = under.as_ref().map_or(0, super::paint_bytes);
         // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
         // `PaintProc` only once.
         let stacks = if other.is_some() {
@@ -369,7 +383,9 @@ impl Interp<'_> {
                 it.g.set_paint(p);
             }
             it.push(Obj::Dict(d.clone()))?;
-            it.call(proc)
+            it.call(proc)?;
+            // What its last operator made the program hold is within that half too.
+            if it.sparing { it.tick() } else { Ok(()) }
         });
         self.out.enlarged = enlarged;
         let size = self.out.sized.then_some(shown);
@@ -408,6 +424,7 @@ impl Interp<'_> {
                 self.out.sized |= first_size.is_some();
                 // The next use at this size finds the swatch without drawing the cell.
                 let size = first_size.map(|_| shown);
+                self.keep(under_bytes)?;
                 let kept = Tiling { proc: key, tile, under, cell, images: first, size, cost, name: name.clone() };
                 self.out.list_tiling(hash, kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
@@ -423,14 +440,18 @@ impl Interp<'_> {
         if art.is_empty() {
             return Ok(Paint::None);
         }
+        // A cell with a NaN corner equals no cell, so the lookup above could never find it.
+        let listed = !tile.is_nan();
+        if listed {
+            self.keep(under_bytes)?;
+        }
         // The document gets its patterns only here, so the n made so far are Pattern 1 to
         // Pattern n.
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
         self.out.add_pattern(def, mark, &warned);
-        // A cell with a NaN corner equals no cell, so the lookup above could never find it.
-        if !tile.is_nan() {
+        if listed {
             let made = Tiling { proc: key, tile, under, cell, images, size, cost: drawn, name: name.clone() };
             self.out.list_tiling(hash, made);
         }

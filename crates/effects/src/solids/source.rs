@@ -654,7 +654,7 @@ impl Resolver<'_> {
                         if let Some(area) = cut(&outline, outline_rule)? {
                             let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                             fill.opacity = s.opacity;
-                            fill.blend = s.blend;
+                            (fill.blend, fill.darkened) = (s.blend, s.darkened);
                             let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
                             pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b)), whole(item)))));
                         }

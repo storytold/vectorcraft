@@ -18,7 +18,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, Lin
 
 use super::data::coarse;
 use super::interp::{Interp, MAX_GSAVE, Spare, matrix_obj};
-use super::obj::{DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
+use super::obj::{Counted, DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
 
 mod ops;
 mod paint;
@@ -28,7 +28,7 @@ mod strips;
 
 pub(crate) use paint::collapse;
 #[cfg(test)]
-pub(crate) use paint::tilings_compared;
+pub(crate) use paint::{TILINGS_COMPARED, tilings_compared};
 pub(crate) use state::{GState, Out, Space, paint_bytes, process};
 pub(crate) use strips::merge_strips;
 

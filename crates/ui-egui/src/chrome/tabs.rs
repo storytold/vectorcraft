@@ -1,4 +1,5 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
+use crate::closed_docs;
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
 use craft::host::target::{Caps, Os};
@@ -100,6 +101,7 @@ pub(crate) enum TabCommand {
     Consolidate,
     Close(Win),
     CloseAll,
+    Reopen,
     New,
     Open,
 }
@@ -115,6 +117,7 @@ impl TabCommand {
                 return;
             }
             Self::CloseAll => "file.closeAll",
+            Self::Reopen => closed_docs::LAST,
             Self::New => "file.newDialog",
             Self::Open => "file.open",
         };
@@ -141,17 +144,18 @@ fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::Docu
     let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
     let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
     let any = !app.session.documents().is_empty();
+    let (reopens, reopen) = (closed_docs::of_command(app, closed_docs::LAST).is_some(), closed_docs::tab_menu_label(app));
+    let rows = [
+        (can_consolidate.then_some(TabCommand::Consolidate), consolidate.to_owned()),
+        (shown.map(TabCommand::Close), tl!("Close").to_owned()),
+        (any.then_some(TabCommand::CloseAll), tl!("Close All").to_owned()),
+        (reopens.then_some(TabCommand::Reopen), reopen),
+        (Some(TabCommand::New), tl!("New Document").to_owned()),
+        (Some(TabCommand::Open), tl!("Open Document").to_owned()),
+    ];
     let menu = Menu::context(tl!("Documents"), anchor).show(ui, |ui, _| {
-        [
-            (can_consolidate.then_some(TabCommand::Consolidate), consolidate),
-            (shown.map(TabCommand::Close), tl!("Close")),
-            (any.then_some(TabCommand::CloseAll), tl!("Close All")),
-            (Some(TabCommand::New), tl!("New Document")),
-            (Some(TabCommand::Open), tl!("Open Document")),
-        ]
-        .into_iter()
-        .fold(None, |picked, (command, label)| {
-            let selected = MenuItem::new(label).enabled(command.is_some()).show(ui).ran;
+        rows.iter().fold(None, |picked, (command, label)| {
+            let selected = MenuItem::new(label.clone()).enabled(command.is_some()).show(ui).ran;
             picked.or(command.filter(|_| selected))
         })
     });

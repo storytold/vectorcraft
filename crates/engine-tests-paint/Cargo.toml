@@ -12,6 +12,12 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["material-archives"]
+# Runs the tests of the material archives, as vectorcraft-engine's feature of this name does. The
+# engine is built with its default features here, so the archives are always there.
+material-archives = []
+
 # The crate holds only tests, so everything it links is a dev-dependency.
 [dev-dependencies]
 # The features of these crates are the ones vectorcraft-engine's own tests build with. Every
@@ -21,10 +27,12 @@ vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }
 
@@ -36,8 +44,11 @@ vectorcraft-render = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-testkit = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-trace = { workspace = true }
 craft-geom = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-materialx = { workspace = true }
+craft-mesh = { workspace = true }
 craft-pathops = { workspace = true }
 image = { workspace = true }
 kurbo = { workspace = true }

@@ -398,24 +398,22 @@ impl ImageBlob {
         Some((picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect(), profile, model))
     }
 
-    /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB, and
-    /// the PNG has an alpha channel only when some pixel isn't opaque. It declares the resolution
-    /// the file declares. `f` runs once per distinct color. The colors are read in sRGB
-    /// ([`srgb_rgba_within`]), since the new image carries no profile. `None` when the image can't
-    /// be decoded, or when its file stores grayscale already and no visible pixel changed.
-    pub fn map_gray(&self, mut f: impl FnMut([u8; 3]) -> u8) -> Option<ImageBlob> {
-        let img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
-        let (width, height) = img.dimensions();
+    /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB in
+    /// `shown`, and the PNG has an alpha channel only when some pixel isn't opaque. It declares the
+    /// resolution the file declares. `f` runs once per distinct color. `shown` holds the image's
+    /// colors as its object shows them, in sRGB, since the new image carries no profile. `None` when it
+    /// doesn't hold `width` × `height` pixels, or when the file stores grayscale already and no visible
+    /// pixel changed.
+    pub fn map_gray(&self, (width, height, shown): (u32, u32, Vec<u8>), mut f: impl FnMut([u8; 3]) -> u8) -> Option<ImageBlob> {
         let mut memo: HashMap<[u8; 3], u8> = HashMap::new();
         let mut changed = self.gray_source().is_none();
         let mut opaque = true;
-        let mut gray_alpha = Vec::with_capacity(img.len() / 2);
-        for px in img.pixels() {
-            let rgb = [px.0[0], px.0[1], px.0[2]];
-            let level = *memo.entry(rgb).or_insert_with(|| f(rgb));
-            changed |= px.0[3] > 0 && [level; 3] != rgb;
-            opaque &= px.0[3] == 255;
-            gray_alpha.extend_from_slice(&[level, px.0[3]]);
+        let mut gray_alpha = Vec::with_capacity(shown.len() / 2);
+        for &[r, g, b, a] in shown.as_chunks::<4>().0 {
+            let level = *memo.entry([r, g, b]).or_insert_with(|| f([r, g, b]));
+            changed |= a > 0 && [level; 3] != [r, g, b];
+            opaque &= a == 255;
+            gray_alpha.extend_from_slice(&[level, a]);
         }
         if !changed {
             return None;
@@ -1133,8 +1131,8 @@ mod tests {
         let clear = at(blob(&[[255, 0, 0, 255], [0, 0, 0, 0]], 2, 1));
         let invert = |c: Color| c.invert_keep_model();
         assert_eq!(declared(opaque.map_rgb(|c| c.map(|v| 255 - v))), ppi, "map_rgb");
-        assert_eq!(declared(opaque.map_gray(|[r, _, _]| r)), ppi, "map_gray, opaque");
-        assert_eq!(declared(clear.map_gray(|[r, _, _]| r)), ppi, "map_gray, with alpha");
+        assert_eq!(declared(opaque.map_gray(opaque.rgba().unwrap(), |[r, _, _]| r)), ppi, "map_gray, opaque");
+        assert_eq!(declared(clear.map_gray(clear.rgba().unwrap(), |[r, _, _]| r)), ppi, "map_gray, with alpha");
         assert_eq!(declared(opaque.map_colors(false, invert)), ppi, "RGB to RGB");
         assert_eq!(declared(opaque.map_colors(false, cyan_of)), ppi, "RGB to CMYK");
         assert_eq!(declared(plain.map_colors(false, invert)), None, "a PNG of a source that declares none");
@@ -1232,7 +1230,7 @@ mod tests {
         }
     }
 
-    /// [`ImageBlob::rgba`] and [`ImageBlob::map_gray`] read a tagged image's colors as they are
+    /// [`ImageBlob::rgba`], and [`ImageBlob::map_gray`] of it, give a tagged image's colors as they are
     /// drawn: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128.
     #[test]
     fn tagged_pixels_are_read_in_srgb() {
@@ -1243,7 +1241,7 @@ mod tests {
         let (w, h, px) = tagged.rgba().unwrap();
         assert_eq!((w, h, px.len(), px[3]), (1, 1, 4, 255));
         assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{px:?}");
-        let gray = pixels(&tagged.map_gray(|[r, _, _]| r).unwrap());
+        let gray = pixels(&tagged.map_gray((w, h, px), |[r, _, _]| r).unwrap());
         assert_eq!(gray.len(), 1);
         assert!(gray[0][0].abs_diff(128) <= 1 && gray[0][3] == 255, "{gray:?}");
     }

@@ -15,6 +15,11 @@ use super::tests_composite::{FONT, glyph, sfnts};
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
 pub(super) fn font(glyphs: &[u32]) -> String {
+    font_of(&sfnts(), glyphs)
+}
+
+/// [`font`] around the TrueType font of `sfnts` strings.
+pub(super) fn font_of(sfnts: &str, glyphs: &[u32]) -> String {
     let mut enc = String::new();
     let mut strings = String::new();
     for (i, g) in glyphs.iter().enumerate() {
@@ -25,9 +30,8 @@ pub(super) fn font(glyphs: &[u32]) -> String {
         "10 dict begin /FontName /Plain42 def /FontType 42 def /FontMatrix [1 0 0 1 0 0] def /FontBBox [0 0 1 1] def /PaintType 0 def\n\
          /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for {enc}\n\
          /CharStrings {} dict def CharStrings begin /.notdef 0 def {strings} end\n\
-         /sfnts [\n{}] def FontName currentdict end definefont pop\n",
-        glyphs.len() + 1,
-        sfnts()
+         /sfnts [\n{sfnts}] def FontName currentdict end definefont pop\n",
+        glyphs.len() + 1
     )
 }
 

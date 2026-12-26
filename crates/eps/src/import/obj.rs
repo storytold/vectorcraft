@@ -62,6 +62,28 @@ impl Drop for Live {
     }
 }
 
+/// A value that counts in [`live_bytes`] for as long as it lives. What shares it holds an `Rc` of
+/// it, so it counts once.
+#[derive(Debug)]
+pub(crate) struct Counted<T> {
+    value: T,
+    _live: Live,
+}
+
+impl<T> Counted<T> {
+    /// `value`, which `live` counts.
+    pub fn new(value: T, live: Live) -> Self {
+        Self { value, _live: live }
+    }
+}
+
+impl<T> std::ops::Deref for Counted<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
 /// About how many bytes a name takes besides its text, with its place in [`Names`].
 const NAME_BYTES: usize = 32;
 
