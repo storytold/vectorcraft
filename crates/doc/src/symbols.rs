@@ -488,6 +488,10 @@ struct ApartRepeat {
 /// How many Repeats with the same sources [`SymbolBoxes::repeat_measured_apart`] keeps the boxes of.
 const KEPT_REPEATS: usize = 8;
 
+/// The box of a Template with more areas than this takes the place of the boxes kept before it for the
+/// same sources. Its areas are kept with its box.
+const KEPT_AREAS: usize = 1000;
+
 /// The most sets of sources whose Repeats [`KeptBoxes`] keep the boxes of.
 const KEPT_SOURCES: usize = 4096;
 
@@ -522,11 +526,13 @@ pub(crate) fn outside_inputs() -> OutsideInputs {
 
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
 /// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
-/// boxes depend on outside the document ([`OutsideInputs`]), and the symbols' natural sizes (how far
-/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]). Each symbol's art is held
-/// by a weak pointer. While a weak pointer to an art's allocation is held, nothing else can be at
-/// that address, and the art can't be changed in place (`Arc::make_mut` moves it), so art changed in
-/// any way no longer matches, as in the cache of `Document::inline_cycles`.
+/// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
+/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), and which symbols are
+/// variants of others (the area of a Template Repeater that draws an instance,
+/// [`crate::repeater_template::template_name_in`]). Each symbol's art is held by a weak pointer.
+/// While a weak pointer to an art's allocation is held, nothing else can be at that address, and the
+/// art can't be changed in place (`Arc::make_mut` moves it), so art changed in any way no longer
+/// matches, as in the cache of `Document::inline_cycles`.
 #[derive(Clone)]
 pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
@@ -534,6 +540,7 @@ pub(crate) struct KeptKey {
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
+    variants: Option<serde_json::Value>,
     inputs: OutsideInputs,
 }
 
@@ -548,6 +555,7 @@ impl KeptKey {
             placed_guides: doc.placed_reads.symbol_guides.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
             placed_sizes: doc.placed_reads.symbol_sizes.clone(),
+            variants: doc.unknown.get(crate::SYMBOL_VARIANTS).cloned(),
             inputs,
         }
     }
@@ -561,6 +569,7 @@ impl KeptKey {
             && self.placed_guides == doc.placed_reads.symbol_guides
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
             && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
+            && self.variants.as_ref() == doc.unknown.get(crate::SYMBOL_VARIANTS)
     }
 
     fn same(&self, other: &KeptKey) -> bool {
@@ -571,6 +580,7 @@ impl KeptKey {
             && self.placed_guides == other.placed_guides
             && self.sizes == other.sizes
             && self.placed_sizes == other.placed_sizes
+            && self.variants == other.variants
     }
 }
 
@@ -747,9 +757,9 @@ impl Document {
     /// [`Self::symbol_boxes`] that start with the art boxes, nesting depths and name index measured
     /// by the last such boxes made on this thread for the same symbols, and keep theirs for the next
     /// ones when dropped. The measurements are made again when a symbol's name or art, the symbols'
-    /// 9-slice guides or natural sizes, the inputs of the live geometry effects of clipping paths, or
-    /// what envelopes measure type by have changed since. Measurements for the last [`KEPT_SETS`] sets
-    /// of symbols are kept.
+    /// 9-slice guides or natural sizes, which symbols are variants of others, the inputs of the live
+    /// geometry effects of clipping paths, or what envelopes measure type by have changed since.
+    /// Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
     }
@@ -988,6 +998,11 @@ impl<'a> SymbolBoxes<'a> {
         let measured = self.measured_apart(measure)?;
         let mut repeats = self.apart_repeats.borrow_mut();
         let same = repeats.entry(key).or_insert_with(|| ApartRepeat { sources: r.source.iter().map(Arc::downgrade).collect(), boxes: vec![] });
+        if let RepeatKind::Repeater(grid) = &r.kind
+            && grid.template.as_deref().is_some_and(|template| template.areas().len() > KEPT_AREAS)
+        {
+            same.boxes.clear();
+        }
         if same.boxes.len() < KEPT_REPEATS {
             same.boxes.push((r.kind.clone(), measured));
         }
@@ -6713,6 +6728,35 @@ mod tests {
 
         let frame = boxes.measuring_frames(|| inner.geometric_bounds_with(&boxes)).unwrap();
         assert!(near(frame, expected), "inner frame {frame:?}, expected {expected:?}");
+    }
+
+    /// Repeats measured apart with the same sources are kept beside each other, except that a Template
+    /// with many areas leaves only itself.
+    #[test]
+    fn the_box_of_a_template_with_many_areas_replaces_those_kept_for_its_sources() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut d = Document::new(200.0, 200.0);
+        let shape = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let boundary = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let repeat = RepeatSpec::repeater(vec![shape], boundary);
+        let template = |areas: usize, angle: f64| {
+            let mut r = repeat.clone();
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            let area = |i: usize| TemplateArea { name: "Tile".into(), bounds: Rect::new(i as f64, 0.0, i as f64 + 1.0, 1.0) };
+            grid.template = RepeaterTemplate::new((0..areas).map(area).collect()).map(Box::new);
+            grid.angle = angle;
+            r
+        };
+        for (areas, kept) in [(KEPT_AREAS, 2), (KEPT_AREAS + 1, 1)] {
+            let boxes = d.symbol_boxes();
+            let last = Rect::new(0.0, 0.0, 2.0, 2.0);
+            for (angle, measured) in [(0.0, Rect::new(0.0, 0.0, 1.0, 1.0)), (30.0, last)] {
+                assert_eq!(boxes.repeat_measured_apart(&template(areas, angle), |_| Some(measured)), Some((Some(measured), false)));
+            }
+            assert_eq!(boxes.apart_repeats.borrow().values().map(|same| same.boxes.len()).sum::<usize>(), kept, "{areas} areas");
+            // The last one is not measured again.
+            assert_eq!(boxes.repeat_measured_apart(&template(areas, 30.0), |_| None), Some((Some(last), false)));
+        }
     }
 
     #[test]
