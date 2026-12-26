@@ -13787,7 +13787,7 @@ inner glow replaces an object or a group with an image, the image replaces its c
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). When the copies of a live object use resources held only by a placed file,
-Expand Appearance draws the raster effects from the placement in one image around all the copies.
+Expand Appearance turns the object, its copies, and their raster effects into one image.
 Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its

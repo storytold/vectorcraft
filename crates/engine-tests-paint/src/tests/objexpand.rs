@@ -657,10 +657,9 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     assert!((w - 60.0).abs() < 1e-6, "{w}");
 }
 
-/// Expand Appearance of a blurred placed document that a Transform effect copies draws the image in
-/// the placed file, which the document itself does not hold, in every copy.
+/// Expand Appearance preserves the placed file's image in each copy and preserves shadows between copies.
 #[test]
-fn expanding_blurred_copies_of_a_placed_document_keeps_its_embedded_image() {
+fn expanding_copies_of_a_placed_document_with_raster_effects_keeps_its_embedded_image() {
     let mut source = session();
     let red = [255, 0, 0, 255].repeat(40 * 40);
     let pixels =
@@ -671,22 +670,38 @@ fn expanding_blurred_copies_of_a_placed_document_keeps_its_embedded_image() {
     let path = dir.join("image.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
 
-    let mut s = session();
-    let placed = run(&mut s, "file.place", json!({"path": path, "at": [100, 100], "link": true}));
-    let id = NodeId(placed["ids"][0].as_u64().unwrap());
-    assert!(matches!(node(&s, id).kind, NodeKind::PlacedDocument(_)));
-    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}}));
-    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 70, "copies": 1}}));
-    let before = render(&s);
-    for x in [65, 135] {
-        let [r, g, b, _] = before.pixel(x, 100);
-        assert!(r > 200 && g < 60 && b < 60, "the image is visible at x = {x}");
-    }
+    for (effect, params, transform) in [
+        ("blur.gaussian", json!({"radius": 3}), json!({"moveH": 70, "copies": 1})),
+        (
+            "stylize.dropShadow",
+            json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}),
+            json!({"moveH": 30, "moveV": 10, "copies": 1}),
+        ),
+    ] {
+        let mut s = session();
+        let placed = run(&mut s, "file.place", json!({"path": path, "at": [100, 100], "link": true}));
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        assert!(matches!(node(&s, id).kind, NodeKind::PlacedDocument(_)));
+        run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": effect, "params": params}));
+        run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": transform}));
+        let before = render(&s);
+        let red_pixels = if effect == "stylize.dropShadow" {
+            let [r, g, b, _] = before.pixel(95, 100);
+            assert!(r < 60 && g > 200 && b < 60, "the original's shadow covers the copy at (95, 100)");
+            [(55, 100), (95, 125)]
+        } else {
+            [(65, 100), (135, 100)]
+        };
+        for (x, y) in red_pixels {
+            let [r, g, b, _] = before.pixel(x, y);
+            assert!(r > 200 && g < 60 && b < 60, "{effect}: the image is visible at ({x}, {y})");
+        }
 
-    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
-    assert!(matches!(node(&s, id).kind, NodeKind::Image(_)));
-    let diff = differing(&before, &render(&s), 64);
-    assert!(diff < 100, "{diff} pixels differ");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        assert!(matches!(node(&s, id).kind, NodeKind::Image(_)), "{effect}: the object becomes an image");
+        let diff = differing(&before, &render(&s), 64);
+        assert!(diff < 100, "{effect}: {diff} pixels differ");
+    }
 }
 
 /// A group's Transform effect runs after the own Offset Path of an image in it in Expand Appearance
