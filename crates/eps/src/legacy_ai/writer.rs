@@ -15,6 +15,7 @@ use super::{
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
 use vectorcraft_doc::PatternDef;
+use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
 #[cfg(test)]
 thread_local! {
@@ -173,6 +174,8 @@ pub(super) struct Writer<'a> {
     /// The places in [`Self::gradients`] of the definitions, in order, by their gradient's key
     /// ([`gradient_key`]).
     gradient_index: std::collections::HashMap<u64, Vec<usize>>,
+    /// What the tiles of the file's pattern fills may still hold.
+    pub(super) tile_work: TileWork,
 }
 
 impl<'a> Writer<'a> {
@@ -212,6 +215,7 @@ impl<'a> Writer<'a> {
             spot_set: std::collections::HashSet::new(),
             font_set: std::collections::HashSet::new(),
             gradient_index: std::collections::HashMap::new(),
+            tile_work: TileWork::default(),
         }
     }
 
@@ -542,6 +546,11 @@ impl<'a> Writer<'a> {
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), super::font_line(st))
         });
+        records.paint_series(|p, stroke| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, stroke);
+            std::mem::replace(&mut self.body, body)
+        });
         let Some(made) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;
@@ -713,8 +722,8 @@ impl<'a> Writer<'a> {
     }
 
     /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
-    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
-    /// paint of its art.
+    /// found fills the path gray, and one that needs more tiles than a fill places, or whose tiles the
+    /// file has no room for ([`Self::tiles_fit`]), fills it with one paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -752,13 +761,20 @@ impl<'a> Writer<'a> {
         let area = path.to_bezpath().bounding_box();
         let nested = def.nests_too_deep(*xf, self.pattern_depth);
         let offsets = if nested { vec![] } else { def.offsets_placed(*xf, area) };
-        if nested || (offsets.is_empty() && def.exceeds_tile_limit(*xf, area)) {
+        let flat = if nested {
+            Some(vectorcraft_doc::pattern::NESTED_WARNING)
+        } else if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            Some(PATTERN_TILES)
+        } else {
+            (!self.tiles_fit(def, *xf, offsets.len())).then_some(TILES_TOO_DETAILED)
+        };
+        if let Some(warning) = flat {
             let brushes = vectorcraft_brush::BrushLookup::default();
             let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
             let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
-                self.warn(if nested { vectorcraft_doc::pattern::NESTED_WARNING } else { PATTERN_TILES });
+                self.warn(warning);
                 if opacity < 1.0 || blend != BlendMode::Normal {
                     self.warn(TRANSPARENCY);
                 }
@@ -782,6 +798,32 @@ impl<'a> Writer<'a> {
         self.tiles(def, *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
+    }
+
+    /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve_typed`]). A brushed stroke is written as its outline, so it has no pieces
+    /// to count, and so is every stroke in a tile that is stretched or slanted
+    /// ([`Self::direct_stroke`]) and one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is
+    /// type that a text object can't hold ([`Self::text`]), with its characters' strokes made for the
+    /// size they are drawn at ([`Self::run_art`]).
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let placed = self.to_art * paint_xf;
+        let writer = TileWriter {
+            guides: true,
+            stroke_outlines: stroke::placed_width_scale(placed).is_none(),
+            dash_pen: Some(DashPen::Repeating(ai_ops::DASH_LIST)),
+            hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
+            type_outlines: self.outline_text,
+            type_strokes: TypeStrokes::Outlined,
+            conic_wedges: CONIC_WEDGES,
+            diamond_quadrants: true,
+            ..TileWriter::default()
+        }
+        .drawn_under(placed);
+        let doc = self.doc;
+        self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
+            if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
+        })
     }
 
     /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).
@@ -1455,12 +1497,24 @@ impl<'a> Writer<'a> {
     }
 
     /// The paths of a run's glyphs ([`Self::run_paths`]), written in a space of the type's own size,
-    /// where its dashes have the lengths that decide whether they are drawn.
+    /// where its dashes have the lengths that decide whether they are drawn. In a tile that is drawn
+    /// enlarged they are made at the size they are drawn at, so their outlined strokes are as smooth
+    /// there. Dashes too short to draw at the size the style has them leave the line solid at any size.
     pub(super) fn run_art(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) {
-        let scale = xf.determinant().abs().sqrt();
-        let (scale, own) = if scale > 0.0 && scale.is_finite() { (scale, scale.recip()) } else { (1.0, 1.0) };
+        let solid;
+        let style = if style.stroke_dash.as_ref().is_some_and(|dash| !dash.is_drawn()) {
+            solid = CharStyle { stroke_dash: None, ..style.clone() };
+            &solid
+        } else {
+            style
+        };
         let to_art = self.to_art;
-        for mut n in self.run_paths(path, style, bounds, xf) {
+        let stretch = vectorcraft_doc::image_quad::max_stretch(to_art);
+        let enlarged = if stretch.is_finite() { stretch.max(1.0) } else { 1.0 };
+        let scale = xf.determinant().abs().sqrt();
+        let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+        let own = enlarged.recip() * scale.recip();
+        for mut n in self.run_paths(path, style, bounds, Affine::scale(enlarged) * xf) {
             n.transform(Affine::scale(own), vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() });
             if let Some(path) = n.path_data() {
                 self.to_art = to_art * Affine::scale(scale);

@@ -29,13 +29,14 @@ use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::NumberField;
+use craft_geom::{Point, Rect, Size, Vec2};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::fileio;
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, other_place_params, place_source, render_preview, with_file};
+use super::import_pdf::{DialogFile, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -43,6 +44,9 @@ pub const KIND: &str = "dxfImport";
 
 /// How often the dialog looks for the answer of a Locate… picker.
 const POLL: Duration = Duration::from_millis(100);
+
+/// How bright the preview is beside the artboard, against on it.
+const OFF_ARTBOARD_FACTOR: f32 = 0.8;
 
 /// The choices the next drawing starts from (the scale belongs to each drawing's units).
 const REMEMBERED: [&str; 4] = ["fit", "scaleLineweights", "center", "mergeLayers"];
@@ -125,23 +129,28 @@ pub(crate) struct Converted {
     placement: Option<crate::opening::Placement>,
 }
 
-type PreviewImport = Option<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>)>;
+type PreviewImport = Option<fileio::dxfimport::PreviewDrawing>;
 
 /// The DXF Import Options dialog: the layout preview and what the drawing declares on the left, the
 /// choices on the right. OK files the choices for the app, which imports and answers; an error stays
 /// under the choices until one changes.
 pub struct DxfImportDialog {
     id: DialogId,
-    placing: bool,
+    /// The `file.place` params the drawing is placed with; `None` opens it.
+    place: Option<Value>,
+    /// The destination artboard's size and the placement center relative to its top-left corner.
+    board: Option<(Size, Vec2)>,
     file: Arc<DialogFile>,
     layouts: Vec<String>,
     units: String,
     version: String,
     choices: DxfChoices,
     opening: DxfChoices,
-    /// The picture of the layout the pump rendered last, with the layout's revision.
+    /// The picture the pump rendered last, with the revision of the choices it shows ([`Self::revision`]).
     preview: Option<(Revision, Arc<ColorImage>)>,
-    /// The layout and reference graph being imported off the UI thread.
+    /// Why OK refuses the scale shown fitted in the preview.
+    preview_refused: Option<String>,
+    /// The preview being imported off the UI thread, with the revision of its choices.
     pending_preview: Option<(Revision, std::sync::mpsc::Receiver<PreviewImport>)>,
     /// The import of a preview whose choices changed while it ran, left to end ([`pump`]).
     stale_preview: Option<std::sync::mpsc::Receiver<PreviewImport>>,
@@ -158,8 +167,8 @@ pub struct DxfImportDialog {
     can_pick: bool,
     /// The file access scope the dialog was opened in: its previews read references in it.
     scope: vectorcraft_engine::file_access::ScopeHandle,
-    /// The references whose drawings the shown preview read, each with the file read, and that
-    /// preview's revision.
+    /// The references whose drawings the shown preview read, each with the file read, and the
+    /// revision of the layout and located files it read them for ([`Self::reads_revision`]).
     read: Option<(Revision, Vec<(String, String)>)>,
     /// The choices of the OK that waits: they stay as filed until the app answers it, so the import
     /// uses the choices the dialog shows and the preview it keeps conversions from is theirs.
@@ -168,8 +177,16 @@ pub struct DxfImportDialog {
 
 impl DxfImportDialog {
     /// The dialog for `file`'s `info`, starting from `choices`; the drawing is at `path`, if it has
-    /// one, and Locate… shows when `can_pick`.
-    fn new(placing: bool, file: Arc<DialogFile>, info: &vectorcraft_cad::DxfInfo, choices: DxfChoices, path: Option<String>, can_pick: bool) -> Self {
+    /// one, and Locate… shows when `can_pick`. `place` is the `file.place` params to place it with,
+    /// or `None` to open it.
+    fn new(
+        place: Option<Value>,
+        file: Arc<DialogFile>,
+        info: &vectorcraft_cad::DxfInfo,
+        choices: DxfChoices,
+        path: Option<String>,
+        can_pick: bool,
+    ) -> Self {
         let text = |v: Value| match v {
             Value::String(s) => s,
             other => other.to_string(),
@@ -196,7 +213,8 @@ impl DxfImportDialog {
             scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
             read: None,
             filed: None,
-            placing,
+            place,
+            board: None,
             file,
             layouts: info.layouts.clone(),
             units: text(json!(info.units)),
@@ -204,6 +222,7 @@ impl DxfImportDialog {
             opening: choices.clone(),
             choices,
             preview: None,
+            preview_refused: None,
             pending_preview: None,
             stale_preview: None,
             xref_held: Vec::new(),
@@ -211,7 +230,7 @@ impl DxfImportDialog {
         }
     }
 
-    /// The revision of the shown layout while its picture has not been handed over ([`set_preview`](Self::set_preview)).
+    /// The revision of the current choices while their picture has not been handed over ([`set_preview`](Self::set_preview)).
     pub fn wanted_preview(&self) -> Option<Revision> {
         let wanted = self.revision();
         self.preview.as_ref().is_none_or(|(shown, _)| *shown != wanted).then_some(wanted)
@@ -219,15 +238,48 @@ impl DxfImportDialog {
 
     /// The revision of the preview of the current choices.
     fn revision(&self) -> Revision {
-        // A located external reference changes the picture too.
-        let c = &self.choices;
-        if c.xref_paths.is_empty() { Revision::of(&c.layout) } else { Revision::of(&(&c.layout, &c.xref_paths)) }
+        let board = self.board.map(|(size, at)| {
+            let point = (!self.choices.fit && self.choices.center && !self.has_placement_target()).then_some([at.x.to_bits(), at.y.to_bits()]);
+            ([size.width.to_bits(), size.height.to_bits()], point)
+        });
+        // Refresh the recorded references when their read key changes.
+        Revision::of(&(self.reads_revision(), options(&self.choices).to_string(), board))
     }
 
-    /// The references whose drawings the preview of the current choices read; `None` while that
-    /// preview is not done.
+    fn has_placement_target(&self) -> bool {
+        self.place
+            .as_ref()
+            .is_some_and(|place| place.get("rect").is_some_and(|r| !r.is_null()) || place.get("replace").and_then(Value::as_bool) == Some(true))
+    }
+
+    /// The artwork and its artboard in the drawing's coordinates. A placement rectangle or
+    /// replaced object shows only the artwork.
+    fn shown_part(&self, doc: &vectorcraft_doc::Document, fitted: bool) -> Option<(Rect, Option<Rect>)> {
+        let own = doc.artboards.first()?.rect;
+        let art = vectorcraft_render::encode::art_bounds(doc).unwrap_or(own);
+        if self.place.is_none() {
+            return Some((own.union(art), Some(own)));
+        }
+        let target = self.board.filter(|_| !self.has_placement_target()).map(|(size, at)| {
+            if fitted || !self.choices.center {
+                Rect::new(own.x0, own.y1 - size.height, own.x0 + size.width, own.y1)
+            } else {
+                let natural = vectorcraft_engine::cmd::place::drawing_place_bounds(doc).unwrap_or(art);
+                Rect::from_origin_size(natural.center() - at, size)
+            }
+        });
+        Some((target.map_or(art, |t| t.union(art)), target))
+    }
+
+    /// The revision of the layout and located files that a preview's `read` references are kept for.
+    fn reads_revision(&self) -> Revision {
+        Revision::of(&(&self.choices.layout, &self.choices.xref_paths))
+    }
+
+    /// Returns the references read by the last preview of the current layout and located files.
+    /// It returns `None` if no such preview has run or if the last one failed.
     fn read_now(&self) -> Option<&[(String, String)]> {
-        self.read.as_ref().filter(|(key, _)| *key == self.revision()).map(|(_, names)| names.as_slice())
+        self.read.as_ref().filter(|(key, _)| *key == self.reads_revision()).map(|(_, names)| names.as_slice())
     }
 
     /// File the choices for the app to judge, keeping the layout and located references they
@@ -255,15 +307,17 @@ impl DxfImportDialog {
         }
     }
 
-    /// Hands over the picture of the layout whose revision is `key`.
+    /// Hands over the picture of the choices whose revision is `key`.
     pub fn set_preview(&mut self, key: Revision, image: Arc<ColorImage>) {
         self.preview = Some((key, image));
     }
 
     /// Keep missing nested references available to Locate, and note which references the preview
-    /// whose revision is `key` read, with the files it read.
-    fn add_missing_xrefs(&mut self, key: Revision, imported: &vectorcraft_cad::Imported) {
-        self.read = Some((key, imported.read_xrefs.clone()));
+    /// of the current choices read, with the files it read. A preview that failed (`None`)
+    /// drops what an earlier one read, so [`shown_file`] goes by the files looked for at the start.
+    fn add_missing_xrefs(&mut self, imported: Option<&vectorcraft_cad::Imported>) {
+        self.read = imported.map(|imported| (self.reads_revision(), imported.read_xrefs.clone()));
+        let Some(imported) = imported else { return };
         let mut rows: std::collections::HashSet<String> = self.xrefs.iter().map(|row| row.name.clone()).collect();
         for x in &imported.missing_xrefs {
             if rows.insert(x.name.clone()) {
@@ -284,6 +338,7 @@ impl StackDialog for DxfImportDialog {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         let refusal = self.held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
+        let preview_refused = self.preview_refused.clone().filter(|_| self.wanted_preview().is_none());
         let ctx = ui.ctx().clone();
         let waiting = self.held.is_waiting();
         if !waiting {
@@ -299,7 +354,7 @@ impl StackDialog for DxfImportDialog {
         }
         let read = self.read_now().map(<[(String, String)]>::to_vec);
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
-        let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
+        let title = if self.place.is_some() { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
         let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
@@ -431,6 +486,8 @@ impl StackDialog for DxfImportDialog {
                 });
                 if let Some((reason, _)) = refusal.as_ref().filter(|(_, refused)| refused == c) {
                     Text::new(reason.clone()).show(ui);
+                } else if let Some(reason) = &preview_refused {
+                    Text::new(crate::i18n::msg(reason)).show(ui);
                 }
                 if finish {
                     form.request_close_as(CloseReason::Activated);
@@ -501,7 +558,7 @@ impl StackDialog for DxfImportDialog {
         Some(json!({
             "xrefs": xrefs,
             "xrefPaths": located,
-            "mode": if self.placing { "place" } else { "open" },
+            "mode": if self.place.is_some() { "place" } else { "open" },
             "layouts": self.layouts,
             "layout": c.layout,
             "units": self.units,
@@ -601,10 +658,10 @@ impl HoldsOk for DxfImportDialog {
 }
 
 /// The file the dialog shows as found for reference `x`, located at `located` if a file was
-/// located for it, when the preview of the current choices read the drawings of the references
-/// `read` (`None` while that preview is not done). A reference shows as found once that preview has
-/// read its drawing, as the file it read; a file that is missing, isn't a drawing or is too large
-/// shows as not found. Until the preview is done, a located file shows as not found.
+/// located for it: the one the preview read, from the references it `read`. A file that is missing,
+/// isn't a drawing or is too large shows as not found. While the preview has yet to run, or when it
+/// failed, `read` is `None`: a located reference shows as not found, and any other shows `x.found`,
+/// which the dialog looked for when it opened without reading it.
 fn shown_file<'a>(x: &'a XrefRow, located: Option<&'a str>, read: Option<&'a [(String, String)]>) -> Option<&'a str> {
     // Names match in any case, as the import matches them.
     let upper = x.name.to_uppercase();
@@ -735,8 +792,9 @@ fn show(
     }
     let file = DialogFile::new(bytes.to_vec());
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
-    let dialog = DxfImportDialog::new(place.is_some(), file.clone(), info, choices, path.clone(), can_pick);
-    let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file, converted };
+    let place = place.map(|p| other_place_params(p, &["dxf"]));
+    let dialog = DxfImportDialog::new(place.clone(), file.clone(), info, choices, path.clone(), can_pick);
+    let source = Source { place, name: name.to_string(), path, file, converted };
     // OK reads the references in the file access scope the previews read them in, narrowed to that of the caller that
     // gives it.
     let scope = dialog.scope.clone();
@@ -871,12 +929,20 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
     }
 }
 
-/// Imports the wanted layout and references on a job, then renders the matching revision.
+/// Imports the drawing with the current choices, as OK does, on a job, then renders the matching revision.
 /// A layout that can't be read gets an empty picture, so it isn't read again.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(windows) = app.dialogs() else { return };
-    // A stale preview that has ended lets go of its result now, whatever else this pump does.
-    windows.with(|h| h.get_mut::<DxfImportDialog>().map(DxfImportDialog::stale_preview_done));
+    windows.with(|h| {
+        if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
+            // A stale preview that has ended lets go of its result now, whatever else this pump does.
+            dialog.stale_preview_done();
+            dialog.board = dialog.place.clone().and_then(|mut place| {
+                crate::place::default_at(app, &mut place);
+                vectorcraft_engine::cmd::place::target_board(crate::place::target_doc(app, &place)?, &place)
+            });
+        }
+    });
     let ready = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
         let (key, pending) = dialog.pending_preview.as_ref()?;
@@ -890,17 +956,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         (dialog.wanted_preview() == Some(key)).then_some((key, imported))
     });
     if let Some((key, result)) = ready {
-        let (imported, held) = result.map_or((None, Vec::new()), |(imported, held)| (Some(imported), held));
-        let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
-        windows.with(|h| {
-            if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
-                if let Some(imported) = &imported {
-                    dialog.add_missing_xrefs(key, imported);
-                }
-                dialog.xref_held = held;
-                dialog.set_preview(key, image);
-            }
-        });
+        show_preview(app, ctx, key, result);
     }
     let wanted = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
@@ -914,11 +970,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
             dialog.stale_preview = dialog.pending_preview.take().map(|(_, pending)| pending);
         }
-        Some((wanted, dialog.file.clone(), dialog.choices.clone(), dialog.path.clone(), dialog.scope.clone()))
+        let size = dialog.board.map(|(size, _)| (size.width, size.height));
+        let cmd = if dialog.place.is_some() { "file.place" } else { "document.open" };
+        Some((wanted, dialog.file.clone(), cmd, options(&dialog.choices), size, dialog.path.clone(), dialog.scope.clone()))
     });
     // References are read in the file access scope the dialog was opened in.
-    let Some((key, file, choices, path, scope)) = wanted else { return };
-    let o = vectorcraft_cad::ImportOptions { layout: Some(choices.layout), fit: true, xref_paths: choices.xref_paths, ..Default::default() };
+    let Some((key, file, cmd, dxf, board, path, scope)) = wanted else { return };
+    let import = move || import_preview(&file.bytes, cmd, &dxf, board, path.as_deref());
     if crate::opening::available() {
         let (sender, pending) = std::sync::mpsc::channel();
         windows.with(|h| {
@@ -930,10 +988,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.jobs().spawn(
             "vectorcraft-dxf-preview",
             Box::new(move || {
-                let imported = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| fileio::dxfimport::import_drawing_held(&file.bytes, &o, path.as_deref())))
-                    .ok()
-                    .and_then(Result::ok);
+                let imported = scope.run(|| vectorcraft_engine::guard::catch_panic(import)).ok().flatten();
                 let _ = sender.send(imported);
                 wake.request_repaint();
             }),
@@ -943,18 +998,74 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Without threads the import runs here, on the UI thread: Cancel and Escape wait for it.
     // External references show as the import reads them.
     // The referenced DWG conversions are kept for OK, as a preview on a job keeps them.
-    let result = scope.run(|| fileio::dxfimport::import_drawing_held(&file.bytes, &o, path.as_deref())).ok();
-    let (imported, held) = result.map_or((None, Vec::new()), |(imported, held)| (Some(imported), held));
-    let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
+    let result = scope.run(import);
+    show_preview(app, ctx, key, result);
+}
+
+/// Imports the drawing `bytes`, at `path` when it has one, with the `dxf` options OK gives it. Fitted
+/// art fills an artboard of the size `board` when there is one, as `file.place` fits it.
+fn import_preview(bytes: &[u8], cmd: &str, dxf: &Value, board: Option<(f64, f64)>, path: Option<&str>) -> PreviewImport {
+    let (mut o, options_refused) = match fileio::dxfimport::options(cmd, Some(dxf)) {
+        Ok(o) => (o, None),
+        Err(why) if dxf.get("fit").and_then(Value::as_bool) == Some(false) => {
+            let mut fitted = dxf.as_object()?.clone();
+            fitted.insert("fit".into(), json!(true));
+            fitted.remove("scale");
+            let o = fileio::dxfimport::options(cmd, Some(&Value::Object(fitted))).ok()?;
+            (o, Some(why.to_string()))
+        }
+        Err(_) => return None,
+    };
+    if let Some(size) = board {
+        o.fit_to = size;
+    }
+    let (imported, held, scale_refused) = fileio::dxfimport::import_drawing_held(bytes, &o, path).ok()?;
+    Some((imported, held, options_refused.or(scale_refused)))
+}
+
+/// Renders the preview import `result` of the current choices, whose revision is `key`, and hands
+/// it to the dialog with the references it read.
+fn show_preview(app: &mut VectorcraftApp, ctx: &egui::Context, key: Revision, result: PreviewImport) {
+    let Some(windows) = app.dialogs() else { return };
+    let (mut imported, held, refused) = result.map_or((None, Vec::new(), None), |(imported, held, refused)| (Some(imported), held, refused));
+    let image = imported
+        .as_mut()
+        .and_then(|r| {
+            let doc = &mut r.document;
+            let (region, board) = windows.with(|h| {
+                let dialog = h.get::<DxfImportDialog>()?;
+                dialog.shown_part(doc, dialog.choices.fit || refused.is_some())
+            })?;
+            doc.artboards.first_mut()?.rect = region;
+            let mut image = render_preview(app, ctx, doc)?;
+            if let Some(board) = board {
+                let scale = preview_scale(region, ctx.pixels_per_point());
+                dim_outside_artboard(Arc::make_mut(&mut image), region, board, scale);
+            }
+            Some(image)
+        })
+        .unwrap_or_else(empty_preview);
     windows.with(|h| {
         if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
-            if let Some(imported) = &imported {
-                dialog.add_missing_xrefs(key, imported);
-            }
+            dialog.add_missing_xrefs(imported.as_ref());
             dialog.xref_held = held;
+            dialog.preview_refused = refused;
             dialog.set_preview(key, image);
         }
     });
+}
+
+/// Dims `image`, a picture of `region` at `scale` pixels per point, outside `board`.
+fn dim_outside_artboard(image: &mut ColorImage, region: Rect, board: Rect, scale: f64) {
+    let width = image.size[0];
+    let dim = |channel: u8| (f32::from(channel) * OFF_ARTBOARD_FACTOR).round() as u8;
+    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+        let x = region.x0 + ((i % width) as f64 + 0.5) / scale;
+        let y = region.y0 + ((i / width) as f64 + 0.5) / scale;
+        if !board.contains(Point::new(x, y)) {
+            *pixel = Color32::from_rgba_premultiplied(dim(pixel.r()), dim(pixel.g()), dim(pixel.b()), pixel.a());
+        }
+    }
 }
 
 /// The picture of a layout that can't be read.
@@ -1028,21 +1139,22 @@ pub(super) mod tests {
     fn canceled_choice_keeps_the_original_import(field: &str) {
         let mut panel = actual_dialog();
         let original = host::fields(&panel.app(), KIND);
-        assert_eq!(preview_key(&panel), Some(Revision::of(&"Model".to_owned())));
+        let model = preview_key(&panel);
+        assert!(model.is_some(), "the model space is previewed");
         panel.click_role(field, Role::COMBO_BOX);
         panel.key(Key::ArrowDown, Modifiers::NONE);
         panel.frame();
         let changed = host::fields(&panel.app(), KIND);
         if field == "Layout" {
             assert_eq!(changed["layout"], "Layout1");
-            assert_eq!(preview_key(&panel), Some(Revision::of(&"Layout1".to_owned())), "the proposed layout is previewed");
+            assert!(preview_key(&panel).is_some_and(|key| Some(key) != model), "the proposed layout is previewed");
         } else {
             assert_eq!(changed["unit"], "Centimeters");
         }
         panel.key(Key::Escape, Modifiers::NONE);
         panel.frame();
         assert_eq!(host::fields(&panel.app(), KIND), original, "Escape restores the choices normal OK will import");
-        assert_eq!(preview_key(&panel), Some(Revision::of(&"Model".to_owned())));
+        assert_eq!(preview_key(&panel), model);
         accept_and_check_width(&mut panel, Unit::Millimeters, 100.0 * Unit::Millimeters.points());
     }
 
@@ -1054,6 +1166,416 @@ pub(super) mod tests {
     #[test]
     fn actual_unit_popup_escape_restores_the_import_unit() {
         canceled_choice_keeps_the_original_import("Unit");
+    }
+
+    /// Three filled squares over each other: red on layer A, green on B, then blue on A.
+    fn interleaved_layers() -> Vec<u8> {
+        let mut pairs = vec![(0, "SECTION"), (2, "ENTITIES")];
+        for (layer, color) in [("A", "1"), ("B", "3"), ("A", "5")] {
+            pairs.extend([(0, "SOLID"), (8, layer), (62, color)]);
+            pairs.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "0"), (22, "10"), (13, "10"), (23, "10")]);
+        }
+        pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+        pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+    }
+
+    /// The primary color stronger than the others in the middle of `image`; `none` for white, gray or nothing drawn.
+    fn middle(image: &ColorImage) -> &'static str {
+        let [w, h] = image.size;
+        let c = image.pixels[h / 2 * w + w / 2];
+        let (r, g, b) = (c.r(), c.g(), c.b());
+        if r > g.max(b) {
+            "red"
+        } else if g > r.max(b) {
+            "green"
+        } else if b > r.max(g) {
+            "blue"
+        } else {
+            "none"
+        }
+    }
+
+    #[test]
+    fn the_preview_stacks_merged_layers_as_ok_imports_them() {
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 800.0));
+        let previewed = |panel: &Panel| {
+            let image = panel.app().dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().preview.as_ref().map(|(_, i)| i.clone()));
+            middle(&image.expect("the drawing is previewed"))
+        };
+        // Separate layers stack in the order their art first comes in; merged art stacks in the order it comes in.
+        for (merge, top) in [(false, "green"), (true, "blue")] {
+            io::open_bytes(&mut panel.app(), "stack.dxf", &interleaved_layers(), None).unwrap();
+            panel.frame();
+            assert_eq!(previewed(&panel), "green");
+            // On, off and on again: each click redraws the preview.
+            let clicks: &[&str] = if merge { &["blue", "green", "blue"] } else { &[] };
+            for clicked in clicks {
+                panel.click("Merge Layers");
+                panel.frame();
+                assert_eq!(previewed(&panel), *clicked);
+            }
+            assert_eq!(host::fields(&panel.app(), KIND)["mergeLayers"], merge);
+            assert_eq!(previewed(&panel), top, "merge: {merge}");
+            panel.click("OK");
+            panel.frame();
+            assert!(!host::is_open(&panel.app(), KIND));
+            let mut app = panel.app();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            assert_eq!(middle(&render_preview(&mut app, &ctx, &doc).unwrap()), top, "OK imports what was previewed, merge: {merge}");
+        }
+    }
+
+    /// A millimeter drawing of a red rectangle from (20, 20) to (80, 60), its outline 2 mm wide.
+    fn outlined() -> Vec<u8> {
+        outlined_drawing(false)
+    }
+
+    fn outlined_drawing(hidden_line: bool) -> Vec<u8> {
+        let mut pairs = vec![(0, "SECTION"), (2, "HEADER"), (9, "$INSUNITS"), (70, "4"), (0, "ENDSEC")];
+        if hidden_line {
+            pairs.extend([(0, "SECTION"), (2, "TABLES"), (0, "TABLE"), (2, "LAYER"), (0, "LAYER")]);
+            pairs.extend([(2, "Off"), (70, "0"), (62, "-1"), (0, "ENDTAB"), (0, "ENDSEC")]);
+        }
+        pairs.extend([(0, "SECTION"), (2, "ENTITIES")]);
+        pairs.extend([(0, "LWPOLYLINE"), (8, "0"), (62, "1"), (370, "200"), (90, "4"), (70, "1")]);
+        for (x, y) in [("20", "20"), ("80", "20"), ("80", "60"), ("20", "60")] {
+            pairs.extend([(10, x), (20, y)]);
+        }
+        if hidden_line {
+            pairs.extend([(0, "LINE"), (8, "Off"), (10, "10000"), (20, "30"), (11, "10000"), (21, "50")]);
+        }
+        pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+        pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+    }
+
+    /// The picture the open dialog shows once its preview has run.
+    fn previewed(app: &mut VectorcraftApp) -> Arc<ColorImage> {
+        let ctx = app.ui_ctx.clone().unwrap();
+        pump(app, &ctx);
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get::<DxfImportDialog>().unwrap();
+            assert!(dialog.wanted_preview().is_none(), "the current choices are previewed");
+            dialog.preview.as_ref().unwrap().1.clone()
+        })
+    }
+
+    /// The first artboard and its art.
+    fn document_picture(app: &mut VectorcraftApp, ctx: &egui::Context, mut doc: vectorcraft_doc::Document) -> Arc<ColorImage> {
+        let board = doc.artboards[0].rect;
+        let region = vectorcraft_render::encode::art_bounds(&doc).map_or(board, |art| board.union(art));
+        doc.artboards[0].rect = region;
+        let mut image = render_preview(app, ctx, &doc).unwrap();
+        dim_outside_artboard(Arc::make_mut(&mut image), region, board, preview_scale(region, ctx.pixels_per_point()));
+        image
+    }
+
+    fn active_picture(app: &mut VectorcraftApp) -> Arc<ColorImage> {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let doc = (*app.session.active().unwrap().doc).clone();
+        document_picture(app, &ctx, doc)
+    }
+
+    /// Where `image` shows red art.
+    fn inked(image: &ColorImage) -> Vec<bool> {
+        image.pixels.iter().map(|c| c.a() > 0 && c.g() < 128).collect()
+    }
+
+    /// Whether the pictures match in size, ink, and dimming, allowing a few edge pixels to differ.
+    fn alike(a: &ColorImage, b: &ColorImage) -> bool {
+        if a.size != b.size {
+            return false;
+        }
+        let (ink_a, ink_b) = (inked(a), inked(b));
+        let dimmed = |c: &Color32| c.a() > 0 && (128..255).contains(&c.g());
+        let ink_diff = ink_a.iter().zip(&ink_b).filter(|(a, b)| a != b).count();
+        let dim_diff = a.pixels.iter().zip(&b.pixels).filter(|(a, b)| dimmed(a) != dimmed(b)).count();
+        let tolerance = ink_a.iter().filter(|on| **on).count() / 100;
+        ink_diff <= tolerance && dim_diff <= tolerance
+    }
+
+    #[test]
+    fn a_hidden_layer_does_not_shrink_a_placement_preview() {
+        let picture = |hidden_line| {
+            let mut app = host::app();
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            let p = json!({
+                "name": "outlined.dxf",
+                "dataBase64": vectorcraft_format::base64_encode(&outlined_drawing(hidden_line)),
+                "rect": [100, 100, 60, 40],
+            });
+            crate::place::run(&mut app, &p).unwrap();
+            // At one point per unit, the line changes only the source artboard width.
+            set(&app, "unit", json!("Points"));
+            set(&app, "fit", json!(false));
+            previewed(&mut app)
+        };
+        let plain = picture(false);
+        assert!(inked(&plain).iter().filter(|on| **on).count() > plain.size[0], "the rectangle is large");
+        assert!(alike(&plain, &picture(true)), "the rectangle stays large with the hidden line");
+    }
+
+    #[test]
+    fn the_preview_shows_each_choice_as_ok_opens_it() {
+        let mut app = host::app();
+        // At 10 drawing units to the millimeter, a printed line width is thick next to the art.
+        for (scale, field, value) in [
+            (1.0, "scale", json!(10.0)),
+            (10.0, "unit", json!("Centimeters")),
+            (10.0, "scaleLineweights", json!(true)),
+            (1.0, "center", json!(false)),
+            (1.0, "fit", json!(true)),
+        ] {
+            app.ui.dxf_import = Value::Null;
+            io::open_bytes(&mut app, "outlined.dxf", &outlined(), None).unwrap();
+            set(&app, "scale", json!(scale));
+            let before = previewed(&mut app);
+            set(&app, field, value);
+            let after = previewed(&mut app);
+            assert!(inked(&after).contains(&true), "{field}: the art shows");
+            assert!(!alike(&after, &before), "{field} changes the preview");
+            host::confirm(&mut app, KIND).unwrap();
+            assert!(alike(&after, &active_picture(&mut app)), "{field}: OK opens what was previewed");
+        }
+    }
+
+    #[test]
+    fn a_placed_drawings_preview_shows_it_on_the_artboard_it_goes_to() {
+        let mut centered: Option<Arc<ColorImage>> = None;
+        for (center, fit, scale) in [(false, false, 1.0), (true, true, 1.0), (true, false, 1.0), (true, false, 2.0)] {
+            let mut app = host::app();
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            let p = json!({
+                "name": "outlined.dxf", "dataBase64": vectorcraft_format::base64_encode(&outlined()), "template": false, "at": [250, 170]
+            });
+            crate::place::run(&mut app, &p).unwrap();
+            set(&app, "center", json!(center));
+            set(&app, "fit", json!(fit));
+            set(&app, "scale", json!(scale));
+            let shown = previewed(&mut app);
+            assert!(inked(&shown).contains(&true), "the art shows with center {center}, fit {fit}, scale {scale}");
+            host::confirm(&mut app, KIND).unwrap();
+            assert!(alike(&shown, &active_picture(&mut app)), "OK places what was previewed with center {center}, fit {fit}, scale {scale}");
+            if center && !fit {
+                if let Some(before) = &centered {
+                    assert!(!alike(before, &shown), "scale changes the centered preview");
+                }
+                centered = Some(shown);
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_drawings_preview_uses_the_artboard_under_the_view_center() {
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        app.run("artboard.new", json!({"x": 900, "y": 0, "width": 300, "height": 180})).unwrap();
+        let second = app.session.active().unwrap().doc.artboards[1].rect;
+        app.view_mut().unwrap().center = second.center();
+        let p = json!({"name": "outlined.dxf", "dataBase64": vectorcraft_format::base64_encode(&outlined())});
+        crate::place::run(&mut app, &p).unwrap();
+        let shown = previewed(&mut app);
+        let at = second.center() + Vec2::new(20.0, 0.0);
+        app.view_mut().unwrap().center = at;
+        assert!(!alike(&shown, &previewed(&mut app)), "the preview follows the placement point within the artboard");
+        set(&app, "fit", json!(true));
+        assert!(inked(&previewed(&mut app)).contains(&true), "the art shows");
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get::<DxfImportDialog>().unwrap();
+            assert_eq!(dialog.board, Some((second.size(), at - second.origin())));
+        });
+        let fitted = previewed(&mut app);
+        app.view_mut().unwrap().center = second.center();
+        assert!(Arc::ptr_eq(&fitted, &previewed(&mut app)), "the fitted preview is reused when the view moves");
+        host::confirm(&mut app, KIND).unwrap();
+        let art = app.session.active().unwrap().doc.art_bounds().unwrap();
+        assert!(second.contains(art.center()), "OK places the art on the previewed artboard");
+    }
+
+    #[test]
+    fn a_dropped_drawings_preview_uses_the_document_it_was_dropped_on() {
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let doc = app.session.active().unwrap().uid;
+        app.run("file.new", json!({"width": 300, "height": 180})).unwrap();
+        let other = app.session.active_index().unwrap();
+        let at = craft_geom::Point::new(300.0, 200.0);
+        let drop = crate::place::DropTarget::Place(crate::place::DropAt { doc, reverts: 0, at, embed: false });
+        crate::place::drop_files(&mut app, vec![(drop, ("outlined.dxf".into(), None, outlined()))]);
+        app.session.set_active(other);
+        previewed(&mut app);
+        assert_eq!(app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().board), Some((Size::new(600.0, 400.0), at - Point::ORIGIN)));
+    }
+
+    #[test]
+    fn a_set_scale_does_not_redraw_a_fitted_preview() {
+        let mut app = host::app();
+        io::open_bytes(&mut app, "outlined.dxf", &outlined(), None).unwrap();
+        set(&app, "fit", json!(true));
+        previewed(&mut app);
+        set(&app, "scale", json!(10.0));
+        let wanted = app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().wanted_preview());
+        assert_eq!(wanted, None);
+    }
+
+    #[test]
+    fn art_that_takes_another_place_previews_the_same_centered_or_not() {
+        for place in [json!({"replace": true}), json!({"rect": [100, 100, 60, 40]})] {
+            let mut app = host::app();
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let mut p = place.clone();
+            p["name"] = json!("outlined.dxf");
+            p["dataBase64"] = json!(vectorcraft_format::base64_encode(&outlined()));
+            crate::place::run(&mut app, &p).unwrap();
+            let centered = previewed(&mut app);
+            assert!(inked(&centered).contains(&true), "{place}: the art shows");
+            set(&app, "center", json!(false));
+            assert!(alike(&previewed(&mut app), &centered), "{place}");
+        }
+    }
+
+    /// The outlined rectangle moved to the left of the drawing's origin.
+    fn left_of_origin() -> String {
+        String::from_utf8(outlined()).unwrap().replace(" 10\n20\n", " 10\n-80\n").replace(" 10\n80\n", " 10\n-20\n")
+    }
+
+    #[test]
+    fn an_opened_drawings_preview_shows_art_beside_the_artboard() {
+        let mut app = host::app();
+        io::open_bytes(&mut app, "left.dxf", left_of_origin().as_bytes(), None).unwrap();
+        set(&app, "fit", json!(false));
+        set(&app, "center", json!(false));
+        let shown = previewed(&mut app);
+        let ink = inked(&shown);
+        assert!(ink.contains(&true), "the art outside the artboard shows");
+        let [width, height] = shown.size;
+        let row = height / 2 * width;
+        let beside = row + width / 4;
+        let on = row + 3 * width / 4;
+        assert!(!ink[beside] && shown.pixels[beside].g() < shown.pixels[on].g(), "the area beside the artboard is dimmer");
+        host::confirm(&mut app, KIND).unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        assert!(doc.art_bounds().unwrap().x1 < doc.artboards[0].rect.x0, "the art lies left of the artboard");
+        assert!(alike(&shown, &active_picture(&mut app)), "the preview shows the art and the artboard together");
+    }
+
+    #[test]
+    fn a_placed_drawings_preview_shows_art_beside_the_artboard() {
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let p = json!({"name": "left.dxf", "dataBase64": vectorcraft_format::base64_encode(left_of_origin().as_bytes()), "template": false});
+        crate::place::run(&mut app, &p).unwrap();
+        set(&app, "center", json!(false));
+        let shown = previewed(&mut app);
+        let ink = inked(&shown);
+        let width = shown.size[0];
+        assert!(ink.iter().enumerate().any(|(i, on)| *on && i % width < width / 2), "the art shows");
+        assert!(!ink.iter().enumerate().any(|(i, on)| *on && i % width >= width / 2), "the artboard shows empty beside it");
+    }
+
+    #[test]
+    fn a_drawing_unit_with_a_refused_scale_previews_fitted() {
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 800.0));
+        let drawing = String::from_utf8(outlined()).unwrap().replace("$INSUNITS\n 70\n4\n", "$INSUNITS\n 70\n18\n");
+        io::open_bytes(&mut panel.app(), "astronomical-units.dxf", drawing.as_bytes(), None).unwrap();
+        assert!(inked(&previewed(&mut panel.app())).contains(&true), "the fitted art shows");
+        let refused = panel.app().dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().preview_refused.clone()).unwrap();
+        assert!(refused.contains("dxf scale must be"), "{refused}");
+        panel.frame();
+        assert!(panel.shows(&refused), "the preview shows the scale error");
+        assert_eq!(host::confirm(&mut panel.app(), KIND), Err(refused));
+    }
+
+    #[test]
+    fn a_scale_the_canvas_cannot_hold_previews_the_drawing_fitted() {
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 800.0));
+        io::open_bytes(&mut panel.app(), "outlined.dxf", &outlined(), None).unwrap();
+        set(&panel.app(), "fit", json!(true));
+        let fitted = previewed(&mut panel.app());
+        set(&panel.app(), "fit", json!(false));
+        set(&panel.app(), "scale", json!(1e-6));
+        assert!(alike(&previewed(&mut panel.app()), &fitted));
+        let refused = panel.app().dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().preview_refused.clone());
+        let refused = refused.expect("the preview is not at the set scale");
+        panel.frame();
+        assert!(panel.shows(&refused), "the dialog says why OK refuses the scale");
+        assert!(host::confirm(&mut panel.app(), KIND).is_err());
+        set(&panel.app(), "scale", json!(1.0));
+        previewed(&mut panel.app());
+        panel.frame();
+        assert!(!panel.shows(&refused), "a scale that fits clears the reason");
+    }
+
+    #[test]
+    fn a_refused_place_scale_previews_centered_art_on_the_artboard() {
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 500})).unwrap();
+        let p = json!({"name": "outlined.dxf", "dataBase64": vectorcraft_format::base64_encode(&outlined()), "template": false});
+        crate::place::run(&mut app, &p).unwrap();
+        set(&app, "center", json!(true));
+        set(&app, "fit", json!(true));
+        let fitted = previewed(&mut app);
+        set(&app, "fit", json!(false));
+        set(&app, "scale", json!(1e-6));
+        let shown = previewed(&mut app);
+        assert!(app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().preview_refused.is_some()));
+        assert!(alike(&shown, &fitted), "the art and artboard match the fitted preview");
+        let ink = inked(&shown);
+        assert!(ink.contains(&true));
+        assert!(!ink[..shown.size[0]].contains(&true), "the artboard shows above the art");
+    }
+
+    #[test]
+    fn a_located_file_stays_shown_while_the_merged_preview_runs() {
+        let (host_path, moved, _gone) = missing_reference("merge-shown");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            let bytes = std::fs::read(&host_path).unwrap();
+            io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+            set(&app, "xrefPaths", json!({"Plan": moved}));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            let found = [("Plan".to_string(), Some(moved.clone()))];
+            assert_eq!(shown(&app), found);
+            set(&app, "mergeLayers", json!(true));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.waiting(), 1, "the merged drawing gets a preview of its own");
+            assert_eq!(shown(&app), found, "merging layers reads the same files");
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            // A file gone before the preview reads it shows as not found once that preview is done.
+            let moved = std::path::PathBuf::from(&moved);
+            let away = moved.with_extension("away");
+            std::fs::rename(&moved, &away).unwrap();
+            set(&app, "mergeLayers", json!(false));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), [("Plan".to_string(), None)]);
+            std::fs::rename(&away, &moved).unwrap();
+            set(&app, "mergeLayers", json!(true));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            // A preview that fails drops what the one before it read.
+            set(&app, "mergeLayers", json!(false));
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            let (failed, result) = std::sync::mpsc::channel();
+            failed.send(None).unwrap();
+            app.dialogs().unwrap().with(|h| h.get_mut::<DxfImportDialog>().unwrap().pending_preview.as_mut().unwrap().1 = result);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), [("Plan".to_string(), None)]);
+        });
     }
 
     /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
@@ -1747,7 +2269,7 @@ pub(super) mod tests {
             let (sender, done) = std::sync::mpsc::channel();
             sender.send(imported.clone()).unwrap();
             *pending = done;
-            imported.map(|(r, _)| r.document)
+            imported.map(|(r, ..)| r.document)
         })
     }
 
@@ -1827,7 +2349,7 @@ pub(super) mod tests {
             std::thread::spawn(move || assert_eq!(jobs.run_all(), 1)).join().unwrap();
             let document = finish_preview(&app).unwrap();
             assert_eq!(document.symbols.len(), 1, "the job loaded and converted the referenced drawing");
-            let expected = render_preview(&mut app, &ctx, &document).unwrap();
+            let expected = document_picture(&mut app, &ctx, document);
             pump(&mut app, &ctx);
             app.dialogs().unwrap().with(|h| {
                 let dialog = h.get::<DxfImportDialog>().unwrap();
@@ -2301,7 +2823,9 @@ pub(super) mod tests {
 
     #[test]
     fn changed_choices_discard_a_pending_preview() {
-        for (field, value) in [("layout", json!("Missing")), ("xrefPaths", json!({}))] {
+        for (field, value) in
+            [("layout", json!("Missing")), ("xrefPaths", json!({})), ("mergeLayers", json!(true)), ("center", json!(false)), ("scale", json!(2.0))]
+        {
             let (host_path, moved, _gone) = missing_reference(field);
             crate::opening::tests::with_threads(|| {
                 let mut app = host::app();

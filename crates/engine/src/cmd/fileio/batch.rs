@@ -642,6 +642,7 @@ fn run_discarded(
         let step_error = |reason: &str| EngineError::Other(format!("batch step {index} (`{id}`) failed: {reason}"));
         let (no_files, step_require_save_path) = execution_options(step)?;
         s.defaults_only_ran = None;
+        s.weight_given_back = None;
         let selection = super::super::select::loads_paints(id, params).then(|| s.active().map(|d| d.selection.clone())).flatten();
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(id, params)).map_err(|e| step_error(&e.to_string()))?;
         let ran_defaults_only = s.defaults_only_ran.is_some();
@@ -803,6 +804,7 @@ fn run_steps(
             // Like a top-level command, this step starts without the preceding command's
             // defaults-only guard. Ordinary batch steps keep sharing that guard.
             s.defaults_only_ran = None;
+            s.weight_given_back = None;
         }
         let selection =
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();

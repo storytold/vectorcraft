@@ -57,6 +57,14 @@ pub fn svg_uses(n: usize) -> Vec<u8> {
     svg(&format!("<defs><path id=\"a\" d=\"M0 0h5v5z\"/></defs>{uses}"))
 }
 
+/// `n` gradients, each filling a rectangle of its own.
+pub fn svg_gradients(n: usize) -> Vec<u8> {
+    let stops = "<stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/>";
+    let gradients = list(n, |i| format!("<linearGradient id=\"g{i}\" x2=\"0.{}\">{stops}</linearGradient>", i % 9 + 1));
+    let rects = list(n, |i| format!("<rect x=\"{}\" width=\"5\" height=\"5\" fill=\"url(#g{i})\"/>", at(i).0));
+    svg(&format!("<defs>{gradients}</defs>{rects}"))
+}
+
 /// One text object of `n` spans, each with its own size.
 pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))

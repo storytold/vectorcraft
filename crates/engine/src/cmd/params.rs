@@ -469,9 +469,10 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if effect == vectorcraft_render::effects::SVG_FILTER && given.contains_key("name") && !given.contains_key("xml") {
         return Err(bad(id, "an SVG filter is named by its id: give `xml` with `name`"));
     }
-    // A Warp's map is one this build draws: 0, the earlier map, or its style's Bézier net.
+    // A Warp's or Free Distort's map is one this build draws: 0, the earlier map, or 1, a Warp
+    // style's Bézier net or Free Distort's map of each point by itself.
     let newest = vectorcraft_render::effects::WARP_NET;
-    if effect.starts_with("warp.")
+    if vectorcraft_render::effects::takes_map_version(effect)
         && let Some(v) = given.get("version")
         && vectorcraft_render::effects::warp_version(v).is_none()
     {
