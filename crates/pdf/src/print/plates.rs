@@ -951,8 +951,7 @@ impl<'a> Separator<'a> {
         // The images of layers that don't print and those of masks don't warn: no art names them here.
         if !warned.is_empty() {
             let resources = d.symbols.iter().map(|s| &s.art).chain(d.patterns.iter().flat_map(|p| &p.art));
-            let used_placed = d.used_placed_art();
-            for n in d.layers.iter().chain(resources).chain(used_placed.iter().map(|(_, art)| art)) {
+            for n in d.layers.iter().chain(resources).chain(placed.iter().map(|(_, art)| art)) {
                 n.walk_art(&mut |n| {
                     if let NodeKind::Image(im) = &n.kind
                         && let Some(w) = warned.get(&im.key)
@@ -1206,6 +1205,10 @@ struct MaskBrushes {
     indices: BTreeMap<String, usize>,
     prepared: Vec<usize>,
     mounted: BTreeMap<String, BTreeMap<String, vectorcraft_brush::Brush>>,
+}
+
+pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<Node>)> {
+    MaskBrushes::new(doc).used_placed_art(doc)
 }
 
 impl MaskBrushes {
@@ -2447,6 +2450,63 @@ mod mask_tests {
         Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
     }
 
+    fn file_in_drawn_brush(key: &str, file: Document, art: Arc<Node>) -> Document {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![art]);
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::IDENTITY, (file, art, bounds));
+        let brush = Brush { name: "Drawn".into(), kind: BrushKind::Scatter(Scatter { art: placed, ..Default::default() }) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Drawn");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        doc
+    }
+
+    #[test]
+    fn overprint_black_reaches_a_file_drawn_by_a_brush() {
+        let key = "overprint-black-in-brush-file";
+        let black = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), false);
+        let doc = file_in_drawn_brush(key, Document::new(100.0, 100.0), black);
+        let mut settings = process_plate("Black");
+        for enabled in [true, false] {
+            settings.output.overprint_black = enabled;
+            let printed = super::super::printed_document(&doc, &settings);
+            assert!(printed.used_placed_art().is_empty());
+            let art = printed.placed_art_of(key).unwrap();
+            let fill = art.children().unwrap()[0].appearance.fill().unwrap();
+            assert_eq!(fill.overprint, enabled);
+            assert_eq!(printed.replaced_placed_art().iter().any(|(name, _)| name == key), enabled);
+        }
+    }
+
+    #[test]
+    fn a_file_drawn_by_a_brush_reports_an_unusable_image_profile() {
+        let mut file = Document::new(100.0, 100.0);
+        // The TIFF stores the CMYK tag, but the profile header is incomplete.
+        let mut icc = [0; 128];
+        icc[16..20].copy_from_slice(b"CMYK");
+        let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+        file.images.insert("image".into(), inks.into_cmyk_tiff(Some(&icc), None).unwrap());
+        let image = vectorcraft_doc::ImageObject {
+            key: "image".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Arc::new(Node::new(file.alloc_id(), NodeKind::Image(Box::new(image))));
+        let doc = file_in_drawn_brush("image-profile-in-brush-file", file, art);
+        let settings = process_plate("Black");
+        let printed = super::super::printed_document(&doc, &settings);
+        let separator = Separator::new(&printed, &settings, false);
+        separator.plate("Black");
+        assert_eq!(separator.image_warning.get(), Some(crate::output::CMYK_PROFILE_UNUSED));
+    }
+
     /// A 20 pt square with its top left corner at `at`, filled with `color`.
     fn square(at: (f64, f64), color: Color, overprint: bool) -> Arc<Node> {
         let id = vectorcraft_doc::NodeId(1000 + 100 * at.0 as u64 + at.1 as u64);
@@ -2840,7 +2900,7 @@ mod mask_tests {
     fn plates_change_only_the_placed_files_that_print() {
         use vectorcraft_brush::{Brush, BrushKind, Scatter};
         use vectorcraft_doc::placed_document::prime;
-        use vectorcraft_doc::{NodeId, OpacityMask};
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask, TextObject};
 
         let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
         let cyan = || Color::cmyk(1.0, 0.0, 0.0, 0.0);
@@ -2863,6 +2923,12 @@ mod mask_tests {
         let mut zero_width = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Unused");
         zero_width.appearance.stroke_mut().unwrap().width = 0.0;
         doc.insert(doc.default_layer(), 0, zero_width).unwrap();
+        let mut text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "Type", Default::default());
+        let mut path_paint = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        path_paint.stroke_mut().unwrap().brush = Some("Unused".into());
+        text.type_path_paint = Some(Box::new(path_paint));
+        let point_type = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        doc.insert(doc.default_layer(), 0, point_type).unwrap();
 
         // So does a brush of a placed file.
         let (outer, inner) = ("plate-file-with-brush", "plate-file-in-its-brush");

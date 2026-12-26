@@ -434,7 +434,7 @@ impl Document {
                     waiting.extend(self.mounted_art(&key).filter(|_| read.insert(key.clone())).map(|(art, prefix)| (art.as_ref(), prefix)));
                 }
                 let (runs, type_path) = match &n.kind {
-                    NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref()),
+                    NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
                     _ => (&[][..], None),
                 };
                 for row in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
@@ -484,12 +484,18 @@ impl Document {
 
 /// Whether any requested kind of paint overprints within `n`'s subtree.
 fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
+    has_overprint_flags(n, images, characters, false)
+}
+
+fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_paths: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
         || (images && n.extras().colorize_overprint)
-        || matches!(&n.kind, NodeKind::Text(t)
-            if t.type_path_paint.as_deref().is_some_and(|a| a.items.iter().any(|i| i.overprint()))
-                || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)))
-        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images, characters)))
+        || matches!(&n.kind, NodeKind::Text(t) if {
+            let appearance = if stored_type_paths { t.type_path_paint.as_deref() } else { t.type_path_appearance() };
+            appearance.is_some_and(|a| a.items.iter().any(|i| i.overprint()))
+                || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+        })
+        || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
@@ -510,7 +516,7 @@ pub fn clear_appearance_overprints(a: &mut Arc<Node>) {
 }
 
 fn clear(a: &mut Arc<Node>, images: bool, characters: bool) {
-    if !overprints_anywhere(a, images, characters) {
+    if !has_overprint_flags(a, images, characters, true) {
         return;
     }
     let n = Arc::make_mut(a);
@@ -893,6 +899,14 @@ mod tests {
             clear(&mut copy, images, characters);
             assert!(!copy.has_overprint());
         }
+
+        let mut point = node;
+        let NodeKind::Text(text) = &mut Arc::make_mut(&mut point).kind else { panic!("text") };
+        text.kind = crate::TextKind::Point;
+        assert!(!overprints_anywhere(&point, true, true));
+        clear_overprints(&mut point);
+        let NodeKind::Text(text) = &point.kind else { panic!("text") };
+        assert!(text.type_path_paint.as_ref().unwrap().items.iter().all(|row| !row.overprint()));
     }
 
     #[test]

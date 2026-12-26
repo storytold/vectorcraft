@@ -287,9 +287,11 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
-    doc.change_placed_art(|_, n| {
-        op.apply_deep(n, &spots);
-    });
+    for (key, mut art) in plates::used_placed_art_with_brushes(doc) {
+        // Stored also when only its symbols and patterns changed, so that it draws with them.
+        op.apply_deep(&mut art, &spots);
+        doc.set_placed_art(&key, art);
+    }
     losses
 }
 
