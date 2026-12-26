@@ -7,8 +7,8 @@ use vectorcraft_color::{BlendMode as Blend, Paint};
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
-    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject, TypeAntiAlias,
-    fx, kurbo, live,
+    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, NodeKind, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject,
+    TypeAntiAlias, fx, kurbo, live,
 };
 
 /// Hasher for pointer-keyed caches: a multiply-xorshift (SipHash showed up in frame profiles).
@@ -120,13 +120,57 @@ pub(crate) struct GeomEntry {
     pub(crate) stamp: u64,
 }
 
-/// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
-/// a trimmed stroke fell back to keeping its lobes.
-pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
+/// A clipping path (kept alive so its address can't be reused), the region it clips to, whether a
+/// trimmed stroke fell back to keeping its lobes, whether it holds type, and the sizes its type
+/// was laid out with.
+pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool, bool, InlineSizes);
 
-/// The art is held weakly so its address cannot be reused. The entry also holds the clip region
-/// and whether a trimmed stroke fell back to keeping its lobes.
-pub(crate) type SnappedClipEntry = (std::sync::Weak<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
+/// The art is held weakly so its address cannot be reused. The entry also holds the clip region,
+/// whether a trimmed stroke fell back to keeping its lobes, and the sizes its type was laid out with.
+pub(crate) type SnappedClipEntry = (std::sync::Weak<Node>, Option<Arc<(BezPath, FillRule)>>, bool, InlineSizes);
+
+/// The names of the symbols that the inline graphics in some art show, each once, with the bounds
+/// of their art in the document. Type is laid out around those bounds.
+#[derive(Clone, Default)]
+pub(crate) struct InlineSizes(Box<[(String, Option<Rect>)]>);
+
+impl InlineSizes {
+    /// Those of the type in `art` of `doc`.
+    pub(crate) fn of(doc: &Document, art: &Node) -> Self {
+        let mut names: Vec<&str> = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+            }
+        });
+        if names.is_empty() {
+            return Self::default();
+        }
+        names.sort_unstable();
+        names.dedup();
+        let inline_bounds = doc.inline_bounds();
+        Self(names.into_iter().map(|name| (name.to_owned(), inline_bounds.bounds(name))).collect())
+    }
+
+    /// Whether the art holds no inline graphic.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the symbols have the same bounds in `doc`.
+    pub(crate) fn hold_in(&self, doc: &Document) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let inline_bounds = doc.inline_bounds();
+        self.0.iter().all(|(name, bounds)| inline_bounds.bounds(name) == *bounds)
+    }
+
+    /// The bytes held on the heap.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&*self.0) + self.0.iter().map(|(name, _)| name.capacity()).sum::<usize>()
+    }
+}
 
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);

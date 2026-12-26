@@ -218,13 +218,18 @@ fn a_clipping_path_of_type_clips_to_a_font_that_becomes_available() {
     let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(type_path), Arc::new(art)], clip: true });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, group).unwrap();
-    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut r = Renderer::new();
-    let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+    let mut kept = [AntiAlias::Art, AntiAlias::Type].map(|anti_alias| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+        let mut r = Renderer::new();
+        let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+        (opts, r, before)
+    });
     assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
-    let after = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
-    assert_ne!(before, after, "clipped to the font that arrived");
-    assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+    for (opts, r, before) in &mut kept {
+        let after = r.render(&d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{:?}: clipped to the font that arrived", opts.anti_alias);
+        assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, opts).pixels, "{:?}: as a new renderer draws it", opts.anti_alias);
+    }
 }
 
 /// Type with Variable Font settings is drawn in a face of their own, which is not a substitute:

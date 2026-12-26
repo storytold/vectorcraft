@@ -2902,8 +2902,8 @@ fn clip_regions_are_cached_per_clipping_path() {
     let mut d = Document::new(100.0, 100.0);
     let clip = path(&mut d, rect(Rect::new(0.0, 0.0, 50.0, 100.0)), FillRule::NonZero);
     let mut r = Renderer::new();
-    let first = r.clip_of(&clip).unwrap();
-    assert!(Arc::ptr_eq(&first, &r.clip_of(&clip).unwrap()));
+    let first = r.clip_of(&d, &clip).unwrap();
+    assert!(Arc::ptr_eq(&first, &r.clip_of(&d, &clip).unwrap()));
     assert_eq!(first.1, FillRule::NonZero);
 }
 

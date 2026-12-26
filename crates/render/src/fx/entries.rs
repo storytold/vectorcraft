@@ -339,9 +339,11 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
     /// content that failed to decode while it was made: each draw of the image from here counts
     /// them again ([`crate::paint::DecodeFailures::count_again`]).
-    /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
-    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
+    /// The image comes with the grid that effects before the Rasterize drew its type on
+    /// ([`Letters::seen`]). The remaining values record omitted images, the pattern tiles drawn, a
+    /// stroke lobe fallback, contour fallbacks and band fallbacks, including whether they depend on
+    /// the frame's allowance.
+    Grid((std::rc::Rc<(Vec<u8>, usize, usize)>, Option<LettersGrid>), crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space with the grid that drew its type ([`Letters::seen`]). The remaining values

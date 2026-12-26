@@ -859,6 +859,8 @@ impl Renderer {
             }
             nesting.note();
             self.stats.contour_fallbacks += contour_fallbacks;
+            let (image, drawn) = image;
+            content.set_seen_letters_grid(drawn);
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
@@ -874,7 +876,7 @@ impl Renderer {
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Grid(
-                image.clone(),
+                (image.clone(), content.seen_letters_grid()),
                 crate::paint::DecodeFailures::since(failures),
                 left_out,
                 nesting,

@@ -949,7 +949,7 @@ impl Renderer {
             return outline.clone();
         }
         let key = Arc::as_ptr(group) as usize;
-        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback, ..)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, group)
         {
             if *fallback {
@@ -966,7 +966,8 @@ impl Renderer {
         let outline = outline?;
         if kept {
             let bytes = size_of::<crate::ClipEntry>() + crate::lru::path_bytes(&outline.0);
-            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
+            let text = crate::holds_type(group);
+            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback, text, Default::default()), bytes, self.stamp);
         }
         Some(outline)
     }
@@ -1250,7 +1251,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -1777,7 +1778,7 @@ impl Renderer {
         if anti_alias != crate::AntiAlias::Type {
             return None;
         }
-        self.drawn_clip_of(doc, letters.art, view)
+        self.clip_with_view(doc, letters.art, Some(view))
     }
 
     /// Paint `content` with raster effects `rfx` (see the module docs): shadows and outer glows

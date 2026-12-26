@@ -156,6 +156,14 @@ impl Document {
         self.inline_bounds().resolve(t)
     }
 
+    /// Tree `art` with the inline graphics of the type in it resolved as [`Self::inline_resolved`]
+    /// does. `None` when their bounds are current.
+    pub fn inline_resolved_art(&self, art: &Arc<Node>) -> Option<Arc<Node>> {
+        let bounds = self.inline_bounds();
+        let mut art = art.clone();
+        resolve_tree(&mut art, &|name| bounds.bounds(name), &mut |_| {}, &mut vec![]).then_some(art)
+    }
+
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
     /// whether any changed (the text's cached layout is then cleared).
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
@@ -294,7 +302,9 @@ pub struct InlineBounds<'a> {
 }
 
 impl InlineBounds<'_> {
-    fn bounds(&self, name: &str) -> Option<Rect> {
+    /// Measure the named symbol for inline placement using its own placement budget.
+    /// Return `None` if the symbol is cyclic or has no usable bounds.
+    pub fn bounds(&self, name: &str) -> Option<Rect> {
         self.measured.get(name, || {
             let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
             if cyclic.contains(name) {
