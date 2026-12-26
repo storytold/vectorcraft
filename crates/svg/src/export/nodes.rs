@@ -2236,12 +2236,24 @@ impl Writer<'_> {
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-            if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
+            let Some(unread) = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces) else {
                 if let Some(fill) = fill {
                     self.fill_under_pieces(fill, &pieces);
                 }
                 return self.warp_pieces(&elements, hidden);
-            }
+            };
+            let fill = match fill {
+                Some(fill) => {
+                    let unread_pieces: Vec<&Node> = pieces.into_iter().zip(unread).filter_map(|(piece, unread)| unread.then_some(piece)).collect();
+                    if unread_pieces.is_empty() {
+                        Some(fill)
+                    } else {
+                        self.fill_under_pieces(fill, &unread_pieces);
+                        None
+                    }
+                }
+                None => None,
+            };
             return self.plain_elements(&elements, hidden, false, fill);
         }
         let all: Vec<&Node> = fill.iter().map(|f| f.node).chain(elements.iter().map(|c| &***c)).collect();
@@ -2440,11 +2452,15 @@ impl Writer<'_> {
     }
 
     /// The opacity of each knockout element. Pieces of an opaque mesh-warped image cover what
-    /// they knock out and need no mask.
+    /// they knock out and need no mask. Pieces with unknown image alpha keep their knockout opacity.
     fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
         let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
-        let opaque = !pieces.is_empty() && !vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces);
-        elements.iter().map(|c| if opaque && c.knockout_outline().is_some() { None } else { knockout_opacity(c) }).collect()
+        let unread = if pieces.is_empty() { None } else { vectorcraft_effects::unread_warp_pieces(self.doc, &pieces) };
+        let mut unread = unread.into_iter().flatten();
+        elements
+            .iter()
+            .map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) })
+            .collect()
     }
 
     /// The masks of the elements of a knockout group. From the top down, the elements that paint
@@ -2760,10 +2776,10 @@ impl Writer<'_> {
         mid
     }
 
-    /// The fill of a clipping path under the `pieces` of a partly transparent mesh-warped image,
-    /// which knock out their whole triangles ([`Self::warp_pieces`]). One whose opacity defines its
-    /// knockout shape knocks out as much as it covers. The fill is written without a mask, with a
-    /// warning, when too many silhouettes can reach it.
+    /// The fill of a clipping path under the `pieces` of a mesh-warped image that is, or can be,
+    /// partly transparent. They knock out their whole triangles ([`Self::warp_pieces`]). One whose
+    /// opacity defines its knockout shape knocks out as much as it covers. The fill is written
+    /// without a mask, with a warning, when too many silhouettes can reach it.
     fn fill_under_pieces(&mut self, fill: ClipFill, pieces: &[&Node]) {
         let reach = self.paint_boxes(&[fill.node])[0].flatten().filter(|b| b.is_finite()).map(|b| b.inflate(2.0, 2.0));
         let overlaps = |c: &Node| {

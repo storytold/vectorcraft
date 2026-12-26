@@ -276,6 +276,140 @@ fn a_distorted_image_in_a_scaled_instance_is_cut_as_finely_as_one_placed_directl
     assert!(scaled.abs_diff(want) * 10 <= want, "{scaled} against {want}");
 }
 
+/// Puts the warp pieces of [`warped_pixels`] in a knockout clip group whose clipping path has a green
+/// fill, after `tweak` adjusts each piece. With `beside`, a blue square is in the group too.
+fn clip_warp_pieces(d: &mut Document, beside: bool, tweak: impl Fn(&mut Node)) {
+    let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
+    let clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), green);
+    let id = d.alloc_id();
+    let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 200)), Paint::None, 0.0);
+    let corner = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(94.0, 94.0, 98.0, 98.0)), blue);
+    let layer = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    let mut pieces = layer.remove(0);
+    // The pieces of a plain group are the elements of the knockout group around it.
+    let group = std::sync::Arc::make_mut(&mut pieces);
+    group.knockout = Knockout::Neutral;
+    for piece in group.children_mut().unwrap() {
+        tweak(std::sync::Arc::make_mut(piece));
+    }
+    let mut children = vec![clip.into(), pieces];
+    if beside {
+        children.push(corner.into());
+    }
+    let mut group = Node::group(id, children);
+    (group.knockout, group.isolate) = (Knockout::On, true);
+    group.set_clips(true);
+    layer.insert(0, group.into());
+}
+
+/// How many masks the green fill of [`clip_warp_pieces`] is drawn through in `svg`.
+fn masks_around_the_fill(svg: &str) -> usize {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let fill = xml.descendants().find(|n| n.attribute("fill").is_some_and(|f| f == "#00a000")).unwrap();
+    fill.ancestors().filter(|a| a.has_attribute("mask")).count()
+}
+
+/// Warp pieces of an image that can't be read here knock out the fill of the clipping path that they
+/// are in, alone and beside another object: the image can be partly transparent where the file is
+/// drawn. A JPEG has no alpha, so its pieces need no mask.
+#[test]
+fn warp_pieces_of_an_unread_image_knock_out_the_fill_of_their_clipping_path() {
+    use vectorcraft_doc::LinkInfo;
+
+    // The image's pixels (`None` when they are missing), its linked file, and the masks around the fill.
+    for (blob, link, masks) in [
+        (None, Some("linked.png"), 1),
+        (Some(("image/jpeg", vec![])), Some("linked.png"), 1),
+        (Some(("image/png", b"broken".to_vec())), None, 1),
+        (Some(("image/jpeg", b"broken".to_vec())), None, 0),
+    ] {
+        for beside in [false, true] {
+            let mut d = warped(&|p| p, false);
+            d.images.clear();
+            if let Some((mime, bytes)) = &blob {
+                d.images.insert("pic".into(), ImageBlob::new(*mime, bytes.clone()));
+            }
+            clip_warp_pieces(&mut d, beside, |piece| {
+                let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+                let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+                im.link = link.map(LinkInfo::new);
+            });
+            let svg = export_full(&d, &ExportOptions::default(), None).svg;
+            let image = if link.is_some() { "xlink:href=\"linked.png\"" } else { "base64,YnJva2Vu" };
+            assert!(svg.contains(image), "{blob:?}, beside {beside}: {svg}");
+            assert_eq!(masks_around_the_fill(&svg), masks, "{blob:?}, {link:?}, beside {beside}: {svg}");
+        }
+    }
+}
+
+/// Exports a knockout clip group with unread warp pieces below opaque warp pieces, and returns
+/// the SVG and the number of unread pieces. With `beside`, a blue square is in the group too.
+fn export_unread_and_opaque_warp_pieces(beside: bool) -> (String, usize) {
+    use std::sync::Arc;
+    use vectorcraft_doc::LinkInfo;
+    use vectorcraft_svg::ImageMode;
+
+    let same = |p: Point| p;
+    let mut d = warped_pixels(&same, false, [255, 0, 0, 255], |_| {});
+    clip_warp_pieces(&mut d, beside, |piece| {
+        let image = Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+        im.link = Some(LinkInfo::new("opaque.png"));
+    });
+    let im = ImageObject {
+        key: "unread".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(20.0),
+        link: Some(LinkInfo::new("unread.png")),
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let mut unread = mesh_warp_image(&image, &im, &same, 4, false, false);
+    unread.knockout = Knockout::Neutral;
+    let unread_pieces = unread.children().unwrap().len();
+    let layer = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    Arc::make_mut(&mut layer[0]).children_mut().unwrap().insert(1, unread.into());
+
+    let opts = ExportOptions { images: ImageMode::Link, ..Default::default() };
+    (export_full(&d, &opts, None).svg, unread_pieces)
+}
+
+/// Opaque warp pieces above unread warp pieces are drawn without masks.
+#[test]
+fn an_unread_warp_image_does_not_mask_the_opaque_warp_pieces_above_it() {
+    let (svg, _) = export_unread_and_opaque_warp_pieces(true);
+    let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let href = ("http://www.w3.org/1999/xlink", "href");
+    let masks_around_pieces = |file: &str| {
+        let image = xml.descendants().find(|n| n.has_tag_name("image") && n.attribute(href) == Some(file)).unwrap();
+        let reference = format!("#{}", image.attribute("id").unwrap());
+        xml.descendants()
+            .filter(|n| n.has_tag_name("use") && n.attribute(href) == Some(reference.as_str()))
+            .map(|n| n.ancestors().any(|a| a.has_attribute("mask")))
+            .collect::<Vec<_>>()
+    };
+    let opaque = masks_around_pieces("opaque.png");
+    let unread = masks_around_pieces("unread.png");
+    assert!(!opaque.is_empty() && opaque.iter().all(|&masked| !masked), "{svg}");
+    assert!(!unread.is_empty() && unread.contains(&true), "{svg}");
+    assert!(masks_around_the_fill(&svg) > 0, "{svg}");
+}
+
+/// Only unread warp pieces contribute triangles to the clipping path's fill mask.
+#[test]
+fn only_unread_warp_pieces_cut_triangles_out_of_the_fill() {
+    let (svg, unread_pieces) = export_unread_and_opaque_warp_pieces(false);
+    let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let fill = xml.descendants().find(|n| n.attribute("fill") == Some("#00a000")).unwrap();
+    let mask = fill.ancestors().find_map(|n| n.attribute("mask")).unwrap();
+    let id = mask.strip_prefix("url(#").unwrap().strip_suffix(')').unwrap();
+    let mask = xml.descendants().find(|n| n.has_tag_name("mask") && n.attribute("id") == Some(id)).unwrap();
+    let triangles = mask.children().filter(|n| n.has_attribute("clip-path")).count();
+    assert_eq!(triangles, unread_pieces, "{svg}");
+}
+
 /// The pieces of a half transparent image knock out the fill of the clipping path that they are in
 /// over their whole triangles, on the canvas and in the file, also with another object beside them.
 /// Pieces that paint as their shape leave the fill visible through their alpha. Those of an opaque
@@ -293,31 +427,9 @@ fn warp_pieces_knock_out_the_fill_of_their_clipping_path() {
         (128, true, true, [128, 80, 0], 0),
     ] {
         let mut d = warped_pixels(&same, false, [255, 0, 0, alpha], |_| {});
-        let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
-        let clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), green);
-        let id = d.alloc_id();
-        let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 200)), Paint::None, 0.0);
-        let corner = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(94.0, 94.0, 98.0, 98.0)), blue);
-        let layer = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
-        let mut pieces = layer.remove(0);
-        // The pieces of a plain group are the elements of the knockout group around it.
-        let group = std::sync::Arc::make_mut(&mut pieces);
-        group.knockout = Knockout::Neutral;
-        for piece in group.children_mut().unwrap() {
-            std::sync::Arc::make_mut(piece).knockout_shape = as_shape;
-        }
-        let mut children = vec![clip.into(), pieces];
-        if beside {
-            children.push(corner.into());
-        }
-        let mut group = Node::group(id, children);
-        (group.knockout, group.isolate) = (Knockout::On, true);
-        group.set_clips(true);
-        layer.insert(0, group.into());
+        clip_warp_pieces(&mut d, beside, |piece| piece.knockout_shape = as_shape);
         let svg = export_full(&d, &ExportOptions::default(), None).svg;
-        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
-        let fill = xml.descendants().find(|n| n.attribute("fill").is_some_and(|f| f == "#00a000")).unwrap();
-        assert_eq!(fill.ancestors().filter(|a| a.has_attribute("mask")).count(), masks, "alpha {alpha}, shape {as_shape}: {svg}");
+        assert_eq!(masks_around_the_fill(&svg), masks, "alpha {alpha}, shape {as_shape}: {svg}");
         let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
         pixmap.fill(resvg::tiny_skia::Color::WHITE);

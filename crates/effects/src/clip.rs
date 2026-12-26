@@ -1,6 +1,8 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
+use std::collections::HashMap;
+
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::node::ClipHooks;
@@ -994,28 +996,49 @@ pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
 /// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
 /// an alpha with a less than opaque pixel makes them translucent.
 pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
+    warp_piece_reads(doc, pieces, under, false).any(|unread| unread.is_none())
+}
+
+/// Which warp pieces have unknown image alpha, in piece order. `None` when a piece is translucent.
+/// A JPEG with stored bytes has known opacity without decoding its pixels.
+pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node]) -> Option<Vec<bool>> {
+    warp_piece_reads(doc, pieces, None, true).collect()
+}
+
+/// For each piece, `None` means translucent and `Some` says whether the image alpha is unknown.
+/// Each distinct image is read once. With `trust_jpeg`, a JPEG with bytes is opaque without being read.
+fn warp_piece_reads<'a>(
+    doc: &'a Document,
+    pieces: &'a [&'a Node],
+    under: Option<&'a PieceAlpha>,
+    trust_jpeg: bool,
+) -> impl Iterator<Item = Option<bool>> + 'a {
     let under = under.filter(|a| !a.opaque());
-    let mut scanned: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
-    for n in pieces {
-        let Some(image) = n.warp_piece_image() else { continue };
-        let NodeKind::Image(im) = &image.kind else { continue };
+    let mut scanned = HashMap::new();
+    pieces.iter().map(move |n| {
+        let Some(image) = n.warp_piece_image() else { return Some(true) };
+        let NodeKind::Image(im) = &image.kind else { return Some(true) };
         let e = image.extras();
         if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
-            return true;
+            return None;
         }
         if under.is_some_and(|a| a.over(doc, image, im)) {
-            return true;
+            return None;
         }
-        let Some(blob) = doc.image_blob(im) else { continue };
-        if scanned.contains(&std::ptr::from_ref(blob)) {
-            continue;
-        }
-        scanned.push(std::ptr::from_ref(blob));
-        if blob.has_transparency() {
-            return true;
-        }
-    }
-    false
+        let Some(blob) = doc.image_blob(im) else { return Some(true) };
+        *scanned.entry(std::ptr::from_ref(blob)).or_insert_with(|| {
+            let jpeg = trust_jpeg && blob.mime == "image/jpeg" && !blob.bytes.is_empty();
+            // Read recognized non-JPEG formats even if the blob is labeled JPEG.
+            if jpeg && craft_image_codecs::detect(&blob.bytes).is_none_or(|format| format == craft_image_codecs::Format::Jpeg) {
+                return Some(false);
+            }
+            match blob.known_transparency() {
+                Some(true) => None,
+                Some(false) => Some(false),
+                None => Some(!jpeg),
+            }
+        })
+    })
 }
 
 /// Which overlaps of the pieces of a mesh-warped image ([`Node::warp_piece_image`]) can show
