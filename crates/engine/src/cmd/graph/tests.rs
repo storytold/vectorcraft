@@ -4837,6 +4837,39 @@ fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph()
     }
 }
 
+/// New colors given to a mark of a rotated graph with the vector its fitted gradient shows on the page leave the gradient
+/// fitted at the angle it had along the graph's axes, so it runs the same way when the graph is drawn again.
+#[test]
+fn a_fitted_gradient_written_back_with_its_vector_keeps_its_angle_on_a_rotated_graph() {
+    let (mut s, id, _, marks) = column_marks();
+    s.execute("paint.setFill", &json!({"ids": [marks[1].0], "gradient": {"kind": "linear", "angle": 40}})).unwrap();
+    let kept = |s: &Session| {
+        let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].fill.clone() else { panic!("no gradient is kept") };
+        g
+    };
+    let fitted = kept(&s);
+    assert!(fitted.geom.is_none() && fitted.angle != 0.0, "{fitted:?}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let data = json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]});
+    s.execute("graph.setData", &data).unwrap();
+    let placed = |s: &Session| {
+        let mark = series_parts(s, id, 0)[0].clone();
+        let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("the mark shows no gradient") };
+        (mark.id, g.geom.unwrap())
+    };
+    let (mark, was) = placed(&s);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let gradient = json!({"kind": "linear", "stops": stops, "start": [was.start.x, was.start.y], "end": [was.end.x, was.end.y]});
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": gradient})).unwrap();
+    let recolored = kept(&s);
+    assert_ne!(recolored.gradient.stops, fitted.gradient.stops);
+    assert_eq!((recolored.geom, recolored.angle), (None, fitted.angle));
+    s.execute("graph.setData", &data).unwrap();
+    let (_, now) = placed(&s);
+    assert!(now.start.distance(was.start) < 1e-6 && now.end.distance(was.end) < 1e-6, "was {was:?}, now {now:?}");
+}
+
 /// Writing the fill of a series mark with no height (a column for a value of 0) as it is, after the graph drew the mark's
 /// fill from a gradient the series keeps relative to the unit box, leaves the kept gradient and its unit-box flag as they
 /// are.

@@ -448,8 +448,9 @@ fn take_kept_placement(paint: &mut Paint, kept: &Paint, fitted: &Paint, by_ellip
     if same_placement(geom, kept_geom, by_ellipse && kept.gradient.kind == GradientKind::Radial) {
         *geom = *kept_geom;
         // A freeform gradient's points go with its placement.
+        // One fitted to the box is drawn at its angle along the graph's axes, not at the vector's angle on the page.
         if kept.geom.is_none() && kept.gradient.kind != GradientKind::Freeform {
-            paint.geom = None;
+            (paint.geom, paint.angle) = (None, kept.angle);
         }
     }
 }
