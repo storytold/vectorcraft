@@ -12911,22 +12911,33 @@ fn warped_type_that_is_not_compared_leaves_room_for_the_rest() {
     assert_eq!(typed, [Some("Last")]);
 }
 
-/// Images with a Warp of the earlier map, written as their drawn look, leave the reader's checks to
-/// type with a Warp, however many they are.
+/// Images written as their drawn look, for a Warp of the earlier map or in art cut to a clipping
+/// object that isn't a path, leave the reader's checks to type with a Warp, however many they are.
 #[test]
-fn images_with_a_warp_of_the_earlier_map_leave_the_checks_to_warped_type() {
+fn warped_images_never_written_live_leave_the_checks_to_type() {
     // GUARDS: a check was set aside for each such image, and the type was written as its outlines.
-    let mut doc = one_swatch_document(200.0, 100.0);
-    for _ in 0..crate::import::ENVELOPE_CHECKS {
-        let image = warped_photo(&mut doc, vec![earlier_warp("warp.flag", serde_json::json!({"bend": 40.0}))]);
-        put(&mut doc, image);
+    let warp = serde_json::json!({"bend": 40.0});
+    for (cut, effect) in [(false, earlier_warp("warp.flag", warp.clone())), (true, fx("warp.flag", warp.clone()))] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let images: Vec<Node> = (0..crate::import::ENVELOPE_CHECKS).map(|_| warped_photo(&mut doc, vec![effect.clone()])).collect();
+        if cut {
+            // The clipping object is an empty group.
+            let first = Node::group(doc.alloc_id(), vec![]);
+            let children = std::iter::once(first).chain(images).map(Arc::new).collect();
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            put(&mut doc, group);
+        } else {
+            for image in images {
+                put(&mut doc, image);
+            }
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Kept");
+        n.appearance.effects = vec![fx("warp.arc", warp.clone())];
+        put(&mut doc, n);
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "cut {cut}: {warnings:?}");
+        assert!(cut || warnings.iter().any(|w| w == writer::EARLIER_WARPS), "cut {cut}: {warnings:?}");
     }
-    let mut n = label(&mut doc, 60.0, 60.0, "Kept");
-    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
-    put(&mut doc, n);
-    let (_, warnings) = private_data(&doc, &opts()).unwrap();
-    assert!(warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{warnings:?}");
-    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
 }
 
 /// Images whose Transforms make copies take one of the reader's checks each, before type with a Warp

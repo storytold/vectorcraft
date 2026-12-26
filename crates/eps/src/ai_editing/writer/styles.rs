@@ -2010,7 +2010,7 @@ impl Writer<'_> {
         }
     }
 
-    /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
+    /// Add to `out` the objects in `n`, art of the layers, whose paths and images are written without an art style
     /// ([`Self::with_style`]): those of a graph sure to be written as a graph ([`Self::sure_graph`]) and
     /// those in art cut to a clipping object that isn't a path. `within`: `n` is in such art. A path that
     /// baking made a group keeps its id. Art of opacity masks is not looked at.
@@ -2047,7 +2047,21 @@ impl Writer<'_> {
         let shapes = self.image_effects == ImageEffects::All;
         let compared_image = |n: &&Arc<Node>| (warped_image(n) || (shapes && shaped_image(n))) && !n.appearance.effects.iter().any(warp_map_changes);
         let on_no_page = |n: &Node| crate::import::transform_copies(&n.appearance) > 0;
-        let images = self.styled.values().filter(compared_image);
+        // Nor does a path or an image on the layers that is in a graph written as a graph or in art cut
+        // to a clipping object.
+        let mut drawn_alone = HashSet::new();
+        // The objects outside opacity masks. A path in a mask or hidden takes a check, but the reader
+        // compares it with no page: its box is on none.
+        let mut outside = HashSet::new();
+        if self.styled.values().any(|n| compared_path(n) || compared_image(&n)) {
+            doc.layers.iter().for_each(|l| {
+                self.drawn_without_style(l, false, &mut drawn_alone);
+                l.walk(&mut |n| {
+                    outside.insert(n.id);
+                });
+            });
+        }
+        let images = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(compared_image);
         let mut others: Vec<Option<Rect>> = images.map(|n| if on_no_page(n) { no_page } else { reach(n) }).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
@@ -2076,19 +2090,6 @@ impl Writer<'_> {
                 && (!super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
                     || vectorcraft_effects::bake_type_appearance(None, n).is_none_or(|look| gradient_stays(&look, n)))
         };
-        // On the layers, nor does one of a graph written as a graph or in art cut to a clipping object.
-        let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
-        // compares it with no page: its box is on none.
-        let mut outside = HashSet::new();
-        if self.styled.values().any(|n| compared_path(n)) {
-            doc.layers.iter().for_each(|l| {
-                self.drawn_without_style(l, false, &mut drawn_alone);
-                l.walk(&mut |n| {
-                    outside.insert(n.id);
-                });
-            });
-        }
         // The art of a pattern written as its tiles or as one period of its tiling is copied without
         // art styles, its opacity masks' too.
         let kept =
