@@ -1613,7 +1613,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 // object with geometry effects gives its region instead.
                 // So does a group whose Pathfinder operation takes such an object.
                 let gives_region = is_live(c) || matches!(c.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
-                let clips_by = hooks.clipping && gives_region && (c.visible || index < geometry_children) && !hooks.skips(c);
+                let clips_by = hooks.clipping && gives_region && (c.visible || geometry_children(index)) && !hooks.skips(c);
                 let region = hooks.clip_region.filter(|_| clips_by).and_then(|h| h(c));
                 let art = region.or_else(|| live_member_art(c, hooks)).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));

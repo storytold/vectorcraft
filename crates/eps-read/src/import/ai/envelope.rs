@@ -1784,7 +1784,9 @@ fn take_dashes(text: &mut Node, dashed: &DashedLook) {
 pub(super) fn can_go(holder: &Node, at: usize) -> bool {
     match &holder.kind {
         NodeKind::Layer { .. } => holder.clipping_path_index() != Some(at),
-        NodeKind::Group { .. } => holder.clipping_path_index() != Some(at) && !holder.is_compound_shape() && holder.extras().objects_on_path.is_none(),
+        NodeKind::Group { .. } => {
+            holder.clipping_path_index() != Some(at) && !holder.is_compound_shape() && holder.extras().objects_on_path.is_none()
+        }
         _ => false,
     }
 }

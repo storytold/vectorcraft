@@ -940,7 +940,7 @@ mod tests {
             let d = doc(vec![g]);
             let drawn = d.with_open_fills_hidden();
             assert_eq!(fills(&drawn, 11), (0, vec![OpenFill::Withheld]), "clipping path on top: {on_top}");
-            assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline]), "the clipped path, clipping path on top: {on_top}");
+            assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline { colored: true }]), "the clipped path, clipping path on top: {on_top}");
         }
     }
 

@@ -392,7 +392,8 @@ fn a_brushs_unpainted_open_paths_add_no_room_to_an_export() {
     run(&mut s, "brush.apply", json!({"name": "Corners"}));
     let heights = |s: &Session| {
         let page = vectorcraft_render::encode::output_bounds(doc(s)).unwrap();
-        let crop = crate::cmd::fileio::export_crop(doc(s), &[line]).unwrap();
+        // The line is the selection.
+        let (_, crop) = crate::cmd::fileio::selection_doc(s.doc().unwrap(), "document.exportSelection", "svg").unwrap();
         (page.height(), crop.height())
     };
     let (page, crop) = heights(&s);

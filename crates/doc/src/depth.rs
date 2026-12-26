@@ -309,7 +309,8 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, file: bool, limi
         // that becomes a path keeps the mark.
         if clipping
             && area.is_none()
-            && let Some(first) = held.iter_mut().find(|c| !c.is_ruler_guide()) {
+            && let Some(first) = held.iter_mut().find(|c| !c.is_ruler_guide())
+        {
             Arc::make_mut(first).set_clipping_path(true);
         }
         let stays = area.is_some();

@@ -2932,9 +2932,7 @@ impl<'a> SymbolBoxes<'a> {
                 let members: Vec<SlicedArt> = members.collect();
                 if members.iter().all(|m| m.pieces.is_empty()) {
                     parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
-                } else if let (Some(slicing), Some(drawn), Some(mask)) =
-                    (self.slicing_box(n), n.geometric(Some(self)), n.clipping_path())
-                {
+                } else if let (Some(slicing), Some(drawn), Some(mask)) = (self.slicing_box(n), n.geometric(Some(self)), n.clipping_path()) {
                     let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(mask)], clip: true });
                     parts.overlaps.push(SlicedOverlap { mask, slicing, drawn, members });
                 }

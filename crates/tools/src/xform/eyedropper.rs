@@ -603,7 +603,8 @@ fn clip_part_sample(s: &mut Sampler, levels: &mut [Option<Document>], part: &Nod
         Some((color, s.alpha))
     });
     // Effects other than geometry effects are not sampled and may paint where the paint is empty.
-    let effect_may_paint = |alpha: f32| alpha <= 0.0 && part.opacity > 0.0 && has_live_effect(part, |id| !vectorcraft_effects::is_geometry_only(id));
+    let paints = |effect: &vectorcraft_doc::Effect| !vectorcraft_effects::is_geometry_only(&effect.id);
+    let effect_may_paint = |alpha: f32| alpha <= 0.0 && part.opacity > 0.0 && has_live_effect(part, paints);
     s.coverage_unknown |= sample.is_none_or(|(_, alpha)| effect_may_paint(alpha));
     sample
 }
