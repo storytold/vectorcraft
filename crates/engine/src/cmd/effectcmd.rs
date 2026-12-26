@@ -294,7 +294,8 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(|n| effects::rendered_warning(d, n)) {
+    let warning = |n: &Node| effects::rendered_warning(d, n).or_else(|| effects::members_rendered_warning(d, n));
+    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(warning) {
         out["warning"] = json!(message);
     }
     Ok(out)
@@ -1774,8 +1775,10 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         Some((image, true)) => Some(image),
         None => None,
     };
-    let mut a = effects::expand_outlined(Some(&*d), &v, Some(&art))
-        .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })?;
+    let mut a = effects::drawing_three_d_members(false, || {
+        effects::expand_outlined(Some(&*d), &v, Some(&art))
+            .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })
+    })?;
     *splits |= row < c.appearance.items.len();
     expand_nested_instances(d, &mut a, depth + 1, budget, splits, raster);
     if let Some(image) = below {
@@ -2078,7 +2081,9 @@ fn copies_carrying_raster(
     (out, listed): (&mut Vec<Listed>, &mut bool),
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
-    let art = if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) };
+    let art = effects::drawing_three_d_members(false, || {
+        if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) }
+    });
     let Some(mut m) = art else { return Ok(false) };
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
@@ -2124,8 +2129,26 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// there is nothing to expand or the object is left as it is because of a raster limit, a
 /// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
-/// its own does. The objects `skip` lists are not expanded.
+/// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
+/// ([`Node::take_text_wrap`]).
 fn expanded_node(
+    d: &mut Document,
+    n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &mut AppearanceSkip,
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let wrapped = n.extras().wrap.is_some().then(|| n.clone());
+    let mut m = expanded_parts(d, n, brushes, skip, out, raster)?;
+    if let Some(from) = wrapped {
+        m.take_text_wrap(&from);
+    }
+    Some(m)
+}
+
+/// [`expanded_node`], whose art need not have `n`'s text wrap options.
+fn expanded_parts(
     d: &mut Document,
     n: Node,
     brushes: &[vectorcraft_brush::Brush],
@@ -2308,6 +2331,13 @@ fn expand_crop_marks(
             effects::fresh_ids(d, c, &mut seen);
         }
     }
+    // The group stands for the object, so it has the text wrap options and the object in it does not.
+    if let Some(object) = group.children_mut().and_then(|c| c.first_mut())
+        && object.extras().wrap.is_some()
+    {
+        let wrap = Arc::make_mut(object).extras_mut().wrap.take();
+        group.extras_mut().wrap = wrap;
+    }
     if !listed {
         out.push((id, 0));
     }
@@ -2461,7 +2491,7 @@ fn expanded_art(
                     Ok(None)
                 } else if container {
                     // A group's or layer's own fills and strokes become art among its members.
-                    effects::evaluate_container(Some(&*d), &v)
+                    effects::drawing_three_d_members(false, || effects::evaluate_container(Some(&*d), &v))
                         .map(|mut m| {
                             members.extend(expand_pieces(d, &mut m, (false, splits), brushes, skip, &mut stroke_art, raster)?);
                             Ok(m)
@@ -2485,8 +2515,10 @@ fn expanded_art(
                     // A symbol instance whose active fill or stroke has only effects that paint below it
                     // (now in the image) becomes its art as well.
                     let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
-                    let outlined = effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
-                        .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None });
+                    let outlined = effects::drawing_three_d_members(false, || {
+                        effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
+                            .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
+                    });
                     outlined
                         .map(|mut m| {
                             let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;

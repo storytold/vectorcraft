@@ -620,6 +620,31 @@ fn pdf_resolution_cap_warns_once_for_original_object_when_appearance_items_split
     assert!(warning.contains("requested 2400.0 ppi") && warning.contains("achieved 1268.7 ppi"), "{warning}");
 }
 
+/// The image that a Transform effect moves is made of a piece without a name when a shadow is listed
+/// after them. The warning still names the object. The strip is longer than one side of an image can
+/// be at this resolution.
+#[test]
+fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
+    let mut d = Document::new(1300.0, 100.0);
+    d.raster_effects_ppi = 2400.0;
+    let mut n = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    let id = n.id;
+    n.name = Some("Long strip".into());
+    n.appearance.effects = vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
+        Effect { params: json!({"x": 1.0, "y": 1.0, "blur": 0.0}), ..shadow() },
+    ];
+    assert!(effects::placed_image_group(&n).is_some(), "the shadow paints around the moved image");
+    add(&mut d, n);
+
+    let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+
+    let capped: Vec<_> = r.warnings.iter().filter(|w| w.contains("requested 2400.0 ppi")).collect();
+    assert_eq!(capped.len(), 1, "{:?}", r.warnings);
+    assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
+}
+
 #[test]
 fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     let mut d = Document::new(50.0, 50.0);
