@@ -6,6 +6,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{
     ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
 };
+pub(crate) use vectorcraft_engine_art::{char_stroke_scale, scale_layer};
 
 use crate::Session;
 
@@ -516,14 +517,6 @@ pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeL
     scaled_text_strokes(t, t.proxy_styles())
 }
 
-/// Document points per text-space point of `t`'s character strokes, for the commands that read and
-/// set their lengths in document points: the scale `text.getRange {effective: true}` reports them
-/// at. 1 for type with a collapsed transform.
-pub(crate) fn char_stroke_scale(t: &TextObject) -> f64 {
-    let mean = || vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12);
-    t.stroke_scale().filter(|k| k.is_finite() && *k > 0.0).or_else(mean).unwrap_or(1.0)
-}
-
 fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
     let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite() && *k != 1.0);
     styles.map(move |style| {
@@ -540,14 +533,6 @@ fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a Char
         }
         st
     })
-}
-
-/// Scale a stroke's weight and dash lengths by `s`.
-pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
-    st.width *= s;
-    if let Some(d) = &mut st.dash {
-        d.scale(s);
-    }
 }
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when

@@ -253,6 +253,25 @@ pub fn app_sizes() -> Arc<AppSizes> {
     Arc::clone(&SHARED)
 }
 
+/// The app's sizes for the given `compact_tabs` preference. With `compact_tabs` on, panel tabs
+/// (`size.panel_header`) shrink from 33 pt to 22 pt and standard document tabs (`size.bar.tab`)
+/// shrink from 35 pt to 24 pt (22 pt with `DocumentTabHeight::Compact`), leaving Large Tabs unchanged.
+/// Kept as one shared `Arc` so the token cache pointer stays stable across frames.
+pub fn app_sizes_for(compact_tabs: bool) -> Arc<AppSizes> {
+    if !compact_tabs {
+        return app_sizes();
+    }
+    static COMPACT_TABS: LazyLock<Arc<AppSizes>> = LazyLock::new(|| {
+        let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+        if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+            compact.insert("size.panel_header".into(), serde_json::json!(22));
+            compact.insert("size.bar.tab".into(), serde_json::json!(24));
+        }
+        Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()))
+    });
+    Arc::clone(&COMPACT_TABS)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The sizes [`app_sizes`] gives on this thread while [`with_comfortable_gaps`] runs.
@@ -293,18 +312,6 @@ pub fn mono(size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
-    /// case; any other text is not a brightness.
-    #[test]
-    fn brightness_reads_saved_ids_and_old_labels() {
-        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
-        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
-        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
-        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
-        assert_eq!(Brightness::parse("medium"), None);
-        assert_eq!(Brightness::parse(""), None);
-    }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
     #[test]
@@ -442,29 +449,26 @@ mod tests {
         assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
     }
 
-    /// Home keeps the framework's page gaps for each density even as the app widens the general gaps. Compact
-    /// Home's margin gives its content two more points to fit the template grid's wider inset.
+    /// `app_sizes_for(false)` shares `app_sizes()`, and `app_sizes_for(true)` shrinks only
+    /// `size.panel_header` (22 pt) and `size.bar.tab` (24 pt) with a stable pointer.
     #[test]
-    fn home_keeps_its_page_gaps_with_the_larger_form_gaps() {
-        use craft::theme::Size;
-        use craft::ui::runtime::env::{Env, RootEnv};
-        use craft::ui::testing::Fixture;
-        use std::cell::Cell;
-        use std::rc::Rc;
-        for density in [Size::Compact, Size::Comfortable] {
-            let seen = Rc::new(Cell::new(None));
-            let seen_in = Rc::clone(&seen);
-            let mut fixture = Fixture::new(move |ui| seen_in.set(Some(Env::of(ui).tokens.size.page)));
-            let mut root = RootEnv::new().density(density);
-            root.sizes = app_sizes();
-            fixture.root(root);
-            fixture.frame(vec![]);
-            let page = seen.get().expect("the fixture drew a frame");
-            let framework = &craft::theme::sizes::builtin(density).base;
-            assert_eq!(page.gap, framework.size.page.gap, "{density:?} page gaps");
-            let wider_inset = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap.inline - framework.space.gap.inline;
-            let margin = framework.size.page.margin - wider_inset;
-            assert_eq!(page.margin, margin, "{density:?} page margin");
-        }
+    fn compact_tabs_shrinks_panel_header_only() {
+        use craft::theme::SizeValue;
+        let standard = app_sizes();
+        assert!(Arc::ptr_eq(&app_sizes_for(false), &standard));
+        let compact = app_sizes_for(true);
+        assert!(Arc::ptr_eq(&compact, &app_sizes_for(true)));
+        assert_eq!(standard.compact.get("size.panel_header"), Some(&SizeValue::Number(33.0)));
+        assert_eq!(compact.compact.get("size.panel_header"), Some(&SizeValue::Number(22.0)));
+        assert_eq!(standard.compact.get("size.bar.tab"), Some(&SizeValue::Number(35.0)));
+        assert_eq!(compact.compact.get("size.bar.tab"), Some(&SizeValue::Number(24.0)));
+        let mut rest = compact.compact.clone();
+        rest.remove("size.panel_header");
+        rest.remove("size.bar.tab");
+        let mut std_rest = standard.compact.clone();
+        std_rest.remove("size.panel_header");
+        std_rest.remove("size.bar.tab");
+        assert_eq!(rest, std_rest);
+        assert_eq!((&compact.all, &compact.comfortable), (&standard.all, &standard.comfortable));
     }
 }

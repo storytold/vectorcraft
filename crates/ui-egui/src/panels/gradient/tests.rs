@@ -10,6 +10,8 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
+include!("../../tests/support/panels/gradient/tests.rs");
+
 #[test]
 fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let mut rig = Rig::new(app(json!({"gradient": {}})));
@@ -202,17 +204,6 @@ fn a_gradient_saved_as_a_swatch_keeps_its_stops_models_in_a_cmyk_document() {
     save_to_swatches(&mut app, &g).unwrap();
     let Some(Paint::Gradient(saved)) = app.session.doc().unwrap().doc.swatches.last().map(|w| w.paint.clone()) else { panic!("a gradient swatch") };
     assert_eq!(colors(&saved), colors(&g));
-}
-
-// ---------- framework fixture ----------
-
-/// A selected rectangle filled with `fill` (`paint.setFill` params).
-fn app(fill: Value) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-    app.run("paint.setFill", fill).unwrap();
-    app
 }
 
 // These regressions drive the full panel across gesture frames to check commits, cancellation,
@@ -4714,37 +4705,6 @@ fn escape_ends_the_stop_eyedropper_and_returns_to_the_gradient_tool() {
     assert_eq!(app.session.active().unwrap().selection.objects, selected, "the selection stays");
 }
 
-// ---------- the panel in the app window ----------
-
-/// A selected gradient stop: the panel shows its Color row.
-fn select_a_stop(app: &mut VectorcraftApp) {
-    app.run("paint.setFill", json!({"gradient": {}})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-}
-
-/// The Gradient panel shown at `place` in the whole app window over a selected rectangle that `setup` paints, drawn
-/// in `lang`, with the catalog strings `names` as `lang` shows them. The Gradient Fill box is always asked for, so a
-/// docked panel is found by it.
-fn shown(lang: &str, place: Place, setup: fn(&mut VectorcraftApp), names: &[&str]) -> Shown {
-    let mut app = super::super::tests_appearance::app_with_rect();
-    setup(&mut app);
-    let asked: Vec<&str> = names.iter().copied().chain(["Gradient Fill"]).collect();
-    floated(app, "gradient", lang, place, &asked)
-}
-
-/// Docked, every control of the panel stays inside its column, with a solid fill (the panel shows its notice) and
-/// with a stop selected (its Color row), in languages with longer words.
-#[test]
-fn the_gradient_panel_stays_inside_its_dock_column() {
-    for lang in ["en", "fr", "de"] {
-        for setup in [|_: &mut VectorcraftApp| {}, select_a_stop] {
-            let panel = shown(lang, Place::Docked, setup, &[]);
-            let past = panel.past(panel.nodes.clone());
-            assert!(past.is_empty(), "past the docked panel in {lang}: {past:?}");
-        }
-    }
-}
-
 /// In a panel at the narrowest panel width the Type, Method, Spread and stop rows wrap: their controls stay inside
 /// the panel, except the last type button. The five type buttons are one `Segmented` control, which keeps its
 /// segments on one line, so at this width Freeform Gradient reaches 2 pt past the panel's right edge. The test
@@ -4778,22 +4738,6 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
     }
 }
 
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
-#[test]
-fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
-    let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
-    let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
-    for row in rows {
-        let middles = panel.middles(row);
-        assert!(middles.len() >= 2, "{row:?}: {middles:?}");
-        assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
-    }
-    let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);
-    assert!((thumb.top() - linear.top()).abs() < 1.0, "the thumbnail {thumb:?} is not level with the type buttons {linear:?}");
-}
-
 /// The paints of the selected object's appearance rows, in stack order.
 fn row_paints(app: &VectorcraftApp) -> Vec<Paint> {
     let st = app.session.active().unwrap();
@@ -4813,17 +4757,6 @@ fn gradient_fill_and_stroke() -> VectorcraftApp {
     let mut app = app(json!({"gradient": {}}));
     app.run("paint.setStroke", json!({"gradient": {}, "focus": false})).unwrap();
     app
-}
-
-/// The Presets picker's list only picks: a secondary click on a preset opens no menu.
-#[test]
-fn a_preset_of_the_presets_list_has_no_rename_or_delete() {
-    let mut panel = crate::tests::panel_harness::Panel::new(app(json!({"gradient": {}})), show);
-    panel.click("Presets");
-    panel.frame();
-    panel.secondary_click("Soft Spectrum");
-    assert!(panel.shows("Soft Spectrum"), "the picker is still open");
-    assert!(!panel.shows("Rename…") && !panel.shows("Delete"), "no menu opens");
 }
 
 /// With appearance row `active` active and the Fill (`front_fill`) or Stroke proxy in front,

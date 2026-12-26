@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{
     Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
 };
+pub use vectorcraft_engine_base::MAX_ARTBOARDS;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -275,8 +276,6 @@ impl Default for DocSettings {
     }
 }
 
-/// Most artboards a new document can have (as the reference app).
-pub const MAX_ARTBOARDS: u32 = 1000;
 /// Raster effects resolutions New Document offers: (ppi, label).
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 
@@ -1285,15 +1284,16 @@ impl Session {
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
-        crate::file_access::app_folder_read(|| {
+        let links = crate::file_access::app_folder_read(|| {
             let base = super::links::LinkBase::file(Some(&file));
             if into_front {
-                super::links::resolve(&mut doc, base, false, false);
+                super::links::resolve(&mut doc, base, false, false)
             } else {
-                super::links::resolve_in_own_colors(&mut doc, base, false, false);
+                super::links::resolve_in_own_colors(&mut doc, base, false, false)
             }
         });
         vectorcraft_doc::cancel::check()?;
+        warnings.extend(links.warnings);
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }

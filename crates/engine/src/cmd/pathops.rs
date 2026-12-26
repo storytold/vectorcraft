@@ -15,6 +15,8 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_engine_art::plain_shape;
+use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
@@ -1044,22 +1046,9 @@ pub fn shape_count(n: &Node) -> usize {
     total
 }
 
-/// A node for `path`: a plain path for one subpath, else a compound path.
+/// A node for `path` ([`plain_shape`]) with the style of `style_src`, or the default one.
 pub(crate) fn shape_node(d: &mut Document, path: PathData, style_src: Option<&Node>) -> Node {
-    let id = d.alloc_id();
-    let mut n = if path.subpaths.len() <= 1 {
-        Node::path(id, path, Appearance::default())
-    } else {
-        let children = path
-            .subpaths
-            .into_iter()
-            .map(|sp| {
-                let cid = d.alloc_id();
-                Arc::new(Node::path(cid, PathData::single(sp), Appearance::default()))
-            })
-            .collect();
-        Node::new(id, NodeKind::Compound { children, rule: FillRule::NonZero })
-    };
+    let mut n = plain_shape(d, path);
     if let Some(src) = style_src {
         Style::of(src).apply(&mut n);
     }
@@ -2703,14 +2692,12 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
         let offset = |(path, rule, compound): &OffsetSource| {
-            let normalized;
-            let base = if *compound && path.is_closed() {
-                normalized = po::normalize(path, *rule);
-                &normalized
+            let offset = if *compound && path.is_closed() {
+                po::try_offset_path(&po::normalize(path, *rule), delta, join, miter)
             } else {
-                path
+                offset_filled(path, *rule, delta, join, miter)
             };
-            match po::try_offset_path(base, delta, join, miter) {
+            match offset {
                 Ok(p) => Ok(Some(p)),
                 Err(po::PathOpsError::NonFinite) => Ok(None),
                 Err(e) => Err(e),

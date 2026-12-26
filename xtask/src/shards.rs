@@ -96,14 +96,13 @@ impl Split {
 }
 
 /// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
-/// run 46267439238; the last five of part 2 took 13 to 22 s each on part 1 in CI run 47726053201.
+/// run 46267439238; the last four of part 2 took 13 to 22 s each on part 1 in CI run 47726053201.
 pub static UI_EGUI: Split = Split {
     crates: &["vectorcraft-ui-egui"],
     pinned: &[
         &[
             "panels::actions::tests_edits::every_listed_menu_item_runs_from_the_menu_what_its_step_holds",
             "dialogs::revolve::tests::a_3d_row_sets_its_param_previews_and_applies_in_one_step",
-            "shortcuts::tests::alt_chords_type_special_characters_while_editing_text",
             "menus::tests::help_f1_opens_discover_without_a_document",
         ],
         &[
@@ -111,7 +110,6 @@ pub static UI_EGUI: Split = Split {
             "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
             "dialogs::tests::menu_dialog_params_text_lists_every_command_whose_dialog_it_opens",
             "canvas::tests::a_pan_over_art_the_frame_size_decides_renders_whole",
-            "tests::dialog_layout::dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach",
             "dock::tests::an_empty_state_that_fits_its_group_does_not_scroll",
             "dialogs::justification::tests::justification_minimum_input_updates_validation_and_paragraphs",
         ],
@@ -121,6 +119,13 @@ pub static UI_EGUI: Split = Split {
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
 /// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
 /// writes a shard's archive with the run's [`filterset`].
+///
+/// By the times of three runs of main on 2026-12-26 (51879605977, 51879838271 and 51879848875), the
+/// tests of shards 1 and 2 add up to about 36 minutes each, of shard 4 to 46 and of shards 3 and 5 to
+/// 55, which a runner's four cores run in about 9 to 14. vectorcraft-engine-tests-paint is 9 of those
+/// minutes. vectorcraft-ui-egui-tests is about 19 of shard 5's: those runs had its tests in
+/// vectorcraft-ui-egui, and they took a fifth of the interface's test time on another machine. A sixth
+/// shard's job waits 10 to 16 minutes when no runner is free.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
@@ -131,7 +136,6 @@ pub const GROUPS: &[Group] = &[
             "vectorcraft-engine-test-support",
             "vectorcraft-engine-tests-draw",
             "vectorcraft-engine-tests-paint",
-            "vectorcraft-engine-tests-files",
             "vectorcraft-engine-tests-session",
         ],
     )]),
@@ -147,6 +151,7 @@ pub const GROUPS: &[Group] = &[
             "vectorcraft-eps-read",
             "vectorcraft-render",
             "vectorcraft-three-d",
+            "vectorcraft-engine-tests-files",
         ],
     )]),
     Group::Rest,
@@ -452,7 +457,8 @@ fn check_narrowed(workspace: &str, alone: &str) -> Result<(), String> {
 }
 
 /// One line for each crate of `shard` whose features in `alone` (the shard's tree) differ from
-/// `workspace` (the whole workspace's tree).
+/// `workspace` (the whole workspace's tree). The feature of [`HARNESS`](crate::layers::HARNESS) is
+/// left out: it adds to the interface only what its own tests have without it.
 pub fn feature_differences(
     shard: usize,
     crates: &[Member],
@@ -463,9 +469,14 @@ pub fn feature_differences(
         None => "absent".to_owned(),
         Some(set) => set.iter().map(|f| format!("[{f}]")).collect::<Vec<_>>().join(" "),
     };
+    let tested = |name: &str, tree: &BTreeMap<String, BTreeSet<String>>| {
+        let (krate, harness) = crate::layers::HARNESS;
+        let kept = |features: &String| features.split(',').filter(|f| name != krate || *f != harness).collect::<Vec<_>>().join(",");
+        tree.get(name).map(|sets| sets.iter().map(kept).collect::<BTreeSet<_>>())
+    };
     crates
         .iter()
-        .filter(|m| workspace.get(&m.name) != alone.get(&m.name))
+        .filter(|m| tested(&m.name, workspace) != tested(&m.name, alone))
         .map(|m| {
             format!("{}: features {} in shard {shard}, {} with the whole workspace", m.name, show(alone.get(&m.name)), show(workspace.get(&m.name)))
         })
@@ -856,6 +867,18 @@ geom v0.1.0 (/w/geom)|
             feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
+    }
+
+    #[test]
+    fn the_harness_of_the_interface_is_no_difference_and_its_other_features_are() {
+        let sets = |krate: &str, features: &str| BTreeMap::from([(krate.to_owned(), BTreeSet::from([features.to_owned()]))]);
+        let ui = "vectorcraft-ui-egui";
+        let differs =
+            |krate: &str, workspace: &str, alone: &str| !feature_differences(1, &[m(krate)], &sets(krate, workspace), &sets(krate, alone)).is_empty();
+        assert!(!differs(ui, "default,testing", "default"));
+        assert!(differs(ui, "default,interface-fonts,testing", "default"));
+        assert!(differs("vectorcraft-tools", "default,testing", "default"), "the feature of another crate");
+        assert!(!feature_differences(1, &[m(ui)], &sets(ui, "testing"), &BTreeMap::new()).is_empty(), "a crate the shard does not build");
     }
 
     #[test]

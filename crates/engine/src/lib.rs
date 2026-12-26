@@ -27,7 +27,6 @@ pub mod font_install;
 pub mod font_letters;
 pub mod font_sample;
 pub mod font_specimen;
-pub mod guard;
 pub mod inspect;
 pub mod journal;
 pub mod link_watch;
@@ -441,6 +440,10 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
+    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// `originRel` instead of the artboard-space `origin`.
+    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
@@ -776,7 +779,6 @@ use tests::{
 
 mod command_sets;
 mod doc_state;
-mod error;
 mod history;
 mod interaction;
 mod prefs;
@@ -793,7 +795,6 @@ pub use command_sets::{
     waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
-pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{
@@ -809,5 +810,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
 #[cfg(test)]
 mod tests;

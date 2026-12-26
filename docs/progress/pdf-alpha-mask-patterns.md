@@ -1,0 +1,1 @@
+PDF import reads a tiling pattern in an alpha soft mask by what it paints and how opaque that is, as solid colors, gradients and images already were. Its colors used to count, so black tiles hid the art. The mask gets a white swatch of its own, and the same pattern used on the page keeps its colors. Headline numbers unchanged.

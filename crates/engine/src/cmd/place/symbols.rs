@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
     name_template_sources, name_template_sources_in,
 };
+use vectorcraft_engine_art::{is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_render::effects::scale_effect;
 
 use super::super::clipboard::SymbolOptions;
@@ -253,27 +253,6 @@ fn free_names(originals: &[String], mut taken: BTreeSet<String>) -> Vec<String> 
         }
     }
     names
-}
-
-/// Move the tiles of the pattern paints that symbol instance `n` puts on its symbol's art by `m`.
-pub(super) fn place_override_tiles(n: &mut Node, m: Affine) {
-    if !overrides_tiles(n) {
-        return;
-    }
-    let mut extras = n.extras_mut();
-    for paint in extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
-        if let Paint::Pattern { xf, .. } = paint {
-            *xf = m * *xf;
-        }
-    }
-}
-
-fn overrides_tiles(n: &Node) -> bool {
-    n.extras().symbol_overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(is_tiled))
-}
-
-fn is_tiled(paint: &Paint) -> bool {
-    matches!(paint, Paint::Pattern { .. })
 }
 
 /// Point the symbol instances in `n` that show a symbol of `names` at its new name.
@@ -819,7 +798,7 @@ fn has_effects(ap: &Appearance) -> bool {
 mod tests {
     use craft_geom::{Point, Rect, shapes};
     use serde_json::json;
-    use vectorcraft_color::Color;
+    use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::{Effect, OpacityMask, PatternDef, Symbol, SymbolNineSlice, SymbolOverride};
 
