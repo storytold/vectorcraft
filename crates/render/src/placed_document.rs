@@ -43,10 +43,10 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::effects::any_placed_document;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
 use crate::{Frame, RenderOptions, Renderer};
@@ -1248,71 +1248,10 @@ pub(crate) struct PlacedProof {
 /// ([`SymbolBoxes::placed_resources`]). `None` when `a` shows no placed document or the document of
 /// `symbols` holds those resources.
 pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Document>> {
-    if symbols.document().images.is_empty() || !shows_placed_document(symbols, a) {
+    if !crate::effects::shows_placed_document(symbols, a) {
         return None;
     }
     symbols.placed_resources()
-}
-
-/// Does `n` show a placed document ([`any_placed_document`])?
-pub(crate) fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
-    any_placed_document(symbols, n, &mut |_| true)
-}
-
-/// Is `test` true of a placed document that `n` holds, in it, in the opacity masks of the objects in
-/// it, or in the art of the symbols they show? In an envelope whose Distort Pattern Fills makes tiles
-/// part of its art, the art of the patterns that objects paint with counts too. Patterns that the
-/// tiles paint with stay fills, so their art does not, unless another such envelope around that one
-/// makes their tiles part of its art.
-fn any_placed_document(symbols: &SymbolBoxes, n: &Node, test: &mut dyn FnMut(&PlacedDocument) -> bool) -> bool {
-    /// Whether `around` is the first or the largest number given for `name`.
-    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
-        let rises = most.get(name).is_none_or(|m| *m < around);
-        if rises {
-            most.insert(name, around);
-        }
-        rises
-    }
-    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
-    // make no more tiles part of the art.
-    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
-    // The objects left, each with how many envelopes around it have still to make tiles of its fills.
-    let mut left = vec![(n, 0usize)];
-    while let Some((n, around)) = left.pop() {
-        let mut inside = around;
-        let mut symbol = |name: &str| {
-            if let Some(s) = symbols.symbol(name)
-                && rises(&mut seen, &s.name, around)
-            {
-                left.push((&s.art, around));
-            }
-        };
-        match &n.kind {
-            NodeKind::PlacedDocument(p) if test(p) => return true,
-            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
-            // A symbol whose art holds an instance of itself in an envelope would count without end.
-            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
-            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
-            _ => {}
-        }
-        if inside > 0 {
-            for paint in node_paints(n).chain(override_paints(n)) {
-                if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
-                    && rises(&mut patterns, pattern, inside)
-                    && let Some(def) = symbols.document().pattern(pattern)
-                {
-                    left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
-                }
-            }
-        }
-        if let Some(m) = &n.extras().mask {
-            // An envelope bends a linked mask with the object and leaves an unlinked one as it is.
-            left.push((&m.art, if m.linked { around } else { 0 }));
-        }
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
-    }
-    false
 }
 
 /// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
