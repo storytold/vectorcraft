@@ -563,6 +563,37 @@ fn type_paths_aims_paint_commands_by_id() {
     assert_eq!(type_of(&s, id), t);
 }
 
+/// `object.setOverprint` with `typePaths` and `aligned` changes the row of each type path equal to the
+/// first one's `item`, wherever it is in that path's stack. Without `aligned` the row must be at the
+/// same place in each.
+#[test]
+fn an_aligned_overprint_edit_of_type_paths_finds_each_ones_equal_row() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, StrokeLayer};
+    let mut s = new_doc();
+    let (a, b) = (area_type(&mut s), path_type(&mut s));
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    let fill = || AppearanceItem::Fill(FillLayer::new(black()));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(black(), 2.0));
+    for (id, items) in [(a, vec![stroke, fill()]), (b, vec![fill(), fill()])] {
+        change(&mut s, id, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        });
+    }
+    let overprints =
+        |s: &Session, id: NodeId| -> Vec<bool> { type_of(s, id).type_path_paint.unwrap().items.iter().map(|item| item.overprint()).collect() };
+    let mut p = json!({"ids": [a.0, b.0], "typePaths": true, "item": 1, "aligned": true, "fill": true});
+    assert_eq!(s.execute("object.setOverprint", &p).unwrap()["changed"], json!(2));
+    assert_eq!((overprints(&s, a), overprints(&s, b)), (vec![false, true], vec![true, false]), "the only fill and the first of two");
+    s.execute("edit.undo", &json!({})).unwrap();
+    p["aligned"] = json!(false);
+    assert_eq!(s.execute("object.setOverprint", &p).unwrap()["changed"], json!(2));
+    assert_eq!((overprints(&s, a), overprints(&s, b)), (vec![false, true], vec![false, true]), "the row at index 1 of each");
+    p["aligned"] = json!("yes");
+    let e = s.execute("object.setOverprint", &p).unwrap_err().to_string();
+    assert!(e.contains("aligned"), "{e}");
+}
+
 /// The saved step of a row edit that names its type path by id edits that path whatever is selected,
 /// though the type was selected when the step was recorded.
 #[test]
