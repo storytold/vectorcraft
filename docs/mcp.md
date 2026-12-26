@@ -11830,6 +11830,15 @@ image's pixels from a table of these separations, so a pixel's inks can differ s
 CMYK colors it works out (Hue Shift and `globalAdjust`), and those of `color.harmony` with a CMYK base, are separated
 through the same profile with the relative colorimetric intent. A color of black ink alone that stays neutral there stays
 black ink alone, and `preserve` recognizes the CMYK colors that RGB black and grays separate to.
+`edit.colors.saturate`, `edit.colors.invert` and `paint.invert` separate a CMYK color they change through that profile
+with the relative colorimetric intent too. Black ink alone inverts as a gray does (K 30 becomes K 70), and
+`edit.colors.saturate` leaves it as it is. A CMYK color whose largest amount of cyan, magenta or yellow is 0.5% or less counts
+as black ink alone and keeps those inks (C 0.2 K 30 inverts to C 0.2 K 70). Above 0.5% and below 5%, a color changes
+partly that way and partly through the profile; from 5% up, it changes through the profile only. A profile that can't
+separate with the relative colorimetric intent separates with the rendering intent of the color settings, and a numeric
+formula gives the inks when it can't separate with that one either. When `edit.colors.invert` or `edit.colors.saturate`
+recolors the pixels of a CMYK image shown with its embedded profile, the command separates the pixels through that
+profile instead of the document's.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
@@ -12243,7 +12252,9 @@ art linked to a removed global or gradient swatch keeps its color or gradient, u
 group, in one undo step, and selects it: a square chip per swatch (`size` pt, 72 by default, `columns` to a row, 4 by
 default, `gap` pt apart, 12 by default) filled with the swatch and linked to it, labelled inside with the swatch's name
 and its values (`values`: any of `hex`, `rgb`, `cmyk`, `lab`, `gray`; by default the swatch's own colour model; spot
-swatches also say Spot), in black on light chips and white on dark ones. `names` picks swatches (default: every colour
+swatches also say Spot), in black on light chips and white on dark ones. `rgb` and `cmyk` are the color's
+values through the document's color profiles, as in the Color panel, each rounded to a whole number (cyan at 12.34%
+reads C=12, whatever `wholeInkPercents` is). `names` picks swatches (default: every colour
 swatch, in panel order); `x`, `y` place the top-left (default: the first artboard's, inset by `gap`). Object ›
 Plug-ins › Color Effects › Create Swatch Legend… sets these in a dialog with a preview, and can limit it to the
 swatches selected in the Swatches panel (#4919). → `{id, count}`
@@ -29536,7 +29547,9 @@ Appearance gives the same colours as the filter.
 The tone of a colour is its grey equivalent (a grey's ink; for other colours one minus their luma). With one tone of a
 swatch the document has, the result is a tint of that swatch, linked to it, so a spot tone separates onto its own plate.
 With several tones the inks overprint: the result is the CMYK mix of their tints, each ink multiplying what the others
-leave of the paper. A colour links to one swatch at one tint, so a mix of several spot inks becomes process colour.
+leave of the paper. An RGB or Lab tone has the inks `edit.colors.toCMYK` gives it, and a CMYK or gray one has its own.
+RGB black (`#000000`) is black ink alone here, since a tone stands for an ink.
+A colour links to one swatch at one tint, so a mix of several spot inks becomes process colour.
 Gradient stops, type, gradient meshes and embedded images are recoloured as by the other adjustments.
 
 ```json

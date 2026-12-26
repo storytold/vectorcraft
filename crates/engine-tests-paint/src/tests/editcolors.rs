@@ -460,12 +460,55 @@ fn edit_colors_change_what_a_color_shows_under_a_wide_working_space() {
             shows(rgb, shown, "Convert to RGB");
             let warmer = [r + 0.1, g, b - 0.1];
             shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10, "convert": true})), warmer, "Adjust Colors, converting to RGB");
-            // The profile-free CMYK and Gray the other two keep show through their own profiles.
+            // Adjust Colors keeps a profile-free CMYK or Gray, which shows through its own profile, and
+            // `a_cmyk_color_saturates_and_inverts_through_the_document_profile` checks Saturate's inks.
             if matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
                 shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10})), warmer, "Adjust Colors");
                 shows(run("edit.colors.saturate", json!({"intensity": -50})), vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]), "Saturate");
             }
         }
+    });
+}
+
+/// Saturate and Invert Colors separate a changed CMYK color through the CMYK profile, also a spot
+/// swatch's, which a changed color no longer links to. Black ink alone has no saturation to change
+/// and inverts to black ink alone.
+#[test]
+fn a_cmyk_color_saturates_and_inverts_through_the_document_profile() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let profiles = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(profiles.clone(), || {
+        let mut s = session();
+        let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
+        let numbers = json!({"c": 20, "m": 50, "y": 30, "k": 10});
+        s.execute("swatch.new", &json!({"name": "Spot Ink", "color": numbers, "spot": true})).unwrap();
+        let plain = rect(&mut s, numbers);
+        let spot = rect(&mut s, json!("#000000"));
+        s.execute("paint.setFill", &json!({"ids": [spot.0], "swatch": "Spot Ink"})).unwrap();
+        let black = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 75}));
+        s.execute("select.set", &json!({"ids": [plain.0, spot.0, black.0]})).unwrap();
+        let paint = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().clone();
+        let separated = |shown: [f32; 3]| {
+            let [c, m, y, k] = profiles.srgb_to_cmyk(shown, cms::Intent::RelativeColorimetric);
+            Paint::solid(Color::cmyk(c, m, y, k))
+        };
+        let [h, sat, v] = ink.to_hsb();
+        let faded = separated(vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]));
+        let own = paint(&s, black);
+        s.execute("edit.colors.saturate", &json!({"intensity": -50})).unwrap();
+        assert_eq!([paint(&s, plain), paint(&s, spot)], [faded.clone(), faded], "Saturate");
+        assert_eq!(paint(&s, black), own, "Saturate leaves black ink alone as it is");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let inverse = separated(ink.to_rgb().map(|v| 1.0 - v));
+        s.execute("edit.colors.invert", &json!({})).unwrap();
+        assert_eq!([paint(&s, plain), paint(&s, spot)], [inverse.clone(), inverse], "Invert Colors");
+        assert_eq!(fill_of(&s, black), Color::cmyk(0.0, 0.0, 0.0, 0.25), "black ink alone inverts as a gray's ink does");
+        // A trace of cyan beside full black, as in scanned text, stays about black ink alone.
+        let text = rect(&mut s, json!({"c": 1, "m": 0, "y": 0, "k": 100}));
+        s.execute("edit.colors.saturate", &json!({"intensity": 50})).unwrap();
+        let [c, m, y, k] = fill_of(&s, text).to_cmyk();
+        assert!(c.max(m).max(y) < 0.15 && k > 0.85, "{c} {m} {y} {k}");
     });
 }
 
@@ -1459,7 +1502,9 @@ fn edit_colors_keep_a_cmyk_image_cmyk() {
     let mut s = session();
     let id = cmyk_image_of(&mut s, CMYK_PX);
     s.execute("edit.colors.invert", &json!({})).unwrap();
-    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| ink_bytes(ink_color(*p).invert_keep_model())).collect();
+    // An image's pixels take their inks from the table.
+    let invert = |p: &[u8; 4]| vectorcraft_color::cms::with_ink_table(|| ink_bytes(ink_color(*p).invert_keep_model()));
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(invert).collect();
     assert_eq!(inks_of(&s, id), Some(want), "inverted inks");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.colors.adjustBalance", &json!({"c": 10})).unwrap();
