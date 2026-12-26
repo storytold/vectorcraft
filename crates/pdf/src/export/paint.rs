@@ -578,11 +578,12 @@ impl Exporter<'_> {
     /// [`super::exporter::MAX_COORD`]. In opacity mask art, the mask then can't be drawn whole.
     /// Elsewhere, and where `shown` (what the page shows, `None` for art that is clear) shows none of
     /// it, nothing is noted. Art that only touches the edge of `shown` shows nothing, and neither does
-    /// art between the parts of a pattern tile that show ([`Self::shown_parts`]). Both boxes are in the
-    /// drawing space of `s`.
+    /// art between the parts of a pattern tile that show, beside the masked object, or in a clipping
+    /// path only outside its outline ([`Self::clipped_parts`]). Both boxes are in the drawing space of
+    /// `s`.
     #[inline(never)]
     pub(super) fn past_limits(&mut self, s: &Surface, painted: Rect, shown: Option<Rect>) {
-        if self.image_left_out.is_some() && shown.is_some_and(|page| !self.shown_parts(s, painted.intersect(page)).is_empty()) {
+        if self.image_left_out.is_some() && shown.is_some_and(|page| !self.clipped_parts(s, painted.intersect(page)).is_empty()) {
             self.image_left_out = Some(true);
             self.warn(UNWRITABLE_MASK_ART);
         }
@@ -831,9 +832,10 @@ impl Exporter<'_> {
         let parts: Option<Vec<Rect>> =
             shown.map(|shown| shown.iter().flat_map(|part| cell_parts(to_art.transform_rect_bbox(*part), (pw, ph))).collect());
         let several = parts.clone().filter(|parts| parts.len() > 1).unwrap_or_default();
-        let outer_parts = std::mem::replace(&mut self.tile_parts, several);
+        // The cell is a space of its own.
+        let outer = (std::mem::replace(&mut self.art_parts, several), std::mem::take(&mut self.art_clips));
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell, parts.as_deref());
-        self.tile_parts = outer_parts;
+        (self.art_parts, self.art_clips) = outer;
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
@@ -1071,9 +1073,11 @@ impl Exporter<'_> {
         {
             return;
         }
-        if let Some(incomplete) = &mut self.image_left_out {
-            *incomplete = true;
-            self.warn("a contour gradient could not be rasterized in an opacity mask");
+        if self.image_left_out.is_some() {
+            let reach = paint.contour_outset();
+            if self.left_out_of_mask(s, geometry.bounding_box().inflate(reach, reach)) {
+                self.warn("a contour gradient could not be rasterized in an opacity mask");
+            }
         } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0 && !self.unseen_art) {
             if self.pdf13 && stop.opacity < 1.0 {
                 self.translucent_contour = true;

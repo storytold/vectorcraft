@@ -116,9 +116,11 @@ impl Exporter<'_> {
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
-        // What the page shows of the type, in text space: no point of it when it is flattened.
+        // What the page shows of the type, in text space: no point of it when it is flattened, or drawn
+        // through a clear fill of its own.
         let nowhere = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let shown = Some(text_page.unwrap_or(nowhere));
+        let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
+        let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {

@@ -486,20 +486,20 @@ impl Exporter<'_> {
     /// `pixelated` ([`vectorcraft_doc::NodeExtras::pixelated`]) viewers are asked not to smooth it.
     pub(super) fn image(&mut self, s: &mut Surface, im: &vectorcraft_doc::ImageObject, img: Option<Image>, pixelated: bool) {
         // An image placed or sized beyond [`MAX_COORD`] is left out.
-        if !writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
-            if self.image_left_out.is_some() {
-                self.image_left_out = Some(true);
+        let pixels = Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into());
+        let placed = im.xf.transform_rect_bbox(pixels);
+        if !writable(s, im.xf, pixels) {
+            if self.left_out_of_mask(s, placed) {
                 self.warn(UNWRITABLE_IMAGE);
             }
             return;
         }
         let Some(img) = img.or_else(|| self.load_image(im, self.image_size(im), !pixelated)) else {
-            self.image_left_out = self.image_left_out.map(|_| true);
+            self.left_out_of_mask(s, placed);
             return;
         };
         let Some(size) = Size::from_wh(im.width.max(1) as f32, im.height.max(1) as f32) else {
-            if self.image_left_out.is_some() {
-                self.image_left_out = Some(true);
+            if self.left_out_of_mask(s, placed) {
                 self.warn(UNWRITABLE_IMAGE);
             }
             return;
