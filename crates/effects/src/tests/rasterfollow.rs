@@ -1458,6 +1458,25 @@ fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
     assert!(crate::placed_image_group(&n).is_none(), "a guide");
 }
 
+#[test]
+fn a_blur_on_an_unpainted_type_frame_keeps_the_text_image_placed() {
+    let mut n = type_node(7, vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30})), shadow(5.0, 5.0, 2.0)]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+    let blur = fx("blur.gaussian", json!({"radius": 5}));
+    t.type_path_paint = Some(Box::new(Appearance { effects: vec![blur.clone()], ..Default::default() }));
+
+    let group = crate::placed_image_group(&n).expect("the unpainted frame keeps the text image placed");
+    let [placed] = group.children().unwrap().as_slice() else { panic!("one image") };
+    assert_eq!(crate::rasterize_stage(placed), Some(vec![1]));
+
+    let NodeKind::Text(t) = &mut n.kind else { panic!("area type") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.effects.push(blur);
+    t.type_path_paint = Some(Box::new(frame));
+    assert!(crate::placed_image_group(&n).is_none(), "the painted frame draws separately");
+}
+
 /// A Transform effect with Transform Objects off, listed after a shadow around a placed image, goes
 /// into the group's member without the shadow and keeps the reference point the shadow gives it: that
 /// of the shadow before the image is scaled, as the member's art is not scaled yet. So it does for

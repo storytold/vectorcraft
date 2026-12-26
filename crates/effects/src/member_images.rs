@@ -369,17 +369,24 @@ struct Room {
 }
 
 impl Room {
-    /// What the path of an image in each of `places` places may cost, once `cost` fits it for each. A first
-    /// image in one place may cost more than the budget, as its path does without the image.
+    /// Take `places` images of a path that costs `cost`. Gives what the path may cost in each place, or
+    /// `None` when the images or the path in all the places do not fit.
     fn take(&mut self, places: usize, cost: Budget) -> Option<Budget> {
         let share = self.geometry.shared_by(places);
-        let alone = places == 1 && self.images == MAX_IMAGES;
-        if !alone && !share.fits(cost) {
+        if !share.fits(cost) {
             return None;
         }
         self.images = self.images.checked_sub(places)?;
-        self.geometry = (0..places).fold(self.geometry, |left, _| left.minus(cost));
         Some(share)
+    }
+
+    /// Count `cost`, that of the path of an image in its place. `None` when it does not fit.
+    fn spend(&mut self, cost: Budget) -> Option<()> {
+        if !self.geometry.fits(cost) {
+            return None;
+        }
+        self.geometry = self.geometry.minus(cost);
+        Some(())
     }
 }
 
@@ -458,6 +465,7 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) ->
         // The strokes of the image scale with it.
         let transforms = crate::distort::pinned_transforms(map, true)?;
         let mut placed = reshape_path_alone(leaf.clone(), &transforms, budget, doc)?;
+        left.spend(art_cost(&placed))?;
         placed.appearance.effects = look.effects.clone();
         if one {
             let turn = map.with_translation(Vec2::ZERO);
@@ -1023,6 +1031,65 @@ mod tests {
         let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
         assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
         assert_eq!(image.path_data().unwrap().anchor_count(), anchors);
+    }
+
+    #[test]
+    fn a_members_fills_share_its_placed_image_geometry_budget() {
+        let images_per_fill = 30;
+        let anchors = Budget::EFFECTS.shared_by(2 * images_per_fill).anchors + 1;
+        let mut item = fill();
+        *item.effects_mut() = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 25, "copies": images_per_fill - 1}))];
+        let mut member = Node::path(NodeId(1), outline_of(anchors), Appearance::default());
+        member.appearance.items = vec![item.clone(), item];
+
+        let _places = Places::enter(Some(Placement::default()));
+        ENTRIES_ADDED.set(0);
+        assert!(placed_images_art(None, &member).is_none(), "the two fills together exceed the geometry budget");
+        assert_eq!(ENTRIES_ADDED.get(), images_per_fill, "only the first fill fits");
+    }
+
+    /// The images of a member cost what their paths do in their places: the curves of two fills, each scaled
+    /// 40 times, are drawn with more lines than the budget has, and those of one fill are not.
+    #[test]
+    fn a_members_scaled_images_cost_what_they_do_in_their_places() {
+        use craft_geom::{Anchor, PathData, Point, SubPath};
+
+        // Around the origin, so that the scale moves nothing.
+        let curves = 50_000;
+        let anchors = (0..=curves).map(|i| {
+            let x = f64::from(2 * i - curves);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let path = PathData::single(SubPath::new(anchors.collect(), true));
+        let mut scaled = Node::path(NodeId(2), path.clone(), Appearance::default());
+        scaled.transform(Affine::scale(40.0), true);
+        let (stored, placed) = (Budget::of(&path), art_cost(&scaled));
+        let (most, both) = (Budget::EFFECTS, placed.plus(placed));
+        assert!(most.fits(placed) && !most.fits(both), "{placed:?}");
+        assert!(most.minus(placed).fits(stored) && most.minus(stored).fits(placed), "{stored:?}");
+
+        let mut item = fill();
+        *item.effects_mut() = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 4000, "scaleV": 4000}))];
+        for fills in [1, 2] {
+            let mut member = Node::path(NodeId(1), path.clone(), Appearance::default());
+            member.appearance.items = vec![item.clone(); fills];
+            let _places = Places::enter(Some(Placement::default()));
+            ENTRIES_ADDED.set(0);
+            assert_eq!(placed_images_art(None, &member).is_some(), fills == 1, "{fills} fills");
+            assert_eq!(ENTRIES_ADDED.get(), 1, "{fills} fills: the images placed");
+        }
+    }
+
+    /// One image in one place counts toward the geometry budget as more images do.
+    #[test]
+    fn a_single_image_keeps_to_the_geometry_budget() {
+        let most = Budget::EFFECTS;
+        let past = Budget { anchors: most.anchors + 1, ..most };
+        for (cost, share, images) in [(most, Some(most), MAX_IMAGES - 1), (past, None, MAX_IMAGES)] {
+            let mut left = Room { images: MAX_IMAGES, geometry: Budget::EFFECTS };
+            assert_eq!(left.take(1, cost), share, "{cost:?}");
+            assert_eq!(left.images, images, "{cost:?}");
+        }
     }
 
     #[test]
