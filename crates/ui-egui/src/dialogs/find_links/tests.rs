@@ -265,6 +265,32 @@ fn relink_warnings_join_the_open_notes() {
     });
 }
 
+/// A file that Linked File Not Found's Replace already named in the open's notes, by another
+/// spelling of its path, isn't named again when Relink in Find Linked Files uses it too.
+#[test]
+fn relink_does_not_repeat_the_warning_of_a_replacement() {
+    drive::with_default_colors(|| {
+        let root = folder("warned-replaced");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png"]);
+        let file = at(&root, "found/inks.tif");
+        write(&file, &drive::unusable_cmyk_tiff());
+        std::fs::create_dir_all(at(&root, "found/more")).unwrap();
+        let other = at(&root, "found/more/../inks.tif");
+        app.link_asks.as_mut().unwrap().notes.clear();
+        drive::answer::<MissingLinksDialog>(&mut app, &[("applyToAll", json!(false)), ("path", json!(other))], true);
+        let asked = drive::fields::<MissingLinksDialog>(&app);
+        let (missing, notes) = (asked["missing"].as_array().cloned().unwrap(), asked["notes"].as_array().unwrap());
+        let notes: Vec<String> = notes.iter().map(|note| note.as_str().unwrap().to_string()).collect();
+        assert!(notes.len() == 1 && notes[0].starts_with(&format!("{}: ", other.display())), "{notes:?}");
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        from_missing_links(&mut app, missing, vec![], notes.clone(), &root.join("found").to_string_lossy()).unwrap();
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([file]))], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+        assert_eq!(app.ui.status_notes.clone().unwrap().1, notes);
+    });
+}
+
 /// Relink in the dialog opened from the Links panel: the status bar names the file that failed and
 /// also what the file that was relinked warns of, which nothing shows later.
 #[test]

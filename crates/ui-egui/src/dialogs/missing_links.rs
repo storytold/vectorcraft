@@ -480,16 +480,48 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 /// Adds the `warnings` of `links.relink`'s reply `r` to `notes`, each once. One about a file of
 /// `names`, which are in `folder`, names it by its path: a later file can have the same name.
-pub(super) fn add_warnings(notes: &mut Vec<String>, r: &Value, folder: &std::path::Path, names: &[&str]) {
+/// `paths` keeps the paths resolved to tell the files apart.
+pub(super) fn add_warnings(notes: &mut Vec<String>, r: &Value, folder: &std::path::Path, names: &[&str], paths: &mut RealPaths) {
     for warning in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let by_path = names.iter().find_map(|name| {
             let note = warning.strip_prefix(*name)?.strip_prefix(": ")?;
             Some(format!("{}: {note}", folder.join(name).display()))
         });
-        let warning = by_path.unwrap_or_else(|| warning.to_string());
-        if !notes.contains(&warning) {
-            notes.push(warning);
-        }
+        add_warning(notes, by_path.unwrap_or_else(|| warning.to_string()), paths);
+    }
+}
+
+/// Adds `warning` to `notes` unless it is there, also about another spelling of the same file's path.
+pub(super) fn add_warning(notes: &mut Vec<String>, warning: String, paths: &mut RealPaths) {
+    if !notes.iter().any(|note| same_warning(note, &warning, paths)) {
+        notes.push(warning);
+    }
+}
+
+/// Whether `a` and `b` are one warning: the same text, after paths that name the same file when
+/// the text follows a path (`path: text`).
+fn same_warning(a: &str, b: &str, paths: &mut RealPaths) -> bool {
+    a == b
+        || a.match_indices(": ").any(|(at, _)| {
+            let (file, text) = a.split_at(at);
+            b.strip_suffix(text).is_some_and(|other| paths.same_file(file, other))
+        })
+}
+
+/// The real paths of the files that warnings name, each resolved once (`None`: not there).
+#[derive(Default)]
+pub(super) struct RealPaths(std::collections::BTreeMap<String, Option<std::path::PathBuf>>);
+
+impl RealPaths {
+    /// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
+    /// resolve to the same file (`..`, a linked folder), as [`crate::io::save`] compares files.
+    fn same_file(&mut self, a: &str, b: &str) -> bool {
+        let name = |path: &str| std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().to_lowercase());
+        a == b || (name(a) == name(b) && self.real(a).is_some_and(|a| self.real(b) == Some(a)))
+    }
+
+    fn real(&mut self, path: &str) -> Option<std::path::PathBuf> {
+        self.0.entry(path.to_owned()).or_insert_with(|| std::fs::canonicalize(path).ok()).clone()
     }
 }
 
@@ -514,12 +546,13 @@ fn apply(app: &mut VectorcraftApp, missing: &[Value], answer: MissingLinksAnswer
         MissingLinksAnswer::Replace { path, apply_to_all } => {
             let (within, name) = folder_and_name(&path);
             let r = app.run("links.relink", json!({ "ids": current["ids"], "path": path }))?;
-            add_warnings(notes, &r, &within, &[&name]);
+            let mut paths = RealPaths::default();
+            add_warnings(notes, &r, &within, &[&name], &mut paths);
             let folder = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned());
             if let (true, false, Some(folder)) = (apply_to_all, rest.is_empty(), folder) {
                 let r = app.run("links.relink", json!({ "ids": ids(&rest), "folder": folder }))?;
                 let names: Vec<&str> = rest.iter().filter_map(|row| row["name"].as_str()).collect();
-                add_warnings(notes, &r, &within, &names);
+                add_warnings(notes, &r, &within, &names, &mut paths);
                 let done = r["relinked"].as_array().cloned().unwrap_or_default();
                 rest.retain(|row| row["ids"].as_array().is_none_or(|ids| ids.iter().any(|id| !done.contains(id))));
             }
@@ -1097,6 +1130,30 @@ mod tests {
                 }
                 let _ = std::fs::remove_dir_all(dir);
             }
+        });
+    }
+
+    /// Two missing files replaced with one file, its path spelled in two ways: the open's notes
+    /// name what the file warns of once.
+    #[test]
+    fn a_replacement_warns_once_for_two_spellings_of_its_path() {
+        drive::with_default_colors(|| {
+            let (mut app, dir, _) = opened_without_links("warned-spellings");
+            let found = dir.join("found");
+            std::fs::create_dir_all(found.join("more")).unwrap();
+            let file = found.join("inks.tif");
+            std::fs::write(&file, drive::unusable_cmyk_tiff()).unwrap();
+            app.link_asks.as_mut().unwrap().notes = vec!["a note".to_string()];
+            for path in [&file, &found.join("more").join("..").join("inks.tif")] {
+                let fields = [("applyToAll", json!(false)), ("path", json!(path.to_string_lossy()))];
+                drive::answer::<MissingLinksDialog>(&mut app, &fields, true);
+            }
+            assert!(!drive::is_open::<MissingLinksDialog>(&app), "both relinked");
+            assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+            let (_, notes) = app.ui.status_notes.clone().unwrap();
+            assert_eq!((notes.len(), notes[0].as_str()), (2, "a note"), "{notes:?}");
+            assert!(notes[1].starts_with(&format!("{}: ", file.display())), "{notes:?}");
+            let _ = std::fs::remove_dir_all(dir);
         });
     }
 

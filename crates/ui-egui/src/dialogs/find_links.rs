@@ -573,6 +573,7 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
     let (mut relinked, mut warnings, mut failed, mut rest): (Vec<Value>, Vec<String>, _, _) = (vec![], vec![], vec![], vec![]);
+    let mut paths = super::missing_links::RealPaths::default();
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
         let Some(path) = picks.get(i).and_then(Value::as_str) else {
             rest.push(row);
@@ -588,7 +589,7 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
                 relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default());
                 // A file chosen for two rows warns once.
                 let (folder, name) = super::missing_links::folder_and_name(path);
-                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name]);
+                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name], &mut paths);
             }
             Err(e) => {
                 failed.push(json!({ "name": row["name"], "error": e }));
@@ -615,9 +616,7 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     if flag(d, "back") {
         let mut notes = notes(d);
         for warning in &warnings {
-            if !notes.contains(warning) {
-                notes.push(warning.clone());
-            }
+            super::missing_links::add_warning(&mut notes, warning.clone(), &mut paths);
         }
         super::missing_links::ask_next(app, rest, rows(d, "modified"), notes);
     }
