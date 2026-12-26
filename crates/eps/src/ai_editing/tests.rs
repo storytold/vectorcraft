@@ -14155,6 +14155,11 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), Some(geom), None)))], vec![]);
             put(doc, n);
         }),
+        ("a gradient too short for the written decimals", |doc| {
+            let geom = vectorcraft_color::GradientGeom { start: (50.0, 50.0).into(), end: (50.00004, 50.0).into(), aspect: 1.0, focal: None };
+            let n = with(doc, vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), Some(geom), None)))], vec![]);
+            put(doc, n);
+        }),
         ("a gradient along a stroke", |doc| {
             let paint = gradient_paint(sunset(), None, None);
             let along = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, ..StrokeLayer::new(paint, 2.0) };
@@ -14189,6 +14194,16 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             };
             let items = vec![AppearanceItem::Fill(FillLayer::new(short(0.0004))), AppearanceItem::Stroke(StrokeLayer::new(short(-0.0004), 2.0))];
             let n = with(doc, items, vec![]);
+            put(doc, n);
+        }),
+        ("a very short gradient on a fill and one that runs another way on a stroke", |doc| {
+            let short = |x: f64, y: f64| {
+                let end = craft_geom::Point::new(50.0 + x, 50.0 + y);
+                let geom = vectorcraft_color::GradientGeom { start: (50.0, 50.0).into(), end, aspect: 1.0, focal: None };
+                gradient_paint(sunset(), Some(geom), None)
+            };
+            let (fill, stroke) = (FillLayer::new(short(0.0012, 0.0)), StrokeLayer::new(short(0.00085, 0.00085), 2.0));
+            let n = with(doc, vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], vec![]);
             put(doc, n);
         }),
         ("a gradient that a Transform moves", |doc| {

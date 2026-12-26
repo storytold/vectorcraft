@@ -2160,7 +2160,7 @@ fn type_of(n: &Node) -> Option<&TextObject> {
 /// anywhere else: moved by an effect, or painting a fill and a stroke, whose boxes differ. A placed
 /// gradient that the look doesn't have (hidden, say) gives `None` too: the reader fits it to the
 /// type. So does a gradient that repeats or reflects, whose stops the look repeats over each piece's
-/// own box.
+/// own box, and one too small for the written decimals ([`keeps_its_place`]).
 fn type_gradients(n: &Node, orig: &Node, t: &TextObject) -> Option<(Appearance, BezPath)> {
     let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     let mut placed = (*orig.appearance).clone();
@@ -2178,7 +2178,7 @@ fn type_gradients(n: &Node, orig: &Node, t: &TextObject) -> Option<(Appearance, 
         let (Paint::Gradient(own), Paint::Gradient(placed)) = (item.paint(), placed.paint()) else { continue };
         // The reader takes a stroke that shows only with its gradient in a look that draws anything.
         let shows = || matches!(item, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0) && look.visual_bounds().is_some();
-        if placed.gradient.is_spread() {
+        if placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
             return None;
         }
         let place = placed.geom?;
