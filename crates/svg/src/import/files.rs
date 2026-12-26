@@ -32,7 +32,7 @@ use vectorcraft_doc::links::missing_placeholder;
 use super::circles::{Images, Usage};
 use super::convert::clip_path_ids;
 use super::prepass::mixing_in_image;
-use super::{Edits, budget, circles, colors, depth, href, variables};
+use super::{Edits, budget, circles, colors, depth, href, links, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
 /// Most nested SVG images an imported SVG may decode (#3564).
@@ -1035,21 +1035,40 @@ impl Files {
             Cow::Owned(edited) => Some(super::parse(edited).ok()?),
             Cow::Borrowed(_) => None,
         };
+        let cost_of = |edited: &roxmltree::Document, cost| match self.measure_edited(edited, cost, spent) {
+            Ok(cost) => Some(cost),
+            // An image that nests too deep is left out, whatever other limit it is past, except the
+            // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
+            Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
+                self.within_limits(Err(SvgError::TooDeep(MAX_ELEMENT_DEPTH)))
+            }
+            past => self.within_limits(past),
+        };
         let cost = match &edited {
-            Some(edited) => match self.measure_edited(edited, cost, spent) {
-                Ok(cost) => cost,
-                // An image that nests too deep is left out, whatever other limit it is past, except the
-                // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
-                Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
-                    return leave_out(&self.too_deep, true);
-                }
-                past => self.within_limits(past)?,
-            },
+            Some(edited) => cost_of(edited, cost)?,
             None => cost,
         };
-        let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
+        let read = edited.as_ref().unwrap_or(&xml);
+        let reuse = circles::measure(read);
+        // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
+        let mut circles_opened = Edits::default();
+        let opens = reuse.as_ref().is_err_and(|lost| links::open_circles(&keyed, read, lost, &mut circles_opened));
+        let (opened, repeated) = circles_opened.apply_counting(&keyed);
+        if !self.count_text(self.text_with(&keyed, opened.len().saturating_add(repeated))) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
+        let (cost, reuse) = if opens {
+            let xml = super::parse(&opened).ok()?;
+            (cost_of(&xml, cost)?, circles::measure(&xml))
+        } else {
+            (cost, reuse)
+        };
+        let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
+        if opens && let Ok(mut warnings) = self.changes.lock() {
+            warnings.push(links::OPENED.into());
+        }
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
-        let height = match super::height_as_read(&keyed, matches!(keyed, Cow::Owned(_)), height, left) {
+        let height = match super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left) {
             Ok(height) => height,
             Err(e) => {
                 // It isn't shown: only its text and selector tests stay counted.
@@ -1089,7 +1108,7 @@ impl Files {
             ..usvg::Options::default()
         };
         let around = self.set_images(inside);
-        let tree = usvg::Tree::from_str(&keyed, &nested);
+        let tree = usvg::Tree::from_str(&opened, &nested);
         self.set_images(around);
         if within && let Ok(mut w) = self.within.lock() {
             w.pop();
@@ -1514,6 +1533,98 @@ mod tests {
         };
         assert!(!read("2147483647"));
         assert!(read("1"));
+    }
+
+    /// An SVG image with a gradient that links into a circle of links it isn't part of is read.
+    #[test]
+    fn svg_images_with_links_into_a_circle_are_read() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><linearGradient id="a" href="#b"/><linearGradient id="b" href="#c"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="c" href="#b"/><rect width="4" height="4" fill="url(#a)"/></svg>"##;
+        let files = Files::default();
+        let resolver = files.resolver(1);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+        let Some(ImageKind::SVG(tree)) = kind else { panic!("{:?}", files.left_out()) };
+        assert_eq!(tree.linear_gradients().len(), 1);
+    }
+
+    /// usvg reads an SVG image with the ids as they are written: a later element of another kind with
+    /// the id a gradient has ends the links to it, so `y` keeps its link and the spread of `z`.
+    #[test]
+    fn links_in_svg_images_end_at_any_later_element_with_the_id() {
+        // Of the copy a `<use>` makes, usvg keeps the ids inside the text.
+        let shown = r#"<defs><text id="t"><tspan id="x">t</tspan></text></defs>"#;
+        for (first, last) in [
+            ("", r#"<text id="x"/>"#),
+            ("", r#"<text><tspan id="x">t</tspan></text>"#),
+            ("", r#"<use id="x"/>"#),
+            ("", r#"<circle xml:id="x"/>"#),
+            (shown, r##"<use href="#t"/>"##),
+        ] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">{first}<linearGradient id="a" href="#y"/><linearGradient id="x" href="#y"/><linearGradient id="y" href="#z"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="z" href="#x" spreadMethod="reflect"/>{last}<rect width="4" height="4" fill="url(#y)"/></svg>"##
+            );
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            let Some(ImageKind::SVG(tree)) = kind else { panic!("{:?}", files.left_out()) };
+            let spreads: Vec<_> = tree.linear_gradients().iter().map(|g| g.spread_method()).collect();
+            assert_eq!(spreads, [usvg::SpreadMethod::Reflect], "{last}");
+        }
+    }
+
+    /// The styles usvg copies count as in the text it reads, where a link left out can match a rule.
+    #[test]
+    fn styles_that_match_a_link_left_out_count() {
+        let bytes = |c: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>[href=""]{{font-family:{}}}</style><filter id="a" href="#b"/><filter id="b" href="#c"/><filter id="c" href="{c}"/><rect width="4" height="4" filter="url(#a)"/></svg>"##,
+                "f".repeat(1000)
+            );
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+            files.spent().bytes
+        };
+        assert_eq!(bytes("#b"), bytes(""));
+    }
+
+    /// Asserts that a file and an SVG image of `body` are read, but are too deep with the style `rules`.
+    fn assert_rules_nest_too_deep(rules: &str, body: &str) {
+        for (rules, fits) in [("", true), (rules, false)] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><style>{rules}</style>{body}<rect width='4' height='4'/></svg>"
+            );
+            let read = crate::import(&svg);
+            assert!(if fits { read.is_ok() } else { matches!(read, Err(SvgError::TooDeep(_))) }, "{fits}");
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert_eq!((matches!(kind, Some(ImageKind::SVG(_))), files.left_out().len()), (fits, usize::from(!fits)));
+        }
+    }
+
+    /// Once the link of `y` is left out, rules paint every pattern in it with the next one: that chain is
+    /// past the depth cap, in a file and in an SVG image.
+    #[test]
+    fn patterns_nested_by_the_links_left_out_count_toward_the_depth_cap() {
+        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#y[href=''] #p{i}{{fill:url(#p{})}}", i + 1)).collect();
+        let patterns: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("<pattern id='p{i}'><rect/></pattern>")).collect();
+        let body = format!(
+            "<pattern id='x' href='#y'/><pattern id='y' href='#z'>{patterns}</pattern><pattern id='z' href='#y'/>\
+             <rect width='4' height='4' fill='url(#x)'/>"
+        );
+        assert_rules_nest_too_deep(&rules, &body);
+    }
+
+    /// The same without a circle of links: the rules match the key written in place of a data URL, and
+    /// mask the image in each mask with the next mask.
+    #[test]
+    fn masks_nested_by_the_keys_of_data_urls_count_toward_the_depth_cap() {
+        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#i{i}[href='{DATA_URL_KEY}0']{{mask:url(#m{})}}", i + 1)).collect();
+        let masks: String = (0..=MAX_ELEMENT_DEPTH)
+            .map(|i| format!("<mask id='m{i}'><image id='i{i}' href='data:image/png,' width='1' height='1'/></mask>"))
+            .collect();
+        assert_rules_nest_too_deep(&rules, &masks);
     }
 
     /// An SVG file of 2 × 2 showing `hrefs`.

@@ -76,7 +76,7 @@ const MARK: &str = "vectorcraft-";
 /// The quote around the value of attribute `a` in `svg`: one that can be written in the same tag, also
 /// where an entity holds the element and the other quote would end the entity. `None` when the value
 /// isn't found in the text.
-fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
+pub(super) fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
     let start = a.range_value().start;
     svg.get(start.checked_sub(1)?..start).filter(|q| matches!(*q, "'" | "\""))
 }
