@@ -82,17 +82,17 @@ thread_local! {
     static OBJECTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The members of `n` that draw what they contain, as `changes` shows them. A compound path and a
+/// The members of `n`, an object of `d`, that draw what they contain, as `changes` shows them. A compound path and a
 /// compound shape draw the outlines inside them in their own paint, a Repeater does not draw its
 /// boundary or a source that no area of its template names, and a clipping path without paint only
 /// clips.
-fn drawn_members<'a>(n: &'a Node, changes: Option<&Changes>) -> Vec<&'a Node> {
+fn drawn_members<'a>(d: &Document, n: &'a Node, changes: Option<&Changes>) -> Vec<&'a Node> {
     if matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape() {
         return vec![];
     }
     if let NodeKind::Repeat(spec) = &n.kind {
         // A Template does not draw the sources that match none of its areas.
-        let drawn: HashSet<_> = spec.drawn_art().iter().map(Arc::as_ptr).collect();
+        let drawn: HashSet<_> = spec.drawn_art(Some(d)).iter().map(Arc::as_ptr).collect();
         return spec.repeated().iter().filter(|c| drawn.contains(&Arc::as_ptr(c))).map(|c| &**c).collect();
     }
     let members = n.children().map_or(&[][..], |c| c.as_slice());
@@ -144,7 +144,7 @@ impl<'a> HeldGradients<'a> {
         let mut pending: Vec<(&Node, bool)> = d.layers.iter().map(|l| (&**l, false)).collect();
         while let Some((n, colored)) = pending.pop() {
             drawn.insert(std::ptr::from_ref(n), colored);
-            pending.extend(drawn_members(n, None).into_iter().map(|c| (c, colored || colors_members(n))));
+            pending.extend(drawn_members(d, n, None).into_iter().map(|c| (c, colored || colors_members(n))));
         }
         Self {
             d,
@@ -269,7 +269,7 @@ impl<'a> HeldGradients<'a> {
                     parts.push(Part::Own(Rc::new(own)));
                 }
             }
-            for child in drawn_members(node, changes.as_deref()).into_iter().rev() {
+            for child in drawn_members(self.d, node, changes.as_deref()).into_iter().rev() {
                 pending.push(Pending::Object { node: child, changes: changes.clone(), root: false, colored: colored || colors_members(node) });
             }
             self.push_held(node, colored, &mut pending);

@@ -580,6 +580,29 @@ fn a_measured_panel_focuses_the_highlighted_field() {
     assert_eq!(panel.app().character_focus, None, "the request is taken");
 }
 
+/// Type opened from a file in a regional language shows that language's name in the Language menu.
+#[test]
+fn opened_type_shows_its_regional_language() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    for (tag, name) in [
+        ("en-CA", "English: Canadian"),
+        ("fr-CA", "French: Canadian"),
+        ("pt-BR", "Portuguese: Brazilian"),
+        ("nn", "Norwegian: Nynorsk"),
+        ("fr", "French"),
+    ] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><text x="20" y="50" font-size="12" xml:lang="{tag}">type</text></svg>"#
+        );
+        crate::io::open_bytes(&mut app, "type.svg", svg.as_bytes(), None).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let panel = Panel::new(app, show);
+        assert_eq!(panel.value_role("Language", Role::COMBO_BOX).as_deref(), Some(name), "{tag}");
+    }
+}
+
 /// A number field of the character controls, by name, and the attribute of a character it sets.
 type CharacterField = (&'static str, fn(&CharStyle) -> f64);
 
@@ -1663,6 +1686,24 @@ fn ruby_fields_load_the_ruby_under_the_selection() {
     assert!(ruby_in(&t, 0, 3).is_some(), "the selection is only part of the span");
     t.ruby.push(RubySpan::new(3, 6, "じ"));
     assert_eq!(t.ruby_in(0, 6).count(), 2, "two readings under the selection");
+}
+
+/// The Overhang checkbox keeps its whole label in a narrow panel and in a wide one.
+#[test]
+fn ruby_overhang_label_is_whole_at_every_width() {
+    use crate::tests::panel_harness::Panel;
+    for width in [200.0, 300.0, 420.0] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.prefs.show_east_asian_options = true;
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(width, 1200.0));
+        panel.frame();
+        panel.frame();
+        panel.assert_whole(&["Overhang"], width);
+    }
 }
 
 /// The reading typed into the panel is applied to the selected text through `type.ruby`, shown
@@ -3138,6 +3179,120 @@ fn story_changes_follow_the_edited_frames_thread_after_the_first_saved_frame_lea
     for id in [b, c] {
         assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
+}
+
+/// A story of three empty frames, the whole of it selected by Select All with the Type tool in its first frame.
+fn empty_story_selected() -> (VectorcraftApp, [u64; 3]) {
+    let (mut app, a, b, c) = three_frames_of("Text", 60);
+    select_all_from(&mut app, a);
+    text_key(&mut app, ToolKey::Delete, Mods::default());
+    end_typing(&mut app);
+    app.run("select.all", json!({})).unwrap();
+    let frames = [a, b, c];
+    for id in frames {
+        assert_eq!(story_frame(&app, id).plain_text(), "", "frame {id} is empty");
+    }
+    assert_eq!(text_story(&app), Some(frames.map(NodeId).to_vec()));
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)));
+    (app, frames)
+}
+
+/// `read` of the style of every run in `frames`, those of empty frames included.
+fn frame_values<T>(app: &VectorcraftApp, frames: &[u64], read: fn(&CharStyle) -> T) -> Vec<T> {
+    frames.iter().flat_map(|&id| story_frame(app, id).runs).map(|run| read(&run.style)).collect()
+}
+
+/// After Select All in an empty threaded story, Kerning sets every frame in one undo step, and the same value again
+/// adds none. At a caret in the same empty frame there is no pair to kern, so it sets nothing.
+#[test]
+fn kerning_after_select_all_sets_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    let undo = undo_steps(&app);
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(frame_values(&app, &frames, |s| s.kerning), [Some(-50.0); 3], "every frame takes the kerning");
+    assert_eq!(undo_steps(&app), undo + 1, "one undo step");
+    assert_eq!(values(&mut app).kerning, Some(Kerning::Manual(-50.0)), "the field shows it");
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(undo_steps(&app), undo + 1, "nothing changed, so there is no new step");
+
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[0], "anchor": 0, "caret": 0}));
+    assert_eq!(text_story(&app), None, "a caret, not the story");
+    set_kerning(&mut app, json!(30));
+    assert_eq!(frame_values(&app, &frames, |s| s.kerning), [Some(-50.0); 3], "a caret in empty text has no pair");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// After Select All in an empty threaded story, the fields read every frame, also while a font from the picker shows,
+/// and a value they set reaches every frame. At a caret they read the edited frame. The font field always does: it
+/// shows the font that typed text takes.
+#[test]
+fn fields_after_select_all_read_every_frame_of_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    let [a, b, _] = frames;
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let NodeKind::Text(text) = &mut doc.node_mut(NodeId(b)).unwrap().kind else { panic!("not text") };
+    for run in &mut text.runs {
+        run.style.size = 24.0;
+        run.style.font_family = "Source Serif 4".into();
+    }
+    assert_eq!(frame_values(&app, &frames, |s| s.size), [12.0, 24.0, 12.0]);
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the second frame's size differs");
+    let edited = story_frame(&app, a).runs[0].style.font_family.clone();
+    assert_ne!(edited, "Source Serif 4", "the second frame's font differs");
+    assert_eq!(values(&mut app).family, Some(edited), "the font field shows the edited frame's font");
+    assert_eq!(shared(&app, |s| s.tracking), Some(0.0), "the frames share their tracking");
+
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert!(font_menu::owns_preview(&app));
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the sizes still differ while a font previews");
+    font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert!(!font_menu::owns_preview(&app));
+
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    assert_eq!(shared_effective(&app, |s| s.size), Some(12.0), "a caret reads its own frame");
+
+    app.run("select.all", json!({})).unwrap();
+    format(&mut app, json!({"size": 9}));
+    assert_eq!(frame_values(&app, &frames, |s| s.size), [9.0; 3]);
+    assert_eq!(shared_effective(&app, |s| s.size), Some(9.0));
+}
+
+/// A frame threaded in before the edited one can take a selected story's whole text: the fields still read that text,
+/// and Kerning still sets it.
+#[test]
+fn fields_and_kerning_follow_a_selected_story_that_left_the_edited_frame() {
+    let (mut app, a, ..) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 4, "size": 8})).unwrap();
+    select_all_from(&mut app, a);
+    let first = app.run("text.thread.add", json!({"from": a, "before": true, "rect": [700, 10, 400, 600]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)), "the edited frame is empty");
+    assert_eq!(text_story(&app).map(|story| story.len()), Some(4), "the story stays selected");
+
+    assert_eq!(shared_effective(&app, |s| s.size), None, "the text has two sizes");
+    set_kerning(&mut app, json!(-50));
+    assert_eq!(distinct(frame_values(&app, &[first], |s| s.kerning)), [Some(-50.0)], "all of the text takes the kerning");
+}
+
+/// The Character Direction and Kashidas rows work after Select All in an empty threaded story, and are disabled at a
+/// caret in it.
+#[test]
+fn direction_and_kashidas_after_select_all_set_an_empty_story() {
+    let (mut app, frames) = empty_story_selected();
+    app.session.prefs.show_indic_options = true;
+    let rtl = CommandRef::with_params("ui.character.set", json!({"key": "charDirection", "value": "rightToLeft"}));
+    assert!(state(&app, &rtl).0, "enabled while the story is selected");
+    fire(&mut app, &rtl);
+    let set = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    assert_eq!(frame_values(&app, &frames, |s| s.char_direction), [set; 3]);
+    let kashidas = CommandRef::with_params("ui.character.toggle", json!({"key": "kashidas"}));
+    assert_eq!(state(&app, &kashidas), (true, true), "on by default, and enabled while the story is selected");
+    fire(&mut app, &kashidas);
+    assert_eq!(frame_values(&app, &frames, |s| s.kashidas), [false; 3]);
+
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[0], "anchor": 0, "caret": 0}));
+    assert!(!state(&app, &rtl).0, "Character Direction is disabled at a caret");
+    assert!(!state(&app, &kashidas).0, "Kashidas is disabled at a caret");
 }
 
 /// A frame that left the thread after Select All takes no change, and a frame added to it does.

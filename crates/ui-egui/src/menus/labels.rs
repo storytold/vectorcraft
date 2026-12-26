@@ -3,6 +3,7 @@ use super::state::{command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
 use super::{Node, Value, VectorcraftApp, unbound};
+use crate::panels::option_rows;
 use craft::keymap::{Chord, CommandRef};
 use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
@@ -18,8 +19,9 @@ pub fn dynamic_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
 /// the state is off, and the state.
 type Flip = (&'static str, &'static str, &'static str, fn(&VectorcraftApp) -> bool);
 
-/// The View and Type menu items whose label flips between Hide and Show (Outline and Preview, Lock and Unlock
-/// Guides, …). In checkmark mode, their off-state label stays visible and the check shows the state.
+/// The View and Type menu items and the panel menu rows ([`option_rows`]) whose label flips between Hide and Show
+/// (Outline and Preview, Lock and Unlock Guides, …). In checkmark mode, their off-state label stays visible and the
+/// check shows the state.
 const FLIPS: &[Flip] = &[
     ("view.outline", "Preview", "Outline", |app| app.outline_view()),
     ("view.edges", "Hide Edges", "Show Edges", |app| app.ui.view.edges),
@@ -48,7 +50,33 @@ const FLIPS: &[Flip] = &[
     ("perspective.grid.show", "Hide Grid", "Show Grid", |app| perspective_grid(app).is_some_and(|g| g.visible)),
     ("perspective.grid.rulers", "Hide Rulers", "Show Rulers", |app| perspective_grid(app).is_some_and(|g| g.rulers)),
     ("perspective.grid.lock", "Unlock Grid", "Lock Grid", |app| perspective_grid(app).is_some_and(|g| g.locked)),
+    (option_rows::CONTOUR_GRADIENT, "Hide Contour Gradient Type", "Show Contour Gradient Type", |app| app.session.prefs.show_contour_gradient),
+    (option_rows::OUTSIDE_EDGES, "Hide Outside Edge Align Buttons", "Show Outside Edge Align Buttons", |app| app.session.prefs.align_outside_edges),
+    (option_rows::PUSH_TOGETHER, "Hide Push Together Buttons", "Show Push Together Buttons", |app| app.session.prefs.align_push_together),
+    (option_rows::EAST_ASIAN, "Hide East Asian Options", "Show East Asian Options", |app| app.session.prefs.show_east_asian_options),
+    (option_rows::INDIC, "Hide Indic Options", "Show Indic Options", |app| app.session.prefs.show_indic_options),
 ];
+
+/// The other items whose label names what choosing them does now. They have no check, so their label switches in
+/// checkmark mode too.
+const SWITCHES: &[Flip] = &[
+    ("select.globalEdit", "Stop Global Edit", "Start Global Edit", |app| app.session.active().is_some_and(|d| d.global_edit.is_some())),
+    // Edit Contents reads Edit Envelope while the contents of the first selected envelope are being edited, which the
+    // command goes by.
+    ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
+        app.session.active().filter(|st| st.selection.symbol_part.is_none()).is_some_and(|st| {
+            let mut find = st.doc.nearest_finder();
+            let envelope = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Envelope { .. });
+            let first = st.selection.objects.iter().find_map(|id| find.nearest(*id, envelope));
+            first.is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
+        })
+    }),
+];
+
+/// The [`FLIPS`] or [`SWITCHES`] entry of item `id`.
+fn action(id: &str) -> Option<&'static Flip> {
+    flip(id).or_else(|| SWITCHES.iter().find(|f| f.0 == id))
+}
 
 /// The [`FLIPS`] entry of item `id`.
 fn flip(id: &str) -> Option<&'static Flip> {
@@ -64,6 +92,17 @@ pub(super) fn flips_label(id: &str) -> bool {
 /// `None` for any other item.
 pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
     flip(id).map(|f| (f.3)(app))
+}
+
+/// The state that says what choosing item `id` of [`FLIPS`] or [`SWITCHES`] does now; `None` for any other item.
+pub(crate) fn action_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
+    action(id).map(|f| (f.3)(app))
+}
+
+/// The two English labels of item `id` of [`FLIPS`] or [`SWITCHES`], each naming what choosing the item does: the one
+/// while its state is on (Hide Rulers), then the one while it is off (Show Rulers). `None` for any other item.
+pub(crate) fn actions(id: &str) -> Option<[&'static str; 2]> {
+    action(id).map(|&(_, on, off, _)| [on, off])
 }
 
 /// The label item `id` of [`FLIPS`] shows now.
@@ -96,6 +135,7 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         id if id.starts_with("file.openRecent") => recent_slot(app, id)
             .map(|p| std::path::Path::new(p).file_name().map_or(p.clone(), |f| f.to_string_lossy().to_string()))
             .unwrap_or_else(|| "—".into()),
+        id if crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).map_or("—", |closed| closed.title()).into(),
         id if id.starts_with(crate::panels::swatches::USER_SLOT) => {
             crate::panels::swatches::user_library(app, id).map_or_else(|| "—".into(), |l| l.name)
         }
@@ -140,27 +180,16 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
             Some(name) => format!("{name}…"),
             None => label.into(),
         },
-        // Edit Contents reads Edit Envelope while an envelope's contents are being edited.
-        "object.envelope.editContents" => {
-            let editing = app.session.active().is_some_and(|st| {
-                st.selection
-                    .objects
-                    .first()
-                    .and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))
-                    .is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
-            });
-            if editing { "Edit Envelope" } else { "Edit Contents" }.into()
-        }
-        "select.globalEdit" => {
-            if app.session.active().is_some_and(|d| d.global_edit.is_some()) { "Stop Global Edit" } else { "Start Global Edit" }.into()
-        }
         "edit.undo" => {
             app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.described())).unwrap_or_else(|| "Undo".into())
         }
         "edit.redo" => {
             app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
         }
-        _ => return None,
+        _ => {
+            let &(_, on, off, state) = SWITCHES.iter().find(|f| f.0 == id)?;
+            if state(app) { on } else { off }.into()
+        }
     };
     Some(text)
 }
@@ -187,6 +216,7 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
     ];
     SLOTS.iter().any(|s| id.starts_with(s))
         || saved_selection_slot(id).is_some()
+        || crate::closed_docs::is_slot(id)
         || matches!(
             id,
             "text.setStyle"
@@ -349,6 +379,7 @@ pub const CONTEXT_LABELS: &[&str] = &[
     "Ignore All",
     "Add to Dictionary",
     "No Suggestions",
+    "Add to Library",
     "Isolate Selected Group",
     "Isolate Selected Path",
     "Exit Isolation Mode",
@@ -432,6 +463,16 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Redo",
     "Unlock Grid",
     "Lock Grid",
+    "Hide Contour Gradient Type",
+    "Show Contour Gradient Type",
+    "Hide Outside Edge Align Buttons",
+    "Show Outside Edge Align Buttons",
+    "Hide Push Together Buttons",
+    "Show Push Together Buttons",
+    "Hide East Asian Options",
+    "Show East Asian Options",
+    "Hide Indic Options",
+    "Show Indic Options",
     "Basic",
     "Advanced",
 ];

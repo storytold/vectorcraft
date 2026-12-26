@@ -75,6 +75,8 @@ pub(crate) struct SvgCodeKey {
     roots: Option<String>,
     path: Option<String>,
     selected: Option<Vec<vectorcraft_doc::NodeId>>,
+    /// The fonts now, while a tool keeps the open document from being laid out in them.
+    fonts: Option<u64>,
 }
 
 /// The options a first SVG export starts from: the engine's defaults with Pixels,
@@ -333,7 +335,7 @@ pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, 
     Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
-type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, bool) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
+type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
 
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
 /// document it is drawn from. With `selection` (Export Selection) the page is the selection alone,
@@ -371,7 +373,7 @@ pub(crate) fn encode_page<'a>(
     let params = json!({ "svg": opts });
     fileio::check_linked_scripts("document.export", "svg", st, &params).map_err(|e| e.to_string())?;
     let (doc, crop_fallback) = if selection {
-        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", false));
+        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", "svg"));
         (Cow::Owned(cropped.map_err(|e| e.to_string())?.0), fallback)
     } else {
         (Cow::Borrowed(&*st.doc), false)
@@ -399,18 +401,19 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     app.refuse_automation(BROWSER)?;
     let (selection, p) = io::take_selection(p)?;
     let svg = p.get("svg").cloned().unwrap_or_else(|| json!({}));
-    let (path, warnings) = {
-        let st = app.session.active().ok_or("no document")?;
+    let services = &mut app.services;
+    let (path, warnings) = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
         let stem = fileio::file_stem(&st.doc.title);
         let (doc, enc) = encode_page(st, &svg, selection, fileio::selection_doc)?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
         let target = format!("{dir}/{}.svg", super::preview_folders::preview_name(&stem));
         let named = enc.named(&doc, &target);
         for (p, bytes) in &named {
-            io::write_to(&mut app.services, p, bytes).inspect_err(|_| super::preview_folders::remove_preview_folder(&dir))?;
+            io::write_to(services, p, bytes).inspect_err(|_| super::preview_folders::remove_preview_folder(&dir))?;
         }
-        (named.first().map_or(target, |(p, _)| p.clone()), enc.notes())
-    };
+        Ok::<_, String>((named.first().map_or(target, |(p, _)| p.clone()), enc.notes()))
+    })?;
     app.open_url(&io::file_url(&path));
     let r = json!({ "path": path, "warnings": warnings });
     if !warnings.is_empty() {
@@ -436,15 +439,20 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
         roots: vectorcraft_engine::file_access::current().map(|r| r.describe()),
         path: st.path.clone(),
         selected: selection.then(|| st.selection.objects.clone()),
+        fonts: app.session.fonts_not_laid_out_in(),
     };
     if let Some((cached, text)) = &app.canvas.svg_code
         && *cached == key
     {
         return Some(text.clone());
     }
-    let mut text = match with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)) {
+    let encoded = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
+        with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)).map(|(_, enc)| enc)
+    });
+    let mut text = match encoded {
         // Shown as text whatever the file's encoding.
-        Ok((_, enc)) => enc
+        Ok(enc) => enc
             .files
             .into_iter()
             .next()

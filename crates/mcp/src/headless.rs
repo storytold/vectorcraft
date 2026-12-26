@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::{SaveMode, saves_library_graphic};
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -357,10 +358,13 @@ impl Headless {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key also take it before commands.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before commands. A tool
+        // claims `[` and `]` without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in
+        // the desktop app.
+        let bracket_chord = matches!(tk, Some(ToolKey::BracketLeft | ToolKey::BracketRight)) && (mods.cmd || mods.ctrl || mods.alt);
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || self.session.tool_claims_key(k, self.view)
+                || !bracket_chord && self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
@@ -381,7 +385,7 @@ impl Headless {
             let r = self.exec("edit.clear", &json!({}))?;
             return Ok(json!({"handledBy": "command", "command": "edit.clear", "result": r}));
         }
-        if let Some(k) = tk {
+        if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut out)?;
@@ -469,10 +473,12 @@ impl Headless {
     }
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
-    /// format); remembers the path and clears the dirty flag.
+    /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
+    /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
         let st = self.session.active().ok_or("no document")?;
-        if s(p, "path").is_none() && st.path.is_none() {
+        let needs_path = s(p, "path").is_none() && st.path.is_none();
+        if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }
         let roots = self.roots.clone();

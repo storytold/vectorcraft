@@ -900,7 +900,9 @@ impl Parts<'_> {
         if self.below.is_empty() || self.base.page_knockout {
             return false;
         }
-        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { super::drawn_bounds(symbols, n).and_then(|b| self.pixels(b)) };
+        // With its brush art, as `draw` measures the layers.
+        let painted = || craft_geom::union_opt(super::drawn_bounds(symbols, n), fx::brush_art_bounds(symbols, n));
+        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { painted().and_then(|b| self.pixels(b)) };
         bounds.is_some_and(|b| self.below.iter().any(|r| r.x0 < b.x1 && b.x0 < r.x1 && r.y0 < b.y1 && b.y0 < r.y1))
     }
 
@@ -965,7 +967,7 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         // `base` is drawn as it is held.
-        let bounds = if whole { Some(self.canvas()) } else { super::art_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
+        let bounds = if whole { Some(self.canvas()) } else { super::output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);

@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in an older version's data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
@@ -30,10 +30,12 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_steps_settled, pin_spine};
+use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
 
-use super::{MAX_NEST, Writer, Xy, clip_path, hide, texts};
+use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
+use crate::ai_ops;
 use crate::import::{
     BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
 };
@@ -67,6 +69,8 @@ pub(super) struct LiveBlend {
     spine: Option<PathData>,
     record: Vec<u8>,
     steps: Vec<Arc<Node>>,
+    /// The anchors of the steps between the keys.
+    copies: usize,
 }
 
 impl Writer<'_> {
@@ -117,10 +121,10 @@ impl Writer<'_> {
         if !keys.iter().all(|k| self.type_reads_back(k)) {
             return None;
         }
-        // The key objects with their type as the reader makes it, which is what it lays the steps
-        // out from.
+        // The key objects with their type as the reader makes it and their colors as written, which
+        // is what it lays the steps out from.
         let given = keys;
-        let keys: Vec<Arc<Node>> = given.iter().map(type_as_read).collect();
+        let keys: Vec<Arc<Node>> = given.iter().map(|k| self.colors_as_written(type_as_read(k))).collect();
         let keys = &keys;
         // A fill or stroke the editing copy leaves out is read back as none at all, and the steps
         // blend from it to another key's otherwise.
@@ -179,19 +183,32 @@ impl Writer<'_> {
         }
         let ids: Vec<String> = IDS.iter().take(keys.len()).map(|c| char::from(*c).to_string()).collect();
         let record = self.record(keys, &written)?;
-        let steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
+        // Without room for the anchors of its steps, the blend is written as its keys.
+        let doc = self.doc;
+        let (art, copies) = self.expanded_in_room(|| vectorcraft_effects::expand_live_deep(Some(doc), n), |art| art);
+        let copies = copies.ok()?;
+        let mut steps: Vec<Arc<Node>> = art.children().cloned().unwrap_or_default();
         // Between a group and an object it doesn't blend with member by member (a clipping group and
-        // a path), a step can be a copy of the group painted with fills and strokes of its own. A
-        // group is written without them, so the steps drawn would lack that paint.
-        if steps.iter().any(|s| holds_painted_group(s)) {
+        // a path), a step can be a copy of the group painted with fills and strokes of its own. They
+        // are written as art among the members of the group, so the reader compares the steps with
+        // that art.
+        let paint = steps.iter().map(|s| paint_objects_in(self.doc, s)).fold(0, usize::saturating_add);
+        let mut painted = || steps.iter_mut().all(|s| vectorcraft_effects::paint_groups(Some(self.doc), Arc::make_mut(s)));
+        if paint > 0 && !(self.has_room(paint) && painted()) {
             return None;
         }
-        let drawn: Vec<Node> = steps.iter().map(|s| (**s).clone()).collect();
+        let drawn: Vec<Node> = steps.iter().map(|s| Arc::unwrap_or_clone(self.colors_as_written(s.clone()))).collect();
         // The spine part as written: the first subpath of the spine laid out.
         let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
         let mut budget = self.blend_budget;
         let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, &mut budget)?;
         if read != written {
+            return None;
+        }
+        // The reader lays out a group's own fill on the group, which matches no fill drawn as art in
+        // it, whichever way the step is turned. It then takes the orientation from the steps'
+        // centers, which are the same for both but for rounding.
+        if paint > 0 && !crate::import::blend_lays_turned(keys, &read, &drawn) {
             return None;
         }
         // The reader matches the contours anew, so a blend that keeps other matches is written
@@ -200,7 +217,17 @@ impl Writer<'_> {
             return None;
         }
         self.blend_budget = budget;
-        Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps })
+        Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies })
+    }
+
+    /// `n` with its colors in the document's color model, as the reader reads them back
+    /// ([`ai_ops::linked_in_mode`]).
+    fn colors_as_written(&self, mut n: Arc<Node>) -> Arc<Node> {
+        let doc = self.doc;
+        if doc.color_mode == ColorMode::Cmyk {
+            map_node_colors(Arc::make_mut(&mut n), &mut |c, link| ai_ops::linked_in_mode(doc, *c, link));
+        }
+        n
     }
 
     /// Has an object of the document text wrap options?
@@ -299,7 +326,8 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
         let assets = self.asset_order.len();
-        let (outlined, texts) = (self.outlined, self.texts.written());
+        let (outlined, texts, typed) = (self.outlined, self.texts.written(), self.typed_definitions);
+        self.take_made_copies(Ok(b.copies));
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
@@ -347,10 +375,11 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.texts.take_back(texts);
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
             return false;
@@ -445,13 +474,6 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
         tally(k, false, &mut art, &mut clips);
     }
     art.iter().chain(&clips).any(|seen| *seen == [true, true])
-}
-
-/// Is `n`, or an object in it, a group that paints its members with fills or strokes of its own?
-fn holds_painted_group(n: &Node) -> bool {
-    n.children().is_some_and(|c| {
-        (matches!(n.kind, NodeKind::Group { .. }) && !c.is_empty() && n.appearance.paints_members()) || c.iter().any(|c| holds_painted_group(c))
-    })
 }
 
 /// Can `k` be a key object written live, as the reader reads it back: type (when

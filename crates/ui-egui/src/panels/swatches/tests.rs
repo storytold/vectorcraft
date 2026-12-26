@@ -1098,7 +1098,7 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     let grad = crate::panels::current_paints(&app).0;
     let Paint::Gradient(g) = &grad else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(grad.clone(), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
 
@@ -1126,6 +1126,59 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_ne!(made.name, "Ink", "a new swatch, not this document's Ink");
     assert_eq!(made.paint.color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps red");
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
+}
+
+/// A pattern dragged from the Fill/Stroke proxy of another document onto the panel, or a pattern swatch row held from
+/// its panel, adds that document's pattern with its swatch, not a swatch of this document's pattern of the same name;
+/// dropped again, it adds nothing; Alt-dropped on this document's pattern swatch, that swatch takes it.
+#[test]
+fn a_pattern_dropped_from_another_document_brings_its_own_art() {
+    let mut app = app();
+    let make = |app: &mut VectorcraftApp, color: &str| {
+        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
+    };
+    make(&mut app, "#ff0000");
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
+    let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
+    let row = rows_drag(&app, "Checks", &["Checks"]);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    make(&mut app, "#0000ff");
+    // The color of the art of the pattern that swatch `w` paints with.
+    let tile = |app: &VectorcraftApp, w: &Swatch| {
+        let Paint::Pattern { pattern, .. } = &w.paint else { panic!("a pattern swatch: {w:?}") };
+        doc(app).pattern(pattern).unwrap().art[0].appearance.fill_paint().color().unwrap().to_hex()
+    };
+    dropped_below(&mut app, drag.clone(), none());
+    let made = newest_swatch(&app);
+    assert_eq!(tile(&app, &made), "#ff0000", "the dragged pattern: {}", app.ui.status);
+    let steps = undo_steps(&app);
+    dropped_below(&mut app, drag.clone(), none());
+    assert_eq!(undo_steps(&app), steps, "the pattern is already there");
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#0000ff");
+    dropped(&mut app, drag, "Checks", alt());
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#ff0000", "Alt-dropped on this document's Checks: {}", app.ui.status);
+    // The swatch row, in a third document.
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    make(&mut app, "#0000ff");
+    dropped_below(&mut app, row.clone(), none());
+    let made = newest_swatch(&app);
+    assert_eq!(tile(&app, &made), "#ff0000", "the dragged swatch's pattern: {}", app.ui.status);
+    dropped(&mut app, row, "Checks", alt());
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#ff0000", "the swatch Alt-dropped on this document's Checks: {}", app.ui.status);
+}
+
+/// The panel takes a pattern from the Fill or Stroke box until File › Revert replaces the contents of its document.
+#[test]
+fn a_pattern_of_reverted_contents_is_not_taken() {
+    let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some((7, 1)));
+    assert!(dnd::accepts(&drag, 7, 1));
+    assert!(!dnd::accepts(&drag, 7, 2), "its own document, reverted since");
+    assert!(dnd::accepts(&drag, 8, 5), "another document");
 }
 
 #[test]
@@ -2678,6 +2731,159 @@ fn the_selection_follows_sorting_and_group_edits() {
     ]);
     app.run("command.batch", json!({"commands": steps})).unwrap();
     assert_eq!(selected(&app), ["Calm"], "Edit Color Group in a batch");
+}
+
+/// The names `swatches.getSelected()` gives a script for each open document, joined; the active document comes first.
+fn script_selection(app: &mut VectorcraftApp) -> Vec<Value> {
+    app.session.script_frames = false;
+    let source = "for (var i = 0; i < app.documents.length; i++)\
+        vc.log(app.documents[i].swatches.getSelected().map(function (s) { return s.name; }).join('|'));";
+    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap()["log"].as_array().unwrap().clone()
+}
+
+/// A script reads the swatches selected in the panel, those of a selected color group included; the swatch lit for the
+/// current paint alone is not selected, and neither is the selection of a document that is no longer the active one.
+#[test]
+fn a_script_reads_the_swatches_selected_in_the_panel() {
+    let mut app = with_group();
+    let ctx = context(&app);
+    frame(&mut app, &ctx, 0.0);
+    assert_eq!(script_selection(&mut app), [json!("")]);
+    let grouped = names_of(&app, Some("Mine"));
+    assert_eq!(grouped.len(), 1);
+    select_rows(&mut app, &["Mine", "Black", "White"]);
+    assert_eq!(script_selection(&mut app), [json!(format!("White|Black|{}", grouped[0]))]);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!(""), json!("")], "another document is active");
+    // Without a pass of the panel, the selection stays the first document's.
+    app.run("swatch.edit", json!({"name": "White", "newName": "Paper"})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!(format!("White|Black|{}", grouped[0])), json!("")], "a rename in the other document");
+}
+
+/// A selected swatch that Undo took out of the document is not selected for a script, also when the script makes a
+/// swatch of that name.
+#[test]
+fn a_script_does_not_read_a_selected_swatch_that_is_gone() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
+    select_rows(&mut app, &["Fresh", "White"]);
+    assert_eq!(script_selection(&mut app), [json!("White|Fresh")]);
+    app.run("edit.undo", json!({})).unwrap();
+    let source = "vc.run('swatch.new', {name: 'Fresh', color: '#ff0000'});\
+        vc.log(app.activeDocument.swatches.getSelected().map(function (s) { return s.name; }).join('|'));";
+    let r = app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    assert_eq!(r["log"], json!(["White"]));
+}
+
+/// A script drops the preview of an open Swatch Options dialog, so it reads a selected swatch by the name it has
+/// without the preview.
+#[test]
+fn a_script_reads_a_selected_swatch_whose_new_name_is_previewed() {
+    let mut app = app();
+    let ctx = context(&app);
+    select_rows(&mut app, &["White"]);
+    app.run("ui.swatchOptions", json!({"name": "White"})).unwrap();
+    set_field(&mut app, KIND, "name", json!("Paper"));
+    dialog_frame(&mut app, &ctx);
+    assert!(doc(&app).swatch("Paper").is_some(), "the new name is previewed");
+    assert_eq!(script_selection(&mut app), [json!("White")]);
+}
+
+/// Select All Unused selects swatches of the active document, which a script then reads, also when the last pass of
+/// the panel saw another document.
+#[test]
+fn a_script_reads_the_unused_swatches_selected_without_a_pass_of_the_panel() {
+    let mut app = app();
+    let ctx = context(&app);
+    frame(&mut app, &ctx, 0.0);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("ui.swatches.selectUnused", json!({})).unwrap();
+    let unused = app.run("swatch.unused", json!({})).unwrap();
+    let unused: Vec<&str> = unused["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(unused.contains(&"Red"), "{unused:?}");
+    assert_eq!(script_selection(&mut app), [json!(unused.join("|")), json!("")]);
+}
+
+/// Select All Unused with no pass of the panel yet selects the swatches of the active document only.
+#[test]
+fn the_unused_swatches_selected_before_the_first_pass_belong_to_their_document() {
+    let mut app = app();
+    app.run("ui.swatches.selectUnused", json!({})).unwrap();
+    assert!(selected(&app).contains(&"Red".to_string()));
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!(""), json!("")]);
+}
+
+/// File › Revert ends the panel's selection, so a swatch made after it with a selected swatch's name is not selected.
+#[test]
+fn file_revert_ends_the_selection() {
+    let mut app = app();
+    let ctx = context(&app);
+    frame(&mut app, &ctx, 0.0);
+    let saved = doc(&app);
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
+    select_rows(&mut app, &["Fresh", "White"]);
+    assert_eq!(script_selection(&mut app), [json!("White|Fresh")]);
+    let at = app.session.active_index().expect("a document");
+    assert!(app.session.replace_document(at, saved));
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#ff0000"})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!("")]);
+    frame(&mut app, &ctx, 0.1);
+    assert!(app.ui.swatches_panel.state.selection.items.is_empty());
+}
+
+/// A swatch selected in the panel stays selected when a command, Undo or a script renames it, and a script then reads it.
+#[test]
+fn the_selection_follows_a_renamed_swatch() {
+    let mut app = app();
+    select_rows(&mut app, &["White"]);
+    app.run("swatch.edit", json!({"name": "White", "newName": "Paper"})).unwrap();
+    assert_eq!(selected(&app), ["Paper"]);
+    assert_eq!(script_selection(&mut app), [json!("Paper")]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(selected(&app), ["White"]);
+    app.session.script_frames = true;
+    let source = "app.activeDocument.swatches.getByName('White').name = 'Chalk';";
+    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        crate::script_runs::poll(&mut app);
+    }
+    assert_eq!(selected(&app), ["Chalk"]);
+    // A selected color group of the swatch's name keeps its own.
+    let group = SwatchKey::Group("Chalk".into());
+    app.ui.swatches_panel.state.selection = Selection::new(vec![group.clone(), SwatchKey::Swatch("Chalk".into())], Some(group.clone()), None);
+    app.run("swatch.edit", json!({"name": "Chalk", "newName": "Snow"})).unwrap();
+    assert_eq!(app.ui.swatches_panel.state.selection.items, [group, SwatchKey::Swatch("Snow".into())]);
+}
+
+/// The steps of a batch reach the panel's selection in their order: a renamed swatch that a later step deletes leaves
+/// it, one whose old name a later step gives to a swatch and deletes stays, and Undo of a deletion does not select the
+/// swatch again.
+#[test]
+fn the_selection_follows_the_renames_and_deletions_of_a_batch_in_order() {
+    let mut app = app();
+    select_rows(&mut app, &["White"]);
+    let steps = json!([
+        {"command": "swatch.edit", "params": {"name": "White", "newName": "Paper"}},
+        {"command": "swatch.delete", "params": {"name": "Paper"}},
+    ]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert!(app.ui.swatches_panel.state.selection.items.is_empty(), "the renamed and deleted swatch leaves the selection");
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(doc(&app).swatch("White").is_some());
+    assert!(selected(&app).is_empty(), "Undo brings the swatch back unselected");
+    select_rows(&mut app, &["Black"]);
+    let steps = json!([
+        {"command": "swatch.edit", "params": {"name": "Black", "newName": "Coal"}},
+        {"command": "swatch.new", "params": {"name": "Black", "color": "#101010"}},
+        {"command": "swatch.delete", "params": {"name": "Black"}},
+    ]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(selected(&app), ["Coal"]);
 }
 
 /// Colors applied while the panel's Recent Colors row is hidden still join the list, and a saved

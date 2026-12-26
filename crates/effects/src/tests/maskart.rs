@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Knockout, Node, NodeId, NodeKind, OpacityMask, RepeatSpec, Symbol};
 
 use super::fx;
 use crate::draw_mask_art;
@@ -35,6 +35,38 @@ fn draw_masks(d: &Document, n: &mut Node, left: &mut u64) -> bool {
 
 fn mask_count(n: &Node) -> u64 {
     n.extras().mask.as_ref().unwrap().art.count_with_masks() as u64
+}
+
+/// A repeat of an instance in a mask keeps the pieces of its art apart under a Pathfinder effect of
+/// its own, which does nothing on a repeat.
+#[test]
+fn a_repeat_in_a_mask_is_not_combined_by_its_pathfinder_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let art = Arc::new(Node::group(NodeId(2), vec![square(3, 0.0), square(4, 5.0)]));
+    d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let shown = |combine: bool| {
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+        let mut repeat = Node::new(NodeId(6), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 2.0, 2.0)));
+        if combine {
+            repeat.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        let mut n = masked(1, repeat);
+        assert!(draw_masks(&d, &mut n, &mut 1000));
+        let (mut paths, mut combining) = (0, 0);
+        n.extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the repeat becomes its copies");
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            combining += usize::from(crate::has_pathfinder(n));
+        });
+        (paths, combining)
+    };
+    let plain = shown(false);
+    assert!(plain.0 > 1 && plain.1 == 0, "{plain:?}");
+    assert_eq!(shown(true), plain);
 }
 
 /// The objects that geometry effects make in mask art come out of the budget, in the mask itself and
@@ -210,6 +242,26 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
         // The group of the fill and the stroke, the three copies in each, and the group of the rounded path.
         let made = 3 + 2 * 3 + 1;
         assert!(left <= 1000 - made, "{name}: {left} of 1000 left after the other effects made {made} objects");
+    }
+}
+
+/// The art of a mask that shows a repeat with a 3D effect keeps the effect on a group whose solids do
+/// not knock each other out, whatever the Knockout Group of the repeat. Without one it keeps the
+/// repeat's setting.
+#[test]
+fn the_solids_of_a_repeat_in_a_mask_never_knock_each_other_out() {
+    let d = Document::new(100.0, 100.0);
+    for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+        let mut repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(copied(2))], 5.0, 5.0)));
+        repeat.appearance.effects.push(Effect { visible, ..fx(crate::EXTRUDE, json!({})) });
+        repeat.knockout = Knockout::On;
+        let mut n = masked(1, repeat);
+        let mut left = 10_000;
+        assert!(draw_masks(&d, &mut n, &mut left));
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
+        assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
+        assert_eq!(art.knockout, want, "3D effect visible: {visible}");
     }
 }
 

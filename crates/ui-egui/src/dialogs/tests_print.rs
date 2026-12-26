@@ -1593,12 +1593,15 @@ fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
         crate::background::wait_all(&mut app);
         assert_eq!(sent.lock().unwrap().len(), 2);
         let warning = "linked image output as its preview";
-        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
         assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
         let (status, notes) = app.ui.status_notes.as_ref().unwrap();
         assert_eq!(&app.ui.status, status);
-        assert_eq!(notes, &crate::io::notes_of(&reply));
-        assert!(notes.len() > 1, "{notes:?}");
+        assert!(notes.len() > 1 && notes[0].contains(warning), "{notes:?}");
+        if shared {
+            assert!(reply.get("warnings").is_none(), "the worker composes the job after the reply: {reply}");
+        } else {
+            assert_eq!(notes, &crate::io::notes_of(&reply));
+        }
 
         let refused = app.run("file.print", json!({"printer": "Offline"}));
         if shared {
@@ -2410,6 +2413,29 @@ fn a_separations_preview_separates_raster_effects() {
     assert_eq!(render(None).pixels, composite.pixels, "plate rendering does not change composite state");
 }
 
+/// The picture of a spot ink's plate shows the ink of an object whose Inner Glow in Difference makes
+/// it an image, unless the ink prints as process.
+#[test]
+fn a_separations_preview_keeps_the_spot_ink_under_a_glow_in_difference() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Ink"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "stylize.innerGlow", "params": glow})).unwrap();
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (to_process, inked) in [(false, true), (true, false)] {
+        let output = json!({"output": {"mode": "separations", "spotsToProcess": to_process}});
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(output).unwrap();
+        let image = super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, Some((&set, "Ink")), false);
+        let center = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2];
+        assert_eq!(center.r() < 20, inked, "Convert All Spot Colors to Process {to_process}: {center:?}");
+    }
+}
+
 #[test]
 fn a_separations_preview_preserves_character_overprints() {
     for stroke in [false, true] {
@@ -3166,7 +3192,7 @@ fn a_note_starts_at_the_controls_of_its_section() {
     let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
     let menu = panel.painted(&intent);
     let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
-    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = panel.painted("How colors outside the press's gamut are separated.");
     let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
     assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }

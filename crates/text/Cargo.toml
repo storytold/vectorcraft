@@ -14,6 +14,8 @@ workspace = true
 # PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
 craft = { workspace = true, features = ["font-catalog-system", "font-instructions"] }
 craft-geom = { workspace = true }
+# Which Chinese characters a language tag means, to choose among a font's family names (`han`).
+craft-i18n = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }

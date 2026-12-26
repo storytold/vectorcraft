@@ -66,6 +66,19 @@ fn open(app: &mut VectorcraftApp) {
     assert_eq!(kind(app).as_deref(), Some(export_for_screens::KIND));
 }
 
+/// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_assets_tab() {
+    let fields = Rc::new(RefCell::new(Map::new()));
+    let drawn = Rc::clone(&fields);
+    let app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+    });
+    panel.pick_hidden_tab("Assets");
+    assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));
+}
+
 #[test]
 fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
     let (mut app, log) = app(2, true);
@@ -376,7 +389,7 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     })
     .collect();
     set(&mut app, "formats", json!(rows));
-    let p = export_for_screens::params(&app, &values(&app)).unwrap();
+    let p = export_for_screens::params(&app, &values(&app)).unwrap().pictures.unwrap();
     let r = app.session.execute("document.exportForScreens", &p).unwrap();
     let unused: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("was not used")).collect();
     assert!(unused.is_empty(), "{unused:?}");
@@ -1365,7 +1378,7 @@ impl Window {
     }
 
     /// Clicks the control of `role` named `label`.
-    fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
+    pub(super) fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
         let at = self.at(app, label, role);
         self.click(app, at);
         self.run(app, vec![]);
@@ -1693,7 +1706,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings = saved;
     let folder = temp_folder("stale");
     let check = |app: &VectorcraftApp, fields: &Map<String, Value>| {
-        let p = export_for_screens::params(app, fields).unwrap();
+        let p = export_for_screens::params(app, fields).unwrap().pictures.unwrap();
         app.session.check_params("document.exportForScreens", &p).unwrap_or_else(|e| panic!("{e}: {p}"));
         p
     };
@@ -1721,7 +1734,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         let mut f = values(&app);
         screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
-        let p = export_for_screens::params(&app, &f).unwrap();
+        let p = export_for_screens::params(&app, &f).unwrap().pictures.unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
         screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Items".into()));
         let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Items").unwrap_or_else(|| panic!("{}", app.ui.status));
@@ -1870,6 +1883,18 @@ fn setting_the_export_preset_field_applies_the_preset() {
     let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!((field(&app, "exportPreset"), field(&app, "subfolderBy")), (json!("Logo Package"), json!("scale")));
+}
+
+/// A refused batch keeps the choice of folder per item, which the older field for it would replace.
+#[test]
+fn a_refused_batch_keeps_a_folder_per_item() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    set(&mut app, "folders", json!("item"));
+    let prefix = field(&app, "prefix");
+    let batch = [("prefix", json!("x")), ("exportPreset", json!("Never saved"))];
+    super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &batch);
+    assert_eq!((field(&app, "folders"), field(&app, "prefix")), (json!("item"), prefix));
 }
 
 /// The Asset Export panel menu's Import Preset… and Export Preset… show their file dialogs off the UI

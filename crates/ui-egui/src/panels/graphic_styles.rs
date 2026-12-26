@@ -947,7 +947,10 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     if open != declared {
         ui.ctx().request_repaint();
     }
-    ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
+    // A run that only measures the bar also visits a pair that a narrow bar leaves out, so it does not count as showing it.
+    if !super::measuring(ui) {
+        ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
+    }
 }
 
 /// The Style chip: the thumbnail of the style the selection is linked to, white while it is linked to none, beside the
@@ -1326,8 +1329,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 
 /// `graphicStyle.loadLibrary` params, then open the library in its panel.
 pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let r = app.run("graphicStyle.loadLibrary", params)?;
-    open_library(app, &json!({ "library": r["library"] }))
+    library_panel::load_and_open::<GraphicStyleLibraries>(app, params)
 }
 
 /// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.

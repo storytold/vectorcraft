@@ -2,25 +2,31 @@
 //! placed images from `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is
 //! never written back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
+use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
+use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind, PatternDef};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
 use super::{psdread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
+use crate::cmd::patterncmds::add_pattern;
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
 /// many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
+
+/// Patterns the tile fills of one drawing may make. Each painted shape looks its pattern up by name.
+const MAX_PATTERNS: usize = 10_000;
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
@@ -43,6 +49,27 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// The patterns made so far by the address of their tile. Each entry holds its tile, so no other
+    /// tile can take the address.
+    patterns: HashMap<usize, Pattern>,
+    /// The most patterns nested in the art read since the last tile was started.
+    pattern_levels: u32,
+    /// Tiles whose art is read now. Each one has a place in [`MAX_PATTERNS`].
+    open_patterns: usize,
+    /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
+    /// art, so no other art can take the address.
+    arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
+}
+
+/// What a tile became.
+struct Pattern {
+    _tile: Arc<fh::Tile>,
+    /// `None` when the tile was left out.
+    name: Option<String>,
+    /// Whether its art lost a placed image.
+    lost_image: bool,
+    /// How many patterns are nested in it, itself included.
+    levels: u32,
 }
 
 /// A decoded image file, or why it was left out.
@@ -62,7 +89,18 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0 }
+        Self {
+            doc,
+            warnings: Vec::new(),
+            layer: 0,
+            images: HashMap::new(),
+            image_bytes: IMAGE_BYTES,
+            images_lost: 0,
+            patterns: HashMap::new(),
+            pattern_levels: 0,
+            open_patterns: 0,
+            arrows: HashMap::new(),
+        }
     }
 
     fn warn(&mut self, w: &str) {
@@ -107,6 +145,13 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
+        let mut deep = unblend_deep(&mut self.doc.layers, 1);
+        for pattern in &mut self.doc.patterns {
+            deep |= unblend_deep(&mut pattern.art, 1);
+        }
+        if deep {
+            self.warn("blends nested too deep were drawn without their steps");
+        }
     }
 
     fn layer_node(&mut self, name: &str, children: Vec<Arc<Node>>, visible: bool, locked: bool) -> Arc<Node> {
@@ -138,6 +183,15 @@ impl Builder {
                     return Some(self.path_node(clip, false, true));
                 }
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
+            }
+            Item::Blend { ends, steps } => {
+                // The reader blends only paths and groups of paths, and each of those makes a node.
+                let children = ends.iter().filter_map(|end| self.item(end)).collect();
+                let spec = BlendSpec { spacing: BlendSpacing::Steps(*steps), ..BlendSpec::default() };
+                let mut blend = Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+                // As in a new blend, translucent steps do not show through each other.
+                blend.knockout = Knockout::On;
+                Some(Arc::new(blend))
             }
             Item::Compound(path) => Some(self.compound(path)),
             Item::Path(path) => Some(self.path_node(path, false, true)),
@@ -290,7 +344,50 @@ impl Builder {
                 let geom = GradientGeom { start: centre, end: centre + Vec2::new(radius.max(0.0), 0.0), aspect: 1.0, focal: None };
                 Some((gradient(kind, stops, geom, 0.0), 1.0))
             }
+            Fill::Tile { tile, xf } => Some((Paint::Pattern { pattern: self.pattern(tile)?, xf: Affine::new(*xf) }, 1.0)),
         }
+    }
+
+    /// The name of the pattern with the art of `tile`, which every shape filled with it shares, or
+    /// `None` after a warning that says why the shape is left unfilled.
+    fn pattern(&mut self, tile: &Arc<fh::Tile>) -> Option<String> {
+        let key = Arc::as_ptr(tile) as usize;
+        if let Some(made) = self.patterns.get(&key) {
+            // One is enough for a shape around this one to show its own paint again.
+            self.images_lost += usize::from(made.lost_image);
+            self.pattern_levels = self.pattern_levels.max(made.levels);
+            return made.name.clone();
+        }
+        // This is checked before the art is read, so that a tile without a pattern takes nothing from
+        // the images' allowance. A tile inside another one does not take the place of that one.
+        if self.doc.patterns.len() + self.open_patterns >= MAX_PATTERNS {
+            self.warn("tile fills past the safety limit were left unfilled");
+            return None;
+        }
+        let lost = self.images_lost;
+        let around = std::mem::replace(&mut self.pattern_levels, 0);
+        self.open_patterns += 1;
+        let art: Vec<_> = tile.items.iter().filter_map(|item| self.item(item)).collect();
+        self.open_patterns -= 1;
+        let levels = self.pattern_levels + 1;
+        self.pattern_levels = around.max(levels);
+        if levels > MAX_TILE_DEPTH {
+            self.warn("tile fills nested more than 4 deep show the innermost ones in one color");
+        }
+        let name = if art.iter().all(|n| draws_nothing(n)) {
+            self.warn("a tile fill whose art could not be read was left unfilled");
+            None
+        } else {
+            let name = format!("Pattern {}", self.doc.patterns.len() + 1);
+            let mut def = PatternDef::new(&name, art);
+            let [left, top, right, bottom] = tile.bounds;
+            def.tile = Rect::new(left, top, right, bottom);
+            add_pattern(&mut self.doc, def);
+            Some(name)
+        };
+        let made = Pattern { _tile: Arc::clone(tile), name: name.clone(), lost_image: self.images_lost > lost, levels };
+        self.patterns.insert(key, made);
+        name
     }
 
     fn stroke(&mut self, stroke: &Stroke) -> Option<StrokeLayer> {
@@ -303,8 +400,30 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.start_arrow = stroke.start_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        layer.end_arrow = stroke.end_arrow.as_ref().and_then(|head| self.arrowhead(head));
+        // The line keeps its full length, and the heads stand past its ends.
+        layer.arrow_align = ArrowAlign::Extend;
         layer.keep_in_range();
+        if layer.width > 0.0 && layer.width < StrokeLayer::LEAST_ARROW_WEIGHT && (layer.start_arrow.is_some() || layer.end_arrow.is_some()) {
+            self.warn("arrowheads on lines thinner than 0.25 pt were drawn as large as on a line of 0.25 pt");
+        }
         Some(layer)
+    }
+
+    /// `head` as a custom arrowhead, or a warning when it is past the limits of one. Strokes that share
+    /// the art share the arrowhead.
+    fn arrowhead(&mut self, head: &Arc<fh::Arrowhead>) -> Option<Arrowhead> {
+        let address = Arc::as_ptr(head) as usize;
+        if let Some((_, made)) = self.arrows.get(&address) {
+            return made.clone();
+        }
+        let made = custom_head(format!("Arrowhead {}", self.arrows.len() + 1), head);
+        if made.is_none() {
+            self.warn("an arrowhead that is too large or has too many points was left off");
+        }
+        self.arrows.insert(address, (Arc::clone(head), made.clone()));
+        made
     }
 
     fn text(&mut self, text: &fh::Text) -> Option<Arc<Node>> {
@@ -312,10 +431,11 @@ impl Builder {
             return None;
         }
         let first = text.runs.first()?;
-        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
+        let unresolved = &mut self.doc.unresolved_fonts;
+        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first, unresolved));
         let [a, b, c, d] = text.axes;
         obj.xf = Affine::new([a, b, c, d, text.x, text.y]);
-        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
+        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r, unresolved))).collect();
         if let Some(line) = &text.path {
             let line = FhPath { subpaths: vec![line.clone()], even_odd: false, fill: Fill::None, stroke: None };
             obj.kind = TextKind::OnPath { path: path_data(&line), start: 0.0, end: None };
@@ -324,6 +444,37 @@ impl Builder {
         }
         Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj)))))
     }
+}
+
+/// Put the objects of a blend in `nodes` (each `depth` deep) in its place when they reach past
+/// [`MAX_DEPTH`]. That gives them back the level the blend takes, so that the depth limit
+/// ([`Document::limit_depth`]) merges no more than it would without the blend. Returns whether
+/// there was such a blend.
+fn unblend_deep(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+    let mut found = false;
+    let mut kept = Vec::with_capacity(nodes.len());
+    for mut n in std::mem::take(nodes) {
+        if let NodeKind::Blend { children, .. } = &n.kind
+            && depth + levels(&n) > MAX_DEPTH + 1
+        {
+            kept.extend(children.iter().cloned());
+            found = true;
+            continue;
+        }
+        if n.children().is_some()
+            && let Some(children) = Arc::make_mut(&mut n).children_mut()
+        {
+            found |= unblend_deep(children, depth + 1);
+        }
+        kept.push(n);
+    }
+    *nodes = kept;
+    found
+}
+
+/// How many levels of objects `n` has: 1 without objects in it.
+fn levels(n: &Node) -> usize {
+    1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
 }
 
 /// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
@@ -337,11 +488,11 @@ fn in_drawing_area(place: Affine) -> bool {
     corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
 }
 
-/// Whether `n` is a path without paint, or a group with nothing to draw in it.
+/// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
-        NodeKind::Group { children, .. } => children.iter().all(|n| draws_nothing(n)),
+        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } => children.iter().all(|n| draws_nothing(n)),
         _ => false,
     }
 }
@@ -423,13 +574,26 @@ fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
     Some(reds == greens && greens == blues)
 }
 
-fn style_of(run: &fh::TextRun) -> CharStyle {
+/// The family and style of the font a FreeHand file names `name`, in the style `requested`.
+pub(crate) fn freehand_font(name: &str, requested: &str) -> (String, String) {
+    let fonts = vectorcraft_text::FontDb::global();
+    fonts.by_postscript_name(name).unwrap_or_else(|| fonts.canonical(name, requested))
+}
+
+/// The style of `run`. While its font can't be looked up among the installed fonts, it keeps the
+/// name the file gives it, noted in `unresolved` ([`Document::unresolved_fonts`]).
+fn style_of(run: &fh::TextRun, unresolved: &mut BTreeSet<(String, String)>) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
-        let fonts = vectorcraft_text::FontDb::global();
         // FreeHand stores the family name for this face. Its upright style is Light.
         let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
-        (style.font_family, style.font_style) = fonts.by_postscript_name(&run.font).unwrap_or_else(|| fonts.canonical(&run.font, requested_style));
+        (style.font_family, style.font_style) = if vectorcraft_text::FontDb::global().answers_without_installed() {
+            let name = (run.font.clone(), requested_style.to_string());
+            unresolved.insert(name.clone());
+            name
+        } else {
+            freehand_font(&run.font, requested_style)
+        };
     }
     if run.size.is_finite() && run.size > 0.0 {
         style.size = run.size;
@@ -457,6 +621,21 @@ fn gradient(kind: GradientKind, stops: &[fh::Stop], geom: GradientGeom, angle: f
     paint.angle = angle;
     paint.geom = Some(geom);
     Paint::Gradient(Box::new(paint))
+}
+
+/// `head` as a custom arrowhead whose line stops at the art's 0, 0. `None` past the limits of
+/// [`CustomArrowhead::fits`].
+fn custom_head(name: String, head: &fh::Arrowhead) -> Option<Arrowhead> {
+    let art = path_data(&FhPath { subpaths: vec![head.outline.clone()], even_odd: false, fill: Fill::None, stroke: None });
+    // A custom head is measured back from its tip. Art that ends before the end of the line has its
+    // tip there, since a stop cannot be past the tip.
+    let tip = art.bounds()?.x1.max(0.0);
+    let outline = art.transformed(Affine::new([-1.0, 0.0, 0.0, 1.0, tip, 0.0]));
+    if !CustomArrowhead::fits(&outline) {
+        return None;
+    }
+    let head = CustomArrowhead::new(name, outline).with_stop(tip);
+    head.stop.is_some().then(|| Arrowhead::Custom(Arc::new(head)))
 }
 
 fn path_data(path: &FhPath) -> PathData {
@@ -530,6 +709,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arrowheads_on_lines_too_thin_for_them_give_a_warning() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[4.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let head = Arc::new(fh::Arrowhead { outline: head });
+        // Nothing is drawn on a line without a width.
+        for (width, warns) in [(0.0, false), (0.1, true), (0.25, false)] {
+            let stroke =
+                Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width, dash: Vec::new(), start_arrow: None, end_arrow: Some(head.clone()) };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let layer = builder.stroke(&stroke).unwrap();
+            assert!(layer.start_arrow.is_none() && layer.end_arrow.is_some(), "{width}");
+            assert_eq!(builder.warnings.iter().any(|w| w.contains("thinner than 0.25 pt")), warns, "{width}: {:?}", builder.warnings);
+        }
+    }
+
+    /// The FreeHand reader leaves such a head off already. One that gets here is not put in the document.
+    #[test]
+    fn an_arrowhead_past_the_document_limits_leaves_its_line_plain() {
+        let head = fh::Subpath { start: [-1.0, -2.0], cubics: vec![[[80.0, 0.0]; 3], [[-1.0, 2.0]; 3]], closed: true };
+        let end_arrow = Some(Arc::new(fh::Arrowhead { outline: head }));
+        let stroke = Stroke { color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, width: 1.0, dash: Vec::new(), start_arrow: None, end_arrow };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert_eq!(builder.stroke(&stroke).unwrap().end_arrow, None);
+        assert!(builder.warnings.iter().any(|w| w.contains("too large or has too many points")), "{:?}", builder.warnings);
+    }
+
     fn square(fill: Rgba) -> FhPath {
         let line = |x: f64, y: f64| [[x, y]; 3];
         let sides = vec![line(50.0, 0.0), line(50.0, 50.0), line(0.0, 50.0)];
@@ -561,6 +766,165 @@ mod tests {
         let [shape, _] = children.as_slice() else { panic!("{children:?}") };
         assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
         assert_eq!(builder.warnings.len(), 1);
+    }
+
+    fn tiled(items: Vec<Item>) -> FhPath {
+        let tile = Arc::new(fh::Tile { items, bounds: [0.0, 0.0, 50.0, 50.0] });
+        FhPath { fill: Fill::Tile { tile, xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }, ..square(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) }
+    }
+
+    /// The pattern `node` is filled with.
+    fn pattern_of(node: &Node) -> Option<&str> {
+        match node.appearance.items.as_slice() {
+            [AppearanceItem::Fill(FillLayer { paint: Paint::Pattern { pattern, .. }, .. })] => Some(pattern),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shapes_with_one_tile_share_its_pattern() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let shape = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let other = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let nodes = [&shape, &shape.clone(), &other].map(|item| builder.item(item).unwrap());
+        assert_eq!(nodes.each_ref().map(|n| pattern_of(n)), [Some("Pattern 1"), Some("Pattern 1"), Some("Pattern 2")]);
+        assert_eq!(builder.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pattern 1", "Pattern 2"]);
+        assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn a_tile_past_the_pattern_limit_leaves_its_shape_unfilled_with_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        let mut open = || builder.item(&Item::Path(tiled(vec![Item::Path(square(red))]))).unwrap();
+        assert_eq!(pattern_of(&open()), Some("Pattern 10000"));
+        assert!(open().appearance.items.is_empty(), "there is no room for another pattern");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
+    fn a_tile_past_the_pattern_limit_does_not_store_its_images() {
+        let shape = Item::Path(tiled(vec![Item::Image(placed(&png([0, 0, 255])))]));
+        for (taken, stored) in [(MAX_PATTERNS - 1, 1), (MAX_PATTERNS, 0)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); taken];
+            assert_eq!(pattern_of(&builder.item(&shape).unwrap()).is_some(), stored == 1, "{taken}");
+            assert_eq!(builder.doc.images.len(), stored, "{taken}");
+            assert_eq!(builder.image_bytes == IMAGE_BYTES, stored == 0, "{taken}: only a drawn picture takes from the allowance");
+        }
+    }
+
+    #[test]
+    fn the_last_pattern_goes_to_the_tile_on_the_shape_and_not_to_one_inside_it() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inner = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let outer = Item::Path(tiled(vec![Item::Path(square(red)), inner]));
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        assert_eq!(pattern_of(&builder.item(&outer).unwrap()), Some("Pattern 10000"));
+        let [solid, inner] = builder.doc.patterns[MAX_PATTERNS - 1].art.as_slice() else { panic!("two squares") };
+        assert_eq!((solid.appearance.items.len(), inner.appearance.items.len()), (1, 0), "the inner tile had no room");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
+    fn a_shape_keeps_its_fill_each_time_a_tile_in_it_loses_its_image() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inside = Item::Path(tiled(vec![Item::Image(placed(b"not an image file"))]));
+        let filled = Item::ClipGroup { clip: square(red), children: vec![inside] };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        for turn in ["first", "second"] {
+            let node = builder.item(&filled).unwrap();
+            assert!(matches!(node.kind, NodeKind::Path { clipping: false, .. }), "{turn}: {:?}", node.kind);
+            assert_eq!(node.appearance.items.len(), 1, "{turn}: the shape keeps its fill");
+        }
+        assert!(builder.doc.patterns.is_empty(), "{:?}", builder.doc.patterns);
+        assert!(builder.warnings.iter().any(|w| w == "a tile fill whose art could not be read was left unfilled"), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn tiles_nested_deeper_than_they_are_drawn_give_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let nested = |levels: u32| (0..levels).fold(Item::Path(square(red)), |art, _| Item::Path(tiled(vec![art])));
+        let limit = MAX_TILE_DEPTH;
+        for (levels, warnings) in [(limit, 0), (limit + 1, 1)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert!(builder.item(&nested(levels)).is_some());
+            assert_eq!(builder.warnings.len(), warnings, "{levels}: {:?}", builder.warnings);
+            assert_eq!(builder.doc.patterns.len(), levels as usize, "{levels}");
+        }
+    }
+
+    #[test]
+    fn a_blend_too_deep_to_keep_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = || square(red);
+        /// How many blends and how many painted compound paths `n` holds.
+        fn held(n: &Node) -> [usize; 2] {
+            let own = [matches!(n.kind, NodeKind::Blend { .. }), matches!(n.kind, NodeKind::Compound { .. }) && !draws_nothing(n)];
+            n.children().into_iter().flatten().map(|n| held(n)).fold(own.map(usize::from), |a, b| [a[0] + b[0], a[1] + b[1]])
+        }
+        // Under `above` groups, a blend of two compound paths that are in `inside` groups each. With
+        // the layer, the blend, the compound paths and the paths in them, that makes four levels more
+        // than there are groups.
+        let open = |above: usize, inside: usize| {
+            let grouped = |item: Item, times: usize| (0..times).fold(item, |item, _| Item::Group(vec![item]));
+            let end = || {
+                let mut path = square();
+                path.subpaths.extend(square().subpaths);
+                grouped(Item::Compound(path), inside)
+            };
+            let items = vec![grouped(Item::Blend { ends: Box::new([end(), end()]), steps: 3 }, above)];
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            let merged = builder.doc.limit_depth();
+            (held(&builder.doc.layers[0]), warned, merged)
+        };
+        for inside in [0, 1, 2] {
+            let fits = MAX_DEPTH - 4 - inside;
+            assert_eq!(open(fits, inside), ([1, 2], false, false), "{inside}");
+            // One level more has room for the compound paths, but not for the blend around them.
+            assert_eq!(open(fits + 1, inside), ([0, 2], true, false), "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_blend_too_deep_in_a_tile_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        fn blends(n: &Node) -> usize {
+            usize::from(matches!(n.kind, NodeKind::Blend { .. })) + n.children().into_iter().flatten().map(|n| blends(n)).sum::<usize>()
+        }
+        // The tile holds `above` groups in each other, then the blend, then its two paths.
+        for (above, kept) in [(MAX_DEPTH - 2, 1), (MAX_DEPTH - 1, 0)] {
+            let blend = Item::Blend { ends: Box::new([Item::Path(square(red)), Item::Path(square(red))]), steps: 3 };
+            let art = (0..above).fold(blend, |item, _| Item::Group(vec![item]));
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items: vec![Item::Path(tiled(vec![art]))] };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let [pattern] = builder.doc.patterns.as_slice() else { panic!("{:?}", builder.doc.patterns) };
+            assert_eq!(pattern.art.iter().map(|n| blends(n)).sum::<usize>(), kept, "{above}");
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            assert_eq!(warned, kept == 0, "{above}");
+        }
+    }
+
+    #[test]
+    fn an_unpainted_blend_beside_a_lost_image_leaves_the_shapes_fill() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let filled = |fill: Fill| {
+            let end = || Item::Path(FhPath { fill: fill.clone(), ..square(red) });
+            let blend = Item::Blend { ends: Box::new([end(), end()]), steps: 2 };
+            Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), blend] }
+        };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&filled(Fill::None)).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { .. }), "{:?}", node.kind);
+        let node = builder.item(&filled(Fill::Solid(red))).unwrap();
+        assert!(matches!(node.kind, NodeKind::Group { clip: true, .. }), "{:?}", node.kind);
     }
 
     #[test]
