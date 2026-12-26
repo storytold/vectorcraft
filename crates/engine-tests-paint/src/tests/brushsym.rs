@@ -4132,6 +4132,47 @@ fn deleting_a_symbol_leaves_no_instance_in_pattern_or_brush_art() {
     assert!(d.patterns.iter().all(|p| !p.art.is_empty()), "the tile keeps the expanded art");
 }
 
+/// Deleting the instances in a brush's art moves the objects after them up the list: each keeps the
+/// field this version does not read, and none takes that of an instance that went.
+#[test]
+fn deleting_the_instances_in_a_brush_keeps_the_unread_fields_of_the_other_objects() {
+    /// The object `id` in `v`.
+    fn object(v: &mut Value, id: u64) -> Option<&mut serde_json::Map<String, Value>> {
+        if v.get("id") == Some(&json!(id)) {
+            return v.as_object_mut();
+        }
+        match v {
+            Value::Array(a) => a.iter_mut().find_map(|v| object(v, id)),
+            Value::Object(o) => o.values_mut().find_map(|v| object(v, id)),
+            _ => None,
+        }
+    }
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 30.0, 30.0);
+    let inst = symbol_of_selection(&mut s, "Inner");
+    let others = [rect(&mut s, 60.0, 20.0, 30.0, 30.0), rect(&mut s, 100.0, 20.0, 30.0, 30.0)];
+    s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [inst.0, others[0].0, others[1].0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let brush = vectorcraft_brush::library(d).into_iter().find(|b| b.name == "B").unwrap();
+    let (mut placed, mut kept) = (vec![], vec![]);
+    brush.art()[0].walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => placed.push(n.id.0),
+        NodeKind::Path { .. } => kept.push(n.id.0),
+        _ => {}
+    });
+    assert_eq!((placed.len(), kept.len()), (1, 2));
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap();
+    for id in placed.iter().chain(&kept) {
+        object(stored, *id).unwrap().insert("futureField".into(), json!(format!("of {id}")));
+    }
+    s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": false})).unwrap();
+    let mut stored = s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].clone();
+    assert!(object(&mut stored, placed[0]).is_none(), "the instance is gone");
+    for id in kept {
+        assert_eq!(object(&mut stored, id).unwrap().get("futureField"), Some(&json!(format!("of {id}"))), "object {id} keeps its own field");
+    }
+}
+
 /// Delete Symbol reaches the instances in opacity masks: on an object of a symbol that stays, and on
 /// an object of a layer.
 #[test]
