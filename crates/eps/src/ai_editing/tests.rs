@@ -19488,6 +19488,24 @@ fn a_transform_stays_live_where_a_shadow_would_cost_a_path() {
     }
 }
 
+/// A hidden blur on an image with a Transform doesn't keep the Transform live where applying it makes
+/// room for the shadow of the image above it.
+#[test]
+fn a_hidden_blur_leaves_another_image_its_shadow() {
+    let mut blur = fx("blur.gaussian", serde_json::json!({"radius": 2.0}));
+    blur.visible = false;
+    let mut doc = photo_doc(|d| warped_photo(d, vec![blur, fx("distort.transform", serde_json::json!({"moveH": 20.0}))]));
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, above);
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(2 * large + 2 * small - 1));
+    let back = read_back(&doc);
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
+}
+
 /// An image keeps its Transform beside a shadowed image without room for its shadow where an image in
 /// the opacity mask of a symbol no instance uses has a Transform after a blur, which would be lost.
 #[test]

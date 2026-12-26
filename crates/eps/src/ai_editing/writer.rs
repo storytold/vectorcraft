@@ -243,8 +243,6 @@ struct Charges {
     /// [`Writer::shaped_effects`], and those of them in the definitions written.
     shaped_effects: usize,
     kept_shaped_effects: usize,
-    /// [`Writer::image_bytes_left_out`].
-    image_bytes_left_out: usize,
     /// [`Writer::image_effects_short`], and those of them in the definitions written.
     image_effects_short: usize,
     kept_image_effects_short: usize,
@@ -428,8 +426,8 @@ pub(super) struct Writer<'a> {
     image_effects_written: bool,
     /// An image was written so with Transforms, or with a Warp and such effects.
     image_shapes_written: bool,
-    /// How many of those have shadows, glows, feathers or blurs as well, which their drawn looks leave
-    /// out.
+    /// How many of those have visible shadows, glows, feathers or blurs as well, which their drawn looks
+    /// leave out.
     shaped_effects: usize,
     /// How many of them are in the pattern and symbol definitions written.
     definition_shaped_effects: usize,
@@ -437,8 +435,6 @@ pub(super) struct Writer<'a> {
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
     definition_image_shapes: ImageRoom,
-    /// The image data of all images left out for the limit on it, those tried again included.
-    image_bytes_left_out: usize,
     /// How many images with shadows, glows, feathers and blurs alone were written without them for the
     /// object limit or the limit on image data, which have room for them without
     /// [`Self::image_shapes`] ([`Self::room_without_shapes`]).
@@ -908,7 +904,6 @@ impl<'a> Writer<'a> {
             definition_shaped_effects: 0,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
-            image_bytes_left_out: 0,
             image_effects_short: 0,
             definition_image_effects_short: 0,
             effects_left_out: 0,
@@ -1062,7 +1057,6 @@ impl<'a> Writer<'a> {
             kept_image_shapes: self.definition_image_shapes,
             shaped_effects: self.shaped_effects,
             kept_shaped_effects: self.definition_shaped_effects,
-            image_bytes_left_out: self.image_bytes_left_out,
             image_effects_short: self.image_effects_short,
             kept_image_effects_short: self.definition_image_effects_short,
             effects_left_out: self.effects_left_out,
@@ -1131,11 +1125,10 @@ impl<'a> Writer<'a> {
         self.image_shapes != ImageRoom::default() && needed.objects <= self.max_objects && needed.bytes <= images::max_image_data()
     }
 
-    /// The room that the art left out since `c` lacks, at least: one object for each piece of art, and
-    /// the data of its images.
+    /// The room that the art left out since `c` lacks, at least: one object for each piece of art.
     fn missing_since(&self, c: Charges) -> ImageRoom {
         let objects = (self.left_out - c.left_out).saturating_sub(self.replaced - c.replaced);
-        ImageRoom { objects, bytes: self.image_bytes_left_out - c.image_bytes_left_out }
+        ImageRoom { objects, bytes: 0 }
     }
 
     /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a

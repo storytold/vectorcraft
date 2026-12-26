@@ -1891,7 +1891,7 @@ impl Writer<'_> {
                 // Written as its drawn look, one that isn't a group has no group either.
                 let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
                 self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
-                self.shaped_effects += usize::from(orig.appearance.effects.iter().any(raster_effect));
+                self.shaped_effects += usize::from(orig.appearance.effects.iter().any(|e| e.visible && raster_effect(e)));
             }
             return Styling::Written;
         }
