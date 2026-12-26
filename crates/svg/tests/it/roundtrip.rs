@@ -673,6 +673,25 @@ fn right_aligned_text_that_ends_at_a_closed_paths_start_is_anchored_at_its_end()
     }
 }
 
+/// Type with an end bracket once round a closed path, with a glyph that goes back along the path, is
+/// outlined when a glyph crosses the start point, though the type ends before it. Elsewhere on the path
+/// it keeps its `<textPath>`.
+#[test]
+fn text_that_goes_back_over_a_closed_paths_start_is_outlined() {
+    for (at, outlined) in [(0.999, true), (0.0, true), (0.5, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, "i", CharStyle { size: 14.0, ..CharStyle::default() });
+        let mut second = t.runs[0].clone();
+        second.style.tracking = -2000.0;
+        t.runs = vec![t.runs[0].clone(), second, t.runs[0].clone()];
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: at, end: Some(at) };
+        let id = d.alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        assert_eq!(!svg.contains("<textPath"), outlined, "{at}: {svg}");
+        assert!(svg.contains("<path"), "{at}: {svg}");
+    }
+}
+
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
 /// `<textPath>` by its glyphs' middles, and align the whole text.
 #[test]
