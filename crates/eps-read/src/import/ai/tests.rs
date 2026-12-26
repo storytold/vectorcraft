@@ -9188,16 +9188,18 @@ fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
     // The layer, the groups, the clipping group, the group of frames and a frame.
     let most = vectorcraft_doc::MAX_DEPTH - 4;
-    for (groups, clips) in [(most, true), (most + 1, false)] {
-        let r = legacy_read(&format!("{}q\n{}{square}Q\n{}", "u\n".repeat(groups), linked_type("7"), "U\n".repeat(groups)));
+    // Alone in a compound path it is as deep.
+    let (linked, compound) = (linked_type("7"), format!("*u\n{}*U\n", linked_type("7")));
+    for (mask, groups, clips) in [(&linked, most, true), (&linked, most + 1, false), (&compound, most, true), (&compound, most + 1, false)] {
+        let r = legacy_read(&format!("{}q\n{mask}{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
         let mut node = art(&r.doc)[0].clone();
         for _ in 0..groups {
             let only = node.children().unwrap()[0].clone();
             node = only;
         }
         let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
-        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
-        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups around {mask}");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups around {mask}");
     }
     // It fits in the art of text that was never updated, and not once a clipping path before that adds a level: the path
     // clips. The name of the type, its XML id and its id in Asset Export go to its last frame, as they do after other
@@ -9245,9 +9247,453 @@ fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
     assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
 }
 
-/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
-/// and area type with linked areas that are in a compound path, some of which are past the reader's limits, or in an
-/// opacity mask's art, through whose frames the story isn't laid out.
+/// Area type in the rendering mode `mode`, in the frame (0, 0) to (100, 80).
+fn wrapped_area(mode: &str) -> String {
+    format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n{mode} Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0))
+}
+
+fn wraparound_opacity_mask(clip: bool, disabled: bool) -> String {
+    let art = on_hidden_lines(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 60.0, 60.0)));
+    format!(
+        "%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_{} /Bool (Clipping) ,\n%_{} /Bool (Disabled) ,\n%_; (AI9_Mask) ,\n%_;\n",
+        u8::from(clip),
+        u8::from(disabled),
+    )
+}
+
+/// Type in wraparound text (§15.4.2) used as a mask (§5.7) clips what is around the wraparound text, the objects it flows
+/// around among them, and still flows around them.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_clips_what_is_around_it() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (before, after) = (format!("{}f\n", rect_path(0.0, 0.0, 5.0, 5.0)), format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0)));
+    let wrapped = format!("*w\n{before}{}{after}*W\n", wrapped_area("7"));
+    let mut r = legacy_read(&format!("q\n{wrapped}{square}Q\n"));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    vectorcraft_doc::text::resolve_wrap(None, &mut r.doc);
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let NodeKind::Text(t) = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert!(wrap_of(clip).is_none() && t.wrap.len() == 2, "{:?}", t.wrap);
+    assert_eq!(clipped.len(), 2, "{clipped:?}");
+    let NodeKind::Group { children: objects, clip: false } = &clipped[0].kind else { panic!("{:?}", clipped[0].kind) };
+    let none = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+    assert_eq!(objects.iter().map(|n| wrap_of(n)).collect::<Vec<_>>(), [none; 2]);
+    assert!(wrap_of(&clipped[1]).is_none() && matches!(clipped[1].kind, NodeKind::Path { clipping: false, .. }));
+    // Directly in a layer, the layer clips.
+    let doc = legacy_read(&format!("{wrapped}{square}")).doc;
+    let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{:?}", doc.layers[0].kind) };
+    assert!(matches!(children[0].kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
+}
+
+/// The type of wraparound text that is a mask clips what is around it where it is in a group, in wraparound text in
+/// another one, alone, in linked areas or beside a clipping path, and whatever kind of type it is.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_clips_from_its_groups() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("7");
+    // What is in the wraparound text, and how many objects are in the group left of it.
+    let cases = [
+        (area.clone(), 0),
+        (format!("{}{object}", point_type("7 Tr", "Hi")), 1),
+        (format!("u\n{area}U\n{object}"), 1),
+        (format!("u\nu\n{area}U\nU\n{object}"), 1),
+        (format!("*w\n{area}{object}*W\n{object}"), 2),
+        (format!("u\n*w\n{area}*W\nU\n{object}"), 1),
+    ];
+    for (inside, left) in cases {
+        let r = legacy_read(&format!("q\n*w\n{inside}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{inside}: {:?}", clip.kind);
+        assert!(wrap_of(clip).is_none(), "{inside}: {clip:?}");
+        assert_eq!(clipped.len(), 1 + usize::from(left > 0), "{inside}: {clipped:?}");
+        assert_eq!(clipped[0].children().map_or(0, Vec::len), left, "{inside}: {clipped:?}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{inside}: {:?}", r.warnings);
+    }
+    // The frames of linked areas are one clipping path.
+    let r = legacy_read(&format!("q\n*w\n{}{object}*W\n{square}Q\n", linked_type("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((linked_clip_frames(clip).len(), clipped.len()), (2, 2), "{:?}", a[0]);
+    // A clipping path in the wraparound text stays with its other objects.
+    for (mode, painted) in [("4", true), ("7", false)] {
+        let area = wrapped_area(mode);
+        let path = rect_path(0.0, 0.0, 40.0, 40.0);
+        let r = legacy_read(&format!("q\n*w\n{area}{path}h\nW\nn\n{object}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 2, "{:?}", a[0]);
+        assert_eq!(run_paint(clip).0.is_some(), painted);
+        let (path, objects) = clip_and_art(&clipped[0]);
+        assert!(matches!(path.kind, NodeKind::Path { clipping: true, .. }) && objects.len() == 1, "{:?}", clipped[0]);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("does not clip the lifted type's paint")), painted, "{:?}", r.warnings);
+    }
+    // A group with its own art keeps the mask and clips that art.
+    let r = legacy_read(&format!("q\n*w\nu\nu\n{area}U\n{object}U\n*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [wrapped, _] = children.as_slice() else { panic!("{children:?}") };
+    let [group] = wrapped.children().unwrap().as_slice() else { panic!("{wrapped:?}") };
+    let (clip, clipped) = clip_and_art(group);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{group:?}");
+}
+
+/// Hidden groups keep their type masks. A visible group passes its lock to the type mask it lifts.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_group_state() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("7");
+    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n{square}{own}1 Xw\n*w\n0 Xw\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [_, hidden, outside] = children.as_slice() else { panic!("{children:?}") };
+    let (mask, clipped) = clip_and_art(hidden);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible);
+    assert!(!hidden.visible && outside.visible);
+    assert_eq!(clipped.len(), 1);
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+
+    // So does a hidden group around wraparound text that holds nothing but type.
+    let r = legacy_read(&format!("q\n1 Xw\nu\n0 Xw\n*w\n{area}*W\nU\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [hidden, outside] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(clip_and_art(hidden).0.kind, NodeKind::Text(_)));
+    assert!(!hidden.visible && outside.visible);
+
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n1 A\nu\n0 Xw\n0 A\n{area}U\n{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [wrapped, outside] = children.as_slice() else { panic!("{children:?}") };
+    let NodeKind::Group { children, clip: false } = &wrapped.kind else { panic!("{:?}", wrapped.kind) };
+    let [hidden, around] = children.as_slice() else { panic!("{children:?}") };
+    let (mask, clipped) = clip_and_art(hidden);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible);
+    assert!(!hidden.visible && hidden.locked && around.visible && outside.visible);
+    assert!(clipped.is_empty());
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+
+    for (open, close) in [("1 A\n*w\n", "*W\n"), ("*w\n1 A\nu\n", "U\n*W\n")] {
+        let r = legacy_read(&format!("q\n{open}0 A\n{area}{close}{square}Q\n"));
+        let a = art(&r.doc);
+        let (mask, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.visible && mask.locked);
+        assert_eq!(clipped.len(), 1);
+    }
+    // A group around wraparound text with nothing but type gives the type its lock and opacity too.
+    let r = legacy_read(&format!("q\n1 A\nu\n0 A\n*w\n{}*W\nU\n0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area("4")));
+    let a = art(&r.doc);
+    let (mask, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(mask.kind, NodeKind::Text(_)) && mask.locked);
+    assert_eq!((mask.opacity, clipped.len()), (0.5, 1));
+}
+
+/// Type that wraparound text holds and that is a mask keeps its paint, and shows with the transparency and the opacity mask
+/// of the wraparound text. Type that paints nothing needs no opacity mask.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_the_look_of_its_text() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let mask = wraparound_opacity_mask(true, false);
+    let note = "blend separately";
+    for (mode, painted) in [("4", true), ("7", false)] {
+        let r = legacy_read(&format!("q\n*w\n{}{object}*W\n{mask}0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area(mode)));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(run_paint(clip).0.is_some(), painted, "{mode} Tr");
+        assert_eq!((clip.opacity, clip.extras().mask.is_some()), (if painted { 0.5 } else { 1.0 }, painted), "{mode} Tr");
+        assert_eq!((clipped[0].opacity, clipped[0].extras().mask.is_some()), (0.5, true), "{mode} Tr: the objects' group");
+        assert_eq!(r.warnings.iter().any(|w| w.contains(note)), painted, "{mode} Tr: {:?}", r.warnings);
+
+        let r = legacy_read(&format!("q\n*w\n{}{object}*W\n0 1 0 1 0 Xy\n{square}Q\n", wrapped_area(mode)));
+        let a = art(&r.doc);
+        let (_, clipped) = clip_and_art(&a[0]);
+        assert_eq!(clipped[0].knockout, Knockout::On);
+        assert_eq!(r.warnings.iter().any(|w| w.contains(note)), painted, "{mode} Tr: {:?}", r.warnings);
+    }
+    // Type alone in wraparound text has that text's transparency over its own.
+    let own = format!("*w\n{}*W\n0 0.5 0 0 0 Xy\n", wrapped_area("4"));
+    let r = legacy_read(&format!("q\n*w\n{own}*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((clip.opacity, clipped.len()), (0.25, 1), "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w.contains(note)), "{:?}", r.warnings);
+    // And that text's name and XML id.
+    let named = "%_/ArtDictionary :\n%_/XMLUID : (Outer) ; (AI10_ArtUID) ,\n%_(Outer) /String (AIArtName) ,\n%_;\n%_\n";
+    let r = legacy_read(&format!("q\n*w\n{}*W\n{named}{square}Q\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!((clip.name.as_deref(), clipped.len()), (Some("Outer"), 1), "{:?}", a[0]);
+    assert_eq!(r.xml_ids.get("Outer"), Some(&Some(clip.id)));
+
+    // A group of masks inside wraparound text gives its settings to the type.
+    let group = wrap_dictionary(&["(Grouped) /String (AIArtName) ,", "12.5 /Real (AI11TextWrapOffset) ,", "1 /Bool (AI11TextWrapInvert) ,"]);
+    let own_wrap = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    for (own, offset, invert) in [("", 12.5, true), (own_wrap.as_str(), 3.0, false)] {
+        let area = wrapped_area("4");
+        let r = legacy_read(&format!("q\n*w\nu\n{area}{own}U\n{group}{mask}0 0.5 0 0 0 Xy\n{object}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!((clip.name.as_deref(), clip.opacity, clip.extras().mask.is_some()), (Some("Grouped"), 0.5, true));
+        assert_eq!(wrap_of(clip), Some(vectorcraft_doc::TextWrap { offset, invert }));
+        assert_eq!(clipped.len(), 2, "{clipped:?}");
+        assert_eq!(clipped[0].children().map(Vec::len), Some(1), "{clipped:?}");
+    }
+}
+
+/// A multi-layer mask groups its art while wraparound type keeps its look and clips the layer.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_look_when_multi_layer_masking_ends() {
+    let before = wrapped_area("7");
+    let before_name = wrap_dictionary(&["(Earlier mask) /String (AIArtName) ,"]);
+    let inside = wrapped_area("4");
+    let mask = wraparound_opacity_mask(true, false);
+    let object = masked(20.0);
+    for (rest, tree) in [("", "k[c p p]"), (object.as_str(), "k[c p g[p] p]")] {
+        let body = format!(
+            "{}*w\n{before}*W\n{before_name}{}{}*w\n{inside}{rest}*W\n0 0.5 0 0 0 Xy\n{mask}{}MB\n{END7}",
+            begin7("A", 1),
+            mask_start(),
+            masked(15.0),
+            masked(30.0),
+        );
+        let r = read7(&body);
+        let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+        let [outer, inner] = children.as_slice() else { panic!("{children:?}") };
+        assert!(matches!(outer.kind, NodeKind::Text(_)), "{outer:?}");
+        assert_eq!(outer.name.as_deref(), Some("Earlier mask"));
+        let (text, art) = clip_and_art(inner);
+        assert!(matches!(text.kind, NodeKind::Text(_)), "{text:?}");
+        assert_eq!((text.opacity, text.extras().mask.is_some()), (0.5, true));
+        assert_eq!(mask_tree(art), tree);
+    }
+}
+
+/// A multi-layer mask defined by wraparound type takes the wraparound look before the type leaves the layer.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_its_look_as_a_multi_layer_mask() {
+    let before = wrapped_area("7");
+    let before_name = wrap_dictionary(&["(Earlier mask) /String (AIArtName) ,"]);
+    let mask = wrapped_area("4");
+    let body = format!("{}*w\n{before}*W\n{before_name}Mb\n*w\n{mask}*W\n0 0.5 0 0 0 Xy\nMd\n{}MB\n{END7}", begin7("A", 1), masked(15.0));
+    let r = read7(&body);
+    let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+    let [outer, group] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(outer.kind, NodeKind::Text(_)), "{outer:?}");
+    assert_eq!(outer.name.as_deref(), Some("Earlier mask"));
+    let (text, art) = clip_and_art(group);
+    assert!(matches!(text.kind, NodeKind::Text(_)), "{text:?}");
+    assert_eq!(text.opacity, 0.5);
+    let [fill, square] = art else { panic!("{art:?}") };
+    assert!(matches!(fill.kind, NodeKind::Text(_)), "{fill:?}");
+    assert_eq!(fill.opacity, 0.5);
+    assert!(matches!(square.kind, NodeKind::Path { clipping: false, .. }), "{square:?}");
+    // Later area type flows around a mask with wrap options, so it stays in its wraparound text.
+    for (own, wraps) in [(String::new(), false), (wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]), true)] {
+        let square = masked(15.0);
+        let body = format!("{}Mb\n*w\n{mask}*W\n{own}Md\n{square}MB\n*w\n{before}{square}*W\n{END7}", begin7("A", 1));
+        let r = read7(&body);
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wraps, "{:?}", r.warnings);
+    }
+}
+
+/// The transparency of wraparound text with only type can change how two painted types overlap.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_warns_when_painted_types_blend_separately() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("4");
+    let mask = wraparound_opacity_mask(true, false);
+    let disabled = wraparound_opacity_mask(false, true);
+    for (look, opacity, blend, has_mask, warns) in [
+        ("0 0.5 0 0 0 Xy\n", 0.5, BlendMode::Normal, false, true),
+        ("1 1 0 0 0 Xy\n", 1.0, BlendMode::Multiply, false, true),
+        ("0 1 0 1 0 Xy\n", 1.0, BlendMode::Normal, false, true),
+        (mask.as_str(), 1.0, BlendMode::Normal, true, true),
+        (disabled.as_str(), 1.0, BlendMode::Normal, true, false),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{area}{area}*W\n{look}{square}Q\n"));
+        let a = art(&r.doc);
+        let (first, clipped) = clip_and_art(&a[0]);
+        let (second, _) = clip_and_art(&clipped[0]);
+        for text in [first, second] {
+            assert!(run_paint(text).0.is_some());
+            assert_eq!((text.opacity, text.blend, text.extras().mask.is_some()), (opacity, blend, has_mask), "{look}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{look}: {:?}", r.warnings);
+    }
+    let r = legacy_read(&format!("q\n*w\n{area}{}*W\n0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area("7")));
+    assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{:?}", r.warnings);
+
+    // A single compound mask can paint several separate objects.
+    for (mode, painted) in [("4", 2), ("7", 1)] {
+        let other = wrapped_area(mode);
+        let r = legacy_read(&format!("q\n*w\n*u\n{area}{other}*U\n*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(texts_in(clip).len(), 2, "{clip:?}");
+        assert_eq!(clipped.len(), painted + 1, "{clipped:?}");
+        assert!(clipped[..painted].iter().all(|n| matches!(n.kind, NodeKind::Text(_)) && n.opacity == 0.5));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), painted > 1, "{:?}", r.warnings);
+    }
+}
+
+/// An isolated group's blend applies to its lifted type. Blending within the group can change when its art splits.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("4");
+    let blending = format!("*w\n{area}*W\n1 1 0 0 0 Xy\n");
+    for (rest, isolate, blend, warns) in [
+        ("", false, BlendMode::Multiply, false),
+        ("", true, BlendMode::Normal, false),
+        (object.as_str(), true, BlendMode::Normal, true),
+        (area.as_str(), true, BlendMode::Normal, true),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{blending}{rest}*W\n0 1 {} 0 0 Xy\n{square}Q\n", u8::from(isolate)));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(run_paint(clip).0.is_some());
+        assert_eq!((clip.blend, clip.isolate), (blend, isolate), "{rest}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
+    }
+
+    // The path of a compound type mask keeps its own blend until an isolated group supplies one.
+    let path = format!("1 1 0 0 0 Xy\n{}f\n", rect_path(110.0, 0.0, 130.0, 20.0));
+    let mask = wrapped_area("7");
+    for (rest, isolate, blend, warns) in
+        [("", false, BlendMode::Multiply, false), ("", true, BlendMode::Normal, false), (object.as_str(), true, BlendMode::Multiply, true)]
+    {
+        let r = legacy_read(&format!("q\n*w\n*u\n{mask}{path}*U\n{rest}*W\n0 1 {} 0 0 Xy\n{square}Q\n", u8::from(isolate)));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(texts_in(clip).len(), 1, "{clip:?}");
+        assert_eq!(clipped[0].blend, blend, "{clipped:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
+    }
+}
+
+/// A disabled opacity mask stays with its objects, or goes on painted type alone that has no mask of its own.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_keeps_disabled_opacity_masks() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    let area = wrapped_area("4");
+    let own = wraparound_opacity_mask(true, false);
+    let disabled = wraparound_opacity_mask(false, true);
+    for (objects, own, expected) in [("", "", Some(true)), ("", own.as_str(), Some(false)), (object.as_str(), "", None)] {
+        let r = legacy_read(&format!("q\n*w\n{area}{own}{objects}*W\n{disabled}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(clip.extras().mask.as_ref().map(|m| m.disabled), expected);
+        assert_eq!(clipped.len(), 1 + usize::from(!objects.is_empty()));
+        assert_eq!(clipped[0].extras().mask.as_ref().map(|m| m.disabled), (!objects.is_empty()).then_some(true));
+        assert!(!r.warnings.iter().any(|w| w.contains("blend separately") || w == read::LEGACY_MASK_LEFT_OUT), "{:?}", r.warnings);
+    }
+}
+
+/// An active group mask replaces a disabled type mask. Two active masks combine when they fit on one clipping path.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_takes_an_active_group_mask() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let area = wrapped_area("4");
+    for (own_disabled, group_clips) in [(true, true), (true, false), (false, true), (false, false)] {
+        let own = wraparound_opacity_mask(true, own_disabled);
+        let group = wraparound_opacity_mask(group_clips, false);
+        let r = legacy_read(&format!("q\n*w\n{area}{own}*W\n{group}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{:?}", a[0]);
+        let mask = clip.extras().mask.as_ref().unwrap();
+        assert!(!mask.disabled);
+        assert_eq!(mask.clip, group_clips || !own_disabled);
+        assert_eq!(mask.art.extras().mask.is_some(), group_clips && !own_disabled);
+        assert_eq!(r.warnings.iter().any(|w| w == read::LEGACY_MASK_LEFT_OUT), !group_clips && !own_disabled, "{:?}", r.warnings);
+    }
+}
+
+/// A stand-in's name, tags and XML id go on the story's first frame, which is above the other frame.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_names_the_first_linked_frame() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let dict = wrap_dictionary(&["/XMLUID : (Story) ; (AI10_ArtUID) ,", "(Linked mask) /String (AIArtName) ,", "12.5 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n*w\n{}*W\n{dict}/Role (Heading) XT\n{square}Q\n", linked_type("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let [last, first] = clip.children().unwrap().as_slice() else { panic!("{clip:?}") };
+    assert_eq!(r.doc.text_threads, [vec![first.id, last.id]]);
+    assert_eq!((last.name.as_deref(), first.name.as_deref()), (None, Some("Linked mask")));
+    assert!(last.extras().attrs.is_none());
+    assert_eq!(tags(first).1, [tag("Role", "Heading")]);
+    assert_eq!(r.xml_ids.get("Story"), Some(&Some(first.id)));
+    assert_eq!([wrap_of(last), wrap_of(first)], [Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: false }); 2]);
+    assert_eq!(clipped.len(), 1, "{clipped:?}");
+}
+
+/// A variable that names several masks through a stand-in binds only the first type. Linked areas count as one mask.
+#[test]
+fn legacy_wraparound_type_masks_warn_when_a_binding_reaches_only_the_first_type() {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
+
+    let attributes =
+        [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Str("Copy")), ("docRef", XmlValue::Raw("/XMLUIDREF : (Group) ;"))];
+    let variable = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
+    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[variable])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let dict = wrap_dictionary(&["/XMLUID : (Group) ; (AI10_ArtUID) ,"]);
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let story = linked_type("7");
+    let note = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
+    for (library, first, second, linked, warns) in [
+        ("", area.as_str(), area.as_str(), false, false),
+        (library.as_str(), area.as_str(), area.as_str(), false, true),
+        (library.as_str(), story.as_str(), "", true, false),
+        (library.as_str(), story.as_str(), area.as_str(), true, true),
+    ] {
+        let body = format!("{library}{}q\n*w\n{first}{second}*W\n{dict}{square}Q\n{END7}", begin7("A", 0));
+        let r = read7(&body);
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        let first = if linked { clip.children().unwrap().last().unwrap() } else { clip };
+        assert!(matches!(first.kind, NodeKind::Text(_)));
+        assert_eq!(r.xml_ids.get("Group"), Some(&Some(first.id)));
+        assert_eq!(r.bindings.first().and_then(|b| b.target.as_deref()), (!library.is_empty()).then_some("Group"));
+        assert_eq!(r.warnings.iter().any(|w| w == note), warns, "{:?}", r.warnings);
+    }
+    // With other objects in it the group keeps the id, and the paint of the type is beside it.
+    for (mode, warns) in [("4", true), ("7", false)] {
+        let body = format!("{library}{}q\n*w\n{}{square}*W\n{dict}{square}Q\n{END7}", begin7("A", 0), wrapped_area(mode));
+        let r = read7(&body);
+        let a = art(&r.doc);
+        let (_, clipped) = clip_and_art(&a[0]);
+        assert_eq!(r.xml_ids.get("Group"), Some(&Some(clipped[0].id)));
+        assert_eq!(r.warnings.iter().any(|w| w == note), warns, "{:?}", r.warnings);
+    }
+}
+
+/// The stand-in fills the remaining tag slots after the type's own tags.
+#[test]
+fn legacy_wraparound_type_used_as_a_mask_merges_tags_from_its_stand_in() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let own = "/Role (Type) XT\n".repeat(63);
+    let group = "/Role (Group) XT\n/Extra (Left out) XT\n";
+    let r = legacy_read(&format!("q\n*w\nu\nu\n{}{own}U\n{group}U\n*W\n{square}Q\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    let mut expected = vec![tag("Role", "Type"); 63];
+    expected.push(tag("Role", "Group"));
+    assert_eq!(tags(clip).1, expected);
+    assert_eq!(clipped.len(), 1, "{clipped:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("more object tags than it can take on")), "{:?}", r.warnings);
+}
+
+/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: area type in wraparound text
+/// after another one, and area type with linked areas that are painted in a compound path, some of which are past the reader's
+/// limits, or in an opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9268,37 +9714,228 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     assert_eq!(m.art.children().map(Vec::len), Some(3), "{:?}", m.art);
     assert_eq!(unclipped_texts(std::slice::from_ref(&m.art)), 2);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Wraparound text: the type is what flows around the other objects, which it doesn't clip.
-    let area = format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n7 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0));
-    let r = legacy_read(&format!("q\n*w\n{area}{square}*W\nQ\n"));
+    // Wraparound text after another one in the clipping group: under the art of both, the type would flow around the
+    // objects of the first one too, so it clips those it flows around and not the others.
+    let area = wrapped_area("7");
+    let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{area}{square}*W\n{square}Q\n"));
     let a = art(&r.doc);
     let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    let NodeKind::Group { children: wrap, clip: false } = &children[0].kind else { panic!("{:?}", children[0].kind) };
-    assert!(matches!(wrap[0].kind, NodeKind::Text(_)) && wrap.len() == 2, "{wrap:?}");
+    assert_eq!(children.len(), 3, "{children:?}");
+    let (clip, wrapped) = clip_and_art(&children[1]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", children[1]);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Linked areas in a compound path, or in a group in one: the compound path doesn't clip the group.
-    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
-        let r = legacy_read(&format!("q\n{open}\n{}f\n{linked}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
-        assert_eq!(unclipped_texts(&art(&r.doc)), 2, "{open}");
-        assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+    // So does an object with text wrap options of its own.
+    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let r = legacy_read(&format!("q\n{square}{own}*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    assert!(wrap_of(&children[0]).is_some(), "{:?}", children[0]);
+    assert!(matches!(clip_and_art(&children[1]).0.kind, NodeKind::Text(_)));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // An earlier clipping path keeps its wrap options without blocking the lift, including paths from kept art.
+    let path = format!("{}h\nW\nn\n{own}", rect_path(0.0, 0.0, 40.0, 40.0));
+    let grouped = format!("u\n{path}U\n");
+    let kept = never_updated(&path);
+    for earlier in [&path, &grouped, &kept] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (outer, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(outer.kind, NodeKind::Path { clipping: true, .. }) && wrap_of(outer).is_some(), "{outer:?}");
+        let (clip, clipped) = clip_and_art(&clipped[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 2, "{clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     }
-    // The type in a group inside the wraparound text.
-    let grouped = format!("u\n{area}U\n");
-    let r = legacy_read(&format!("q\n*w\n{grouped}{square}*W\nQ\n"));
-    assert_eq!(unclipped_texts(&art(&r.doc)), 1);
+    // Explicit wrap options on a stand-in move to the clipping type and leave the next mask free to lift.
+    let later = format!("*w\n{area}{square}*W\n");
+    for earlier in [format!("*w\n{area}*W\n{own}{later}"), format!("*w\nu\n{area}U\n{own}{later}*W\n")] {
+        let r = legacy_read(&format!("q\n{earlier}{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && wrap_of(clip).is_some(), "{clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // A lifted path leaves earlier wrap objects in effect.
+    let r = legacy_read(&format!("q\n{square}{own}{grouped}*w\n{area}{square}*W\n{square}Q\n"));
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A group kept in the layer can wrap the type.
+    let r = legacy_read(&format!("{grouped}*w\n{area}{square}*W\n{square}"));
+    assert!(matches!(r.doc.layers[0].kind, NodeKind::Layer { clip: false, .. }));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A clipping path inside an earlier container can wrap the lifted type.
+    for earlier in [format!("*w\n{path}*W\n"), format!("u\n{path}{square}U\n"), format!("q\n{path}{square}Q\n")] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        assert_eq!(children.len(), 3, "{children:?}");
+        let (outer, _) = clip_and_art(&children[0]);
+        assert!(matches!(outer.kind, NodeKind::Path { clipping: true, .. }) && wrap_of(outer).is_some(), "{outer:?}");
+        let (clip, wrapped) = clip_and_art(&children[1]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", children[1]);
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // Objects without an outline leave area type free to clip its parent.
+    let guide = format!("{}(n) *\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let line = "0 0 m\n40 40 L\nS\n";
+    for earlier in [
+        format!("*w\n1 Xw\n{path}0 Xw\n*W\n"),
+        format!("1 Xw\nq\n0 Xw\n{path}{square}Q\n0 Xw\n"),
+        format!("*w\n{guide}*W\n"),
+        format!("*w\n{line}*W\n"),
+        format!("{line}{own}"),
+        format!("*w\nu\nu\n{line}U\nU\n*W\n"),
+        format!("u\n1 Xw\n{square}0 Xw\n{line}U\n{own}{own}"),
+        format!("*u\n{line}{line}*U\n{own}"),
+    ] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        assert!(matches!(clip_and_art(&a[0]).0.kind, NodeKind::Text(_)), "{earlier}");
+        assert!(!r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+    }
+    // An open path with three anchors supplies its group's outline without wrap options of its own.
+    let triangle = "0 0 m\n40 0 L\n40 40 L\nS\n";
+    let offset = wrap_dictionary(&["6 /Real (AI11TextWrapOffset) ,"]);
+    for (earlier, explicit) in [(format!("*w\n{triangle}*W\n"), false), (format!("u\n{line}u\n{triangle}U\nU\n{own}{offset}"), true)] {
+        let r = legacy_read(&format!("q\n{earlier}{later}{square}Q\n"));
+        assert!(r.warnings.iter().any(|w| w == WARNING), "{earlier}: {:?}", r.warnings);
+        if explicit {
+            let a = art(&r.doc);
+            let group = &a[0].children().unwrap()[0];
+            assert_eq!(wrap_of(group).unwrap().offset, 6.0);
+        }
+    }
+    // Lifted type that takes the wrap options of its wraparound text wraps later area type from its own group.
+    let r = legacy_read(&format!("q\nu\n*w\n{area}*W\n{own}{square}U\n{later}{square}Q\n"));
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Area type stays in a group after a wrap object.
+    let r = legacy_read(&format!("q\n{square}{own}u\n*w\n{area}*W\nU\n{square}Q\n"));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    assert!(matches!(clip_and_art(&children[1]).0.kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // A sublayer's visibility controls whether its objects, including lifted type, wrap type in the parent.
+    let earlier = [format!("{square}{own}"), format!("*w\n{area}*W\n{own}{square}")];
+    for (visible, start) in [(true, begin7("Sublayer", 0)), (false, begin7("Sublayer", 0).replacen("1 1 1 1", "0 1 1 1", 1))] {
+        for earlier in &earlier {
+            let r = legacy_read(&format!("{start}{earlier}{END7}{later}{square}"));
+            let NodeKind::Layer { clip, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0]) };
+            assert_eq!(*clip, !visible, "{earlier}");
+            assert_eq!(r.warnings.iter().any(|w| w == WARNING), visible, "{earlier}: {:?}", r.warnings);
+        }
+    }
+    // A wrap option on a compound path's subpath doesn't affect area type outside the compound path.
+    let r = legacy_read(&format!("q\n*u\n{square}{own}{square}*U\n*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(matches!(clipped[0].kind, NodeKind::Compound { .. }) && wrap_of(&clipped[0]).is_none(), "{:?}", clipped[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Right in a symbol's art, where no path clips, it clips the objects it flows around too.
+    let in_group = symbol("Wrapped", &format!("*w\n{area}{square}*W\n"), 5);
+    let defs = symbols(&in_group.replacen("Ae\nu\n", "Ae\n", 1).replacen("*W\nU\n", "*W\n", 1));
+    let r = read_ok(&(defs + &layer("")));
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    let (clip, wrapped) = clip_and_art(&r.doc.symbols[0].art);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && wrapped.len() == 1, "{:?}", r.doc.symbols[0].art);
+    // Nothing flows around hidden objects: the type clips it all.
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n{square}0 Xw\n*W\n*w\n{area}{square}*W\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Point type flows around nothing: it clips them all.
+    let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{}{square}*W\n{square}Q\n", point_type("7 Tr", "Hi")));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // Painted linked areas in a compound path, or in a group in one: the compound path doesn't clip the group. A long
+    // story there loses a frame, as outside one.
+    for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
+        let painted = |mode| (format!("0 g\n1 0 0 XA\n1 w\n{}", linked_type(mode)), 2);
+        for (story, texts) in [painted("4"), painted("5"), painted("6"), (long.clone(), 1)] {
+            let r = legacy_read(&format!("q\n{open}\n{}f\n{story}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+            assert_eq!(unclipped_texts(&art(&r.doc)), texts, "{open}");
+            assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+        }
+    }
     // An opacity mask's art clips on its own, also on an object in wraparound text.
     let mask_art: String =
         format!("{}1 g\n{}f\n", point_type("7 Tr", "Hi"), rect_path(0.0, 0.0, 100.0, 100.0)).lines().map(|l| format!("%_{l}\n")).collect();
     let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
     let r = legacy_read(&format!("q\n*w\n{area}{square}{mask}*W\nQ\n"));
-    assert!(r.warnings.iter().filter(|w| *w == WARNING).count() == 1, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     let a = art(&r.doc);
-    let NodeKind::Group { children, .. } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    let NodeKind::Group { children: wrap, .. } = &children[0].kind else { panic!("{:?}", children[0].kind) };
+    let (_, clipped) = clip_and_art(&a[0]);
+    let NodeKind::Group { children: wrap, clip: false } = &clipped[0].kind else { panic!("{:?}", clipped[0].kind) };
     let Some(m) = wrap.iter().find_map(|n| n.extras().mask.clone()) else { panic!("{wrap:?}") };
     let NodeKind::Group { children: in_mask, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
     assert!(matches!(in_mask[0].kind, NodeKind::Text(_)) && in_mask.len() == 2, "{in_mask:?}");
+}
+
+/// Point and path masks move out of a group with an area mask that stays.
+#[test]
+fn legacy_wraparound_keeps_only_area_masks_after_earlier_wrap_objects() {
+    use vectorcraft_doc::TextKind;
+
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let on_path = "2 To\n1 0 0 1 0 0 0 Tp\n10 10 m\n110 10 L\nN\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Path) Tx\nTO\n";
+    for (text, painted) in [(point_type("4 Tr", "Point"), true), (on_path.to_string(), false)] {
+        let r = legacy_read(&format!("q\n*w\n{square}*W\n*w\n{area}{text}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (outer, clipped) = clip_and_art(&a[0]);
+        let NodeKind::Text(outer_text) = &outer.kind else { panic!("{outer:?}") };
+        assert!(match outer_text.kind {
+            TextKind::Point => painted,
+            TextKind::OnPath { .. } => !painted,
+            TextKind::Area { .. } => false,
+        });
+        assert_eq!(clipped.len(), 3, "{clipped:?}");
+        let (inner, wrapped) = clip_and_art(&clipped[1]);
+        assert!(matches!(&inner.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+        assert_eq!(wrapped.len(), 1, "{wrapped:?}");
+        assert_eq!([wrap_of(outer), wrap_of(inner)], [None; 2]);
+        assert!(wrap_of(&wrapped[0]).is_some());
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("does not clip the lifted type's paint")), painted, "{:?}", r.warnings);
+    }
+}
+
+/// Wraparound type masks stay in the kept art, and the following name applies to the whole legacy text object.
+#[test]
+fn legacy_text_keeps_wraparound_type_masks_inside_its_art() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let name = wrap_dictionary(&["(Legacy text) /String (AIArtName) ,"]);
+    for (before, after) in [("", ""), ("u\n", "U\n")] {
+        for mask in [area.clone(), format!("u\n{area}U\n")] {
+            let object = never_updated(&format!("{before}*w\n{mask}{square}*W\n{after}"));
+            let r = legacy_read(&format!("q\n{object}{name}{square}Q\n"));
+            let a = art(&r.doc);
+            let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{a:?}") };
+            let [object, _] = children.as_slice() else { panic!("{children:?}") };
+            assert_eq!(object.name.as_deref(), Some("Legacy text"));
+            let wrap = if before.is_empty() { object } else { &object.children().unwrap()[0] };
+            let (clip, clipped) = clip_and_art(wrap);
+            assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 1, "{wrap:?}");
+            assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+        }
+    }
+}
+
+/// Kept art in a legacy text dictionary can wrap area type when the object shows.
+#[test]
+fn legacy_text_passes_wrap_from_its_visible_art() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let object = never_updated(&format!("*w\n{square}*W\n"));
+    for (earlier, visible) in [(object.clone(), true), (format!("1 Xw\n{object}0 Xw\n"), false)] {
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\n{square}Q\n"));
+        let a = art(&r.doc);
+        let group = if visible { &a[0].children().unwrap()[1] } else { &a[0] };
+        assert!(matches!(clip_and_art(group).0.kind, NodeKind::Text(_)), "{group:?}");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), visible, "{earlier}: {:?}", r.warnings);
+    }
 }
 
 /// The clipping path and the other children of the clipping group `n`.
@@ -9697,6 +10334,148 @@ fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
     }
 }
 
+/// Unpainted area type in two linked areas, used as a mask, with large letters of `size` points in the first one.
+fn large_linked_type(size: u32) -> String {
+    linked_type("7").replace("(Linked )", "(HO )").replace("/_Helvetica 12 Tf", &format!("/_Helvetica {size} Tf"))
+}
+
+/// The groups of linked frames in `clip`, a clipping path made of type and paths: each has the ids of its frames in story
+/// order.
+#[track_caller]
+fn linked_stories_in(clip: &Node) -> Vec<Vec<vectorcraft_doc::NodeId>> {
+    let holds_type = |n: &Node| n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Text(_))));
+    let members = clip.children().into_iter().flatten().filter(|n| holds_type(n));
+    members.map(|n| linked_clip_frames(n).into_iter().rev().collect()).collect()
+}
+
+/// Area type in linked areas that is alone in a compound path is the clipping path itself, one group of its frames, which
+/// stay threaded. So it is in a group, a clipping group or a compound path there. An opacity mask of that group goes to
+/// every frame, and the type still clips.
+#[test]
+fn legacy_linked_area_type_alone_in_a_compound_path_clips_as_one_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    let mask = wraparound_opacity_mask(true, false);
+    let alone = [
+        (linked.clone(), 0),
+        (format!("u\n{linked}U\n"), 0),
+        (format!("q\n{linked}Q\n"), 0),
+        (format!("u\nq\n{linked}Q\nU\n"), 0),
+        (format!("*u\n{linked}*U\n"), 0),
+        (format!("u\n{linked}U\n{mask}"), 2),
+    ];
+    for (parts, masked) in alone {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        let frames: Vec<_> = linked_clip_frames(clip).into_iter().rev().collect();
+        assert_eq!((frames.len(), rest.len()), (2, 1), "{parts}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads, [frames], "{parts}");
+        assert_eq!(texts_in(clip).iter().filter(|n| n.extras().mask.is_some()).count(), masked, "{parts}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0, "{parts}");
+    }
+}
+
+/// Beside a path in a compound path, area type in linked areas is one part of the clipping path, as the letters of one text
+/// object are: the clip is what one compound path of those letters and the path gives. A path that winds against the letters
+/// cuts them, as any does under the even-odd rule.
+#[test]
+fn legacy_linked_area_type_in_a_compound_path_clips_with_its_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20);
+    let rect = [5.0, 10.0, 25.0, 45.0];
+    let in_rect = |p: Point| (5.0..25.0).contains(&p.x) && (55.0..90.0).contains(&p.y);
+    for (even_odd, with, type_first) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+        let path = clip_rect(rect, with);
+        let parts = if type_first { format!("{linked}{path}") } else { format!("{path}{linked}") };
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{parts}*U\n{square}Q\n", u8::from(even_odd)));
+        let label = format!("even-odd {even_odd}, with the letters {with}, type first {type_first}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{label}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (2, 1), "{label}: {:?}", a[0]);
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "{label}");
+        let cuts = even_odd || !with;
+        let counts = check_clip_area(clip, |lettered, p| if cuts { lettered != in_rect(p) } else { lettered || in_rect(p) });
+        assert_eq!(counts.map(|n| n > 0), [true, cuts, true, true], "{label}: {counts:?}");
+    }
+}
+
+/// Under nonzero, a path clips with linked type over the first frame, but warns and clips without type over the frame that
+/// winds against it. Under even-odd, the path clips with linked type in either place.
+#[test]
+fn legacy_linked_area_type_with_mixed_frame_orientations_clips_by_path_overlap() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20).replace("1 0 0 1 60 40 0 Tp", "-1 0 0 1 110 40 0 Tp");
+    for (x, over_mirrored) in [(5.0, false), (65.0, true)] {
+        let path = clip_rect([x, 10.0, x + 20.0, 45.0], true);
+        for rule in [0, 1] {
+            let r = legacy_read(&format!("{rule} XR\nq\n*u\n{linked}{path}*U\n{square}Q\n"));
+            let label = format!("{rule} XR, path at x {x}");
+            let unclips_type = rule == 0 && over_mirrored;
+            if unclips_type {
+                assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{label}: {:?}", r.warnings);
+            } else {
+                assert!(r.warnings.is_empty(), "{label}: {:?}", r.warnings);
+            }
+            let a = art(&r.doc);
+            let (clip, _) = clip_and_art(&a[0]);
+            assert_eq!(texts_in(clip).len(), if unclips_type { 0 } else { 2 }, "{label}");
+        }
+    }
+}
+
+/// Two linked stories in a compound path are two parts: where their letters lie over each other they clip under the nonzero
+/// winding number rule, and cut each other under the even-odd rule.
+#[test]
+fn legacy_linked_stories_in_a_compound_path_are_parts_of_their_own() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (linked, larger) = (large_linked_type(20), large_linked_type(24));
+    for even_odd in [false, true] {
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{linked}{larger}*U\n{square}Q\n", u8::from(even_odd)));
+        assert_eq!(r.warnings, Vec::<String>::new(), "even-odd {even_odd}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (4, 1), "even-odd {even_odd}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads.len(), 2, "even-odd {even_odd}");
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "even-odd {even_odd}");
+        let letters: Vec<_> = texts_in(clip).into_iter().map(vectorcraft_effects::clip_outline).collect();
+        let counts = check_clip_area(clip, |_, p| {
+            let over = letters.iter().filter(|l| covers(l, p)).count();
+            if even_odd { over % 2 != 0 } else { over > 0 }
+        });
+        assert_eq!(counts.map(|n| n > 0), [true, even_odd, false, true], "even-odd {even_odd}: {counts:?}");
+    }
+}
+
+/// Each layer's copy of a multi-layer mask that is a compound path with linked type has the frames of every story threaded on
+/// their own.
+#[test]
+fn a_multi_layer_mask_can_be_a_compound_path_with_linked_type() {
+    let linked = linked_type("7");
+    let path = clip_rect([5.0, 10.0, 25.0, 45.0], false);
+    for (parts, stories) in [(linked.clone(), 1), (format!("{linked}{path}"), 1), (format!("{path}{linked}{linked}"), 2)] {
+        let body = format!("{}Mb\n*u\n{parts}*U\nMd\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let r = read7(&body);
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert_eq!(r.doc.layers.len(), 2, "{parts}");
+        let mut threads = vec![];
+        for l in &r.doc.layers {
+            let [group] = l.children().unwrap().as_slice() else { panic!("{parts}: {l:?}") };
+            let (clip, art) = clip_and_art(group);
+            assert_eq!(art.len(), 1, "{parts}: {art:?}");
+            let alone = clip.children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_)));
+            let found = if alone { vec![linked_clip_frames(clip).into_iter().rev().collect()] } else { linked_stories_in(clip) };
+            assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), vec![2; stories], "{parts}");
+            threads.extend(found);
+        }
+        assert_eq!(r.doc.text_threads, threads, "{parts}");
+        let ids: std::collections::HashSet<_> = threads.iter().flatten().collect();
+        assert_eq!(ids.len(), 4 * stories, "each layer has frames of its own: {parts}");
+    }
+}
+
 /// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
 /// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
 #[test]
@@ -9788,8 +10567,10 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
     // The layer, the groups, the clipping group, the group over it that strokes need, the clipping path, a compound path and
     // a path.
     let most = vectorcraft_doc::MAX_DEPTH - 6;
-    for (groups, clips) in [(most, true), (most + 1, false)] {
-        let parts = format!("{}{}", point_type("7 Tr", "Hi"), rect(false).replace("W\n", ""));
+    // The group of a linked story's frames and a frame are as deep as a compound path and a path.
+    let (point, linked) = (point_type("7 Tr", "Hi"), linked_type("7"));
+    for (text, groups, clips) in [(&point, most, true), (&point, most + 1, false), (&linked, most, true), (&linked, most + 1, false)] {
+        let parts = format!("{text}{}", rect(false).replace("W\n", ""));
         let r = legacy_read(&format!("{}q\n*u\n{parts}*U\n{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
         let mut node = art(&r.doc)[0].clone();
         for _ in 0..groups {
@@ -15282,6 +16063,51 @@ fn an_envelope_s_contents_being_edited_are_not_read_as_art() {
     let a = art(&doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert_eq!(fill(&a[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+}
+
+/// Lifted type masks leave with an envelope's hidden group, and the surrounding clipping path still clips its drawn art.
+#[test]
+fn an_envelopes_hidden_group_takes_its_lifted_type_masks() {
+    let square = masked(20.0);
+    let path = format!("{}h W n\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let hidden =
+        on_hidden_lines(&format!("*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (AIDeformStyle) ,\n;\n", wrapped_area("4"), wrapped_area("7"),));
+    let r = legacy_read(&format!("q\n{path}{hidden}{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:?}");
+    let [drawn] = clipped else { panic!("{clipped:?}") };
+    assert!(matches!(drawn.kind, NodeKind::Path { clipping: false, .. }), "{drawn:?}");
+    // Later area type doesn't flow around the group that left, so it clips what is around its wraparound text.
+    let r = legacy_read(&format!("q\n{hidden}{square}*w\n{}{square}*W\nQ\n", wrapped_area("7")));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{clip:?}");
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// A perspective object's editing copy leaves with its lifted masks. Later area type clips its own objects alone, with a
+/// warning, whatever is before the copy.
+#[test]
+fn a_perspective_editing_copy_takes_its_lifted_type_masks() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let edit = on_hidden_lines(&format!(
+        "*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (PerspectivePluginGroup_EditingOriginalArt) ,\n;\n",
+        point_type("4 Tr", "Painted mask"),
+        point_type("7 Tr", "Mask"),
+    ));
+    let drawn = format!("u\n{square}U\n(Adobe Perspective Plugin Group) 1 0 0 XP\n");
+    let path = format!("{}h W n\n", rect_path(0.0, 0.0, 80.0, 80.0));
+    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    for earlier in [String::new(), format!("{square}{own}")] {
+        let r = legacy_read(&format!("q\n{path}{earlier}{edit}{drawn}*w\n{area}{square}*W\nQ\n"));
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:?}");
+        assert_eq!(texts_in(&a[0]).len(), 1, "{a:?}");
+        assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    }
 }
 
 /// `art` on `%_` lines.
@@ -22709,9 +23535,20 @@ fn copies_of_a_multi_layer_mask_of_type_count_its_characters_and_the_points_of_i
         format!("{}Mb\n{mask}Md\n{}{END7}{more}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("Z", 1))
     };
     let story = "a".repeat(20_000);
-    for mask in [linked, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
+    let compound = format!("*u\n{linked}{}*U\n", clip_rect([5.0, 10.0, 25.0, 45.0], true));
+    for mask in [linked, compound, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
         assert_eq!(read7(&body(&mask, 1)).doc.layers.len(), 3);
         let refused = read(mask_stream7(&body(&mask, 220)).as_bytes()).err();
+        assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
+    }
+    // A linked story is laid out through its frames, so its characters count once for each. Counted once, the 151 copies of
+    // these two frames of four points each would stay under 3.2 million.
+    let linked = linked_type("7").replace("(Linked )", &format!("({story})"));
+    let compound = format!("*u\n{linked}{}*U\n", clip_rect([5.0, 10.0, 25.0, 45.0], true));
+    for mask in [linked, compound] {
+        let doc = read7(&body(&mask, 1)).doc;
+        assert_eq!(doc.text_threads.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2], "each layer's copy has both frames");
+        let refused = read(mask_stream7(&body(&mask, 150)).as_bytes()).err();
         assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
     }
 }
@@ -23271,6 +24108,29 @@ fn the_asset_export_collection_opens_with_its_assets_and_their_art() {
     assert_eq!(asset_lefts(&read_ok(&format!("{record}{}", asset_art())).doc), [("Pair".to_string(), vec![10.0, 110.0])]);
     // Without the collection, there are no assets.
     assert!(read_ok(&asset_art()).doc.assets.is_empty());
+}
+
+/// An asset that names a stand-in holds the first type mask, with a warning when there are several.
+#[test]
+fn an_asset_that_names_a_group_of_type_masks_holds_the_first() {
+    let area = wrapped_area("7");
+    let square = masked(20.0);
+    let id = art_id(2);
+    for (member, second, warns) in [(2, area.as_str(), true), (2, "", false), (3, area.as_str(), false)] {
+        let record = asset_record(&[("1", "Mask", &[member])]);
+        let body = format!("{record}{}q\n*w\n{area}{second}*W\n{id}{square}Q\n{END7}", begin7("A", 0));
+        let r = read7(&body);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("leaves out type used as a mask")), warns, "{:?}", r.warnings);
+        if member == 2 {
+            let a = art(&r.doc);
+            let (first, _) = clip_and_art(&a[0]);
+            assert!(matches!(first.kind, NodeKind::Text(_)));
+            let [asset] = r.doc.assets.as_slice() else { panic!("{:?}", r.doc.assets) };
+            assert_eq!(asset.nodes, [first.id]);
+        } else {
+            assert!(r.doc.assets.is_empty());
+        }
+    }
 }
 
 /// Only the first `/Document` dictionary's Asset Export collection is read: when it has no assets,

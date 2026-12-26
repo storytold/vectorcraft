@@ -316,7 +316,8 @@ pub(super) enum Kind {
     Layer(Box<LayerAttrs>),
     Group,
     /// Wraparound text (`*w` … `*W`, version 7 specification §15.4.2): a group whose objects other
-    /// than its type are wrap objects.
+    /// than its type are wrap objects. Type masks move out of a visible group and stay inside a
+    /// hidden one ([`Reader::end_wraparound`]).
     Wrap,
     Compound,
     Clip,
@@ -343,6 +344,8 @@ pub(super) struct AddedParts {
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
     pub(super) own_mask: bool,
+    /// Are they the frames of one linked text object used as a mask?
+    pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
 }
@@ -379,6 +382,10 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
+    /// Does it hold wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`])?
+    pub(super) wraps: bool,
+    /// The value of `wraps` before the last container in it ended.
+    pub(super) wraps_below: bool,
     /// The objects that the last container in it added to this one.
     pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.

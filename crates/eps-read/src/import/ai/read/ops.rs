@@ -1150,7 +1150,8 @@ impl<'a> Reader<'a> {
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
             drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
-            let Some(look) = f.children.pop() else { return };
+            let Some(at) = f.children.len().checked_sub(1) else { return };
+            let look = super::containers::remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
             let mut object = put_back.map_or(object, |p| {
                 // What was found out about the group is about the drawn looks it held.
                 self.unread.forget(&p.group);
@@ -1257,11 +1258,10 @@ impl<'a> Reader<'a> {
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-                if empty {
-                    *look = object;
-                } else {
-                    f.children.push(object);
+                if empty && let Some(at) = f.children.len().checked_sub(1) {
+                    super::containers::remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
                 }
+                f.children.push(object);
                 return;
             }
             // The look and the type go into a group that has the transparency.

@@ -14,7 +14,7 @@
 //! - Groups `u` … `U`, compound paths `*u` … `*U`, clipping groups `q` … `Q` (the path painted
 //!   with `W` clips); a group's transparency and name follow its end. A wraparound group `*w` …
 //!   `*W` (version 7 specification §15.4.2) is a group whose objects other than its type wrap
-//!   area type, with no offset.
+//!   area type, with no offset. Type masks clip around a visible group and stay inside a hidden group.
 //! - Paths: `m`, `l`/`L`, `c`/`C`, `v`/`V`, `y`/`Y`, painted by `N n F f S s B b` (lower case
 //!   closes), `(op) *` for a guide. A segment's operator in lower case makes the anchor it ends on
 //!   smooth, in upper case a corner; a closed path's first anchor takes the kind of the segment
@@ -1182,8 +1182,14 @@ struct Reader<'a> {
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
-    /// are one clipping path ([`Self::group_linked_type`]).
+    /// are one clipping path ([`Self::group_linked_type`]), or one member of a compound clipping path
+    /// ([`Self::type_shape`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The type used as a mask that went out of wraparound text ([`Self::end_wraparound`]), each with the group of the
+    /// other objects of that text, until the container around them ends.
+    wrapped_masks: HashMap<NodeId, NodeId>,
+    /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
+    shared_type_stand_ins: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
     layer_marks: HashMap<NodeId, LayerMark>,
     /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
@@ -1575,6 +1581,8 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            wrapped_masks: HashMap::new(),
+            shared_type_stand_ins: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),
             type_paints: HashMap::new(),
