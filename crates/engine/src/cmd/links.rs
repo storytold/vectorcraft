@@ -4815,16 +4815,17 @@ impl ReadAhead {
     }
 
     /// The file as [`read_ahead`] (`again`) reads it now, when inks of its image become other colors in
-    /// the color settings of `policies`. One that can't be read again keeps the colors it has
-    /// ([`fileio::InkColors::kept`]).
+    /// the color settings of `policies`. One that can't be read again, or whose content changed since,
+    /// keeps the image and the colors it has ([`fileio::InkColors::kept`]).
     fn for_policies(self, policies: &fileio::ImagePolicies, again: impl FnOnce() -> Option<Self>) -> Self {
         if self.follows(policies) {
             return self;
         }
         let now = policies.color_settings();
         let changed = self.inks.as_ref().is_some_and(|inks| inks.changed(now));
-        let read = if changed { again() } else { None };
-        read.unwrap_or_else(|| Self { inks: self.inks.map(|inks| inks.kept(now)), read: self.read })
+        let again = if changed { again() } else { None };
+        let same_content = again.filter(|again| again.read.0.hash == self.read.0.hash);
+        same_content.unwrap_or_else(|| Self { inks: self.inks.map(|inks| inks.kept(now)), read: self.read })
     }
 }
 
@@ -4884,9 +4885,9 @@ impl EmbedRead {
     /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
     /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among
     /// `earlier_files` is read again only when inks of its image became RGB in color settings that give
-    /// them other colors than the document's; it keeps the colors it has when it can't be read again. An
-    /// image among `earlier`, made for the same policies, is not converted again. Whatever else those two
-    /// hold is dropped.
+    /// them other colors than the document's; it keeps the image and the colors it has when it can't be
+    /// read again or its content changed since. An image among `earlier`, made for the same policies, is
+    /// not converted again. Whatever else those two hold is dropped.
     fn make(
         links: EmbedLinks,
         policies: fileio::ImagePolicies,
@@ -6234,6 +6235,59 @@ mod tests {
         assert!(has_inks(&inks), "the image of the first read");
         assert!(!has_inks(&png(4, 4, RED)), "a file without inks");
         assert!(has_inks(&inks), "decoded again");
+    }
+
+    /// A file read ahead of an embed is read again for other color settings only while it holds the
+    /// content that was read: when another program has replaced it since, the embed keeps the image it
+    /// read, with the colors that image had and the note about them.
+    #[test]
+    fn an_embed_keeps_the_file_it_read_when_the_file_is_replaced_before_its_inks_change_color() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK};
+        use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+        let dir = Folder::new("ink-colors-replaced");
+        let path = dir.file("pic.tif");
+        let inks = |width: u32, height: u32| {
+            let data = [0u8, 128, 0, 200, 128].repeat((width * height) as usize);
+            let image = Image { width, height, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+            tiff(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap()
+        };
+        let policies =
+            |cmyk: &str| fileio::ImagePolicies::with(Arc::new(Cms::new(&ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+        let first = inks(4, 4);
+        write(&path, &first);
+        let d = linked_under_old_key(&dir, &[("pic.tif", &first)]);
+        let shown = || EmbedShown { images: vec![], files: groups(&d, None), path: None, links_from: None };
+        // Whether the note is given, and the size and the content of the image embedded.
+        let embedded = |read: &EmbedRead| {
+            let ahead = read.files.values().next().unwrap().as_ref().unwrap();
+            let (link, img) = &ahead.read;
+            let noted = ahead.inks.as_ref().and_then(fileio::InkColors::note).is_some();
+            (noted, (img.width, img.height), link.hash.clone(), img.blob.bytes.clone())
+        };
+        let ahead = || EmbedRead::make(EmbedLinks(vec![]), policies(GENERIC_CMYK), shown(), FileReads::new(), MadeImages::new()).unwrap();
+        let read = ahead();
+        let before = embedded(&read);
+        let device = policies(DEVICE_CMYK);
+        assert!(!read.follows(&device), "the inks have other colors there");
+
+        // A file with inks, and one without.
+        for other in [inks(2, 8), png(40, 20, RED)] {
+            write(&path, &first);
+            let read = ahead();
+            write(&path, &other);
+            let read = read.with_shown(policies(DEVICE_CMYK), shown()).unwrap();
+            assert!(read.files.values().flatten().all(|ahead| ahead.follows(&device)), "not tried again");
+            let (noted, size, hash, bytes) = embedded(&read);
+            assert!(noted, "the image keeps its old colors, and the note tells it");
+            assert_eq!((size, hash), (before.1, before.2.clone()), "the file that was read");
+            assert!(bytes == before.3, "the pixels that were read");
+        }
+
+        write(&path, &first);
+        let read = ahead().with_shown(policies(DEVICE_CMYK), shown()).unwrap();
+        let (noted, size, _, bytes) = embedded(&read);
+        assert_eq!((noted, size), (false, before.1), "the same file is read again");
+        assert!(bytes != before.3, "with the colors of its inks there");
     }
 
     #[test]

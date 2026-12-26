@@ -16733,7 +16733,10 @@ same name and content in another folder, or is at the same path with other conte
 links it to the first file again. Undo of the relink brings back the link that is embedded. An object that
 `links.update` reads again meanwhile is embedded as its file is now, also when it found the file in another folder, and
 so is an image that a data set gives the path it already has. The colors of a file read again are converted in the
-background too. `links.embed` embeds before it returns.
+background too. The file of an image that shows its saved preview is read to embed it. When that file is a CMYK one with
+transparency, it becomes RGB as it is read, and is read again when the CMYK color settings change meanwhile to ones that
+give it other colors. When it has other content by then or can't be read, the image that was read first is embedded with
+the colors it has, and a warning says so. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
