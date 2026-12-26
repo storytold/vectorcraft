@@ -4714,7 +4714,7 @@ fn outline_kept_text(
     let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
     match outline_text_in_place(d, id, live_clips, outlined, finish) {
         // Output draws such type live.
-        Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => Err(EngineError::Other(TOO_MANY_GRAPHICS.into())),
+        Ok(out) if regions.is_none() && live_clips.graphics_stay(d, id, shows, out.as_ref()) => Err(EngineError::Other(TOO_MANY_GRAPHICS.into())),
         Ok(out) => Ok(out),
         // For output, the plan has reported each of these objects that shows on a page. As
         // there, one that clips for a group or layer at 0% opacity counts when strokes become
@@ -5502,6 +5502,43 @@ mod tests {
         assert_eq!(live.len(), 2);
         assert_eq!(reported.len(), live.len());
         assert_eq!(reported.into_iter().collect::<HashSet<_>>(), live);
+    }
+
+    #[test]
+    fn flatten_refuses_when_a_later_clipping_frame_exceeds_the_graphics_budget() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let first = TextObject::point((10.0, 30.0).into(), "A", style.clone());
+        let first = Node::new(d.alloc_id(), NodeKind::Text(Box::new(first)));
+        let mut second = TextObject::point((10.0, 60.0).into(), "B", style);
+        second.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut second = Node::new(d.alloc_id(), NodeKind::Text(Box::new(second)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        second.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        second.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let frames = [first.id, second.id];
+        let targeted = HashSet::from(frames);
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        assert!(kept.steps.iter().filter_map(Step::text_id).eq(frames));
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let error = outline_kept(&mut d, &[], kept, &options, None, &mut work, &targeted).unwrap_err();
+
+        assert!(matches!(error, EngineError::Other(message) if message == TOO_MANY_GRAPHICS));
     }
 
     /// Raster coverage and plain art of a clip group that type clips look as the group does, with

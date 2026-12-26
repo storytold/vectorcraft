@@ -1252,8 +1252,41 @@ fn creating_outlines_of_one_overlapping_clipping_frame_requires_all_linked_type(
     assert_eq!(state(&s), before, "nothing changed, so there is no undo step");
 }
 
-/// The group of a painted story can be a clipping path again after Release Clipping Mask, and when it is moved out of its clip
-/// group. It then clips without paint, as any group does.
+#[test]
+fn an_ordinary_group_mask_keeps_its_type_frame_paint() {
+    let _fonts = adding_fonts();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 180, "height": 180})).unwrap());
+    let params = json!({"x": 430, "y": 280, "text": "HEO", "size": 32, "area": {"width": 110, "height": 65}});
+    let text = id(s.execute("text.create", &params).unwrap());
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    let group = id(s.execute("object.group", &json!({})).unwrap());
+    let frame = s
+        .edit("Paint the type frame", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(text)).unwrap().kind else { panic!("type") };
+            framed(t);
+            Ok(t.type_path_paint.clone())
+        })
+        .unwrap();
+    let mask = id(s.execute("object.clippingMask.make", &json!({"ids": [art, group]})).unwrap());
+    for clips in [true, false] {
+        let doc = &s.doc().unwrap().doc;
+        let mut without = Document::clone(doc);
+        let NodeKind::Text(t) = &mut without.node_mut(NodeId(text)).unwrap().kind else { panic!("type") };
+        assert_eq!(t.type_path_paint.take(), frame, "clips: {clips}");
+        assert_eq!(picture(doc).pixels == picture(&without).pixels, clips, "clips: {clips}");
+        if clips {
+            s.execute("select.set", &json!({"ids": [mask]})).unwrap();
+            s.execute("object.clippingMask.release", &json!({})).unwrap();
+        }
+    }
+}
+
+/// The group of a painted story can be a clipping path again after Release Clipping Mask, and when it
+/// is moved out of its clip group. It then clips without paint, as any group does, and the paint of
+/// its frames shows again after the next release.
 #[test]
 fn a_painted_story_that_no_longer_clips_can_be_made_a_mask_again() {
     let _fonts = adding_fonts();
@@ -1289,11 +1322,8 @@ fn a_painted_story_that_no_longer_clips_can_be_made_a_mask_again() {
         assert!(doc.node(again).is_none(), "released: {released}: the remade mask is taken apart");
         for frame in [first, second] {
             let NodeKind::Text(t) = &doc.node(frame).unwrap().kind else { panic!("type") };
-            assert!(t.type_path_paint.is_none(), "released: {released}: frame {frame:?} has no frame paint");
+            assert!(t.type_path_paint.is_some(), "released: {released}: frame {frame:?}");
         }
-        let mut hidden = Document::clone(doc);
-        hidden.node_mut(story).unwrap().visible = false;
-        assert!(picture(doc).pixels == picture(&hidden).pixels, "released: {released}: the story paints nothing");
     }
 }
 

@@ -307,14 +307,11 @@ fn check_clipping_group(g: &Node) -> Result<()> {
     Ok(())
 }
 
-/// Clip to the overlap of the group's visible members and remove the members' paint, including text frame paint.
+/// Clip to the overlap of the group's visible members, taking away the members' paint. The paint of
+/// text frames stays, hidden while the group clips.
 fn as_clipping_group(g: &mut Node) {
     for c in g.children_mut().into_iter().flatten() {
-        let c = Arc::make_mut(c);
-        unpaint(c);
-        if let NodeKind::Text(t) = &mut c.kind {
-            t.type_path_paint = None;
-        }
+        unpaint(Arc::make_mut(c));
     }
     let marks = g.extras_mut();
     (marks.clip_intersect, marks.clip_pieces) = (true, false);

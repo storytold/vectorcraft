@@ -1953,6 +1953,8 @@ pub(crate) struct LiveClipWork {
     graphics: Cell<u64>,
     /// Objects left for the outlines of the other type with inline graphics.
     hidden_graphics: Cell<u64>,
+    /// Whether visible paint copies in the current separation stay live because of their graphics.
+    separated_graphics_stay: Option<bool>,
     refused: HashSet<NodeId>,
     /// How the layers of the document show.
     layers: LayersShow,
@@ -1977,6 +1979,7 @@ impl LiveClipWork {
             hidden: limit,
             graphics: Cell::new(limit),
             hidden_graphics: Cell::new(limit),
+            separated_graphics_stay: None,
             refused: HashSet::new(),
             layers: LayersShow::default(),
             regions,
@@ -2027,11 +2030,14 @@ impl LiveClipWork {
         self.visible(d, id) && !type_unpainted(d, id) && reaches()
     }
 
-    /// Whether type `id` of `d`, which showed ([`Self::shows`]) before [`outline_text_in_place`] made
-    /// `out` of it, still paints as type: no objects are left for its inline graphics, which its shape
-    /// effect would miss as instances.
-    pub(super) fn graphics_stay(&self, d: &Document, id: NodeId, out: Option<&OutlinedInPlace>) -> bool {
-        self.graphics.get() == 0
+    /// Whether visible type stays live because its inline graphics exceed the budget.
+    /// For separated paint, check all the copies. Otherwise, `showed` describes `id` before outlining.
+    pub(super) fn graphics_stay(&self, d: &Document, id: NodeId, showed: bool, out: Option<&OutlinedInPlace>) -> bool {
+        if let Some(stays) = self.separated_graphics_stay {
+            return stays;
+        }
+        showed
+            && self.graphics.get() == 0
             && match out {
                 Some(out) => out.painted.iter().any(needs_graphics_art),
                 None => d.node(id).is_some_and(needs_graphics_art),
@@ -2105,16 +2111,20 @@ pub(crate) fn outline_text_in_place(
     outlined: &dyn Fn(NodeId) -> bool,
     finish: &dyn Fn(&mut Node),
 ) -> Result<Option<OutlinedInPlace>, TooManyLiveObjects> {
+    work.separated_graphics_stay = None;
     let Ok(pieces) = separate_clipping_pieces(d, id, &|other| other == id || outlined(other)) else { return Ok(None) };
     // The copies are ordinary art, in no clipping path. One that can't be outlined is among what the type
     // paints, as type.
     let mut stayed = vec![];
+    let mut visible_graphics_stay = false;
     for (_, copy) in pieces.iter().flat_map(|p| &p.copies) {
         let graphics = work.graphics_left(d, *copy);
         if outline_text_as(d, *copy, Clips::Nothing, None, graphics, finish).is_none() {
+            visible_graphics_stay |= graphics.get() == 0 && d.node(*copy).is_some_and(needs_graphics_art) && work.shows(d, *copy);
             stayed.extend(d.node(*copy).cloned());
         }
     }
+    work.separated_graphics_stay = pieces.as_ref().map(|_| visible_graphics_stay);
     let clips = clips_by(d, id);
     let live = match clips {
         Clips::Part { holder, live: Some(live) } => work.region(d, holder, live)?,
@@ -6067,8 +6077,8 @@ mod tests {
             visible: true,
         });
         assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| false, &|_| {}).unwrap().is_none());
-        assert!(work.graphics_stay(&shaped, texts[3], None));
-        assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], None), "the limit is not reached");
+        assert!(work.graphics_stay(&shaped, texts[3], true, None));
+        assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], true, None), "the limit is not reached");
         shaped.node_mut(texts[3]).unwrap().visible = false;
         assert!(!work.shows(&shaped, texts[3]), "hidden type");
         shaped.node_mut(texts[3]).unwrap().visible = true;
@@ -6086,7 +6096,7 @@ mod tests {
                 outline_text_in_place(&mut d, texts[3], &mut work, &|_| false, &|_| {})
             })
             .unwrap();
-            (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], out.as_ref()))
+            (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], true, out.as_ref()))
         };
         let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);
         let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
