@@ -45,6 +45,8 @@ struct Builder {
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
+    /// Linked images placed so far.
+    images_linked: usize,
     /// What every linked image shows until its file is read, and the hash of it.
     placeholder: Option<(Arc<Vec<u8>>, String)>,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
@@ -76,6 +78,7 @@ impl Builder {
             images: HashMap::new(),
             image_bytes: IMAGE_BYTES,
             images_lost: 0,
+            images_linked: 0,
             placeholder: None,
             arrows: HashMap::new(),
         }
@@ -148,14 +151,15 @@ impl Builder {
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
             }
             Item::ClipGroup { clip, children } => {
-                let lost = self.images_lost;
-                let mut nodes = Vec::new();
-                nodes.push(self.path_node(clip, true, false));
-                nodes.extend(children.iter().filter_map(|k| self.item(k)));
-                if self.images_lost > lost && nodes.iter().all(|n| draws_nothing(n)) {
+                let (lost, linked) = (self.images_lost, self.images_linked);
+                let art: Vec<_> = children.iter().filter_map(|k| self.item(k)).collect();
+                if self.images_lost > lost && art.iter().all(|n| draws_nothing(n)) {
                     // The shape shows its own paint in place of the image it lost.
                     return Some(self.path_node(clip, false, true));
                 }
+                // The file of a linked image can be missing, so the shape keeps its own fill under it.
+                let mut nodes = vec![self.path_node(clip, true, self.images_linked > linked)];
+                nodes.extend(art);
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
             }
             Item::Blend { ends, steps } => {
@@ -246,6 +250,7 @@ impl Builder {
         // The file is looked for beside the drawing too.
         let link = Some(LinkInfo { relative: Some(file.name.clone()), ..LinkInfo::new(path) });
         let object = ImageObject { key, width: MISSING_SIDE, height: MISSING_SIDE, xf, link, placement: Default::default(), pixels: None };
+        self.images_linked += 1;
         Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
@@ -696,13 +701,16 @@ mod tests {
 
     /// The placeholder of a missing file is art, so the shape around it still clips it.
     #[test]
-    fn a_shape_filled_with_a_linked_image_still_clips_it() {
+    fn a_shape_clips_the_linked_image_inside_it_and_keeps_its_own_fill() {
         let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
         let mut builder = Builder::new(Document::new(100.0, 80.0));
-        let picture = Item::Image(linked("logo.tif", None));
+        let picture = Item::Group(vec![Item::Image(linked("logo.tif", None))]);
         let node = builder.item(&Item::ClipGroup { clip: square(red), children: vec![picture] }).unwrap();
         let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
-        assert_eq!(children.len(), 2);
+        let [shape, _] = children.as_slice() else { panic!("{children:?}") };
+        assert!(matches!(shape.kind, NodeKind::Path { clipping: true, .. }), "{:?}", shape.kind);
+        let [AppearanceItem::Fill(fill)] = shape.appearance.items.as_slice() else { panic!("{:?}", shape.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(red)));
     }
 
     #[test]
