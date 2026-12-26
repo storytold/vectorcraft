@@ -430,9 +430,13 @@ impl OwnRaster {
 }
 
 /// The visible raster effects of `item`, a fill or stroke of `n`, as they are drawn: following its
-/// own Transform effects and `n`'s.
+/// own Transform effects and `n`'s. Type that is outlined only for them does not draw the item's own
+/// Transform effects, so they do not follow those ([`crate::painted_row_effects`]).
 fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<RasterFx> {
-    raster_effects_of(&item_effects_in(&n.appearance.effects, item.effects(), n.id.0), n.id.0)
+    let own = item.effects();
+    let for_rows = || has_type_row_raster(n) && !has_geometry(&n.appearance.effects) && n.projection().is_none() && !has_item_geometry(n);
+    let own = if has_geometry(own) && for_rows() && !crate::has_solid(n) { crate::painted_row_effects(own) } else { own.into() };
+    raster_effects_of(&item_effects_in(&n.appearance.effects, &own, n.id.0), n.id.0)
 }
 
 /// See [`OwnRaster`].

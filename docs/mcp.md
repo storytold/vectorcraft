@@ -11961,7 +11961,9 @@ holds inline graphics, those effects are drawn and exported only when the type h
 of its own.
 A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
 fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
-Appearance keeps that place too.
+Appearance keeps that place too. On a zero-width stroke of type, an effect that paints without input, such as
+Rasterize with a white background, does not have the type drawn as its outlines, so type that is drawn live leaves it
+out. On a zero-width stroke of a path it is drawn.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
