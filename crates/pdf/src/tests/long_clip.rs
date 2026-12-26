@@ -13,6 +13,7 @@ use vectorcraft_doc::{
     OpacityMask, PatternDef, StrokeAlign, StrokeLayer, TextObject,
 };
 
+use super::tagged::{link_tree, type_at};
 use crate::*;
 
 /// The outline of one path that a renderer of 2^22 pixels along a path draws whole at 2400 dpi.
@@ -179,6 +180,20 @@ fn an_opaque_image_in_two_clipping_paths_is_drawn_part_by_part_in_both() {
         assert!(of_path(1) >= rows * 1200.0, "{pitch}: {outlines:?}");
         assert!(of_path(2) >= 1200.0 * 600.0 / pitch, "{pitch}: {outlines:?}");
     }
+}
+
+#[test]
+fn a_link_on_an_inner_clipping_path_is_read_where_the_parts_are_drawn() {
+    let mut d = squares(300, 255, |_, _| {});
+    in_bars(&mut d, 100.0, |clip, _| clip.edit_attrs(|a| a.url = "https://example.com/clip".into()));
+    let layer = d.default_layer();
+    for (index, y, text) in [(0, 100.0, "Below"), (2, 140.0, "Above")] {
+        let mut n = type_at(y, text);
+        n.id = d.alloc_id();
+        d.insert(layer, index, n).unwrap();
+    }
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/clip)[https://example.com/clip]]", r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({"compatibility": "1.7"})), tree);
 }
 
 /// Two paths are divided together: an inner one that needs too many parts for the page is in few enough

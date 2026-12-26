@@ -3702,6 +3702,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// strokes. Frame artwork paints before that clip group; a clipping layer keeps its ruler guides
 /// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
 /// clip group. The other members stay as they are. Hidden type paints nothing.
+/// When type has both fills and strokes, Expand Appearance keeps its slice on the fills alone,
+/// while document export keeps it on both parts so each link has its description.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let Some(first) = n.children().and_then(|ch| ch.first()).filter(|_| n.clips()) else { return };
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
@@ -3712,6 +3714,12 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         return;
     }
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    if paint.fill.is_some()
+        && !crate::bake::baking_for_export()
+        && let Some(stroke) = paint.stroke.as_mut().filter(|s| s.extras().slice.is_some())
+    {
+        stroke.extras_mut().slice = None;
+    }
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
     let Some(clip) = clip_region_path(first) else {
         *n = without_clip_region(n.clone(), background, None);
@@ -4154,11 +4162,16 @@ pub(crate) fn project_onto_plane(art: &mut Node, n: &Node, doc: Option<&Document
 }
 
 /// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
-/// among them) when `n` is drawn through its outlines ([`needs_outline`]). The pieces of a path or
-/// compound path are copies of it that have its attributes already.
+/// among them) and slice options for replacement art when `n` is drawn through its outlines
+/// ([`needs_outline`]). The pieces of a path or compound path are copies of it that have them already.
 fn with_attributes(mut art: Node, n: &Node) -> Node {
-    if needs_outline(n) && n.extras().attrs.is_some() {
-        art.extras_mut().attrs = n.extras().attrs.clone();
+    if needs_outline(n) {
+        if n.extras().attrs.is_some() {
+            art.extras_mut().attrs = n.extras().attrs.clone();
+        }
+        if n.extras().slice.is_some() {
+            art.extras_mut().slice = n.slice_for_art();
+        }
     }
     art
 }
@@ -4207,8 +4220,8 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// reflected and scaled with it ([`follow_art`], and [`map_filters`] for SVG filters), and then
 /// reshaped by the geometry effects after it. The art keeps `n`'s id and carries the raster effects
 /// from `t` on, without `n`'s name, visibility, lock, transparency and opacity mask, and the copies
-/// of type, an image or a symbol instance are without its attributes. The copies stop where
-/// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before `t`
+/// of type, an image or a symbol instance are without its attributes and slice options. The copies
+/// stop where [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before `t`
 /// make each copy of a path an object of its own ([`copy_leaf`]). Type, an image or a symbol
 /// instance becomes its art through `outlined` ([`as_art_carrying`]) before it is copied: type as its
 /// outlines, an image in its frame and an instance as its symbol's art, whose members take their
@@ -4247,7 +4260,7 @@ fn copied_raster_art(
             (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);
             let mut extras = art.extras_mut();
-            (extras.mask, extras.attrs) = (None, None);
+            (extras.mask, extras.attrs, extras.slice) = (None, None, None);
             drop(extras);
             (art, carry)
         }

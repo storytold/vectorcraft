@@ -106,6 +106,7 @@ impl<'a> Exporter<'a> {
             invisible: false,
             tagging: crate::tags::Tagging::Off,
             tags: vec![],
+            linked: crate::tags::PageLinks::default(),
             inline_depth: 0,
             pattern_depth: 0,
             left_out: HashSet::new(),

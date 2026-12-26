@@ -326,6 +326,7 @@ impl<'a> LiveInstances<'a> {
             art.appearance.effects = symbol_overrides::art_effects(n);
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
+            art.extras_mut().slice = if n.slice_for_art().is_some() { n.extras_mut().slice.take() } else { None };
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = usize::from(n.clips());

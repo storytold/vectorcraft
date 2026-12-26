@@ -1788,8 +1788,8 @@ pub fn dot_nodes(layers: Vec<(PathData, Color)>, mono: bool, id: &mut dyn FnMut(
 }
 
 /// `n` split for its halftone: the object the effect samples (`n` visible, without its Vector
-/// Halftone effects, transparency, mask and link) and an empty group that takes over its identity,
-/// transparency, mask and link, for the dots.
+/// Halftone effects, transparency, mask and link) and an empty group for the dots that takes over
+/// its identity, transparency, mask, link and slice options for replacement art.
 pub fn split(n: &Node) -> (Node, Node) {
     let mut object = n.clone();
     object.appearance.effects.retain(|e| e.id != HALFTONE);
@@ -1807,6 +1807,9 @@ pub fn split(n: &Node) -> (Node, Node) {
         g.extras_mut().graph_design_art = true;
     }
     g.extras_mut().attrs = object.extras_mut().attrs.take();
+    if object.slice_for_art().is_some() {
+        g.extras_mut().slice = object.extras_mut().slice.take();
+    }
     (object, g)
 }
 

@@ -3225,10 +3225,20 @@ stroke), are written out of character order or in separate passes along a curved
 or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
 Arabic or Hebrew mark is painted apart from its letter,
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
-pattern tile or brush art isn't in the tree, nor are links. Type that a geometry effect turned into paths, or that a
+pattern tile or brush art isn't in the tree. Type that a geometry effect turned into paths, or that a
 raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
 Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
 it out, each has all its characters.
+Each link of an object's URL has a paragraph with a `/Link` element that names the link annotation in an object
+reference (ISO 32000-1, 14.7.4.3 and 14.8.4.4.2), and the annotation's `/StructParent` leads back to it. The rest is
+VectorCraft's own rule. The type objects of the linked object are `/Span` elements in the `/Link` instead of paragraphs,
+each in the innermost link around it, and the link is read where the first of them is. The type in a symbol instance is
+in the instance's link. A link over no type is read where its object lies in the stack, and its alternate text (`/Alt`) is
+the description of the object's Image slice (Slice Options › Alt), or its address if the description is absent, blank,
+or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at
+most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
+written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
+or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is

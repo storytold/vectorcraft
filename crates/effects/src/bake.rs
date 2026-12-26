@@ -171,6 +171,8 @@ thread_local! {
     /// Whether [`bake_node`] is baking inside an object the export does not write ([`unwritten`]),
     /// where no instance is placed.
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a whole document is baking for export.
+    static FOR_EXPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`bake_node`] is baking the clipping path of a clip group or clipping layer, where
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -272,6 +274,25 @@ impl Drop for Written {
     fn drop(&mut self) {
         UNWRITTEN.with(|c| c.set(self.0));
     }
+}
+
+/// Sets [`FOR_EXPORT`] until it is dropped.
+struct ForExport(bool);
+
+impl ForExport {
+    fn enter() -> Self {
+        Self(FOR_EXPORT.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ForExport {
+    fn drop(&mut self) {
+        FOR_EXPORT.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn baking_for_export() -> bool {
+    FOR_EXPORT.with(std::cell::Cell::get)
 }
 
 /// Whether art shows, for the count of [`group_effects_left_out`].
@@ -688,10 +709,10 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
-/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes,
-/// and the knockout between the copies off, as the canvas draws them. Writers expand a Repeater
-/// without the boundary's effects. `None` for other objects and inside an object the export leaves
-/// out ([`UNWRITTEN`]).
+/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes
+/// and slice options, and the knockout between the copies off, as the canvas draws them. Writers
+/// expand a Repeater without the boundary's effects. `None` for other objects and inside an object
+/// the export leaves out ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
@@ -699,6 +720,7 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     let mut m = crate::expanded_live_group(Some(d), n);
     take_live_effects(d, &mut m, n, baking_clipping_path());
     m.extras_mut().attrs = n.extras().attrs.clone();
+    m.extras_mut().slice = n.slice_for_art();
     m.knockout = Knockout::Off;
     Some(bake_node(d, &m).unwrap_or(m))
 }
@@ -1026,7 +1048,7 @@ fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
 /// places, as the art it draws: the symbol's art with the instance's own appearance changes and
 /// its stain ([`vectorcraft_doc::symbol_overrides::instance_art`]), placed by the instance as the exporters
 /// place it, in a group with the instance's id, name, visibility, transparency, opacity mask,
-/// raster effects and attributes (its URL among them). The art is placed before its effects are baked, as the canvas draws it, so an
+/// raster effects, attributes (its URL among them) and slice options. The art is placed before its effects are baked, as the canvas draws it, so an
 /// instance that scales its art does not scale what its effects do. `None` for other objects,
 /// for instances the export does not write ([`unwritten`], hidden or inside such an object), for
 /// instances nested [`vectorcraft_doc::depth::MAX_DEPTH`] deep in such art, and when the art
@@ -1087,10 +1109,11 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
 }
 
 /// `placed`, the art symbol instance `n` places, in a group with `n`'s id, name, visibility,
-/// transparency, opacity mask, raster effects and attributes.
+/// transparency, opacity mask, raster effects, attributes and slice options.
 fn group_of_placed(n: &Node, placed: Node) -> Node {
     let mut g = dressed(Node::group(n.id, vec![Arc::new(placed)]), n);
     g.extras_mut().attrs = n.extras().attrs.clone();
+    g.extras_mut().slice = n.slice_for_art();
     g
 }
 
@@ -1368,7 +1391,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
     // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
-    if let Some(m) = crop_marks_art(n) {
+    if let Some(mut m) = crop_marks_art(n) {
+        // The export group holds the slice options that describe its link.
+        if let Some(slice) = n.slice_for_art()
+            && let Some(object) = m.children_mut().and_then(|children| children.first_mut())
+        {
+            Arc::make_mut(object).extras_mut().slice = None;
+            m.extras_mut().slice = Some(slice);
+        }
         // The group of the two takes the place of the object.
         let _around = AtPlace::at(place.0);
         let _members = AtPlace::enter(&m);
@@ -1743,15 +1773,18 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     Some(crate::reshape::wrap_clip(n, m, members, None, stroke))
 }
 
-/// `part`, or when it has attributes or there is a `name`, a group of `part` that has them instead.
+/// `part`, or when it has attributes or there is a `name`, a group of `part` that has them instead,
+/// with its slice options for replacement art.
 fn identified(mut part: Node, name: Option<String>) -> Node {
     if name.is_none() && part.extras().attrs.is_none() {
         return part;
     }
     let attrs = part.extras_mut().attrs.take();
+    let slice = if part.slice_for_art().is_some() { part.extras_mut().slice.take() } else { None };
     let mut group = Node::group(part.id, vec![Arc::new(part)]);
     group.name = name;
     group.extras_mut().attrs = attrs;
+    group.extras_mut().slice = slice;
     group
 }
 
@@ -2220,8 +2253,9 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
     extras.trace = None;
     extras.wrap = None;
     extras.graph = None;
-    // The group keeps the URL (one link around the pieces).
+    // The group keeps the URL (one link around the pieces) and is the one slice.
     extras.attrs = None;
+    extras.slice = None;
     drop(extras);
     out
 }
@@ -2779,6 +2813,7 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
+    let _export = ForExport::enter();
     bake_with_faces(doc, placing, &[])
 }
 
