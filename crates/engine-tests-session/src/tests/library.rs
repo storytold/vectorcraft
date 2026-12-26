@@ -2688,7 +2688,7 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a, "to": "Nope"}), "no library `Nope`"),
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
         // The current library, `To`, has the item.
-        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` is a library's id or name"),
+        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` must be a string"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
@@ -2865,6 +2865,10 @@ fn several_items_are_placed_or_deleted_at_once() {
         ("library.moveItem", json!({"items": [c("A"), p], "before": "D"})),
         ("library.moveItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.moveItem", json!({"items": []})),
+        // Left out, `group` takes `A` out of its group, and `before` leaves it where it is.
+        ("library.moveItem", json!({"items": [c("A")], "group": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "before": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "after": ["D"]})),
         ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
         ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.removeItem", json!({"items": []})),

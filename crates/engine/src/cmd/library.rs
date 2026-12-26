@@ -1428,13 +1428,17 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The library `p` names (`library`: id or name), else the current one. A `library` that is not text
-/// is an error.
-fn library_id(s: &Session, p: &Value, cmd: &str) -> Result<String> {
-    if p.get("library").is_some_and(|v| !v.is_string() && !v.is_null()) {
-        return Err(bad(cmd, "`library` is a library's id or name"));
+/// `p`'s optional string `key`; `None` when it is left out or null, and an error for any other value.
+fn string_opt<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    match p.get(key) {
+        None | Some(Value::Null | Value::String(_)) => Ok(str_param(p, key)),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
     }
-    match str_param(p, "library") {
+}
+
+/// The library `p` names (`library`: id or name), else the current one.
+fn library_id(s: &Session, p: &Value, cmd: &str) -> Result<String> {
+    match string_opt(p, "library", cmd)? {
         Some(key) => s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`"))),
         None => s.libraries.current().map(str::to_string).ok_or_else(|| bad(cmd, "there is no library: create one first")),
     }
@@ -2996,13 +3000,13 @@ struct Placement<'a> {
 
 impl<'a> Placement<'a> {
     fn of(p: &'a Value, cmd: &str) -> Result<Self> {
-        let next_to = match (str_param(p, "before"), str_param(p, "after")) {
+        let next_to = match (string_opt(p, "before", cmd)?, string_opt(p, "after", cmd)?) {
             (Some(_), Some(_)) => return Err(bad(cmd, "give `before` or `after`, not both")),
             (Some(b), None) => Some((b, false)),
             (None, Some(a)) => Some((a, true)),
             (None, None) => None,
         };
-        Ok(Self { group: str_param(p, "group"), next_to })
+        Ok(Self { group: string_opt(p, "group", cmd)?, next_to })
     }
 
     /// Put item `r` of `lib` where this says ([`Library::put`]) → its group's name.
