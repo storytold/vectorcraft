@@ -1111,8 +1111,8 @@ impl<'a> Reader<'a> {
                 let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                 let mut spent = crate::import::ai::envelope::Spent::default();
                 let plain = Appearance::default();
-                live.filter(|live| {
-                    let (mut live, mut look) = (live.clone(), look.clone());
+                live.and_then(|mut live| {
+                    let mut look = look.clone();
                     // The brush's pieces are without them too.
                     super::super::brush::without_points(&mut look);
                     if !look.visible {
@@ -1121,12 +1121,13 @@ impl<'a> Reader<'a> {
                             strip(&mut look, ids.0, ids.1);
                         }
                         // The hidden objects in a brush's art are shown in the look, so they are in its pieces too.
-                        show_members(&mut live);
+                        show_members(&mut live.group);
                         show_members(&mut look);
                     }
-                    look_alike(&live, &plain, &look, None, ids, states, hidden, layer, &shared, &[], &mut spent)
+                    let weighed = live.weighed();
+                    look_alike(&live.group, &plain, &look, weighed.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent)
+                        .then_some(ap)
                 })
-                .map(|_| ap)
             }
             other => other,
         };
@@ -1892,9 +1893,9 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
 /// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
 /// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
-/// against the pixels where it shows: the stroke with a centered width array, or the looks put back
-/// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
-/// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
+/// against the pixels where it shows: the stroke with a centered width array, the brush pieces, or
+/// the looks put back in the group. Unless the look is on `%_` lines itself (`hidden`), the copies
+/// in it that are on `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -2034,7 +2035,7 @@ fn drawn_with_brushes<'a>(
     sources: (&HashMap<String, Node>, &HashMap<String, super::super::brush::BrushArt>),
     layer: NodeId,
     left: &mut super::super::brush::ChecksLeft,
-) -> Option<Node> {
+) -> Option<super::super::brush::Drawn> {
     left.paths = left.paths.checked_sub(1)?;
     #[cfg(test)]
     super::super::brush::BRUSH_CHECKS_MADE.set(super::super::brush::BRUSH_CHECKS_MADE.get() + 1);
@@ -2049,7 +2050,7 @@ fn drawn_with_brushes<'a>(
     if look.extras().mask.is_some()
         && let Some(mask) = &object.extras().mask
     {
-        live.extras_mut().mask = Some(mask.clone());
+        live.group.extras_mut().mask = Some(mask.clone());
     }
     Some(live)
 }

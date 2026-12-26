@@ -761,12 +761,42 @@ pub(super) const MAX_PATH_WORK: usize = 1 << 21;
 #[cfg(test)]
 pub(super) const MAX_PATH_WORK: usize = 1 << 17;
 
+/// A painted group and the flags that identify its brush pieces in child order.
+pub(super) struct Drawn {
+    pub(super) group: Node,
+    brushed: Vec<bool>,
+    has_other_paint: bool,
+}
+
+impl Drawn {
+    /// Weigh the comparison by what the brushes add when there is other paint.
+    pub(super) fn weighed(&self) -> Option<super::envelope::WeighedStroke> {
+        if !self.has_other_paint {
+            return None;
+        }
+        let mut without = self.group.clone();
+        let mut brushed = self.brushed.iter().copied();
+        without.children_mut()?.retain(|_| brushed.next() != Some(true));
+        Some(super::envelope::WeighedStroke { with: self.group.clone(), without, least: f64::INFINITY })
+    }
+
+    /// Can the reader compare this group and see what the brushes add over the other paint?
+    fn confirm_comparison(&mut self, visible: bool, layer: NodeId) -> Option<()> {
+        super::envelope::compares(&self.group, layer).then_some(())?;
+        if self.has_other_paint && !visible {
+            super::envelope::show_members(&mut self.group);
+        }
+        self.weighed().is_none_or(|w| super::envelope::weighed_compares(&w, layer)).then_some(())
+    }
+}
+
 /// Path or compound path `object` as it draws with `appearance`: a group of the pieces the brush of
 /// each brushed stroke draws, and a copy of the object for each other fill and stroke, in their
-/// order, without the object's opacity mask. A brushed stroke draws opaque and in the Normal mode, as
-/// `read::ops`' `styled` reads none with an opacity, blend mode or effects of its own. `brush` gives a brush by its name, `sections` has the
-/// brushes' art and `art` is what [`note_art`] worked out about it. Each node in the group has an id
-/// of its own, from `first` on.
+/// order, without the object's opacity mask, with each brush piece marked for comparison.
+/// A brushed stroke draws opaque and in the Normal mode, as `read::ops`' `styled` reads none with an
+/// opacity, blend mode or effects of its own. `brush` gives a brush by its name, `sections` has the
+/// brushes' art and `art` is what [`note_art`] worked out about it. Each node has its own ID, from
+/// `first` on.
 ///
 /// The work comes off `left` (from [`ChecksLeft::work`], [`MAX_PATH_WORK`] at most): the
 /// [`art_weight`] of the object for each fill and stroke and of the brush's art, and what the brush
@@ -780,7 +810,7 @@ pub(super) fn as_drawn<'a>(
     (sections, art): (&HashMap<String, Node>, &HashMap<String, BrushArt>),
     first: NodeId,
     left: &mut usize,
-) -> Option<Node> {
+) -> Option<Drawn> {
     let outline = vectorcraft_brush::node_bezpath(object)?;
     let weight = art_weight(object);
     // Holds nothing the pieces need: only the brush's name seeds its random values.
@@ -791,6 +821,8 @@ pub(super) fn as_drawn<'a>(
         n
     };
     let mut children = vec![];
+    let mut brushed = vec![];
+    let mut has_other_paint = false;
     for item in appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
         if !spend(left, weight) {
             return None;
@@ -820,6 +852,7 @@ pub(super) fn as_drawn<'a>(
                 without_points(&mut p);
                 Arc::new(p)
             }));
+            brushed.resize(children.len(), true);
         } else {
             let mut copy = plain(object.clone());
             copy.appearance = Appearance { items: vec![item.clone()], ..Appearance::default() }.into();
@@ -827,11 +860,13 @@ pub(super) fn as_drawn<'a>(
                 copy.extras_mut().mask = None;
             }
             children.push(Arc::new(copy));
+            brushed.push(false);
+            has_other_paint |= item.opacity() > 0.0;
         }
     }
     let mut group = Node::group(first, children);
     number(&mut group, &mut { first.0 });
-    Some(group)
+    Some(Drawn { group, brushed, has_other_paint })
 }
 
 /// Remove from the groups in `n` the paths and compound paths that are one point and draw nothing
@@ -1628,7 +1663,8 @@ impl BrushesRead {
     /// checks ([`drawn_apart`]), in a style with effects. Nor does it read one in Tints and Shades once
     /// the paths asked about before it have spent the reader's comparisons ([`shades_compare`]), nor
     /// one it checks once they have spent its checks ([`ChecksLeft`]), or with random settings, or too
-    /// thin for a check to see ([`super::envelope::compares`]). Asked once for each path written, and
+    /// thin for a check to see ([`super::envelope::compares`]), or whose brush pieces change no
+    /// comparison pixels when there is other paint. Asked once for each path written, and
     /// again for one taken out and written once more ([`Self::compare_back`]).
     pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize, object: &Node) -> Option<Vec<Map<String, Value>>> {
         use super::style::StyleItem;
@@ -1667,11 +1703,9 @@ impl BrushesRead {
             let drawn = as_drawn(object, &object.appearance, |name| self.draft(name), (&self.sections, &self.art), NodeId(2), &mut rest);
             self.drawing -= room - rest;
             checks.work -= room - rest;
-            let drawn = drawn?;
+            let mut drawn = drawn?;
             self.pixel_checks = self.pixel_checks.checked_sub(1)?;
-            if !super::envelope::compares(&drawn, NodeId(1)) {
-                return None;
-            }
+            drawn.confirm_comparison(object.visible, NodeId(1))?;
         }
         let fills: Vec<&Paint> = st.items.iter().filter_map(|i| if let StyleItem::Fill(p) = i { Some(p) } else { None }).collect();
         let (mut left, mut compared) = (self.look_comparisons, 0);

@@ -21453,8 +21453,8 @@ fn paths_with_their_own_brush_settings_are_read_back_with_them() {
 
 /// A path whose Art brush follows its stroke's width profile comes back with the brush and the
 /// profile, the same both sides or not, and with settings of its own beside it. On a closed path, the
-/// profile comes back from the path's start. A profile the brush doesn't follow is written as the
-/// brush's art, and one as wide as the stroke all along comes back as none.
+/// profile comes back from the path's start. The brush comes back without the profile when it
+/// doesn't follow it or when the profile is as wide as the stroke all along.
 #[test]
 fn paths_whose_art_brush_follows_their_profile_are_read_back_with_it() {
     let profile = |points: &[(f64, f64, f64)]| vectorcraft_doc::WidthProfile { points: points.to_vec() };
@@ -21488,7 +21488,9 @@ fn paths_whose_art_brush_follows_their_profile_are_read_back_with_it() {
     let st = st.unwrap();
     assert_eq!((st.profile_start_norm(), st.brush_uses_width_profile, st.profile), (0.0, true, Some(both.shifted_by(0.25))));
     let (st, warned) = saved(line(), &both, &|s| s.brush_uses_width_profile = false);
-    assert!(st.is_none() && warned);
+    assert!(!warned);
+    let st = st.unwrap();
+    assert_eq!((st.brush.as_deref(), st.profile, st.brush_uses_width_profile), (Some("Ribbon"), None, false));
     // As wide as the stroke all along, wherever it starts: the brush draws the same without it.
     let even = profile(&[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
     for (shape, start) in [(line(), 0.0), (ellipse(), 0.25)] {

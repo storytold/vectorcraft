@@ -788,13 +788,13 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 /// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
 /// with drawn looks put back in it is weighed against those looks the same way
 /// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
-/// group's effects, and `least` is infinite.
+/// group's effects, and `least` is infinite. A path drawn with brush pieces beside other paint uses
+/// the same comparison, with and without the brush pieces under the same mask.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
-    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
-    /// opacity, so that one too faint for its edges to be compared doesn't show.
+    /// The object, shown, with the paint being weighed. For a stroke built by [`Self::new`], only
+    /// reshaping effects count, and the stroke is at half opacity and has no arrowheads.
     pub(super) with: Node,
-    /// The same with this stroke at no opacity.
+    /// The same with the weighed paint removed or at zero opacity.
     pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
@@ -1922,6 +1922,7 @@ fn alike_within(
 /// Would [`warped_alike`] hold for `drawn`, of solid paints, against a look that draws the same, on
 /// `layer`, a layer id no other node has? It has no paint, or it inks a pixel, drawn as the comparison
 /// draws it, twice as strongly as the comparison needs, as a look's numbers are rounded.
+/// When the brushes are weighed, [`weighed_compares`] also checks their contribution.
 pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
     if !paints(drawn, 0) {
         return true;
@@ -1935,6 +1936,14 @@ pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
     let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
     let pixels = vectorcraft_render::Renderer::new().render_region_with(&doc, region, compare_scale(region), &opts).pixels;
     pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 16)
+}
+
+/// Does the weighed paint change any pixels where the reader compares the group with its look?
+pub(super) fn weighed_compares(weighed: &WeighedStroke, layer: NodeId) -> bool {
+    let drawn = &weighed.with;
+    let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+    compared_region(effects_reach(drawn, layer, &shared), drawn)
+        .is_some_and(|region| weighed.shown(layer, &shared, region, compare_scale(region)) > 0)
 }
 
 /// Does `n`, shown, paint anything: a fill or stroke of its own or of its type with a paint, an
