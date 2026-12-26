@@ -21,7 +21,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_doc::text::{CharStyle, TypeStyles, same_attr};
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
-use super::character::{end_typing, shared_in_type, text_editing, text_style};
+use super::character::{at_caret, end_typing, shared_in_type, text_editing, text_style};
 use super::memo::Memo;
 use super::paragraph::shared_para;
 use super::selection_len;
@@ -357,7 +357,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
         .current(cur_id, overridden)
         .target(text_style(app).is_some() || selection_len(app) > 0)
         // A character style has nothing to apply to at a bare caret; the panel then reports a status instead.
-        .text_selected(text_editing(app).is_none_or(|(_, a, b)| a != b))
+        .text_selected(text_editing(app).is_none_or(|range| !at_caret(app, range)))
         // [Normal Character Style] takes Style Options, Duplicate and Redefine, as [Normal Paragraph Style] does.
         .base_character_style(true)
         .highlighting(true);

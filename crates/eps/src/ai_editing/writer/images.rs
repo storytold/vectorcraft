@@ -455,6 +455,29 @@ impl Writer<'_> {
         self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
     }
 
+    /// Whether image `im` is linked and written as a placed file where the art is being written.
+    pub(super) fn image_placed(&self, im: &ImageObject) -> bool {
+        im.link.is_some() && self.places_links()
+    }
+
+    /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, when the image
+    /// can be written with an art style whose drawn look holds the image too
+    /// ([`Self::styled_object`]): its pixels can be read. `None` for an image whose alpha channel
+    /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
+    /// hide the effects around the image, and Transforms don't move it.
+    pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
+        let doc = self.doc;
+        let blob = doc.image_blob(im)?;
+        let read = self.samples(blob)?;
+        let placed = self.image_placed(im);
+        let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
+        let samples = &written.0;
+        if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
+            return None;
+        }
+        Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
+    }
+
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in an older version's data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
@@ -474,7 +497,7 @@ impl Writer<'_> {
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
         let older = self.version.number().is_some();
-        let placed = im.link.is_some() && self.places_links();
+        let placed = self.image_placed(im);
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -632,10 +655,11 @@ impl Writer<'_> {
     /// art (outside a pattern's tile in it), a matrix in the canvas's space turned y up about art
     /// space's origin there, as an instance's matrix in it is. In a pattern's tile it is in the
     /// canvas's space turned y up about art space's origin as well, reached from the tile's own y-down
-    /// space ([`Self::tile_grad_space`]), as the reader takes it.
+    /// space ([`Self::tile_grad_space`], followed by the placement of the tiles of patterns nested in
+    /// it), as the reader takes it.
     fn raster(&mut self, s: &Samples, xf: Affine) {
         let space = if !self.defining.is_empty() {
-            self.tile_grad_space
+            self.grad_space
         } else if self.in_symbol {
             self.instance_space
         } else {
@@ -812,6 +836,7 @@ impl Writer<'_> {
         }
         self.warn(IMAGE_DATA);
         self.left_out += 1;
+        self.image_left_out = true;
         false
     }
 

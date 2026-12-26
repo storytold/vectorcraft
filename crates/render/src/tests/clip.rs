@@ -191,6 +191,38 @@ fn a_clipping_paths_copies_each_fit_its_gradient_on_the_canvas_and_in_an_export(
     }
 }
 
+/// An Outline Stroke effect without a width, on a clipping path or on its fill, outlines the path's
+/// 16 pt stroke: the red fill covers that outline, 8 pt to either side of the square's edge.
+#[test]
+fn the_fill_of_a_clipping_path_covers_the_region_that_outline_stroke_gives() {
+    let effect = vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+    let square = Rect::new(30.0, 30.0, 70.0, 70.0);
+    for (compound, on_fill) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut clip = Arc::unwrap_or_clone(path(&mut d, rect(square), FillRule::NonZero));
+        if compound {
+            clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(clip)], rule: FillRule::NonZero });
+        }
+        // The stroke is see-through, so it does not cover the fill.
+        let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 16.0);
+        look.stroke_mut().unwrap().opacity = 0.0;
+        if on_fill {
+            look.items[0].effects_mut().push(effect.clone());
+        } else {
+            look.effects.push(effect.clone());
+        }
+        clip.appearance = look.into();
+        let art = path(&mut d, rect(square), FillRule::NonZero);
+        let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true });
+        for (what, r) in canvas_and_export(d, g) {
+            for x in [24, 30, 36] {
+                assert_eq!(r.pixel(x, 50), [255, 0, 0, 255], "{what}, compound {compound}, on the fill {on_fill}, at {x}");
+            }
+            assert_eq!(r.pixel(18, 50), CLEAR, "{what}, compound {compound}, on the fill {on_fill}: past the outline");
+        }
+    }
+}
+
 #[test]
 fn a_clipping_paths_overlapping_copies_both_paint_a_see_through_stroke() {
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);

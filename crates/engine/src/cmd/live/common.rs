@@ -138,9 +138,12 @@ pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
     }
 }
 
-/// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids.
+/// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids. A Transform effect with
+/// Random on takes its shares by the id, so that of a generated node gets the values it draws with
+/// under id 0 first.
 pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
     if n.id == NodeId(0) {
+        vectorcraft_doc::random_transform::settle_own(n);
         d.set_fresh_id(n);
     }
     n.remap_blend_child_ids(|n| {

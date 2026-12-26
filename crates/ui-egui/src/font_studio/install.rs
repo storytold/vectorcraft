@@ -116,7 +116,7 @@ impl Failed {
         Failed { error: NOT_THIS_DRAWING.into(), again: Asked::Install, drawing: false, glyph: None }
     }
 
-    /// The cause as one line, which starts with the glyph that it is about.
+    /// The cause as one line, which starts with the glyph that it is about unless its sentence names it.
     fn text(&self, lang: Lang) -> String {
         match (self.glyph, self.error.split_once('\n')) {
             (Some((glyph, _)), Some((cause, _))) => {
@@ -757,7 +757,7 @@ fn remove(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, c
 
 /// The glyph that `error` from the build of `doc` names, with the index of its artboard.
 fn glyph_of(error: &str, doc: &Document, sequence: &str) -> Option<(char, usize)> {
-    let mut detail = error.split_once('\n')?.1.chars();
+    let mut detail = vectorcraft_engine::font_export::error_subject(error)?.chars();
     let named = detail.next().filter(|_| detail.next().is_none())?;
     glyph_artboards(doc, sequence).ok()?.into_iter().find(|(ch, _)| *ch == named)
 }
@@ -1115,6 +1115,8 @@ mod tests {
         let mut panel = studio_with_a_clean_glyph();
         panel.app().session.own_fonts = Some(fonts.clone());
         settle(&mut panel);
+        // The first preview adds a line with the characters of the font, and the dialog grows by it in the next frame.
+        panel.frame();
         (panel, fonts, dir)
     }
 
@@ -1638,13 +1640,20 @@ mod tests {
         assert_eq!(offered(&panel), ["Update"]);
     }
 
-    /// Another app removed the font first: it is gone, and it can be installed again.
+    /// Another app removed the font first: it is gone, and it can be installed again. The window takes up a removal that it
+    /// sees in time, so the other app removes the font once Remove has started.
     #[test]
     fn removing_a_font_that_is_gone_offers_install() {
-        let (mut panel, _fonts, dir) = window();
+        let (mut panel, fonts, dir) = window();
         click(&mut panel, "Install");
+        let held = fonts.take_turn();
+        press(&mut panel, "Remove");
+        assert!(panel.shows("Removing Proof…"));
         OwnFonts::in_dir(dir.to_path_buf()).remove(Caller::User, "Proof", Style::Regular).unwrap();
-        click(&mut panel, "Remove");
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        panel.frame();
         assert!(panel.shows(REMOVED) && failed(&panel).is_none());
         assert_eq!(offered(&panel), ["Install"]);
     }
@@ -1956,7 +1965,9 @@ mod tests {
     fn only_a_mapped_glyph_can_be_shown() {
         let mut doc = vectorcraft_doc::Document::new(100., 100.);
         doc.artboards[0].name = "A".into();
-        assert_eq!(super::glyph_of("Close the path.\nA", &doc, ""), Some(('A', 0)));
+        for error in ["Close the path.\nA", "The artboard for A has no filled shape. Draw a closed path with a fill on it."] {
+            assert_eq!(super::glyph_of(error, &doc, ""), Some(('A', 0)), "{error:?}");
+        }
         for error in ["Close the path.\nB", "Close the path.\nA B", "Close the path.\n", "Close the path."] {
             assert_eq!(super::glyph_of(error, &doc, ""), None, "{error:?}");
         }
@@ -2124,7 +2135,9 @@ mod tests {
 
         assert_eq!(offered(&panel), ["Update"]);
 
-        // The setting alone does not take the other font over, and Update does.
+        // The setting alone does not take the other font over, and Update does. The comparison of the other font with the
+        // drawing ends first, as one that runs holds the next update back.
+        crate::background::wait_lookups(&mut panel.app());
         font_action(&mut panel, KEEP);
         settle(&mut panel);
         assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Unchanged), "the other build is still installed");

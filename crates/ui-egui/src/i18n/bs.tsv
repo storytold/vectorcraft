@@ -4626,6 +4626,8 @@ effect	Points	Tačke
 @id	fontsPanel.display	Za naslove
 @id	fontPicker.scriptFilter	Pismo
 @id	fontPicker.classScript	Pisani
+@id	fontsBrowse.variable	Varijabilni
+@id	fontPicker.formatVariable	Varijabilni
 	Search fonts	Pretraži fontove
 	Search installed fonts	Pretraži instalirane fontove
 	Selected text	Odabrani tekst

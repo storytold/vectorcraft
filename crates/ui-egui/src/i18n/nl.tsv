@@ -5167,6 +5167,8 @@ effect	Points	Punten
 @id	fontsPanel.display	Voor koppen
 @id	fontPicker.scriptFilter	Schrift
 @id	fontPicker.classScript	Schrijfletter
+@id	fontsBrowse.variable	Variabel
+@id	fontPicker.formatVariable	Variabel
 	Search fonts	Lettertypen zoeken
 	Search installed fonts	Geïnstalleerde lettertypen zoeken
 	Selected text	Geselecteerde tekst

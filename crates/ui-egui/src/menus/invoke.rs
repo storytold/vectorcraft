@@ -61,6 +61,11 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
         // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
         crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
+        // Create Font shows the progress of the run and its result.
+        vectorcraft_engine::font_auto_kern::COMMAND if app.session.active().is_some() => {
+            crate::font_studio::auto_kern::open(app);
+            Ok(Value::Null)
+        }
         _ => return None,
     })
 }
@@ -319,8 +324,8 @@ fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at:
     last.filter(|_| at == start)
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when invoked without
-/// params; whether `id` was one of them.
+/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands, Playback Options and
+/// AI Integrations open when invoked without params; whether `id` was one of them.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
     if crate::dialogs::envelope::opens(id) && p.as_object().is_none_or(|o| o.is_empty()) {
@@ -457,6 +462,19 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == super::snapping_presets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
         let preset = super::snapping_presets::current(&app.ui.view);
         let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
+        return true;
+    }
+    // Playback Options with no options opens its dialog, as the Actions panel's menu does. The command run directly
+    // reports the options in use.
+    if id == crate::panels::actions::PLAYBACK_OPTIONS && p.as_object().is_none_or(|o| o.is_empty()) {
+        crate::dialogs::action_playback::open(app);
+        return true;
+    }
+    // AI Integrations with no settings opens Preferences on that page. A window without the page runs the command,
+    // which says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "prefs.agents" && app.agents.is_some() && p.as_object().is_none_or(|o| o.is_empty()) {
+        crate::prefs_dialog::open(app, Some(crate::agents::PAGE_TITLE));
         return true;
     }
     false

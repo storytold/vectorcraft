@@ -1588,6 +1588,8 @@
 @id	fontsPanel.display	ສຳລັບຫົວຂໍ້
 @id	fontPicker.scriptFilter	ລະບົບຕົວຂຽນ
 @id	fontPicker.classScript	ຕົວຂຽນ
+@id	fontsBrowse.variable	ປ່ຽນແປງໄດ້
+@id	fontPicker.formatVariable	ປ່ຽນແປງໄດ້
 	Search fonts	ຄົ້ນຫາຟອນ
 	Search installed fonts	ຄົ້ນຫາຟອນທີ່ຕິດຕັ້ງແລ້ວ
 	Selected text	ຂໍ້ຄວາມທີ່ເລືອກ
