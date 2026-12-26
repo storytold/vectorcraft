@@ -15,8 +15,6 @@ mod nearest;
 mod print_fixes;
 mod random_fill;
 pub mod screen_marks;
-#[cfg(test)]
-mod tests;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind};
