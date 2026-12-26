@@ -1465,6 +1465,39 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
     }
 }
 
+/// Images from a nested instance's fill effects share the draw limit with the outer instance's images.
+#[test]
+fn images_from_a_nested_instances_fill_effects_share_the_outer_image_limit() {
+    use vectorcraft_doc::symbol_overrides::dynamic_art;
+
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let outer = instance_of("Outer", &[rasterize(), copies(1000)]);
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+
+    for (inner_copies, fits) in [(3, true), (4, false)] {
+        let (nested, path) = instance(2, vec![]);
+        let nested = with_row(nested, false, vec![rasterize(), copies(inner_copies)]);
+        let path = Arc::new(path);
+        let outer_art = Arc::new(Node::group(NodeId(3), vec![Arc::new(nested)]));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: path.clone() });
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: outer_art.clone() });
+
+        let places_fill_image = |nested: &Node| {
+            let shown = dynamic_art(&path, nested);
+            let art = crate::outline_art(Some(&doc), nested, Some(&shown)).unwrap();
+            let [path] = &art.children().unwrap()[..] else { panic!("one path in the nested instance's art") };
+            crate::item_image_group(path).is_some()
+        };
+        let [alone] = &outer_art.children().unwrap()[..] else { panic!("one nested instance") };
+        assert!(places_fill_image(alone), "{} inner places fit on their own", inner_copies + 1);
+        let shown = dynamic_art(&outer_art, &stage);
+        let [nested] = &shown.children().unwrap()[..] else { panic!("one nested instance in the outer image") };
+        assert_eq!(places_fill_image(nested), fits, "1001 outer places times {} inner places", inner_copies + 1);
+    }
+}
+
 /// A fill's own shadow in its moved image follows the Transform effects of the object that apply before
 /// the fill's effects, as it does on a fill without an image: at 200% its offset and blur double.
 #[test]
