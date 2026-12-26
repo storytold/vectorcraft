@@ -145,7 +145,8 @@ pub(crate) fn refuse_while_picking(app: &VectorcraftApp) -> Result<(), String> {
 }
 
 /// Finishes an edit the active tool is computing on another thread (a Shape Builder merge) and
-/// applies it, before a close decides whether there is anything left to save.
+/// applies it, before a close decides whether there is anything left to save and before a menu
+/// command runs.
 pub(crate) fn finish_tool_edit(app: &mut VectorcraftApp) {
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);

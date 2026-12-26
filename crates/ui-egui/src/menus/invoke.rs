@@ -94,8 +94,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // A command chosen while the tool computes an edit on another thread (a Shape Builder merge)
     // comes after it: the edit is applied first, so the command's dialog, or the app's own dialog
     // (Recolor Artwork), opens on the art as the gesture left it.
-    let r = app.session.finish_tool_edit();
-    crate::canvas::apply_requests(app, r);
+    crate::unsaved::finish_tool_edit(app);
     // So do the plug-ins the launch is still loading, for a command chosen meanwhile that the
     // engine holds until they install (a plug-in's own command, one that may edit); view commands
     // and queries go ahead.
@@ -324,18 +323,19 @@ fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at:
     last.filter(|_| at == start)
 }
 
-/// Opens the options dialog of View › Snapping that command `id` stands for, Pixel Snapping Options or Snap to Glyph
-/// Options, with the current options; `None` when `id` is neither.
-pub(crate) fn open_snapping_options(app: &mut VectorcraftApp, id: &str) -> Option<Result<(), String>> {
+pub(crate) type SnappingOptionsOpener = fn(&mut VectorcraftApp) -> Result<(), String>;
+
+/// Returns the function that opens the snapping options dialog for `id`.
+pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener> {
     match id {
-        "view.snapToPixel.options" => Some(crate::dialogs::pixel_snap_options::open(app)),
-        "view.snapToGlyph.options" => Some(crate::dialogs::glyph_snap_options::open(app)),
+        "view.snapToPixel.options" => Some(crate::dialogs::pixel_snap_options::open),
+        "view.snapToGlyph.options" => Some(crate::dialogs::glyph_snap_options::open),
         _ => None,
     }
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, snapping options, type, graph and View commands open when invoked
-/// without params; whether `id` was one of them.
+/// Opens the dialogs for Envelope, Variables, Pathfinder, snapping options, type, graph and View commands without
+/// params. Reports why a set of construction guide angles cannot be chosen. Returns whether it handled the command.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
     if crate::dialogs::envelope::opens(id) && p.as_object().is_none_or(|o| o.is_empty()) {
@@ -356,9 +356,9 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     }
     // Pixel Snapping Options and Snap to Glyph Options: dialogs with the current options.
     if p.as_object().is_none_or(|o| o.is_empty())
-        && let Some(opened) = open_snapping_options(app, id)
+        && let Some(open) = snapping_options_opener(id)
     {
-        if let Err(e) = opened {
+        if let Err(e) = open(app) {
             app.status(e);
         }
         return true;

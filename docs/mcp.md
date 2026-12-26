@@ -17609,6 +17609,8 @@ Each one takes no parameters, flips its preference and returns the new state. No
 Choices with no command there, such as `snapToSlices` and `snapMovedNearest`, change with `prefs.set`.
 `view.smartGuides.constructionAngles {angles?}` sets `constructionAngles` to one of the sets listed below, or with `{}`
 reads the set in use, and returns `{angles}`; any other value or parameter is refused and changes nothing.
+In the desktop app, while Construction Guides is off, `invoke_menu` refuses a set with "turn on Construction Guides
+first" and leaves the preference unchanged. Empty params still read the set, and `run_command` can still read or set it.
 `view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
@@ -17790,9 +17792,9 @@ know or a value that isn't a boolean is refused and changes nothing.
 {"name":"run_command","arguments":{"command":"view.snapToGlyph.options","params":{"angular":false,"anchors":false}}}
 ```
 
-The Pixel Snapping Options (the desktop app's Control bar › Snapping menu › Pixel Snapping Options…, described on the
-help page,
-<https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/draw-pixel-perfect-art.html>):
+In the desktop app, Pixel Snapping Options opens from View › Snapping, the Snapping menus of the Control bar and the
+status bar, and Preferences › Smart Guides. See the
+[pixel snapping help page](https://helpx.adobe.com/illustrator/desktop/measure-and-align/grids-and-guides/draw-pixel-perfect-art.html).
 `view.snapToPixel.options {drawing?, moving?,
 scaling?}` (or `prefs.get`/`prefs.set` with key `pixelSnap`, a partial object) reads and sets which edits View › Snap to
 Pixel lands on whole pixels. All three are on by default, which is VectorCraft's own default. `drawing` covers the

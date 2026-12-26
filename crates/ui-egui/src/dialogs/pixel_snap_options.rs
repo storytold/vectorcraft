@@ -1,6 +1,7 @@
-//! Pixel Snapping Options (the Control bar's Snapping menu): whether View › Snap to Pixel lands
-//! drawing, moving and scaling on whole pixels. OK runs `view.snapToPixel.options` (the options live
-//! in the preferences); Cancel leaves them as they were.
+//! Pixel Snapping Options opens from View › Snapping, the Snapping menus of the Control bar and
+//! status bar, and Preferences › Smart Guides. It controls whether View › Snap to Pixel lands
+//! drawing, moving and scaling on whole pixels. OK saves the preferences through
+//! `view.snapToPixel.options`.
 //!
 //! Fields: `drawing`, `moving` and `scaling` (bool). While Snap to Pixel is off at open, the
 //! options stay editable and a note says they take effect once it is on.

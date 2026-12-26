@@ -1615,6 +1615,51 @@ fn invoking_a_snapping_options_row_opens_its_dialog() {
     }
 }
 
+#[test]
+fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("prefs.set", json!({"key": "constructionAngles", "value": "60° Angles"})).unwrap();
+    app.run("prefs.set", json!({"key": "constructionGuides", "value": false})).unwrap();
+    let id = crate::menus::smart_guides::ANGLES;
+    let set = json!({"command": id, "params": {"angles": "30° Angles"}});
+    let read = json!({"command": id, "params": {}});
+
+    let r = input_request(&mut app, "ui.menu.invoke", set.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Construction Guides first");
+    assert_eq!(app.session.prefs.construction_angles, "60° Angles");
+
+    let r = input_request(&mut app, "ui.menu.invoke", read.clone());
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["angles"], "60° Angles");
+
+    let r = input_request(&mut app, "engine.execute", set);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.construction_angles, "30° Angles");
+    let r = input_request(&mut app, "engine.execute", read);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["angles"], "30° Angles");
+}
+
+#[test]
+fn invoking_a_snapping_options_row_applies_a_pending_tool_edit() {
+    for (id, kind) in [
+        ("view.snapToPixel.options", crate::dialogs::pixel_snap_options::KIND),
+        ("view.snapToGlyph.options", crate::dialogs::glyph_snap_options::KIND),
+    ] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        start_shape_builder_merge(&mut app);
+        assert!(app.session.tool_editing(), "{id}");
+
+        let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!app.session.tool_editing(), "{id}");
+        let merged = app.session.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+        assert_eq!(merged.as_deref(), Some("Shape Builder"), "{id}");
+        assert!(crate::tests::picks::open_dialogs(&app).iter().any(|dialog| dialog.key.as_deref() == Some(kind)), "{id}");
+    }
+}
+
 /// `ui.inspect` gives the measured density of the main window's display and the points an inch
 /// takes at 100% while Display Print Size at 100% Zoom is on, and neither with it off (#9051).
 #[test]
@@ -1903,6 +1948,21 @@ fn held_cmd_click(then: &str) {
     }
 }
 
+fn start_shape_builder_merge(app: &mut VectorcraftApp) {
+    app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
+    for k in 0..40 {
+        app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+    let view = app.view_info();
+    let at = |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
+    crate::canvas::dispatch(app, &at(PointerKind::Move), view);
+    app.session.tool_poll(view, true).unwrap();
+    crate::canvas::dispatch(app, &at(PointerKind::Down), view);
+    crate::canvas::dispatch(app, &at(PointerKind::Up), view);
+}
+
 /// A dialog chosen from the menu, or with `ui.menuDialog`, while a Shape Builder merge is
 /// computed on another thread opens after the merge is applied, on the merged art. So do the
 /// app's own dialogs (Recolor Artwork), from the menu or a panel's button.
@@ -1910,19 +1970,7 @@ fn held_cmd_click(then: &str) {
 fn menu_dialogs_open_after_a_merge_on_another_thread() {
     for route in ["menu", "ui.menuDialog", "app dialog from the menu", "app dialog from a panel"] {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
-        app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-        for k in 0..40 {
-            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-        let view = app.view_info();
-        let at =
-            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
-        app.session.tool_poll(view, true).unwrap();
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        start_shape_builder_merge(&mut app);
         assert!(app.session.tool_editing(), "{route}");
         match route {
             "menu" => crate::menus::invoke(&mut app, "object.move", json!({})),

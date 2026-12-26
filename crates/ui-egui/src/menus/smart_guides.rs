@@ -104,7 +104,7 @@ pub(crate) fn angles_tip(guides: bool) -> String {
 }
 
 /// Why the rows of [`ANGLES`] are dimmed, in English: Construction Guides is off.
-pub(super) fn off_reason(prefs: &Prefs, id: &str) -> Option<&'static str> {
+pub(crate) fn off_reason(prefs: &Prefs, id: &str) -> Option<&'static str> {
     (id == ANGLES && !prefs.construction_guides).then_some("turn on Construction Guides first")
 }
 

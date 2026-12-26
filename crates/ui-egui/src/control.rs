@@ -1660,17 +1660,19 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
+    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
+    // still computing.
+    if let Some(open) = crate::menus::snapping_options_opener(id) {
+        crate::unsaved::finish_tool_edit(app);
+        return Some(wrap(open(app).map(|()| Value::Null)));
+    }
     // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
     // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
     // on the document.
-    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
-        return None;
-    }
-    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs; with params, and from
-    // `engine.execute`, the commands set or read the options.
-    if let Some(opened) = crate::menus::open_snapping_options(app, id) {
-        return Some(wrap(opened.map(|()| Value::Null)));
-    }
     if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
         return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }
