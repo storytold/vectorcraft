@@ -563,7 +563,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         None => play(s),
     })?;
     s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
-    if !s.replaying() && super::batch::has_standalone_paints(cmds) {
+    if !s.replaying() && !s.previewing && super::batch::has_standalone_paints(cmds) {
         s.note_journal(super::REMEMBERS_EACH_PAINT, json!(true));
     }
     Ok(result)
@@ -3016,10 +3016,18 @@ mod tests {
         assert_eq!(entry["remembersEachPaint"], true);
         let mut replay = Session::new();
         assert_ne!(replay.last_gradient, s.last_gradient);
-        (replay.docs, replay.active) = (before, active);
+        (replay.docs, replay.active) = (before.clone(), active);
         replay.replay("action.batch", &entry).unwrap();
         assert_eq!((&replay.last_gradient, replay.last_solid), (&s.last_gradient, s.last_solid));
         assert_eq!(replay.recent_colors, s.recent_colors);
+
+        // A preview remembers only its last paint, when it is kept.
+        let mut previewed = Session::new();
+        (previewed.docs, previewed.active) = (before, active);
+        previewed.begin_interaction("Batch").unwrap();
+        previewed.preview("action.batch", &json!({"source": "datasets", "commands": commands})).unwrap();
+        let it = previewed.active().unwrap().interaction.as_ref().unwrap();
+        assert!(it.preview.as_ref().unwrap().1.get("remembersEachPaint").is_none());
     }
 
     #[test]
