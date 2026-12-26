@@ -62,6 +62,8 @@ pub fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, String>) -
         return Ok(None);
     }
     let mut separated = blob.separated().map(|ink| (*ink).clone()).ok_or("could not read image plates")?;
+    let equivalents =
+        separated.spots().filter_map(|p| Some((names.get(&p.name).unwrap_or(&p.name).clone(), separated.psd_equivalent(&p.name)?))).collect();
     for plate in &mut separated.plates {
         if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str())
             && let Some(name) = names.get(&plate.name)
@@ -69,13 +71,16 @@ pub fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, String>) -
             plate.name.clone_from(name);
         }
     }
-    let separated = Separated::new(separated.width, separated.height, separated.plates).ok_or("image plate names cannot be stored")?;
-    let mut renamed = ImageBlob::separated_tiff_clipped(
-        &separated,
-        vectorcraft_import::ppi::resolution(&blob.bytes),
-        &blob.plate_files(),
-        blob.separated_clip().as_ref(),
-    )
+    let separated = Separated::new(separated.width, separated.height, separated.plates)
+        .ok_or("image plate names cannot be stored")?
+        .with_psd_equivalents(equivalents);
+    let ppi = vectorcraft_import::ppi::resolution(&blob.bytes);
+    let clip = blob.separated_clip();
+    let mut renamed = if blob.is_psd_separated() {
+        ImageBlob::psd_separated_tiff(&separated, ppi, clip.as_ref(), blob.cmyk_icc_profile().as_deref())
+    } else {
+        ImageBlob::separated_tiff_clipped(&separated, ppi, &blob.plate_files(), clip.as_ref())
+    }
     .ok_or("could not store image plates")?;
     renamed.proxy = blob.proxy.clone();
     Ok(Some(vectorcraft_import::load::preview_with_dcs_key(renamed)))

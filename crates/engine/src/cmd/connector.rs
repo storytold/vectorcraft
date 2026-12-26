@@ -427,6 +427,117 @@ mod tests {
 
     include!("../tests/support/cmd/connector/tests.rs");
 
+    /// Two boxes joined by a connector from the right port of the left box to the left port of
+    /// the right box → (left, right, connector).
+    fn joined_boxes(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let rect = |s: &mut Session, x: f64| {
+            NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap())
+        };
+        let (left, right) = (rect(s, 80.0), rect(s, 340.0));
+        let wire = s
+            .execute("connector.create", &json!({"start": {"object": left.0, "port": "right"}, "end": {"object": right.0, "port": "left"}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        (left, right, NodeId(wire))
+    }
+
+    fn ids_of(v: &Value) -> Vec<NodeId> {
+        v.as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
+    }
+
+    fn connector_of(s: &Session, id: NodeId) -> Option<Connector> {
+        s.doc().unwrap().doc.node(id).and_then(|n| n.extras().connector)
+    }
+
+    /// Edit › Duplicate of a group of two boxes and their connector: the copied connector is
+    /// bound to the copied boxes and follows them. Undo takes the copies away.
+    #[test]
+    fn duplicating_a_group_binds_the_copied_connector_to_the_copied_boxes() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        s.execute("select.set", &json!({"ids": [left.0, right.0, wire.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let group = ids_of(&s.execute("edit.duplicate", &json!({"dx": 0, "dy": 150})).unwrap()["ids"])[0];
+        let kids: Vec<NodeId> = s.doc().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|k| k.id).collect();
+        let copy = kids.iter().copied().find(|k| connector_of(&s, *k).is_some()).expect("the copied group holds a connector");
+        let c = connector_of(&s, copy).unwrap();
+        let (start, end) = (c.start.unwrap().object, c.end.unwrap().object);
+        assert!(kids.contains(&start) && kids.contains(&end) && start != end, "bound to the copied boxes: {c:?} in {kids:?}");
+        assert_eq!(connector_of(&s, wire).map(|c| (c.start.unwrap().object, c.end.unwrap().object)), Some((left, right)));
+        let ends_of = |s: &mut Session| s.execute("connector.get", &json!({"id": copy.0})).unwrap()["points"].clone();
+        let before = ends_of(&mut s);
+        s.execute("select.set", &json!({"ids": [end.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 40})).unwrap();
+        assert_ne!(ends_of(&mut s), before, "the copied connector follows the copied box");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(copy).is_none(), "undo removes the copy");
+    }
+
+    /// Duplicate Artboard copies a diagram with its connector bound to the copied boxes.
+    #[test]
+    fn duplicating_an_artboard_binds_the_copied_connector_to_the_copied_boxes() {
+        let mut s = Session::new();
+        let (_, _, wire) = joined_boxes(&mut s);
+        let ids = ids_of(&s.execute("artboard.duplicate", &json!({"index": 0})).unwrap()["ids"]);
+        let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("a copy is still a connector");
+        let c = connector_of(&s, copy).unwrap();
+        let (start, end) = (c.start.unwrap().object, c.end.unwrap().object);
+        assert!(ids.contains(&start) && ids.contains(&end) && start != end, "bound to the copied boxes: {c:?} in {ids:?}");
+        assert!(connector_of(&s, wire).is_some());
+    }
+
+    /// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a box on each: the
+    /// connector between the boxes is copied bound to their copies.
+    #[test]
+    fn copying_two_artboards_keeps_the_connector_between_them_bound() {
+        for (command, params, key) in [
+            ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+            ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+        ] {
+            let mut s = Session::new();
+            let (_, right, _) = joined_boxes(&mut s);
+            s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 500, "height": 400})).unwrap();
+            s.execute("select.set", &json!({"ids": [right.0]})).unwrap();
+            s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+            let ids = ids_of(&s.execute(command, &params).unwrap()[key]);
+            assert_eq!(ids.len(), 3, "{command}: {ids:?}");
+            let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("a copy is a connector");
+            let c = connector_of(&s, copy).unwrap();
+            let ends = [c.start, c.end].map(|b| b.map(|b| b.object));
+            assert!(ends[0] != ends[1] && ends.iter().all(|e| e.is_some_and(|e| ids.contains(&e))), "{command}: {ends:?} in {ids:?}");
+        }
+    }
+
+    /// A connector duplicated with only one of its boxes stays bound to the copied box and lets
+    /// go of the box left behind.
+    #[test]
+    fn duplicating_a_connector_with_one_box_drops_the_binding_to_the_other() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        s.execute("select.set", &json!({"ids": [left.0, wire.0]})).unwrap();
+        let ids = ids_of(&s.execute("edit.duplicate", &json!({"dx": 0, "dy": 150})).unwrap()["ids"]);
+        let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("the copy is still a connector");
+        let c = connector_of(&s, copy).unwrap();
+        assert!(c.start.is_some_and(|b| ids.contains(&b.object)), "the start is bound to the copied box: {c:?}");
+        assert!(c.end.is_none_or(|b| b.object != right), "the copy is not bound to the box left behind: {c:?}");
+    }
+
+    /// A box listed twice is copied twice; the connector copied with both boxes is still bound to
+    /// their first copies.
+    #[test]
+    fn copying_a_box_listed_twice_keeps_the_copied_connector_bound() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        let ids = [left.0, right.0, wire.0, left.0];
+        let copies = ids_of(&s.execute("object.transform", &json!({"ids": ids, "matrix": [1, 0, 0, 1, 0, 150], "copy": true})).unwrap()["ids"]);
+        assert_eq!(copies.len(), 4, "{copies:?}");
+        let c = connector_of(&s, copies[2]).expect("the third copy is the connector");
+        assert_eq!((c.start.map(|b| b.object), c.end.map(|b| b.object)), (Some(copies[0]), Some(copies[1])));
+    }
+
     #[test]
     fn mask_copy_keeps_the_route_after_dropping_an_external_link() {
         for reenter in [false, true] {

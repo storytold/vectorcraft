@@ -130,6 +130,9 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// Action Studio panel menu › Record on Start (off by default): newly opened or created
+    /// documents begin with Action Studio recording active instead of paused.
+    pub action_studio_auto_record: bool,
     /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
     /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
@@ -514,6 +517,9 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
+    /// User Interface › Document Tabs › Compact Tabs. Off by default. Makes standard-size document tabs and panel tabs
+    /// shorter to save vertical space; Large Tabs keep their height.
+    pub compact_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
@@ -582,6 +588,12 @@ pub struct Prefs {
     /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge: an export that crops to its
+    /// pages or artboards (PDF, EPS and SVG of chosen artboards, EMF, HP-GL, the raster formats)
+    /// warns about the type whose glyphs run over the edge of one, as the part past the edge isn't
+    /// drawn, naming the objects (#3784). Off by default; off, no type is measured.
+    #[serde(deserialize_with = "saved_true")]
+    pub warn_type_over_artboard_edge: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -1039,6 +1051,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
@@ -1208,6 +1221,7 @@ impl Default for Prefs {
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
@@ -1230,6 +1244,7 @@ impl Default for Prefs {
             export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
+            warn_type_over_artboard_edge: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),

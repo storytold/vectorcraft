@@ -41,12 +41,29 @@ const MAX_LAYOUT_STEPS: usize = 2 * MAX_STEPS;
 pub(super) struct Budget {
     probes: Cell<usize>,
     steps: Cell<usize>,
+    /// The baseline steps left for checking the lines files laid type out in against the frame.
+    source_steps: Cell<usize>,
 }
 
 impl Budget {
     /// A budget of `probes` lines to try and `steps` baseline steps.
     pub(super) fn new(probes: usize, steps: usize) -> Self {
-        Self { probes: Cell::new(probes), steps: Cell::new(steps) }
+        Self { probes: Cell::new(probes), steps: Cell::new(steps), source_steps: Cell::new(MAX_LAYOUT_STEPS) }
+    }
+
+    /// What `check` gives for a copy of `pen` that takes its baseline steps from those left for
+    /// checking a file's lines, so the frame's layout and the composer's search keep their own.
+    /// None when they ran out: the lines past that weren't checked.
+    pub(super) fn check_source<'r, T>(pen: &Pen<'r>, check: impl FnOnce(&Pen<'r>) -> Option<T>) -> Option<T> {
+        let left = pen.search.source_steps.get();
+        if left == 0 {
+            return None;
+        }
+        let given = left.min(MAX_STEPS);
+        let steps = Rc::new(Cell::new(given));
+        let found = check(&Pen { steps_left: Rc::clone(&steps), ..pen.clone() });
+        pen.search.source_steps.set(left - (given - steps.get()));
+        found.filter(|_| steps.get() > 0)
     }
 
     /// The lines left to try and the baseline steps left.

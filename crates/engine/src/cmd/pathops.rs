@@ -23,6 +23,7 @@ pub(crate) use vectorcraft_flatten::outline::{
     Style, assemble, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, styled_copy, text_outline,
     try_outline_strokes, with_transparency,
 };
+use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
@@ -2606,14 +2607,12 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
         let offset = |(path, rule, compound): &OffsetSource| {
-            let normalized;
-            let base = if *compound && path.is_closed() {
-                normalized = po::normalize(path, *rule);
-                &normalized
+            let offset = if *compound && path.is_closed() {
+                po::try_offset_path(&po::normalize(path, *rule), delta, join, miter)
             } else {
-                path
+                offset_filled(path, *rule, delta, join, miter)
             };
-            match po::try_offset_path(base, delta, join, miter) {
+            match offset {
                 Ok(p) => Ok(Some(p)),
                 Err(po::PathOpsError::NonFinite) => Ok(None),
                 Err(e) => Err(e),

@@ -9,14 +9,23 @@ use super::state::{
 };
 use super::stretched::DrawnLine;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, Glyph, GlyphDrawMode, Image, ImageBlob, ImageData,
+    Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, background_paint, box_clip, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
 /// differently.
-const BOX_ROUNDING: f64 = 1.0;
+pub(super) const BOX_ROUNDING: f64 = 1.0;
+
+/// How far inside the artboard a clip that covers it can end, in points.
+pub(super) const PAGE_ROUNDING: f64 = 0.01;
+
+/// Does `path`, one convex polygon, cover the artboard `page`? A `.ai` page's clip to one of its boxes
+/// is left out only when it does.
+pub(super) fn covers_page(path: &BezPath, page: craft_geom::Rect) -> bool {
+    page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, page, PAGE_ROUNDING)
+}
 
 /// How far past the artboard a form's box bounds an `sh`, in points. A form with no extent of its
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
@@ -81,6 +90,16 @@ fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: boo
 }
 
 impl Builder<'_> {
+    /// The part on the page of a stroke whose weight is uneven and whose path (`bp` in document space)
+    /// is outside the page.
+    fn uneven_off_page_stroke(&self, path: &BezPath, bp: &BezPath, transform: Affine, draw_mode: &PathDrawMode) -> Option<BezPath> {
+        let PathDrawMode::Stroke(props) = draw_mode else { return None };
+        if !self.has_uneven_weight(bp, transform, props) {
+            return None;
+        }
+        off_page_stroke_outline(self.page, path, transform, props)
+    }
+
     /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
     /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
     fn fills_by_sh(&self, area: craft_geom::Rect, drawn: Option<Walked>) -> bool {
@@ -182,6 +201,84 @@ impl Builder<'_> {
         (area != b).then(|| area.to_path(0.1))
     }
 
+    /// The box of the shading `sp` as a clip path, where it cuts what `draw_mode` paints with it along
+    /// `path`, which is `bp` in document space.
+    fn shading_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        path: &BezPath,
+        bp: &BezPath,
+        transform: Affine,
+        draw_mode: &PathDrawMode,
+    ) -> Option<BezPath> {
+        sp.shading.clip_path.as_ref()?;
+        let outline = match draw_mode {
+            PathDrawMode::Fill(_) => None,
+            // It can open at its average width, in places wider than the file draws it.
+            PathDrawMode::Stroke(p) if self.has_uneven_weight(bp, transform, p) => return sp.shading.clip_path.clone(),
+            PathDrawMode::Stroke(p) => stroke_outline(path, transform, p, true),
+        };
+        box_clip(sp, outline.as_ref().unwrap_or(bp).bounding_box())
+    }
+
+    /// The area an `sh` fills isn't a shape of the file's: it stops at the shading's box instead of being
+    /// clipped to it. The part of the area `bp` in `boxed`, which is taken; empty when they don't meet.
+    /// `None` for other art, whose box stays.
+    fn area_in_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        boxed: &mut Option<BezPath>,
+        bp: &BezPath,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<BezPath> {
+        let clip = boxed.take_if(|clip| {
+            matches!(draw_mode, PathDrawMode::Fill(_))
+                && sp.shading.background.is_none()
+                && is_rectangle(clip)
+                && is_rectangle(bp)
+                && self.fills_by_sh(bp.bounding_box(), drawn)
+        })?;
+        let area = bp.bounding_box().intersect(clip.bounding_box());
+        Some(if area.area() > 0.0 { area.to_path(0.1) } else { BezPath::new() })
+    }
+
+    /// The paint of the background of `sp`, which `draw_mode` paints with at `drawn` in the page's walk.
+    /// Only for one that shows: its inks then count as used in the document.
+    fn shading_background(
+        &mut self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<super::Paint> {
+        let inks = drawn.and_then(|w| self.scan.ink(w, matches!(draw_mode, PathDrawMode::Stroke(_)), true));
+        background_paint(sp, &mut self.colors, inks)
+    }
+
+    /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
+    /// `background` and in its box `boxed` ([`Self::push_shaded`]).
+    fn push_meshes(
+        &mut self,
+        meshes: Vec<vectorcraft_doc::live::GradientMesh>,
+        region: &BezPath,
+        draw_mode: &PathDrawMode,
+        opacity: f32,
+        boxed: Option<&BezPath>,
+        background: Option<FillLayer>,
+    ) {
+        let under = background.map(|fill| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut n = Node::path(self.id(), PathData::from_bezpath(region), look);
+            if let (NodeKind::Path { rule: r, .. }, PathDrawMode::Fill(rule)) = (&mut n.kind, draw_mode) {
+                *r = fill_rule(*rule);
+            }
+            (n, opacity)
+        });
+        let opacity = if under.is_some() { 1.0 } else { opacity };
+        let art = self.mesh_art(meshes, region, opacity, matches!(draw_mode, PathDrawMode::Stroke(_)));
+        self.push_shaded(art, None, boxed, under);
+    }
+
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
             self.warn(warning);
@@ -229,12 +326,7 @@ impl<'a> Device<'a> for Builder<'_> {
         // Check the actual stroke before trying to join it to a preceding text fill. That
         // optimization keeps an average-width editable stroke, which may lose the visible part
         // of a nonuniform stroke whose path is outside the artboard.
-        let visible_off_page = match draw_mode {
-            PathDrawMode::Stroke(props) if self.has_uneven_weight(&bp, transform, props) => {
-                off_page_stroke_outline(self.page, path, transform, props)
-            }
-            _ => None,
-        };
+        let visible_off_page = self.uneven_off_page_stroke(path, &bp, transform, draw_mode);
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
             return;
         }
@@ -256,6 +348,14 @@ impl<'a> Device<'a> for Builder<'_> {
         {
             bp = area;
         }
+        // The shading's box clips it, and its background too.
+        let mut boxed = shading.and_then(|sp| self.shading_box(sp, path, &bp, transform, draw_mode));
+        if let Some(area) = shading.and_then(|sp| self.area_in_box(sp, &mut boxed, &bp, draw_mode, walked)) {
+            if area.elements().is_empty() {
+                return;
+            }
+            bp = area;
+        }
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
@@ -264,13 +364,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 PathDrawMode::Fill(_) => None,
             };
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
-                match stroke {
-                    None => return self.draw_meshes(meshes, &bp, opacity_in_range(sp.opacity), false),
-                    Some(p) => {
-                        if let Some(outline) = stroke_outline(path, transform, p, true) {
-                            return self.draw_meshes(meshes, &outline, opacity_in_range(sp.opacity), true);
-                        }
-                    }
+                let region = match stroke {
+                    None => Some(bp.clone()),
+                    Some(p) => stroke_outline(path, transform, p, true),
+                };
+                if let Some(region) = region {
+                    let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
+                        let mut fill = FillLayer::new(paint);
+                        fill.overprint = overprint;
+                        fill
+                    });
+                    return self.push_meshes(meshes, &region, draw_mode, opacity_in_range(sp.opacity), boxed.as_ref(), background);
                 }
             }
         }
@@ -318,19 +422,24 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             (PathDrawMode::Fill(_), None) => bp.bounding_box(),
         };
-        let band = shading.and_then(|sp| extend_clip(sp, area));
+        let band = shading.and_then(|sp| extend_clip(sp, area, true));
         // Preserve a visible strip even if the average-width editable stroke would miss it.
         let strip = visible_off_page.is_some();
         if band.is_none() && outline.is_none() {
             outline = visible_off_page;
         }
-        let wrap = |b: &mut Self, n: Node| match &band {
-            Some(band) => {
-                let clip = b.clip_node(band, FillRule::EvenOdd);
-                let id = b.id();
-                clipped(clip, n, id)
-            }
-            None => n,
+        // A gradient that covers all of the area hides its background.
+        let background = shading.filter(|_| band.is_some()).and_then(|sp| self.shading_background(sp, draw_mode, walked));
+        let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
+        // The same shape painted with the background.
+        let under = |b: &mut Self, n: &Node| {
+            background.map(|paint| {
+                let mut under = Node { id: b.id(), ..n.clone() };
+                if let Some(item) = under.appearance.items.first_mut() {
+                    *item.paint_mut() = paint;
+                }
+                (under, both)
+            })
         };
         match draw_mode {
             PathDrawMode::Fill(rule) => {
@@ -342,14 +451,14 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 n.blend = cell_blend;
                 self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group()));
-                let n = wrap(self, n);
-                self.push_node(n);
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
                 // The fill just drawn that this strokes the outline of.
-                let filled = self.take_filled(&bp).filter(|_| band.is_none());
+                let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
                     if let Some(fill) = filled {
                         fill.name = Some(STROKED_FILL.into());
@@ -358,8 +467,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     let along = (!strip).then_some(bp);
                     let mut n = self.line_outline(&outline, along, st);
                     n.blend = cell_blend;
-                    let n = wrap(self, n);
-                    self.push_node(n);
+                    let under = under(self, &n);
+                    self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
@@ -375,8 +484,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
                 n.blend = cell_blend;
-                let n = wrap(self, n);
-                self.push_node(n);
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
         }
     }
@@ -393,7 +502,7 @@ impl<'a> Device<'a> for Builder<'_> {
         // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
         // artboard opens, only a clip to a box of the page does nothing: another one is kept
         // where it cuts art (#14127).
-        let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
+        let covers = path.elements().len() <= 6 && covers_page(path, self.page);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
@@ -671,7 +780,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 // and the mask drawn again in another color keeps that color. Painted with a
                 // gradient or a pattern, it is that paint seen through the mask
                 // ([`Builder::fill_stencil`]). Inside an alpha soft mask, where only what it covers
-                // counts, its pixels are white; a gradient's own area counts there too.
+                // counts, its pixels are white; the area of a gradient or pattern counts there too.
                 let mut decoded: Option<Decoded> = None;
                 let mut colorize = None;
                 s.with_stencil(
@@ -682,8 +791,7 @@ impl<'a> Device<'a> for Builder<'_> {
                                 colorize = Some(self.paint(paint, false, None).0);
                                 luma.data.iter().map(|a| u8::MAX - a).collect()
                             }
-                            // A swatch keeps its colors in an alpha soft mask, which would weigh them.
-                            craft::pdf::interpret::Paint::Pattern(p) if !white || matches!(p.as_ref(), Pattern::Shading(_)) => {
+                            craft::pdf::interpret::Paint::Pattern(_) => {
                                 let gray: Vec<u8> = luma.data.iter().map(|a| u8::MAX - a).collect();
                                 let xf = transform * Affine::scale_non_uniform(luma.scale_factors.0 as f64, luma.scale_factors.1 as f64);
                                 let area = xf * craft_geom::Rect::new(0.0, 0.0, luma.width as f64, luma.height as f64).to_path(0.1);
