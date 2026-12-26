@@ -794,18 +794,32 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 /// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
 /// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
+    let (output, incomplete) = noting_incomplete_effects(evaluate);
+    if incomplete { Err(IncompleteEffect) } else { Ok(output) }
+}
+
+/// [`try_whole_effects`], with what `evaluate` gives also when an effect in it was left incomplete, and
+/// whether one was.
+pub fn noting_incomplete_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
     let (output, state) = with_effect_state(Some(false), evaluate);
-    if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }
+    (output, state == Some(true))
 }
 
 /// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?
-pub(crate) fn requires_whole_effects() -> bool {
+/// Shared render caches must not hand it art drawn with an incomplete one.
+pub fn requires_whole_effects() -> bool {
     EFFECT_INCOMPLETE.get().is_some()
+}
+
+/// Has a geometry effect been left incomplete in the current evaluation that requires whole effects
+/// ([`try_whole_effects`])? `false` outside one.
+pub fn whole_effects_failed() -> bool {
+    EFFECT_INCOMPLETE.get() == Some(true)
 }
 
 /// Report a geometry effect left incomplete as a failure of the enclosing evaluation that requires
 /// whole effects ([`try_whole_effects`]); nothing outside one.
-pub(crate) fn note_incomplete_effect() {
+pub fn note_incomplete_effect() {
     if requires_whole_effects() {
         EFFECT_INCOMPLETE.set(Some(true));
     }

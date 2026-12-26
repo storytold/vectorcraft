@@ -820,8 +820,10 @@ pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
 /// plane or with effects on its fills and strokes, the art drawn for it
 /// ([`crate::cmd::flatten::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
-/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
-pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+/// a Repeat and the outlines of type. With `incomplete`, an instance stays when a geometry effect in
+/// the art drawn for it could not be applied in full, which `incomplete` is set for. → whether it was
+/// replaced; `None` when it does not fit.
+pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
     let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
@@ -830,7 +832,15 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
         return expand_in_place(d, id).map(Some);
     }
     let faces = crate::cmd::flatten::shows_faces(d, &inst);
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let draw = || crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces);
+    let art = if let Some(incomplete) = incomplete {
+        let (art, failed) = vectorcraft_render::effects::noting_incomplete_effects(draw);
+        *incomplete = failed;
+        art.filter(|_| !failed)
+    } else {
+        draw()
+    };
+    let Some(art) = art else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };

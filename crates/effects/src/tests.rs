@@ -1165,6 +1165,14 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
         assert_eq!(crate::try_whole_effects(draw), Err(crate::IncompleteEffect));
     });
     assert_eq!(outer, Ok(()));
+    let outer = crate::try_whole_effects(|| {
+        assert_eq!(crate::noting_incomplete_effects(draw), (square.clone(), true), "what it drew without the effect");
+        assert!(!crate::whole_effects_failed(), "not in the evaluation around it");
+        draw();
+        assert!(crate::whole_effects_failed());
+    });
+    assert_eq!(outer, Err(crate::IncompleteEffect));
+    assert!(!crate::whole_effects_failed(), "nothing requires whole effects");
     assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
 }
