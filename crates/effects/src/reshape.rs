@@ -7382,7 +7382,7 @@ fn copy_art_counting(
     }
     let freed = without_empty_subpaths(&mut original);
     let mut made = copy_cost(&original);
-    let mut copied = 0usize;
+    let mut taken = vectorcraft_doc::live::EffectCopies::default();
     if !vectorcraft_doc::live::reserve_placement_work(|| original.count_with_masks()) {
         crate::note_incomplete_effect();
         return made;
@@ -7396,6 +7396,9 @@ fn copy_art_counting(
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
+        if vectorcraft_doc::live::copies_left_out() {
+            break;
+        }
         xf *= m;
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
@@ -7408,11 +7411,7 @@ fn copy_art_counting(
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
-        copied = copied.saturating_add(cost.anchors);
-        if !budget.fits(made.plus(cost))
-            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
-            || !vectorcraft_doc::live::copies_fit(copied)
-        {
+        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(cost.anchors) {
             break;
         }
         placements.push(Arc::new(copy));
@@ -7532,9 +7531,12 @@ fn copy_leaf(
     room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
-    let mut copied = 0usize;
+    let mut taken = vectorcraft_doc::live::EffectCopies::default();
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
+        if vectorcraft_doc::live::copies_left_out() {
+            break;
+        }
         xf *= m;
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
@@ -7553,11 +7555,7 @@ fn copy_leaf(
         let mut cost = Budget::of(&moved).plus(effects_cost(&copy, &moved));
         // Each copy carries the art of its linked masks, moved with it.
         each_linked_mask(&copy, true, 0, &mut |_, m| cost = cost.plus(art_cost(m)));
-        copied = copied.saturating_add(cost.anchors);
-        if !budget.fits(made.plus(cost))
-            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
-            || !vectorcraft_doc::live::copies_fit(copied)
-        {
+        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(cost.anchors) {
             break;
         }
         placements.push(Arc::new(copy));
@@ -9351,16 +9349,21 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             if xf != Affine::IDENTITY && one.appearance.has_positioned_gradient() {
                 one.appearance.transform_gradients(xf);
             }
-            // So does the art of its linked opacity mask.
+            one
+        };
+        // So does the art of its linked opacity mask, which no bounds take in.
+        let with_mask = |mut one: Node, xf: Affine| {
             if xf != Affine::IDENTITY
                 && let Some(m) = one.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
             {
+                #[cfg(test)]
+                crate::distort::MASKS_MOVED.with(|n| n.set(n.get() + 1));
                 Arc::make_mut(&mut m.art).transform(xf, scaling);
             }
             one
         };
         if copies == 0 {
-            *c = Arc::new(placed(m));
+            *c = Arc::new(with_mask(placed(m), m));
             continue;
         }
         // The copies become nodes of their own, under a group with the object's id, name and place
@@ -9370,18 +9373,20 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         let held = vectorcraft_doc::live::drawn_anchors(&src, &HashSet::new());
         let mut xf = Affine::IDENTITY;
         room.set(room.get() + room_for(freed) - 1);
-        for k in 1..=copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
-            if !vectorcraft_doc::live::reserve_placement_work(|| one) || !vectorcraft_doc::live::copies_fit(held.saturating_mul(k)) {
+        let mut taken = vectorcraft_doc::live::EffectCopies::default();
+        for _ in 0..copies.min(usize::try_from(room.get()).unwrap_or(0) / one.max(1)) {
+            if vectorcraft_doc::live::copies_left_out() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
                 break;
             }
             xf *= m;
             #[cfg(test)]
             crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
             let copy = placed(xf);
-            if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
+            if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(held) {
                 break;
             }
-            placements.push(Arc::new(copy));
+            // Only a copy that there is room for gets the art of its mask.
+            placements.push(Arc::new(with_mask(copy, xf)));
         }
         room.set(room.get() - room_for((placements.len() - 1) * one));
         // The object stays on top of its copies, as a path does.
