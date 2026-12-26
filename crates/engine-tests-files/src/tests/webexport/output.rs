@@ -196,10 +196,10 @@ fn images_go_to_the_folder_named_or_beside_the_page() {
 fn the_art_can_be_the_pages_background() {
     let mut s = sliced(json!({"name": "logo"}));
     let o = json!({"pageView": "background", "backgroundImage": "/no/such/file.png", "backgroundColor": "#112233"});
-    let files = page_files(&mut s, o.clone());
-    assert_eq!(names(&files), ["Untitled-1.html", "images/Untitled-1.gif"]);
-    assert_eq!(pixels(&files[1].1).dimensions(), (40, 30));
-    let html = String::from_utf8(files[0].1.clone()).unwrap();
+    let page = page_files(&mut s, o.clone());
+    assert_eq!(names(&page), ["Untitled-1.html", "images/Untitled-1.gif"]);
+    assert_eq!(pixels(&page[1].1).dimensions(), (40, 30));
+    let html = String::from_utf8(page[0].1.clone()).unwrap();
     assert!(html.contains("body { margin: 0; background: #112233 url(\"images/Untitled-1.gif\"); }"), "{html}");
     assert!(!html.contains("<img") && !html.contains("slices"), "{html}");
     let count =
