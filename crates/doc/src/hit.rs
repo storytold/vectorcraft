@@ -2835,10 +2835,10 @@ impl AncestorClips {
     }
 
     /// [`Self::as_drawn`] with only the masks of the containers that `counts` holds for.
-    fn as_drawn_where(doc: &Document, id: NodeId, opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
+    pub fn as_drawn_where(doc: &Document, id: NodeId, opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
         let nodes = lineage(doc, id).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
-        if !holders.iter().any(|n| n.clips()) {
+        if !holders.iter().any(|n| n.clips() && counts(n)) {
             Self::default()
         } else if holders.iter().any(|n| places_keys(n)) {
             let placed = placed_chain(&nodes);
