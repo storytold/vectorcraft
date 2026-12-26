@@ -128,7 +128,7 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
         }
         return;
     }
-    // A blend in a clipping path has its steps as keys, which are not the objects of `was`.
+    // A blend in a clipping path can have its steps as keys, all of them frames.
     if n.children().map(Vec::len) != was.children().map(Vec::len) {
         return;
     }
@@ -414,7 +414,8 @@ mod tests {
     /// its own keys, so the design is not dropped.
     #[test]
     fn a_blend_of_placed_clipping_paths_keeps_its_steps_while_the_design_has_room() {
-        for (steps, keys) in [(1, 3), (1000, 2)] {
+        // Without the plain objects, the design holds 9 objects and a step has 3.
+        for (steps, plain, keys) in [(1, 0, 3), (1, 1988, 3), (1, 1989, 2), (1000, 0, 2)] {
             let mut d = Document::new(200.0, 200.0);
             // Two groups of two placed documents each, the second group 100 pt to the right.
             let group = |d: &mut Document, id: u64, right: f64| {
@@ -428,14 +429,15 @@ mod tests {
             let children = vec![group(&mut d, 20, 0.0), group(&mut d, 30, 100.0)];
             let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(steps), ..Default::default() };
             let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Box::new(spec) });
-            let children = vec![Arc::new(blend), Arc::new(placement(&mut d, 10, GraphDesign::MAX_NODES))];
+            let mut children = vec![Arc::new(blend), Arc::new(placement(&mut d, 10, GraphDesign::MAX_NODES))];
+            children.extend(vec![Arc::new(square(9, Rect::new(0.0, 0.0, 5.0, 5.0))); plain]);
             design(&mut d, "Coin", Node::new(NodeId(8), NodeKind::Group { children, clip: true }));
             d.fix_next_id();
 
             let older = saved_for_older_apps(&d);
-            assert_eq!(older.graph_designs.len(), 1, "{steps} steps: the design is not dropped");
-            let [clip, art] = &older.graph_designs[0].art.children().unwrap()[..] else { panic!("two objects") };
-            assert_eq!(clip.children().unwrap().len(), keys, "{steps} steps");
+            assert_eq!(older.graph_designs.len(), 1, "{steps} steps, {plain} plain: the design is not dropped");
+            let [clip, art, ..] = &older.graph_designs[0].art.children().unwrap()[..] else { panic!("two objects") };
+            assert_eq!(clip.children().unwrap().len(), keys, "{steps} steps, {plain} plain");
             clip.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "an instance does not clip"));
             assert_eq!(clip.clip_shapes(None).len(), 2 * (steps as usize + 2), "{steps} steps: the frames of the keys and steps");
             let name = instance_of(art).0;

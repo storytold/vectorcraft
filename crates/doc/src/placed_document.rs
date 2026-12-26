@@ -447,8 +447,10 @@ impl Document {
     /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
     /// the document pass [`crate::live::MAX_GENERATED`] objects together, or those in a graph design
     /// could take it past [`crate::GraphDesign::MAX_NODES`] objects, a blend is stored between the
-    /// frames of its keys, and turned keys then clip to another region in those apps. In a graph
-    /// design that the art takes past that many objects, an instance of a new symbol shows the art.
+    /// frames of its keys, and turned keys then clip to another region in those apps. So is a blend in
+    /// a graph design whose keys also show the art of a placed document, in an opacity mask or clipped
+    /// by another object. In a graph design that the art takes past that many objects, an instance of
+    /// a new symbol shows the art.
     /// Only the subtrees holding a placed document are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
@@ -456,10 +458,19 @@ impl Document {
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        /// The next free id, and how many more objects the steps of blends may add.
+        /// Does `n`, in a clipping path or not, hold a placed document that is replaced by its art?
+        fn shows(n: &Node, clipping: bool) -> bool {
+            let clips = n.clips();
+            !clipping && matches!(n.kind, NodeKind::PlacedDocument(_))
+                || n.extras().mask.as_ref().is_some_and(|m| shows(&m.art, false))
+                || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, if clips { i == 0 } else { clipping }))
+        }
+        /// The next free id, how many more objects the steps of blends may add, and how many more the
+        /// graph design being updated holds.
         struct Steps {
             next_id: u64,
             objects: usize,
+            room: Option<usize>,
         }
         /// Gives the generated objects in `n` ids of their own.
         fn number(n: &mut Node, next_id: &mut u64) {
@@ -475,16 +486,20 @@ impl Document {
         }
         /// Blend `n` of placed documents, in a clipping path, with its steps as keys and no steps
         /// between them. It stays a blend, so its effects and theirs act on the region as before.
-        /// `None` for any other object, and for a blend of more objects than `steps` has left.
+        /// `None` for any other object, and for a blend of more objects than `steps` has left. In a
+        /// graph design, `None` too for a blend whose keys hold a placed document that is replaced by
+        /// its art, which [`design_art::fit_designs`] looks for in those keys.
         fn steps_as_keys(n: &Node, steps: &mut Steps) -> Option<Node> {
+            let NodeKind::Blend { children: keys, .. } = &n.kind else { return None };
             let mut placed = false;
-            if matches!(n.kind, NodeKind::Blend { .. }) {
-                n.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
-            }
-            if !placed {
+            n.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+            if !placed || steps.room.is_some() && keys.iter().any(|k| shows(k, true)) {
                 return None;
             }
-            let (left, refused) = (Cell::new(steps.objects), Cell::new(false));
+            // The design holds the keys already.
+            let held = keys.iter().map(|k| k.count_with_masks()).sum::<usize>();
+            let limit = steps.room.map_or(steps.objects, |room| steps.objects.min(room.saturating_add(held)));
+            let (left, refused) = (Cell::new(limit), Cell::new(false));
             let reserve = |objects: usize| {
                 refused.set(refused.get() || objects > left.get());
                 left.set(left.get().saturating_sub(objects));
@@ -495,7 +510,9 @@ impl Document {
             if refused.get() {
                 return None;
             }
-            steps.objects = left.get();
+            let made = limit - left.get();
+            steps.objects -= made;
+            steps.room = steps.room.map(|room| room.saturating_sub(made.saturating_sub(held)));
             let mut blend = n.clone();
             // Steps this far apart, in points, leave none between two keys. Specified Steps makes at
             // least one.
@@ -532,15 +549,12 @@ impl Document {
         }
         if self.has_placed() {
             let doc = self.clone();
-            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
-            // The designs first, each with room for the steps that keep it within its limit.
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED, room: None };
             for design in self.graph_designs.iter_mut().filter(|g| holds(&g.art)) {
-                let room = steps.objects.min(crate::GraphDesign::MAX_NODES.saturating_sub(design.art.count_with_masks()));
-                let rest = steps.objects - room;
-                steps.objects = room;
+                steps.room = Some(crate::GraphDesign::MAX_NODES.saturating_sub(design.art.count_with_masks()));
                 update(&mut design.art, &doc, false, &mut steps);
-                steps.objects += rest;
             }
+            steps.room = None;
             for root in roots_mut(self) {
                 update(root, &doc, false, &mut steps);
             }
