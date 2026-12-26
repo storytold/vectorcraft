@@ -23667,8 +23667,8 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
   fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
   which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
   fetched index has no dictionary for is left out). `missing` holds at most 16 languages, in the order of the type,
-  except that Portuguese with no region comes after Portuguese of a region, which takes its place when the list is
-  full. `refresh: true` fetches the index again.
+  except that other Portuguese (`pt`, `pt-US`) comes after Portuguese of Brazil or of a region that writes as Portugal
+  does (`pt-PT`, `pt-AO`), which takes its place when the list is full. `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.

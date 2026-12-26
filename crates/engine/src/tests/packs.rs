@@ -118,6 +118,21 @@ fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
     for (tag, locale) in [("es-Latn-MX", "es-mx"), ("spa-Latn-UY", "es-uy"), ("es-Latn-AR", "es-latn")] {
         assert_eq!(packs::pack_for_tag(tag, &script).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region before the script");
     }
+    let variant = ["de", "de-at", "de-latn-1996", "es", "es-ar", "es-latn", "es-latn-tradnl"].map(listed_pack);
+    for (tag, locale) in [
+        ("es-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("spa-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("de-Latn-AT-1996", "de-latn-1996"),
+        ("es-Latn-AR-abcde", "es-ar"),
+        ("es-Latn-AR-u-ca-gregory", "es-ar"),
+        ("es-Latn-AR", "es-ar"),
+    ] {
+        assert_eq!(packs::pack_for_tag(tag, &variant).map(|p| p.locale.as_str()), Some(locale), "{tag}: the variant, the region, the script");
+    }
+    let three_letter = ["spa-latn", "es-ar"].map(listed_pack);
+    for (tag, locale) in [("spa-Latn-AR-tradnl", "es-ar"), ("spa-Latn-AR", "es-ar"), ("spa-Latn", "spa-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &three_letter).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region under either code");
+    }
     let portugal_only = [listed_pack("pt-pt")];
     for (tag, locale) in [("pt", Some("pt-pt")), ("por", Some("pt-pt")), ("pt-BR", None)] {
         assert_eq!(packs::pack_for_tag(tag, &portugal_only).map(|p| p.locale.as_str()), locale, "{tag}: Brazil's pack is not listed");

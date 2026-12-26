@@ -533,10 +533,14 @@ fn pack_locales(tag: &str) -> Vec<String> {
     if !code.is_empty() && primary != code {
         out.extend(pack_candidates(&format!("{code}{rest}")));
     }
-    // The region counts wherever the tag has it, also after a script (`es-Latn-MX`).
+    // The locales of the tag's region or variant come before those of its script or language alone, under both codes.
+    let general = |c: &String| region_of(c).is_none() && !names_variant(c);
+    out.sort_by_key(general);
+    // The region counts wherever the tag has it, also after a script (`es-Latn-MX`), and after the variant
+    // (`es-latn-tradnl` for `es-Latn-AR-tradnl`).
     if let Some(regional) = region_of(locale).map(|region| format!("{code}-{region}")).filter(|r| !out.contains(r)) {
-        let without_region = out.iter().position(|c| region_of(c).is_none()).unwrap_or(out.len());
-        out.insert(without_region, regional);
+        let at = out.iter().position(general).unwrap_or(out.len());
+        out.insert(at, regional);
     }
     if lang == ProofLang::Pt {
         out.push("pt-br".to_string());
@@ -552,6 +556,13 @@ fn pack_locales(tag: &str) -> Vec<String> {
 /// before a singleton (`x` for private use, `u` and the other extensions).
 fn region_of(locale: &str) -> Option<&str> {
     locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).find(|subtag| is_region(subtag))
+}
+
+/// Whether a tag without its POSIX tail names a variant (`valencia`, `1996`) before a singleton: a subtag of five or
+/// more characters, or of four that start with a digit.
+fn names_variant(locale: &str) -> bool {
+    let is_variant = |s: &str| s.len() > 4 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit()));
+    locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).any(is_variant)
 }
 
 /// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.
