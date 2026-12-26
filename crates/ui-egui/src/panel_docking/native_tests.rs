@@ -2050,3 +2050,48 @@ fn a_palette_that_requests_close_as_it_moves_remembers_the_move() {
     let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
     assert_eq!(saved, Some(moved.min.into()), "the record holds the position the OS reported in the closing pass");
 }
+
+/// Counts the `Focus` commands the main window was sent in `frames` frames.
+fn main_focuses(h: &mut Harness, frames: usize) -> usize {
+    (0..frames)
+        .map(|_| {
+            h.main_frame(vec![])
+                .viewport_output
+                .get(&ViewportId::ROOT)
+                .map_or(0, |output| output.commands.iter().filter(|command| matches!(command, ViewportCommand::Focus)).count())
+        })
+        .sum()
+}
+
+/// A modal dialog opened while a floating window has the keys shows in the main window, so the
+/// main window comes to the front for it; otherwise the dialog sits unseen behind the floating
+/// window (#14021).
+#[test]
+fn a_modal_dialog_opened_from_a_floating_panel_brings_the_main_window_forward() {
+    let mut h = Harness::new();
+    let _panel = h.float("actions");
+    h.app.ui.actions.new_set("Set").unwrap();
+    crate::dialogs::action_new::open(&mut h.app).unwrap();
+    assert_eq!(main_focuses(&mut h, 3), 1, "the main window takes the foreground once for the new dialog");
+}
+
+/// A modal dialog opened while a floating document window has the keys shows in the main
+/// window too, so the main window comes to the front for it as well (#14021).
+#[test]
+fn a_modal_dialog_opened_from_a_floating_document_brings_the_main_window_forward() {
+    let mut h = Harness::new();
+    let _document = h.float_document();
+    h.app.ui.actions.new_set("Set").unwrap();
+    crate::dialogs::action_new::open(&mut h.app).unwrap();
+    assert_eq!(main_focuses(&mut h, 3), 1, "the main window takes the foreground once for the new dialog");
+}
+
+/// A modal dialog opened from the main window needs no foreground: the window showing it already
+/// has the keys.
+#[test]
+fn a_modal_dialog_opened_from_the_main_window_sends_no_focus() {
+    let mut h = Harness::new();
+    h.app.ui.actions.new_set("Set").unwrap();
+    crate::dialogs::action_new::open(&mut h.app).unwrap();
+    assert_eq!(main_focuses(&mut h, 3), 0, "the main window is already in front");
+}

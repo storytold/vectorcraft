@@ -4,6 +4,7 @@
 use craft::ui::dialog::{DialogId, DialogResult, HoldsOk};
 use craft::ui::patterns::form_dialogs::ParamDialog;
 use craft::ui::runtime::env::WindowKey;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::WindowDialogs;
 use serde_json::Value;
 
@@ -58,11 +59,16 @@ struct Record {
 
 /// The held dialogs of the app: one record each, served by [`pump`].
 #[derive(Default)]
-pub(crate) struct Held(Vec<Record>);
+pub(crate) struct Held {
+    records: Vec<Record>,
+    /// The openings the last pump left on the window's dialog host, so the next pump tells which
+    /// dialogs opened since ([`foreground_new_modal`]).
+    seen: Vec<(DialogId, u64)>,
+}
 
 impl Held {
     fn reopened(&self, id: DialogId) -> bool {
-        self.0.iter().any(|record| record.id == id)
+        self.records.iter().any(|record| record.id == id)
     }
 }
 
@@ -71,8 +77,9 @@ impl Held {
 /// record of the old host is never answered, and its serial can match an opening of the same key in the new one.
 fn retire_other_contexts(app: &mut VectorcraftApp) {
     let current = app.ui_ctx.as_ref().map(context_tag);
-    let (retired, kept): (Vec<Record>, Vec<Record>) = std::mem::take(&mut app.held.0).into_iter().partition(|record| Some(record.context) != current);
-    app.held.0 = kept;
+    let (retired, kept): (Vec<Record>, Vec<Record>) =
+        std::mem::take(&mut app.held.records).into_iter().partition(|record| Some(record.context) != current);
+    app.held.records = kept;
     for mut record in retired {
         if let Some(cancel) = record.cancel.take() {
             cancel(app);
@@ -139,8 +146,8 @@ pub(crate) fn open_held_with<D: HoldsOk>(
         h.open_serial(id).map(|serial| (id, serial))
     })?;
     // A host key can be reopened before the previous result has been pumped.
-    app.held.0.retain(|record| record.id != id);
-    app.held.0.push(Record { id, context: context_tag(&ctx), drain: drain::<D>(id, serial, ok), cancel: options.cancel });
+    app.held.records.retain(|record| record.id != id);
+    app.held.records.push(Record { id, context: context_tag(&ctx), drain: drain::<D>(id, serial, ok), cancel: options.cancel });
     Some(id)
 }
 
@@ -299,7 +306,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     );
     // A drain's `ok` may open held dialogs: those join the records that stay.
     let mut kept = Vec::new();
-    for mut record in std::mem::take(&mut app.held.0) {
+    for mut record in std::mem::take(&mut app.held.records) {
         if app.held.reopened(record.id) {
             continue;
         }
@@ -314,8 +321,28 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
     }
     kept.retain(|record| !app.held.reopened(record.id));
-    kept.append(&mut app.held.0);
-    app.held.0 = kept;
+    kept.append(&mut app.held.records);
+    app.held.records = kept;
+    foreground_new_modal(app, ctx);
+}
+
+/// Sends the main window to the foreground when a modal dialog opened since the last pump while
+/// another OS window has the keys (#14021): dialogs show in the main window, so one opened from
+/// a floating panel or document window would sit unseen behind it. Only the pump that first sees
+/// the opening sends: a dialog that stays open sends nothing more, and one opened from the main
+/// window, or with no window focused, needs nothing.
+fn foreground_new_modal(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let open: Vec<(DialogId, u64)> =
+        app.dialogs().map_or_else(Vec::new, |host| host.with(|h| h.openings().into_iter().map(|opening| (opening.id, opening.serial)).collect()));
+    let fresh = open.iter().any(|opening| !app.held.seen.contains(opening));
+    app.held.seen = open;
+    if !fresh || !app.dialogs().is_some_and(|host| host.with(|h| h.shows_modal())) {
+        return;
+    }
+    let windows = WindowHost::of(ctx);
+    if windows.viewports_available() && windows.key_window() != egui::ViewportId::ROOT {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
 }
 
 #[cfg(test)]
