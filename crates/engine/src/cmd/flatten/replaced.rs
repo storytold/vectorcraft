@@ -196,8 +196,7 @@ impl Objects<'_> {
             let clip = Arc::new(clip);
             // Art represented by its bounds shares one outline. Other frames retain separate fills,
             // so mirrored frames cannot cancel overlapping frames.
-            let (whole, cut): (Vec<_>, Vec<_>) =
-                children[1..].iter().flat_map(|c| self.art(c, grid, true)).partition(|art| art.outlines.is_empty());
+            let (whole, cut): (Vec<_>, Vec<_>) = children[1..].iter().flat_map(|c| self.art(c, grid, true)).partition(|art| art.outlines.is_empty());
             let painted = PathData::new(whole.iter().flat_map(|art| shapes::rectangle(art.bounds).subpaths).collect());
             return ReplacedArt::filling(painted, FillRule::NonZero).into_iter().chain(cut).filter_map(|art| art.inside(&clip, rule)).collect();
         }
@@ -251,8 +250,7 @@ mod tests {
     #[test]
     fn a_sheet_in_a_hole_counts_past_the_work_limit_alone() {
         let art = [ReplacedArt::filling(ring(), FillRule::EvenOdd).unwrap()];
-        let (hole, band, beside) =
-            (Rect::new(30.0, 30.0, 70.0, 70.0), Rect::new(5.0, 30.0, 15.0, 70.0), Rect::new(200.0, 0.0, 300.0, 100.0));
+        let (hole, band, beside) = (Rect::new(30.0, 30.0, 70.0, 70.0), Rect::new(5.0, 30.0, 15.0, 70.0), Rect::new(200.0, 0.0, 300.0, 100.0));
         let needed = 8 + OUTLINE_WORK;
         for (sheet, exact, over) in [(hole, false, true), (band, true, true), (beside, false, false)] {
             assert_eq!(shown_on(&art, Some(&[sheet]), needed), exact, "{sheet:?}");

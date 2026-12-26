@@ -1273,11 +1273,7 @@ impl Builder<'_> {
 
     /// [`Self::shown_fills`] of the members of a group, a knockout group or not.
     fn fills_shown(&self, elems: &[Elem], sources: &[usize], knockout: bool) -> Option<ShownFills> {
-        if knockout {
-            self.stack_fills(knockout_elements(elems), sources, true)
-        } else {
-            self.stack_fills(elems, sources, false)
-        }
+        if knockout { self.stack_fills(knockout_elements(elems), sources, true) } else { self.stack_fills(elems, sources, false) }
     }
 
     /// What shows as each element in paint order draws or erases fills.

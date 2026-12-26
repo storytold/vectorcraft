@@ -67,8 +67,7 @@ pub(crate) use analysis::{
 pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
 pub(crate) use apply::{
     OutputNotes, brush_art_shows_transparency, expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded,
-    flatten_expanded_noting_in, flatten_source_noting_in, mask_drops_on, placed_art_shows_transparency, raster_scale,
-    symbol_art_shows_transparency,
+    flatten_expanded_noting_in, flatten_source_noting_in, mask_drops_on, placed_art_shows_transparency, raster_scale, symbol_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{flatten_document, flatten_expanded, has_transparent_tile_images};
