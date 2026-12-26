@@ -118,7 +118,7 @@ pub(super) struct Writer<'a> {
     stored_image_bytes: usize,
     offer_limit: usize,
     /// How many times nodes were dropped after an image in them did not fit in the offer limit, and how
-    /// many times the picture of a distorted image did not fit ([`Self::draw_distorted_images`]).
+    /// many times distorted images could not get pictures ([`Self::draw_distorted_images`]).
     too_large: u64,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
@@ -365,9 +365,6 @@ impl<'a> Writer<'a> {
             NodeKind::Group { .. } => is_warped_image(n) || n.is_compound_shape(),
             _ => false,
         };
-        // Live objects and the inline graphics of type are in the fallback only. The members of other
-        // groups are written with them.
-        let unwritten = own.iter().any(|f| [needs::LIVE_OBJECT, needs::INLINE_ART].contains(f));
         let missing_inner = mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty());
         if missing_inner {
             own.extend(inner);
@@ -404,9 +401,11 @@ impl<'a> Writer<'a> {
             }
             Mode::Full => {}
         }
-        // A copy without room for the images of a fallback offers no part of the object in its place.
-        let no_room = self.too_large > too_large || unwritten && self.symbols.refusals() > refusals;
-        let missing = undrawn || no_room || missing_inner;
+        // Without room to expand the node, or for the images of what it expands to, only a PNG could show
+        // the features in `own`, such as a group's own fill. That one shows only on members it can paint.
+        let no_room = self.too_large > too_large || self.symbols.refusals() > refusals;
+        let shows = || own.iter().any(|f| *f != needs::CONTAINER_PAINT) || may_paint(n);
+        let missing = undrawn || missing_inner || (no_room && shows());
         if node.fallback.is_some() {
             node.requires = own.into_iter().map(String::from).collect();
         } else if missing && mode == Mode::Full && !self.clipping && self.drawn_bounds(&unshown(n)).is_some() {
@@ -431,7 +430,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let knockout = n.knockout == Knockout::On || (knockout && n.knockout == Knockout::Neutral);
-                if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+                if n.appearance.items.iter().any(effects::paints) {
                     own.push(needs::CONTAINER_PAINT);
                 }
                 // It draws the area its members make, not the members.
@@ -1005,14 +1004,16 @@ impl<'a> Writer<'a> {
     /// path stays. Measure and draw with the resources in `clip`, or the writer's clipboard when
     /// it is absent. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
     /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they exceed
-    /// the pixel or payload limits. They must also fit the symbol fallback budget.
+    /// the pixel or payload limits. They must also fit the symbol fallback budget. When the images are
+    /// why it fails, that counts in [`Self::too_large`].
     pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64, clip: Option<&Clipboard>) -> Option<()> {
         let count = art.iter().map(distorted_images).sum::<usize>();
-        if count == 0 || count > MAX_DISTORTED_IMAGES {
-            return (count == 0).then_some(());
+        if count == 0 {
+            return Some(());
         }
         let scale = FALLBACK_SCALE * unit;
-        if scale < MIN_FALLBACK_SCALE {
+        if count > MAX_DISTORTED_IMAGES || scale < MIN_FALLBACK_SCALE {
+            self.too_large += 1;
             return None;
         }
         // Every image is measured before the first one is drawn.
@@ -1021,17 +1022,19 @@ impl<'a> Writer<'a> {
         let mut rest = art.to_vec();
         let resources = clip.map(Clipboard::to_document);
         let doc = resources.as_ref().unwrap_or(&self.doc);
-        for n in &mut rest {
-            each_distorted_image(n, &mut |n| {
-                let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-                pixels -= b.area() * scale * scale;
-                if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
-                    return None;
-                }
-                bounds.push_back(b);
-                *n = Node::group(n.id, Vec::new());
-                Some(())
-            })?;
+        let mut measure = |n: &mut Node| {
+            let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            pixels -= b.area() * scale * scale;
+            if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
+                return None;
+            }
+            bounds.push_back(b);
+            *n = Node::group(n.id, Vec::new());
+            Some(())
+        };
+        if rest.iter_mut().try_for_each(|n| each_distorted_image(n, &mut measure)).is_none() {
+            self.too_large += 1;
+            return None;
         }
         let stored = self.stored_image_bytes.checked_add(self.core_image_bytes(&rest)?)?;
         let mut bytes = self.offer_limit.checked_sub(stored)?;
@@ -1046,7 +1049,10 @@ impl<'a> Writer<'a> {
         let mut draw = |n: &mut Node| {
             let b = bounds.pop_front()?;
             self.symbols.fallback(doc, n, true, inside).ok()?;
-            let (png, (width, height), xf) = Self::picture(clip, unshown(n), b, scale)?;
+            let Some((png, (width, height), xf)) = Self::picture(clip, unshown(n), b, scale) else {
+                self.too_large += 1;
+                return None;
+            };
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
             if keys.insert(key.clone()) && !self.images.contains("image/png", &blob.bytes) {
@@ -1187,7 +1193,7 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
         // The area of a compound shape is one more object.
         let makes = items.saturating_add(usize::from(compound));
         let cost = paint_weight(makes, &with_three_d_art(faces, || effects::member_shapes(Some(doc), n)));
-        if cost > symbols.left() {
+        if !symbols.has_room(cost) {
             return false;
         }
         let Some(art) = with_three_d_art(faces, || effects::evaluate_container(Some(doc), n)) else { return false };
@@ -1295,6 +1301,18 @@ fn shown_art(symbols: &mut SymbolBudget, doc: &Document, n: &Node, projected: bo
     art.appearance.effects.clear();
     art.extras_mut().mask = None;
     Ok(Some(art))
+}
+
+/// Whether the fills and strokes that `n` has of its own may paint something. Those of a group paint the
+/// shapes of its members, and no symbol instance or image ([`effects::member_shapes`]). A compound shape or
+/// live object that holds an instance counts as a shape: the instance's art is not made here.
+fn may_paint(n: &Node) -> bool {
+    if !n.appearance.items.iter().any(|i| effects::paints(i) && (i.opacity() > 0.0 || !i.effects().is_empty())) {
+        return false;
+    }
+    let mut unknown = n.children().is_none();
+    n.walk(&mut |c| unknown |= c.visible && (c.is_compound_shape() || vectorcraft_doc::live::is_live(c)) && holds_instance(c));
+    unknown || !effects::member_shapes(None, n).is_empty()
 }
 
 /// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles

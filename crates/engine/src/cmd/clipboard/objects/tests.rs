@@ -2561,26 +2561,63 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     }
 }
 
-/// A group with a fill of its own, whose fallback has no room for the symbol art in it a second time and
-/// is too large for a PNG, keeps the members written with it, all of that art included.
+/// A group with a fill or an effect of its own leaves the format out when its fallback has no room for the
+/// symbol art in it a second time and is too large for a PNG: the members written with it do not show that
+/// fill or effect. A group with neither, or with a fill or stroke that paints nothing, keeps the format, with
+/// all of that art.
 #[test]
-fn a_group_without_a_fallback_keeps_the_symbol_art_written_in_it() {
+fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
     use super::budget::SymbolBudget;
     use crate::tests_persp_select::images_and_paths;
 
     let mut clip = doubling_symbols(3);
-    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
-    let member = clip.nodes.remove(0);
-    clip.nodes.push(painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![member]));
-    let mut w = super::write::Writer::new(&clip, usize::MAX);
-    w.symbols = SymbolBudget::with_room(S3_OBJECTS);
+    // About 900,000 points wide: a PNG fits 409,600 at most.
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(2e4) };
+    let plain = Node::group(NodeId(9001), vec![Arc::new(clip.nodes.remove(0))]);
+    // A group's fill paints its paths, not its symbol instances.
+    let mut unpainted = plain.clone();
+    unpainted.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let mut painted = unpainted.clone();
+    painted.children_mut().unwrap().push(Arc::new(small_square(9003, 0.0)));
+    let mut hidden = small_square(9003, 0.0);
+    hidden.visible = false;
+    let spaces = text_node(9004, TextObject::point(Point::new(0.0, 60.0), "  ", styled(48.0, Color::BLACK)));
+    unpainted.children_mut().unwrap().extend([Arc::new(hidden), Arc::new(spaces)]);
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let written = |group: &Node, room: u64| {
+        let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        w.payload()
+    };
 
-    let payload = w.payload().expect("the art is complete");
+    // A fill over one square makes two objects, and the group holds no symbol art.
+    let square = path(9002, shapes::rectangle(Rect::new(0.0, 0.0, 1e6, 1e6)), vec![fill(Paint::solid(Color::BLACK))]);
+    let shapes_only = painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![square]);
 
-    assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty());
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert_eq!(images_and_paths(&back.nodes[0]), (0, 8));
+    for (what, group, room) in [("a fill", &painted, S3_OBJECTS), ("an effect", &moved, S3_OBJECTS), ("a fill over a path", &shapes_only, 1)] {
+        assert!(written(group, room).is_none(), "{what} is not shown");
+        let payload = written(group, 10 * S3_OBJECTS).expect("room for the fallback");
+        assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{what}: {:?}", payload.nodes[0].fallback);
+    }
+
+    let mut no_width = plain.clone();
+    no_width.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.0)));
+    let mut no_width_moved = no_width.clone();
+    no_width_moved.appearance.items[0].effects_mut().append(&mut moved.appearance.effects);
+    for (what, group, paths) in [
+        ("no paint", &plain, 8),
+        ("a fill over an instance, a hidden path and spaces", &unpainted, 9),
+        ("a stroke without width", &no_width, 8),
+        ("one with an effect", &no_width_moved, 8),
+    ] {
+        let payload = written(group, S3_OBJECTS).expect("the art is complete");
+        assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty(), "{what}");
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(images_and_paths(&back.nodes[0]), (0, paths), "{what}");
+    }
 }
 
 /// The pieces of a warped image paste as one image. When that image is too large to make, the copy goes
@@ -2912,6 +2949,49 @@ fn a_group_with_an_effect_whose_distorted_images_do_not_fit_leaves_the_format_ou
     let enough = source + member + scaled;
     for (limit, fits) in [(enough, true), (enough - 1, false), (source + member, false)] {
         assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {enough} bytes");
+    }
+}
+
+/// The same when the distorted images are more than 16, or larger than their pictures may be: a group
+/// with an effect of its own and a Repeat, both too large for a PNG, leave this format out. A group that
+/// loses nothing without its fallback keeps it: a fill of its own paints none of its images.
+#[test]
+fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, fits) in [
+        ("16 images", vec![sized(20.0, 10.0); 16], true),
+        ("17 images", vec![sized(20.0, 10.0); 17], false),
+        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
+        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+    ] {
+        let mut clip = group_with_distorted_images(&boxes);
+        let group = &mut clip.nodes[0];
+        let far = path(100, shapes::rectangle(Rect::new(1_000_000.0, 0.0, 1_000_010.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+        group.children_mut().unwrap().push(Arc::new(far));
+        let mut painted = clip.clone();
+        clip.nodes[0].appearance.items.clear();
+        clip.nodes[0].appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+
+        let payload = super::to_objects_with_limit(&clip, usize::MAX);
+        assert_eq!(payload.is_some(), fits, "{what} under an effect");
+        assert!(payload.is_none_or(|p| matches!(p.nodes[0].fallback, Some(Fallback::Nodes(_)))), "{what} under an effect");
+
+        painted.nodes[0].children_mut().unwrap().retain(|c| c.is_distorted_image());
+        let mut away = (*painted.nodes[0].children().unwrap()[0]).clone();
+        away.id = NodeId(101);
+        away.transform(Affine::translate((1_000_000.0, 0.0)), true);
+        painted.nodes[0].children_mut().unwrap().push(Arc::new(away));
+        assert!(super::to_objects_with_limit(&painted, usize::MAX).is_some(), "{what} under a fill that paints none of them");
+    }
+
+    let small = group_with_distorted_images(&[sized(20.0, 10.0)]);
+    let image = small.nodes[0].children().unwrap()[1].clone();
+    for (copies, fits) in [(16, true), (17, false)] {
+        let spec = vectorcraft_doc::RepeatSpec::radial(vec![image.clone()], copies, Some(500_000.0));
+        let clip = Clipboard { nodes: vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))], ..small.clone() };
+        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), fits, "a Repeat with {copies} copies");
     }
 }
 

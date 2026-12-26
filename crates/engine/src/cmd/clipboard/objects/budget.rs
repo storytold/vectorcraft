@@ -54,6 +54,13 @@ impl SymbolBudget {
         self.refusals
     }
 
+    /// Whether there is room for `objects` more. They are not counted yet.
+    pub(super) fn has_room(&mut self, objects: u64) -> bool {
+        let fits = objects <= self.left;
+        self.refusals += u64::from(!fits);
+        fits
+    }
+
     /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
     pub(super) fn forget_symbols(&mut self) {
         self.arts.clear();
@@ -103,11 +110,7 @@ impl SymbolBudget {
     /// instances in that art included, when there is room for all of them. They are not counted yet.
     pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
         let all = self.shown(doc, n, false);
-        if all > self.left {
-            self.refusals += 1;
-            return Err(NoRoom);
-        }
-        Ok(all)
+        self.has_room(all).then_some(all).ok_or(NoRoom)
     }
 
     /// Count all that [`Self::room_for`] finds.
@@ -227,9 +230,7 @@ fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
     let more = match &n.kind {
         NodeKind::Path { path, .. } => anchor_objects(path),
         NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
-        NodeKind::Image(im) => {
-            im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT
-        }
+        NodeKind::Image(im) => im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT,
         _ => 0,
     };
     let mut total = (more as u64).saturating_add(1);
