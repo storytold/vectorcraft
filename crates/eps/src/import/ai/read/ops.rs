@@ -1919,11 +1919,11 @@ fn look_alike(
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    let mut alike = |live: &Node| match crate::import::ai::transform_copies(appearance) {
+    let mut alike = |live: &Node, varied: Option<&WeighedStroke>| match crate::import::ai::transform_copies(appearance) {
         0 => crate::import::ai::envelope::warped_alike(live, &plain, varied, layer, shared, pages, spent),
         copies => crate::import::ai::envelope::copied_alike(live, &plain, copies, varied, layer, shared),
     };
-    if alike(&live) {
+    if alike(&live, varied) {
         return true;
     }
     // A save writes the opacity mask of an object with aligned dashes on the object alone.
@@ -1931,7 +1931,9 @@ fn look_alike(
         return false;
     }
     live.extras_mut().mask = None;
-    alike(&live)
+    // The pixels where a stroke with a width array shows are those without the mask too.
+    let weighed = varied.and_then(|_| varied_stroke(&live, appearance));
+    weighed.is_some() == varied.is_some() && alike(&live, weighed.as_ref())
 }
 
 /// Does `n`, or an object in it, have an opacity mask?

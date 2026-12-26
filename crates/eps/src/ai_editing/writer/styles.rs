@@ -1649,23 +1649,29 @@ impl Writer<'_> {
         if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
             return None;
         }
+        let live = self.path_as_written(orig);
         let mut draws = self.copy_draws;
         if crate::import::transform_copies(&orig.appearance) > 0 {
-            self.copies_left.after_written(orig)?;
-            draws = draws.after_written(orig)?;
+            self.copies_left.after_written(&live)?;
+            draws = draws.after_written(&live)?;
         }
         let mark = self.definitions_mark();
         let name = self.object_style(n, orig)?;
         self.dash_compares_left -= 1;
-        let mut live = orig.clone();
-        lines_as_written(&mut live);
-        outline_as_written(&mut live, self.to_art);
         if crate::import::dashed_path_opens_live(self.doc, &live, strokes_as_written(n)) {
             return Some(name);
         }
         self.copy_draws = draws;
         self.definitions_rollback(mark);
         None
+    }
+
+    /// Path or compound path `orig` with its points and the lengths of its strokes as the file holds them.
+    fn path_as_written(&self, orig: &Node) -> Node {
+        let mut live = orig.clone();
+        lines_as_written(&mut live);
+        outline_as_written(&mut live, self.to_art);
+        live
     }
 
     /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: one of the
@@ -1710,14 +1716,18 @@ impl Writer<'_> {
         if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) == 0 {
             return Some(self.copies_left);
         }
-        let left = self.copies_left.after_written(orig)?;
-        self.copy_draws = self.copy_draws.after_written(orig)?;
-        // The reader compares an object with aligned dashes without its opacity mask too.
-        let mut unmasked = Cow::Borrowed(orig);
-        if crate::import::aligns_dashes(&orig.appearance) && orig.extras().mask.is_some() {
-            unmasked.to_mut().extras_mut().mask = None;
+        // The number of aligned dashes depends on the lengths written, and the reader compares an
+        // object with such dashes without its opacity mask too.
+        let mut drawn = Cow::Borrowed(orig);
+        if crate::import::aligns_dashes(&orig.appearance) {
+            drawn = Cow::Owned(self.path_as_written(orig));
+            if orig.extras().mask.is_some() {
+                drawn.to_mut().extras_mut().mask = None;
+            }
         }
-        crate::import::last_copy_shows(&unmasked, self.doc).then_some(left)
+        let left = self.copies_left.after_written(&drawn)?;
+        self.copy_draws = self.copy_draws.after_written(&drawn)?;
+        crate::import::last_copy_shows(&drawn, self.doc).then_some(left)
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
