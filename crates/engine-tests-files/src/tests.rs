@@ -1,7 +1,7 @@
 use vectorcraft_engine_test_support::{
-    clip, history, in_own_process, key_guide, not_a_number, not_a_switch, not_refused, rect, select_with_a_step_to_redo, selected_guides,
-    unapply_typing,
+    clip, history, key_guide, not_a_number, not_a_switch, not_refused, rect, select_with_a_step_to_redo, selected_guides,
 };
+pub(crate) use vectorcraft_engine_test_support::{in_own_process, unapply_typing};
 
 mod ai_open_path;
 mod ai_perspective;

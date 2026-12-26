@@ -176,6 +176,3 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({ "changed": changed, "inkLimited": ink, "whiteOverprintRemoved": white, "blackOverprinted": blacks }))
 }
-
-#[cfg(test)]
-mod tests;

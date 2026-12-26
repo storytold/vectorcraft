@@ -18,6 +18,7 @@ use super::{
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::pattern::with_nesting;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use vectorcraft_doc::contour_corners::{painted_box, region_box};
 use vello_cpu::Pixmap;
 
@@ -1246,6 +1247,7 @@ impl Renderer {
                     raster_ppi,
                     plugins,
                     placed_documents,
+                    unmeasured_symbols: OnceLock::new(),
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }

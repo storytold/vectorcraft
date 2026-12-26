@@ -11,7 +11,7 @@ use super::bounds::{
     group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
-    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
+    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
 };
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -157,11 +157,20 @@ fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
     drawn_bounds(symbols, node)
 }
 
-/// The path and its paints supply the geometry. Brush art, plug-ins and 3D use other inputs.
+/// The art of the symbol that `n` shows, when it is an instance of a symbol of the document.
+fn shown_symbol<'a>(symbols: &SymbolBoxes<'a>, n: &Node) -> Option<&'a Arc<Node>> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    symbols.symbol(symbol).map(|s| &s.art)
+}
+
+/// The path and its paints supply the geometry, and [`PaintedWith`] holds what its brush art reads.
+/// Plug-ins and 3D use other inputs. The bounds of a path without geometry effects or brush art are
+/// quick to measure again.
 fn keeps_painted_bounds(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects::has_geometry(i.effects())))
-        && !vectorcraft_brush::has_brush(n)
+        && (effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| effects::has_geometry(i.effects()))
+            || vectorcraft_brush::has_brush(n))
         && !effects::has_plugin_effect(n)
         && !effects::has_revolve(n)
         && !effects::has_solid(n)
@@ -957,6 +966,16 @@ impl Renderer {
         Some(outline)
     }
 
+    /// What the painted bounds of path or compound path `n` are measured with in frame `f`.
+    fn painted_with(&mut self, f: &Frame, n: &Node) -> PaintedWith {
+        let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
+        let brush_art = vectorcraft_brush::has_brush(n).then(|| {
+            let at = (effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
+            (self.raster_inputs(f, n, Reads::of(n)), at)
+        });
+        PaintedWith { ppi, brush_art }
+    }
+
     /// [`Self::draw_shape_fx`] on the effected geometry `g`, with its geometry and bounds cache:
     /// `paints` is `n` with the fills and strokes it paints.
     #[allow(clippy::too_many_arguments)]
@@ -988,12 +1007,16 @@ impl Renderer {
         let drawn = if rfx.is_empty() {
             None
         } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
-            let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
-            match cache.painted_bounds {
-                Some((at, bounds)) if at == ppi => bounds,
+            let with = self.painted_with(f, n);
+            match &cache.painted_bounds {
+                Some((was, bounds)) if *was == with => *bounds,
                 _ => {
+                    #[cfg(test)]
+                    {
+                        self.brushes.measured += usize::from(with.brush_art.is_some());
+                    }
                     let bounds = measure_shape_bounds(f.symbols, n);
-                    cache.painted_bounds = Some((ppi, bounds));
+                    cache.painted_bounds = Some((with, bounds));
                     bounds
                 }
             }
@@ -1075,7 +1098,7 @@ impl Renderer {
         {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if !self.charge_fx_instance(f.symbols, a) {
+        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) || !self.charge_fx_instance(f.symbols, a) {
             return;
         }
         // A path whose Transform effects after its Rasterize effect hold options that reach its
@@ -1666,10 +1689,19 @@ impl Renderer {
     }
 
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
-    /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
+    /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`. For an
+    /// instance, `art` is drawn as the art of its symbol ([`Self::in_symbol_art`]), unless the
+    /// instance itself is in it, as Crop Marks leaves it: that then draws as an instance does.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
         if f.opts.shadows_only {
             return;
+        }
+        if let Some(shown) = shown_symbol(f.symbols, a) {
+            let itself = |n: &Node| n.id == a.id && shown_symbol(f.symbols, n).is_some_and(|s| Arc::ptr_eq(s, shown));
+            let holds = art.try_walk(&mut |n| if itself(n) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) });
+            if holds.is_continue() {
+                return self.in_symbol_art(shown, |r| r.draw_node(ctx, f, art, true));
+            }
         }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));

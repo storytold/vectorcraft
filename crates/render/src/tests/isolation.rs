@@ -298,6 +298,83 @@ fn a_group_around_symbols_that_hold_each_other_is_drawn() {
     assert!(drawn[3] == 255 && rgb(drawn).iter().zip(once).filter(|(got, most)| **got <= most + 2).count() == 3, "{drawn:?}, at most {once:?}");
 }
 
+/// A symbol whose art holds an instance of that symbol draws without that instance, however it is
+/// held: by itself, with effects, in a group with effects or a clip group, as an opacity mask, or in a
+/// live object. The square beside it is drawn once.
+#[test]
+fn a_symbol_that_holds_itself_draws_without_the_inner_instance() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{Effect, RepeatSpec};
+    type Holder = fn(&mut Document, Node) -> Node;
+    fn effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
+        n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        n
+    }
+    let holders: [(&str, Holder); 9] = [
+        ("itself", |_, n| n),
+        ("blurred", |_, n| effect(n, "blur.gaussian", serde_json::json!({"radius": 2}))),
+        ("roughened", |_, n| effect(n, "distort.roughen", serde_json::json!({"size": 2}))),
+        ("roughened group", |d, n| effect(group(d, vec![n], 1.0, Blend::Normal, false), "distort.roughen", serde_json::json!({"size": 2}))),
+        ("mask", |d, n| {
+            let mut masked = rect(d, Rect::new(90.0, 90.0, 95.0, 95.0), S);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(n, true)));
+            masked
+        }),
+        ("blend", |d, n| {
+            let far = rect(d, Rect::new(90.0, 90.0, 95.0, 95.0), S);
+            Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(far)], spec: Default::default() })
+        }),
+        ("repeat", |d, n| Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(n)], 3, Some(5.0))))),
+        ("envelope", |d, n| {
+            let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(n)],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(d.alloc_id(), envelope)
+        }),
+        ("clip group", |d, n| {
+            let clip = clip_path(d, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut held = group(d, vec![clip, n], 1.0, Blend::Normal, false);
+            held.set_clips(true);
+            held
+        }),
+    ];
+    for (what, hold) in holders {
+        let d = doc(|d| {
+            let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::IDENTITY });
+            let held = hold(d, inner);
+            let square = multiply(d);
+            let art = group(d, vec![square, held], 1.0, Blend::Normal, false);
+            instance_of(d, "Self", art)
+        });
+        // In the square, beside the steps of the blend. A second square would multiply once more.
+        assert_near(render(&d).pixel(25, 75), blend_rgb(Blend::Multiply, B, S), what);
+    }
+}
+
+/// An instance with Crop Marks, alone or after another effect, draws its symbol's art inside the
+/// marks: the instance in the group that the effect makes is not one in the symbol's own art.
+#[test]
+fn an_instance_with_crop_marks_draws_its_art() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0}));
+    for effects in [vec![], vec![shadow]] {
+        let d = doc(|d| {
+            let art = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            let mut n = instance_of(d, "Mark", art);
+            n.appearance.effects = effects.iter().cloned().chain([effect("cropMarks", serde_json::json!({}))]).collect();
+            assert!(effects::has_crop_marks(&n));
+            n
+        });
+        assert_near(render(&d).pixel(50, 50), S, &format!("{effects:?}"));
+    }
+}
+
 /// An open black path with a sharp corner at `x`, 50.5 pointing left, its stroke `width` wide with
 /// a miter that reaches 50 times half the drawn width past the corner.
 fn sharp_corner(d: &mut Document, x: f64, width: f64) -> Node {

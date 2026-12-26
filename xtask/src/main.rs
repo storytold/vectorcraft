@@ -16,6 +16,7 @@ mod ico;
 mod layers;
 mod pdf_deps;
 mod pngsuite;
+mod reader_growth;
 mod rustc_lock;
 mod script_corpus;
 mod sha256;
@@ -86,6 +87,14 @@ commands:
                   VECTORCRAFT_BUILD_SHA
   ico <out.ico> <png>...
                   pack PNGs into a Windows .ico (used by packaging/icons.sh)
+  reader-growth [<words in a case's name>]
+                  read files of repeated parts with every file reader in release mode, each at two
+                  sizes, one with four times the parts of the other; fails when the larger file
+                  takes more than 8 times as long or asks for more than 8 times the memory, what
+                  a file of one part takes left out. It also fails if the larger file holds more
+                  than its case allows or is refused for a reason the case doesn't name.
+                  A larger file that takes under 100 ms is too quick to compare times
+                  (not part of ci: it compares times)
   scripts --pass-rate [--report <path>]
                   run each script in corpus/scripts headless in a process of its own and report how
                   many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
@@ -134,6 +143,7 @@ fn main() -> ExitCode {
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
         Some("corpus") => cmd_corpus_args(&rest),
+        Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
         Some("bundle") => bundle::run(&root()),
         Some("font-folder") => font_folder::run(&root(), &rest),
