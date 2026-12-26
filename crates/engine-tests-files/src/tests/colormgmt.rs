@@ -1079,7 +1079,10 @@ fn separations_preview_shows_later_inks_only_while_every_plate_shows() {
     assert!(!view().every_plate);
     sep(&mut s, json!({"soloToggle": "Black"}));
     assert!(view().every_plate);
-    refused(&mut s, "view.separationsPreview", json!({"allPlates": "yes"}), "`allPlates` must be true or false");
+    for value in [json!(false), json!("yes")] {
+        refused(&mut s, "view.separationsPreview", json!({"allPlates": value}), "`allPlates` must be true;");
+    }
+    assert!(view().every_plate, "a refused call changes nothing");
     refused(&mut s, "view.separationsPreview", json!({"readFiles": 1}), "`readFiles` must be true or false");
     s.execute("view.separationsPreview", &json!({"on": false})).unwrap();
     assert_eq!(view(), Default::default(), "off keeps no plates");

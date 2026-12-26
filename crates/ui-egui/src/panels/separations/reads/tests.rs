@@ -81,25 +81,110 @@ fn turning_the_preview_on_reads_the_placed_files_in_a_job() {
     assert_eq!(jobs.waiting(), 0, "the file is read once");
 }
 
+/// A read redraws the canvas: it counts in the canvas's frame key while the preview is on and the
+/// document has images, and the key holds 0 otherwise.
 #[test]
-fn added_plates_require_the_same_document_and_revision() {
-    let catalog = |names: &[&str]| {
-        let mut doc = vectorcraft_doc::Document::new(100.0, 50.0);
+fn a_read_changes_the_canvas_key_only_in_the_preview_of_a_document_with_images() {
+    if !in_own_process("panels::separations::reads::tests::a_read_changes_the_canvas_key_only_in_the_preview_of_a_document_with_images") {
+        return;
+    }
+    let (mut panel, jobs, ..) = window("ui-plate-reads-canvas", Some(INK));
+    let ctx = crate::testing::ui_context();
+    let drawn = |panel: &Panel| {
+        let mut app = panel.app();
+        app.canvas.worker_started = true; // render on this thread
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(&mut app, ui));
+        out.textures_delta.clear();
+        let key = app.canvas.key.as_ref().expect("a frame was rendered");
+        (key.doc, key.placed_inks)
+    };
+    panel.click(PREVIEW);
+    let (document, before) = drawn(&panel);
+    assert_eq!(before, 0, "the file has not been read");
+    while jobs.run_next() {}
+    panel.frame();
+    assert!(panel.shows(PLATE));
+    assert_eq!(drawn(&panel), (document, 1), "the read draws the canvas again");
+
+    panel.app().session.execute("view.separationsPreview", &json!({"on": false})).unwrap();
+    assert_eq!(drawn(&panel), (document, 0), "the preview is off");
+    panel.app().session.execute("view.separationsPreview", &json!({"on": true})).unwrap();
+    panel.app().session.execute("file.new", &json!({})).unwrap();
+    let (other, inks) = drawn(&panel);
+    assert_ne!(other, document);
+    assert_eq!(inks, 0, "the document has no image");
+    assert_eq!(panel.app().plate_reads.redraws, 1, "the read is still counted");
+}
+
+/// The panel's body is drawn again while a file is read, also when nothing that it shows changed.
+#[test]
+fn the_panel_is_pending_while_a_file_is_read() {
+    if !in_own_process("panels::separations::reads::tests::the_panel_is_pending_while_a_file_is_read") {
+        return;
+    }
+    let (mut panel, jobs, ..) = window("ui-plate-reads-pending", Some(INK));
+    let ctx = crate::testing::ui_context();
+    let pending = |panel: &Panel| crate::dock::inputs::pending(&panel.app(), &ctx, "separations");
+    assert!(!pending(&panel));
+    panel.click(PREVIEW);
+    assert!(pending(&panel), "the read waits for its worker");
+    assert!(jobs.run_next());
+    panel.frame();
+    assert!(!pending(&panel), "the read ended");
+}
+
+/// A read that ends in the frame which shows an edit has its plate announced, and the ink that the edit
+/// added to the document is not.
+#[test]
+fn a_read_that_ends_with_an_edit_has_its_plate_announced() {
+    if !in_own_process("panels::separations::reads::tests::a_read_that_ends_with_an_edit_has_its_plate_announced") {
+        return;
+    }
+    let (mut panel, jobs, ..) = window("ui-plate-reads-edit", Some(INK));
+    panel.click(PREVIEW);
+    panel.take_said();
+    assert!(jobs.run_next());
+    let own = json!({"name": "Own Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true});
+    panel.app().session.execute("swatch.new", &own).unwrap();
+    panel.frame();
+    assert!(panel.shows(PLATE) && panel.shows("Own Ink (spot)"));
+    let said: Vec<String> = panel.take_said().into_iter().filter(|said| said.starts_with("Plates added")).collect();
+    assert_eq!(said, ["Plates added: Label Red"]);
+}
+
+#[test]
+fn added_plates_are_those_of_a_read_or_of_the_same_revision() {
+    let inks = |names: &[&str]| {
+        let mut doc = Document::new(100.0, 50.0);
         doc.swatches.extend(names.iter().map(|name| Swatch {
             name: (*name).into(),
             paint: Paint::solid(Color::gray(0.5)),
             global: true,
             spot: true,
         }));
-        Rc::new(proof::placed_plates(&doc, proof::PlacedFiles::Held))
+        doc
     };
+    let catalog = |names: &[&str]| Rc::new(proof::placed_plates(&inks(names), proof::PlacedFiles::Held));
+    let doc = inks(&["Own Ink"]);
     let mut reads = PlateReads::default();
-    assert!(reads.added(1, 1, &catalog(&["Label Red"])).is_empty());
+    assert!(reads.added(1, 1, &doc, &catalog(&["Label Red"])).is_empty());
     let expanded = catalog(&["Label Red", "Label Blue"]);
-    assert_eq!(reads.added(1, 1, &expanded), ["Label Blue"]);
-    assert!(reads.added(1, 1, &expanded).is_empty());
-    assert!(reads.added(1, 2, &catalog(&["Label Red", "Label Blue", "Label Green"])).is_empty());
-    assert!(reads.added(2, 2, &catalog(&["Label Gold"])).is_empty());
+    assert_eq!(reads.added(1, 1, &doc, &expanded), ["Label Blue"]);
+    assert!(reads.added(1, 1, &doc, &expanded).is_empty());
+    assert!(reads.added(1, 2, &doc, &catalog(&["Label Red", "Label Blue", "Label Green"])).is_empty());
+    assert!(reads.added(2, 2, &doc, &catalog(&["Label Gold"])).is_empty());
+
+    let (tx, brought) = channel();
+    reads.running.push(Reading { document: 2, files: vec![10], token: CancelToken::new(), brought });
+    let two = catalog(&["Label Gold", "Own Ink", "Label Blue"]);
+    assert_eq!(reads.added(2, 3, &doc, &two), ["Label Blue"], "an edit while a file is read");
+    drop(tx);
+    reads.collect();
+    let three = catalog(&["Label Gold", "Own Ink", "Label Blue", "Label Green"]);
+    assert_eq!(reads.added(2, 4, &doc, &three), ["Label Green"], "an edit in the frame after the read ended");
+    assert!(reads.added(2, 5, &doc, &catalog(&["Label Teal"])).is_empty(), "no file is read any more");
 }
 
 /// A plate's command from the panel reads no file: the plates it lists are those of the files read

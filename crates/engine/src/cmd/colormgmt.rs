@@ -1891,7 +1891,11 @@ fn separations(s: &mut Session, p: &Value) -> Result<Value> {
         v.color_single_plate = in_color;
     }
     let on = on_param(p, "on", C)?;
-    let every = on_param(p, "allPlates", C)?.unwrap_or(false);
+    let every = match p.get("allPlates") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad(C, "`allPlates` must be true; `toggle`, `only` or `plates` hides plates")),
+    };
     let read_files = on_param(p, "readFiles", C)?.unwrap_or(true);
     // Showing plates needs the inks of every placed file, unless the caller takes those of the files
     // read already; leaving the preview, or an option of it changed while it is off, reads no file.

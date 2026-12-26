@@ -272,7 +272,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
 }
 
 /// Pending work must get another real body pass even if its inputs stay the same.
-pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
+pub(crate) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
     let ui = &app.ui;
     match id {
         "anchorInspector" => app.addon_panels.options_focus.is_some(),

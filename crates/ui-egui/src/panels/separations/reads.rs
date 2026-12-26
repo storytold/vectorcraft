@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use vectorcraft_color::cms;
+use vectorcraft_doc::Document;
 use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -42,6 +43,8 @@ struct ShownPlates {
     revision: u64,
     catalog: Rc<proof::PlacedPlates>,
     names: HashSet<String>,
+    /// Whether files were being read for the document then.
+    reading: bool,
 }
 
 struct Reading {
@@ -58,16 +61,31 @@ impl PlateReads {
         self.shown = None;
     }
 
-    /// Records the list and returns new spot names in the displayed order for the same document and revision.
-    pub(super) fn added(&mut self, document: u64, revision: u64, catalog: &Rc<proof::PlacedPlates>) -> Vec<String> {
-        let previous = self.shown.as_ref().filter(|shown| shown.document == document && shown.revision == revision);
-        if previous.is_some_and(|shown| Rc::ptr_eq(&shown.catalog, catalog)) {
+    /// Records the list `catalog` of `doc` and returns its new spot names in the displayed order. After an
+    /// edit there are none, unless files were being read, as a read can end in the frame that shows the
+    /// edit: then the names that only placed files have count, whether the read or the edit added them.
+    pub(super) fn added(&mut self, document: u64, revision: u64, doc: &Document, catalog: &Rc<proof::PlacedPlates>) -> Vec<String> {
+        let reading = self.running.iter().any(|reading| reading.document == document);
+        if let Some(shown) = self.shown.as_mut()
+            && shown.document == document
+            && shown.revision == revision
+            && Rc::ptr_eq(&shown.catalog, catalog)
+        {
+            shown.reading = reading;
             return Vec::new();
         }
+        let previous = self.shown.take().filter(|shown| shown.document == document);
         let spots = || catalog.plates.iter().filter(|plate| plate.spot).map(|plate| &plate.name);
-        let added = previous.map_or_else(Vec::new, |shown| spots().filter(|name| !shown.names.contains(*name)).cloned().collect());
+        let added = match &previous {
+            Some(shown) if shown.revision == revision => spots().filter(|name| !shown.names.contains(*name)).cloned().collect(),
+            Some(shown) if shown.reading || reading => {
+                let own: HashSet<&str> = proof::plate_names(doc).collect();
+                spots().filter(|name| !shown.names.contains(*name) && !own.contains(name.as_str())).cloned().collect()
+            }
+            _ => Vec::new(),
+        };
         let names = spots().cloned().collect();
-        self.shown = Some(ShownPlates { document, revision, catalog: Rc::clone(catalog), names });
+        self.shown = Some(ShownPlates { document, revision, catalog: Rc::clone(catalog), names, reading });
         added
     }
 

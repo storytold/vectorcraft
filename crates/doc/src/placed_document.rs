@@ -29,11 +29,12 @@ use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
 
 use vectorcraft_color::swatch::{REGISTRATION, registration};
-use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
-    Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol, SymbolNineSlice,
+    Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared, Symbol,
+    SymbolNineSlice,
 };
 
 /// A placed document: an artboard of another VectorCraft file, a page of a PDF or `.ai` file, or
@@ -1682,31 +1683,167 @@ fn holds<T>(held: &Weak<T>, now: &Arc<T>) -> bool {
 /// files placed in it.
 #[derive(Clone, Default)]
 struct FileScan {
-    /// The first swatch of each name, in the order found.
-    swatches: Vec<Swatch>,
-    /// For each file placed in it, the paths that it can be read again from; none when it is stored.
-    nested: Vec<Vec<String>>,
+    /// The file and those placed in it, each before the files placed in it, in the order looked in. The
+    /// first swatch of a name is the one that counts.
+    files: Vec<FileInks>,
     complete: bool,
+    /// Whether the remaining nested read budget left out any files.
+    limited: bool,
+}
+
+/// One file of a [`FileScan`].
+#[derive(Clone, PartialEq)]
+struct FileInks {
+    /// Where the file is in the scan ([`PlacedFile::at`]).
+    at: u64,
+    depth: usize,
+    /// For a file placed in another, the paths that it can be read again from; none when it is stored.
+    paths: Vec<String>,
+    /// The swatches from this file, or `None` if it could not be read. Cached scans store flat lists
+    /// and keep only the first definition of each name when complete or over [`MAX_SCAN_SWATCHES`].
+    swatches: Option<SwatchLists>,
+}
+
+/// The [`Document::swatches`] and the [`Document::swatch_groups`] of one file.
+type SwatchLists = (Shared<Vec<Swatch>>, Shared<Vec<SwatchGroup>>);
+
+impl FileInks {
+    /// The file's swatches as [`Document::swatches_iter`] lists them.
+    fn inks(&self) -> impl Iterator<Item = &Swatch> {
+        self.swatches.iter().flat_map(|(swatches, groups)| swatches.iter().chain(groups.iter().flat_map(|g| g.swatches.iter())))
+    }
 }
 
 impl FileScan {
-    /// For an incomplete scan, keep the earlier scan's swatches first, followed by swatches with new names.
-    fn include_earlier_inks(&mut self, earlier: Option<Self>) {
-        if let Some(mut earlier) = earlier.filter(|_| !self.complete) {
-            let names: HashSet<&str> = earlier.swatches.iter().map(|w| w.name.as_str()).collect();
-            self.swatches.retain(|w| !names.contains(w.name.as_str()));
-            earlier.swatches.append(&mut self.swatches);
-            self.swatches = earlier.swatches;
+    /// How many files placed in others were looked in.
+    fn nested(&self) -> usize {
+        self.files.len().saturating_sub(1)
+    }
+
+    /// Fills unreadable files and their descendants from an earlier scan of the same file. Keeps at
+    /// most `most` nested files in preorder.
+    fn fill_from(&mut self, earlier: &Self, most: usize) {
+        let places: HashMap<u64, usize> = earlier.files.iter().enumerate().map(|(i, file)| (file.at, i)).collect();
+        let mut files: Vec<FileInks> = Vec::with_capacity(self.files.len());
+        for file in std::mem::take(&mut self.files) {
+            let held = if file.swatches.is_none() { places.get(&file.at) } else { None };
+            match held {
+                Some(&i) => {
+                    let placed_in_it = earlier.files[i + 1..].iter().take_while(|other| other.depth > file.depth);
+                    files.push(earlier.files[i].clone());
+                    files.extend(placed_in_it.cloned());
+                }
+                None => files.push(file),
+            }
+            if files.len() > most + 1 {
+                files.truncate(most + 1);
+                (self.complete, self.limited) = (false, true);
+                break;
+            }
         }
+        self.files = files;
+    }
+
+    /// Finds the kept continuation of a limited scan before filling unreadable files.
+    fn kept_tail<'a>(&self, kept: &'a Self) -> Option<&'a [FileInks]> {
+        let last = self.files.last().filter(|_| self.limited)?;
+        let unread = last.swatches.is_none();
+        let i = kept.files.iter().position(|file| file.at == last.at && (unread || file.swatches.is_some()))?;
+        let tail = &kept.files[i + 1..];
+        // Filling an unreadable file also fills its descendants.
+        let filled = if unread { tail.iter().take_while(|file| file.depth > last.depth).count() } else { 0 };
+        Some(&tail[filled..])
+    }
+
+    /// Prepares a scan for the cache if it adds to the kept scan.
+    fn for_cache(&self, kept: Option<&Self>) -> Option<Self> {
+        if kept.is_some_and(|kept| kept.complete) {
+            return None;
+        }
+        let mut scan = self.clone();
+        if let Some(kept) = kept.filter(|_| !scan.complete) {
+            let tail = scan.kept_tail(kept);
+            scan.fill_from(kept, MAX_PLACED_READS);
+            if let Some(tail) = tail {
+                let remaining = MAX_PLACED_READS + 1 - scan.files.len();
+                scan.files.extend(tail.iter().take(remaining).cloned());
+            }
+        }
+        scan.compact_swatches(MAX_SCAN_SWATCHES);
+        (scan.complete || kept.is_none_or(|kept| scan.files != kept.files)).then_some(scan)
+    }
+
+    /// Flattens and shares lists in partial scans. Keeps only first definitions when complete or over the limit.
+    fn compact_swatches(&mut self, limit: usize) {
+        if !self.complete {
+            self.flatten_swatch_lists();
+            if !self.exceeds_swatch_limit(limit) {
+                return;
+            }
+        }
+        self.keep_first_swatches();
+    }
+
+    /// Keeps the first definition of each name in scan order.
+    fn keep_first_swatches(&mut self) {
+        let mut names = HashSet::new();
+        for file in &mut self.files {
+            if file.swatches.is_some() {
+                let swatches: Vec<_> = file.inks().filter(|swatch| names.insert(swatch.name.clone())).cloned().collect();
+                file.swatches = Some((swatches.into(), Default::default()));
+            }
+        }
+    }
+
+    /// Flattens grouped lists once per source pair and reuses the last flat list of each length when it matches.
+    fn flatten_swatch_lists(&mut self) {
+        let mut flattened = HashMap::new();
+        let mut last_by_length = HashMap::<_, Shared<Vec<Swatch>>>::new();
+        for file in &mut self.files {
+            let Some(source @ (swatches, groups)) = &file.swatches else { continue };
+            let share = |flat: Shared<Vec<Swatch>>| last_by_length.get(&flat.len()).filter(|&last| last == &flat).cloned().unwrap_or(flat);
+            let (flat, groups) = if groups.is_empty() {
+                (share(swatches.clone()), groups.clone())
+            } else {
+                let key = (std::ptr::from_ref(&**swatches), std::ptr::from_ref(&**groups));
+                // Keep the source lists alive while their addresses are keys.
+                let (_, flat) = flattened.entry(key).or_insert_with(|| {
+                    let flat: Vec<_> = file.inks().cloned().collect();
+                    (source.clone(), share(flat.into()))
+                });
+                (flat.clone(), Default::default())
+            };
+            last_by_length.insert(flat.len(), flat.clone());
+            file.swatches = Some((flat, groups));
+        }
+    }
+
+    /// Counts each flat list once per allocation.
+    fn exceeds_swatch_limit(&self, limit: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        for (swatches, _) in self.files.iter().filter_map(|file| file.swatches.as_ref()) {
+            if seen.insert(std::ptr::from_ref(&**swatches)) {
+                count += swatches.len();
+            }
+            if count > limit {
+                return true;
+            }
+        }
+        false
     }
 }
 
 /// The most files whose [`FileScan`] is kept.
 const MAX_SCANS: usize = 1024;
 
-/// Complete and partial scans of [`PlacedFiles::Every`] and complete scans of [`PlacedFiles::Held`],
-/// indexed by file key and whether they looked for files that brushes place. Each scan tracks the
-/// bytes it read. The scans stay when the cache lets go of the file's art.
+/// The most swatches a cached partial scan can keep before dropping later definitions.
+const MAX_SCAN_SWATCHES: usize = 65_536;
+
+/// Complete and partial scans of [`PlacedFiles::Every`], plus scans of [`PlacedFiles::Held`] that are
+/// complete or update a kept partial scan. The key identifies the file and whether the scan looks
+/// for files that brushes place. Each scan tracks the bytes it reads and stays when the cache
+/// lets go of the file's art.
 type Scans = HashMap<(String, bool), Arc<(Weak<Vec<u8>>, FileScan)>>;
 
 static SCANS: std::sync::LazyLock<Mutex<Scans>> = std::sync::LazyLock::new(Default::default);
@@ -1716,32 +1853,43 @@ fn scans() -> MutexGuard<'static, Scans> {
     SCANS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keep `scan` of the file `key` read from `bytes`. A kept scan of the same bytes stays when it found
-/// as much.
+/// Updates the cache only while the entry used to prepare the scan still matches.
 fn keep_scan(key: (String, bool), bytes: Weak<Vec<u8>>, scan: &FileScan) {
-    let mut scans = scans();
-    let as_much = |kept: &FileScan| kept.complete || (!scan.complete && scan.swatches.len() <= kept.swatches.len());
-    if scans.get(&key).is_some_and(|kept| Weak::ptr_eq(&kept.0, &bytes) && as_much(&kept.1)) {
+    for _ in 0..3 {
+        let kept = scans().get(&key).cloned();
+        let merged = scan.for_cache(kept.as_deref().filter(|kept| Weak::ptr_eq(&kept.0, &bytes)).map(|kept| &kept.1));
+
+        let mut scans = scans();
+        let same = match (scans.get(&key), &kept) {
+            (Some(current), Some(kept)) => Arc::ptr_eq(current, kept),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            continue;
+        }
+        let Some(merged) = merged else { return };
+        if scans.len() >= MAX_SCANS {
+            // Remove entries whose bytes are no longer held.
+            scans.retain(|_, kept| kept.0.strong_count() > 0);
+        }
+        if scans.len() < MAX_SCANS || scans.contains_key(&key) {
+            scans.insert(key, Arc::new((bytes, merged)));
+            READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         return;
-    }
-    if scans.len() >= MAX_SCANS {
-        // Those of files that nothing holds any more go first.
-        scans.retain(|_, kept| kept.0.strong_count() > 0);
-    }
-    if scans.len() < MAX_SCANS || scans.contains_key(&key) {
-        scans.insert(key, Arc::new((bytes, scan.clone())));
-        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// A file that [`Document::placed_swatches`] has still to look in: its placements, one for each path
-/// they link it by, its blob, the read that the document placing it keeps, and how many files it is
-/// placed in.
+/// they link it by, its blob, the read that the document placing it keeps, how many files it is placed
+/// in, and the [`Self::at`] of the file placing it (0 for the scanned document).
 struct PlacedFile {
     links: Vec<PlacedDocument>,
     blob: ImageBlob,
     kept: Option<Arc<ReadDocument>>,
     depth: usize,
+    within: u64,
 }
 
 impl PlacedFile {
@@ -1768,6 +1916,14 @@ impl PlacedFile {
         hash.finish()
     }
 
+    /// Where this file is in a scan: a number for its key and the keys of the files it is placed in,
+    /// from the one that the scanned document places.
+    fn at(&self) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        (self.within, &self.links[0].key).hash(&mut hash);
+        hash.finish()
+    }
+
     /// Look in this file, which the scanned document places, and in the files placed in it. `looked` is
     /// how many files placed in others the scan has looked in before.
     fn scan(self, files: PlacedFiles, dependencies: Option<PlacementDependencies>, looked: usize) -> FileScan {
@@ -1779,53 +1935,59 @@ impl PlacedFile {
         }
         let mut scan = FileScan { complete: true, ..FileScan::default() };
         let mut bytes = None;
-        let mut names = HashSet::new();
         let mut left = vec![self];
         while let Some(file) = left.pop() {
             if files == PlacedFiles::Every && crate::cancel::is_cancelled() {
                 scan.complete = false;
                 break;
             }
-            if file.depth > 0 {
-                if file.depth >= MAX_DEPTH || looked + scan.nested.len() >= MAX_PLACED_READS {
-                    scan.complete = false;
-                    continue;
-                }
-                let linked = file.blob.is_proxy() && file.kept.is_none();
-                scan.nested.push(if linked { file.links.iter().map(|link| link.link.path.clone()).collect() } else { Vec::new() });
+            if file.depth > 0 && (file.depth >= MAX_DEPTH || looked + scan.nested() >= MAX_PLACED_READS) {
+                scan.complete = false;
+                scan.limited |= file.depth < MAX_DEPTH;
+                continue;
             }
-            let Some(e) = file.read(files) else {
+            let (at, read) = (file.at(), file.read(files));
+            let linked = file.depth > 0 && file.blob.is_proxy() && file.kept.is_none();
+            scan.files.push(FileInks {
+                at,
+                depth: file.depth,
+                paths: if linked { file.links.iter().map(|link| link.link.path.clone()).collect() } else { Vec::new() },
+                swatches: read.as_ref().map(|e| (e.doc.swatches.clone(), e.doc.swatch_groups.clone())),
+            });
+            let Some(e) = read else {
                 scan.complete = false;
                 continue;
             };
             bytes.get_or_insert_with(|| Arc::downgrade(&e.bytes));
-            scan.swatches.extend(e.doc.swatches_iter().filter(|w| names.insert(w.name.clone())).cloned());
             let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
-            Self::push_all(&e.doc, &art, dependencies, file.depth + 1, &mut left);
+            Self::push_all(&e.doc, &art, dependencies, Some((at, file.depth)), &mut left);
         }
-        match bytes {
-            // The file's art is not at hand: what an earlier scan found in it counts, complete or not.
-            None => earlier.unwrap_or(scan),
-            Some(bytes) => {
-                scan.include_earlier_inks(earlier);
-                if unkept && (files == PlacedFiles::Every || (files == PlacedFiles::Held && scan.complete)) && !crate::cancel::is_cancelled() {
-                    keep_scan(key, bytes, &scan);
-                }
-                scan
-            }
+        if let Some(bytes) = bytes
+            && unkept
+            && (files == PlacedFiles::Every || (files == PlacedFiles::Held && (scan.complete || earlier.is_some())))
+            && !crate::cancel::is_cancelled()
+        {
+            keep_scan(key, bytes, &scan);
         }
+        if let Some(earlier) = &earlier {
+            scan.fill_from(earlier, MAX_PLACED_READS.saturating_sub(looked));
+        }
+        scan
     }
 
-    /// What an earlier scan of this file found, while its bytes are at hand and the caller may read
-    /// each file placed in it. `None` when those files are past the limit after `looked` others.
-    /// On a cache hit, files placed in this file are skipped because drawing reads them from disk as needed.
+    /// Returns the cached preorder prefix that fits the budget after `looked` nested files. The root
+    /// bytes must still be available, and each file in the prefix must pass the read check.
+    /// A shortened scan is incomplete and marked as limited.
     fn scanned(&self, key: &(String, bool), looked: usize) -> Option<FileScan> {
         let kept = scans().get(key).cloned()?;
         let at_hand = |link: &PlacedDocument| full_bytes_cached(link, &self.blob).is_some_and(|bytes| holds(&kept.0, &bytes));
+        let most = MAX_PLACED_READS.saturating_sub(looked);
+        let files = &kept.1.files[..kept.1.files.len().min(most + 1)];
         let allowed = |path: &String| READ_CHECK.get().is_none_or(|ok| ok(path));
-        let readable = |paths: &Vec<String>| paths.is_empty() || paths.iter().any(allowed);
-        (looked + kept.1.nested.len() <= MAX_PLACED_READS && self.links.iter().any(at_hand) && kept.1.nested.iter().all(readable))
-            .then(|| kept.1.clone())
+        let readable = files.iter().all(|file| file.paths.is_empty() || file.paths.iter().any(allowed));
+        let cut = files.len() < kept.1.files.len();
+        (self.links.iter().any(at_hand) && readable)
+            .then(|| FileScan { files: files.to_vec(), complete: kept.1.complete && !cut, limited: kept.1.limited || cut })
     }
 
     /// Try the path that `p`, another placement of this file, links it by too.
@@ -1835,9 +1997,11 @@ impl PlacedFile {
         }
     }
 
-    /// Add to `left` the files placed in `art`, which `d` holds and which is `depth` files deep, in
-    /// the order placed. `dependencies` adds the files that brushes place.
-    fn push_all(d: &Document, art: &[&Node], dependencies: Option<PlacementDependencies>, depth: usize, left: &mut Vec<Self>) {
+    /// Add to `left` the files placed in `art`, which `d` holds, in the order placed. `inside` is the
+    /// [`Self::at`] and the depth of the file that `art` is of; `None` for the scanned document's own.
+    /// `dependencies` adds the files that brushes place.
+    fn push_all(d: &Document, art: &[&Node], dependencies: Option<PlacementDependencies>, inside: Option<(u64, usize)>, left: &mut Vec<Self>) {
+        let (within, depth) = inside.map_or((0, 0), |(at, depth)| (at, depth + 1));
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut add = |p: &PlacedDocument| {
             if let Some(&at) = seen.get(&p.key) {
@@ -1846,7 +2010,7 @@ impl PlacedFile {
                 let mounted = d.placed_reads.files.get(&p.key).cloned().flatten();
                 let kept = mounted.or_else(|| d.prepared_placed.get(&p.key).cloned());
                 seen.insert(p.key.clone(), left.len());
-                left.push(Self { links: vec![p.clone()], blob: blob.clone(), kept, depth });
+                left.push(Self { links: vec![p.clone()], blob: blob.clone(), kept, depth, within });
             }
         };
         for root in art {
@@ -1941,7 +2105,7 @@ impl Document {
             }
             let id = file.id();
             let scan = file.scan(files, dependencies, nested);
-            nested += scan.nested.len();
+            nested += scan.nested();
             brought.push((id, at, scan));
         }
         for source in &mut found.sources.0 {
@@ -1956,7 +2120,7 @@ impl Document {
                 found.unread.push(id);
             }
             if shows {
-                found.swatches.extend(scan.swatches.into_iter().filter(|w| names.insert(w.name.clone())));
+                found.swatches.extend(scan.files.iter().flat_map(FileInks::inks).filter(|w| names.insert(w.name.clone())).cloned());
             }
         }
         found
@@ -1981,13 +2145,13 @@ impl Document {
                 let source = (file.blob.is_proxy() && file.kept.is_none())
                     .then(|| PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
                 let scan = file.scan(PlacedFiles::Every, dependencies, nested);
-                nested += scan.nested.len();
+                nested += scan.nested();
                 each(id, scan.complete && source.is_none_or(|source| source.full_bytes_available()));
                 if files.is_empty() {
                     break;
                 }
             } else {
-                nested += file.scan(PlacedFiles::Held, dependencies, nested).nested.len();
+                nested += file.scan(PlacedFiles::Held, dependencies, nested).nested();
             }
         }
     }
@@ -2015,10 +2179,10 @@ impl Document {
             }
         });
         let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| roots(printing).map(Arc::as_ref).collect());
-        PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, 0, &mut files);
+        PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, None, &mut files);
         if printed.is_some() {
             let mut others = Vec::new();
-            PlacedFile::push_all(self, &shown, dependencies, 0, &mut others);
+            PlacedFile::push_all(self, &shown, dependencies, None, &mut others);
             let at: HashMap<String, usize> = files.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
             others.retain(|file| {
                 let Some(&i) = at.get(&file.links[0].key) else { return true };
@@ -2972,6 +3136,255 @@ mod tests {
         let found = host.placed_swatches(PlacedFiles::Held);
         assert_eq!(found.swatches, first.swatches);
         assert!(!found.complete);
+    }
+
+    /// Of the files placed in one file that define an ink of one name, the one looked in first counts as
+    /// soon as it can be read, also while another file placed there stays missing. Its inks, with those of
+    /// the file placed in it, keep their place in the order after its art is let go.
+    #[test]
+    fn a_partial_scan_takes_the_first_definition_once_its_file_can_be_read() {
+        let keys @ [outer_key, first_key, child_key, second_key, missing_key] =
+            ["scan-order-outer", "scan-order-first", "scan-order-child", "scan-order-second", "scan-order-missing"];
+        let ink = |name: &str, gray, spot| Swatch { name: name.into(), paint: Paint::solid(Color::gray(gray)), global: true, spot };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id, key| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        let blob = |key: &str| ImageBlob::new("application/json", key.as_bytes().to_vec());
+
+        let second = blob(second_key);
+        let read = (inks_file(vec![ink("Shared", 0.25, false), ink("Second", 0.25, true)]), Node::group(NodeId(60), vec![]), frame);
+        prime(&placed(second_key), second.bytes.clone(), read);
+        let mut outer = inks_file(vec![]);
+        outer.images.insert(first_key.into(), preview_only());
+        outer.images.insert(second_key.into(), second);
+        outer.images.insert(missing_key.into(), preview_only());
+        let outer_blob = blob(outer_key);
+        // The scan visits the last placement first.
+        let art = Node::group(NodeId(70), vec![shown(71, missing_key), shown(72, second_key), shown(73, first_key)]);
+        prime(&placed(outer_key), outer_blob.bytes.clone(), (outer, art, frame));
+
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(outer_key.into(), outer_blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, outer_key)])).unwrap();
+        let found = host.placed_swatches(PlacedFiles::Every);
+        assert_eq!(found.swatches, [ink("Shared", 0.25, false), ink("Second", 0.25, true)]);
+        assert!(!found.complete);
+
+        let child = blob(child_key);
+        prime(&placed(child_key), child.bytes.clone(), (inks_file(vec![ink("Child", 0.5, true)]), Node::group(NodeId(61), vec![]), frame));
+        let mut first = inks_file(vec![ink("Shared", 0.5, true)]);
+        first.images.insert(child_key.into(), child);
+        let bytes = Arc::new(first_key.as_bytes().to_vec());
+        prime(&placed(first_key), bytes.clone(), (first, Node::group(NodeId(62), vec![shown(63, child_key)]), frame));
+        full().push((first_key.into(), placed(first_key).link.path, bytes));
+
+        let want = [ink("Shared", 0.5, true), ink("Child", 0.5, true), ink("Second", 0.25, true)];
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches, want);
+        assert!(!found.complete);
+
+        let key = (outer_key.to_owned(), false);
+        let kept = scans().get(&key).cloned().unwrap();
+        for let_go in [&keys[1..2], &keys[1..4], &keys[..]] {
+            let_go.iter().for_each(|key| cache().remove(key, false));
+            let found = host.placed_swatches(PlacedFiles::Held);
+            assert_eq!(found.swatches, want, "without the art of {let_go:?}");
+            assert!(!found.complete, "without the art of {let_go:?}");
+            let repeated = scans().get(&key).cloned().unwrap();
+            assert!(Arc::ptr_eq(&kept, &repeated));
+        }
+    }
+
+    /// What an earlier scan found goes where the file it was found in is, as far as the limit on nested
+    /// files allows.
+    #[test]
+    fn a_scan_filled_in_from_an_earlier_one_keeps_its_order_and_the_limit() {
+        let file = |at, depth, read: bool| FileInks { at, depth, paths: Vec::new(), swatches: read.then(Default::default) };
+        let scan = |files| FileScan { files, ..FileScan::default() };
+        let order = |scan: &FileScan| -> Vec<(u64, bool)> { scan.files.iter().map(|file| (file.at, file.swatches.is_some())).collect() };
+        // 2 and 5 are placed in 1, and 3 and 4 in 2.
+        let earlier = scan(vec![file(1, 0, true), file(2, 1, true), file(3, 2, true), file(4, 2, false), file(5, 1, true)]);
+        let now = scan(vec![file(1, 0, true), file(2, 1, false), file(5, 1, false), file(6, 1, true)]);
+
+        let mut all = now.clone();
+        all.fill_from(&earlier, 5);
+        assert_eq!(order(&all), [(1, true), (2, true), (3, true), (4, false), (5, true), (6, true)]);
+        assert!(!all.limited);
+        let mut some = now;
+        some.fill_from(&earlier, 2);
+        assert_eq!(order(&some), [(1, true), (2, true), (3, true)]);
+        assert!(some.limited);
+    }
+
+    #[test]
+    fn a_cached_complete_scan_keeps_only_the_first_swatches_in_file_order() {
+        let name = |name: &str, spot| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot };
+        let first = name("Shared", true);
+        let grouped = name("Grouped", true);
+        let last = name("Last", true);
+        let file = |at, depth, swatches: Vec<Swatch>, groups: Vec<SwatchGroup>| FileInks {
+            at,
+            depth,
+            paths: if depth == 0 { Vec::new() } else { vec![format!("/art/compact-{at}.vectorcraft")] },
+            swatches: Some((swatches.into(), groups.into())),
+        };
+        let group = SwatchGroup { name: "Inks".into(), swatches: vec![name("Shared", false), grouped.clone()] };
+        let root = file(1, 0, vec![first.clone()], vec![group]);
+        let child = file(2, 1, vec![name("Grouped", false), last.clone()], vec![]);
+        let leaf = file(3, 2, vec![name("Last", false)], vec![]);
+        let blob = ImageBlob::new("application/json", b"scan-compact-complete".to_vec());
+        let key = ("scan-compact-complete".to_owned(), false);
+        let placed = PlacedFile { links: vec![placed(&key.0)], blob, kept: None, depth: 0, within: 0 };
+        let scan = FileScan { files: vec![root, child, leaf], complete: true, limited: false };
+        keep_scan(key.clone(), Arc::downgrade(&placed.blob.bytes), &scan);
+
+        let kept = scans().get(&key).cloned().unwrap();
+        let files = &kept.1.files;
+        assert_eq!(files.len(), 3);
+        assert_eq!((files[0].at, files[0].depth, files[0].paths.len()), (1, 0, 0));
+        assert_eq!((files[1].at, files[1].depth), (2, 1));
+        assert_eq!(files[1].paths, ["/art/compact-2.vectorcraft"]);
+        assert_eq!((files[2].at, files[2].depth), (3, 2));
+        assert_eq!(files[2].paths, ["/art/compact-3.vectorcraft"]);
+        let (swatches, groups) = files[0].swatches.as_ref().unwrap();
+        assert_eq!(swatches.as_slice(), &[first.clone(), grouped.clone()]);
+        assert!(groups.is_empty());
+        let (swatches, groups) = files[1].swatches.as_ref().unwrap();
+        assert_eq!(swatches.as_slice(), &[last]);
+        assert!(groups.is_empty());
+        let (swatches, groups) = files[2].swatches.as_ref().unwrap();
+        assert!(swatches.is_empty());
+        assert!(groups.is_empty());
+
+        let prefix = placed.scanned(&key, MAX_PLACED_READS).unwrap();
+        assert!(!prefix.complete);
+        assert!(prefix.limited);
+        assert_eq!(prefix.files.len(), 1);
+        let inks: Vec<_> = prefix.files.iter().flat_map(FileInks::inks).cloned().collect();
+        assert_eq!(inks, [first, grouped]);
+    }
+
+    #[test]
+    fn a_cached_partial_scan_shares_equal_flat_lists() {
+        let ink = |spot| Swatch { name: "Shared".into(), paint: Paint::solid(Color::BLACK), global: true, spot };
+        let file = |at, swatches: Vec<Swatch>, groups: Vec<SwatchGroup>| FileInks {
+            at,
+            depth: usize::from(at != 1),
+            paths: Vec::new(),
+            swatches: Some((swatches.into(), groups.into())),
+        };
+        let group = |name: &str, swatches| SwatchGroup { name: name.into(), swatches };
+        let groups = |spot| vec![group("Empty", vec![]), group("Inks", vec![ink(spot)])];
+        let loose = file(2, vec![ink(true)], vec![]);
+        let loose_swatches = loose.swatches.as_ref().unwrap().0.clone();
+        let first = file(1, vec![ink(true)], groups(true));
+        let repeated = FileInks { at: 6, depth: 1, ..first.clone() };
+        let files = vec![
+            first,
+            loose,
+            file(3, vec![ink(true), ink(true)], vec![]),
+            file(4, vec![ink(true)], groups(false)),
+            file(5, vec![ink(true)], groups(true)),
+            repeated,
+        ];
+        let bytes = Arc::new(b"scan-compact-partial".to_vec());
+        let key = ("scan-compact-partial".to_owned(), false);
+        keep_scan(key.clone(), Arc::downgrade(&bytes), &FileScan { files, ..FileScan::default() });
+
+        let kept = scans().get(&key).cloned().unwrap();
+        let files = &kept.1.files;
+        assert_eq!(files.len(), 6);
+        assert!(files.iter().all(|file| file.swatches.as_ref().unwrap().1.is_empty()));
+        let first = &files[0].swatches.as_ref().unwrap().0;
+        assert_eq!(first.as_slice(), &[ink(true), ink(true)]);
+        assert!(Shared::ptr_eq(&loose_swatches, &files[1].swatches.as_ref().unwrap().0));
+        assert!(Shared::ptr_eq(first, &files[2].swatches.as_ref().unwrap().0));
+        assert_eq!(files[3].swatches.as_ref().unwrap().0.as_slice(), &[ink(true), ink(false)]);
+        assert!(!Shared::ptr_eq(first, &files[4].swatches.as_ref().unwrap().0));
+        assert!(Shared::ptr_eq(first, &files[5].swatches.as_ref().unwrap().0));
+    }
+
+    #[test]
+    fn a_partial_scan_keeps_later_definitions_only_within_the_swatch_limit() {
+        let ink = |name: &str, spot| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot };
+        let file = |at, swatches: Vec<Swatch>, groups: Vec<SwatchGroup>| FileInks {
+            at,
+            depth: usize::from(at != 1),
+            paths: Vec::new(),
+            swatches: Some((swatches.into(), groups.into())),
+        };
+        let first = ink("Shared", true);
+        let second = ink("Shared", false);
+        let extra = ink("Extra", true);
+        let group = SwatchGroup { name: "Inks".into(), swatches: vec![second.clone()] };
+        let files = vec![file(1, vec![first.clone()], Vec::new()), file(2, vec![first.clone()], Vec::new()), file(3, Vec::new(), vec![group])];
+        let mut at_limit = FileScan { files, ..FileScan::default() };
+        let mut over_limit = at_limit.clone();
+        over_limit.files.push(file(4, vec![extra.clone()], Vec::new()));
+
+        at_limit.compact_swatches(2);
+        over_limit.compact_swatches(2);
+
+        let (swatches, groups) = at_limit.files[2].swatches.as_ref().unwrap();
+        assert_eq!(swatches.as_slice(), &[second]);
+        assert!(groups.is_empty());
+        assert_eq!(over_limit.files[0].inks().next(), Some(&first));
+        assert!(over_limit.files[2].inks().next().is_none());
+        assert_eq!(over_limit.files[3].inks().next(), Some(&extra));
+    }
+
+    #[test]
+    fn a_limited_scan_keeps_new_inks_and_the_rest_of_a_cached_partial_scan() {
+        let ink = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot: true };
+        let file = |at, depth, swatches: Option<Vec<Swatch>>| FileInks {
+            at,
+            depth,
+            paths: Vec::new(),
+            swatches: swatches.map(|swatches| (swatches.into(), Default::default())),
+        };
+        let blob = ImageBlob::new("application/json", b"scan-merge-limited".to_vec());
+        let key = ("scan-merge-limited".to_owned(), false);
+        let placed = PlacedFile { links: vec![placed(&key.0)], blob, kept: None, depth: 0, within: 0 };
+        let bytes = Arc::downgrade(&placed.blob.bytes);
+        let root = file(1, 0, Some(vec![]));
+        let carried = file(3, 1, Some(vec![ink("Carried")]));
+        let tail = file(4, 1, Some(vec![ink("Tail")]));
+        let earlier = vec![root.clone(), file(2, 1, None), carried, tail];
+        keep_scan(key.clone(), bytes.clone(), &FileScan { files: earlier, ..FileScan::default() });
+
+        let now = FileScan { files: vec![root, file(2, 1, Some(vec![ink("New")])), file(3, 1, None)], complete: false, limited: true };
+        keep_scan(key.clone(), bytes.clone(), &now);
+        let prefix = placed.scanned(&key, MAX_PLACED_READS - 1).unwrap();
+        assert!(!prefix.complete);
+        assert!(prefix.limited);
+        let order: Vec<_> = prefix.files.iter().map(|file| file.at).collect();
+        assert_eq!(order, [1, 2]);
+        let inks: Vec<_> = prefix.files.iter().flat_map(FileInks::inks).cloned().collect();
+        assert_eq!(inks, [ink("New")]);
+
+        let kept = scans().get(&key).cloned().unwrap();
+        let order: Vec<_> = kept.1.files.iter().map(|file| file.at).collect();
+        assert_eq!(order, [1, 2, 3, 4]);
+        let inks: Vec<_> = kept.1.files.iter().flat_map(FileInks::inks).cloned().collect();
+        assert_eq!(inks, [ink("New"), ink("Carried"), ink("Tail")]);
+
+        keep_scan(key.clone(), bytes, &now);
+        let repeated = scans().get(&key).cloned().unwrap();
+        assert!(Arc::ptr_eq(&kept, &repeated));
+    }
+
+    #[test]
+    fn a_limited_scan_drops_the_kept_tail_when_it_reads_its_last_file_for_the_first_time() {
+        let file = |at, depth, read: bool| FileInks { at, depth, paths: Vec::new(), swatches: read.then(Default::default) };
+        let root = file(1, 0, true);
+        let kept = FileScan { files: vec![root.clone(), file(2, 1, false), file(3, 1, true), file(4, 1, true)], ..FileScan::default() };
+        let now = FileScan { files: vec![root, file(2, 1, true)], complete: false, limited: true };
+
+        let cached = now.for_cache(Some(&kept)).unwrap();
+
+        assert!(cached.limited);
+        assert_eq!(cached.files.iter().map(|file| file.at).collect::<Vec<_>>(), [1, 2]);
+        assert!(cached.files[1].swatches.is_some());
     }
 
     /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the

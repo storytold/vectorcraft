@@ -327,10 +327,10 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let catalog = panel_plates(app, &doc, revision, on);
     if !ui.is_sizing_pass() {
-        if on && !app.session.in_interaction() && !app.session.tool_busy() {
-            announce_added_plates(ui.ctx(), &app.plate_reads.added(document, revision, &catalog));
-        } else {
+        if !on {
             app.plate_reads.clear_shown();
+        } else if !app.session.in_interaction() && !app.session.tool_busy() {
+            announce_added_plates(ui.ctx(), &app.plate_reads.added(document, revision, &doc, &catalog));
         }
     }
     let plates = &catalog.plates;
