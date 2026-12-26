@@ -2287,6 +2287,30 @@ fn a_clipping_path_keeps_an_earlier_knife_cut() {
     }
 }
 
+/// The Eraser takes a corner off one square of a clipping path. A piece cut out of the other square
+/// before that stays separate at the next Knife cut, whichever way the squares run.
+#[test]
+fn a_clipping_path_keeps_a_knife_cut_after_the_eraser() {
+    for d in ["M100 100H200V200H100Z M300 100H500V300H300Z", "M100 100V200H200V100Z M300 100V300H500V100Z"] {
+        let mut s = session();
+        let art = rect(&mut s, 0.0, 0.0, 600.0, 400.0);
+        let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        // Cuts out the rectangle from (140, 150) to (160, 180).
+        s.execute("path.knife", &json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]})).unwrap();
+        s.execute("path.eraseRegion", &json!({"rect": [480, 280, 30, 30]})).unwrap();
+        s.execute("path.knife", &json!({"points": [[120, 90], [120, 210]]})).unwrap();
+        let mut areas: Vec<f64> = path(&s, mask).subpaths.iter().map(|sp| sp.area().abs()).collect();
+        areas.sort_by(f64::total_cmp);
+        // The piece and the hole it leaves, the two parts of its square, and the other square.
+        let want = [600.0, 600.0, 2000.0, 8000.0, 39600.0];
+        assert_eq!(areas.len(), want.len(), "{d}: {areas:?}");
+        assert!(areas.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-3), "{d}: {areas:?}");
+    }
+}
+
 /// Squares of a compound path that share an edge are split along the drag only, not also where they meet.
 #[test]
 fn knife_does_not_split_a_compound_path_where_its_squares_meet() {
