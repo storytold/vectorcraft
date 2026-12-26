@@ -109,9 +109,10 @@ fn written_stops(stops: &[(String, bool)]) -> Vec<bool> {
         }
         after = Some(at);
     }
-    // The own stop before, with whether the stop written before it is at its place, and the last
-    // stop written.
-    let (mut start, mut last): (Option<(&str, f32, bool)>, Option<(&str, f32)>) = (None, None);
+    // The own stop before, with whether the stop written before it is at its place.
+    let mut start: Option<(&str, f32, bool)> = None;
+    // The last stop written.
+    let mut last: Option<(&str, f32)> = None;
     let mut written = Vec::with_capacity(places.len());
     for (&(text, at, along), end) in places.iter().zip(ends.into_iter().rev()) {
         if !along {
