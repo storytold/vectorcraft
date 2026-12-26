@@ -2638,11 +2638,31 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// See [`placed_image_areas`].
     fn image_areas(&self, n: &Node) -> Option<Node> {
+        let node = Arc::new(n.clone());
+        self.placing(&node, || {
+            let mut left = Some(Budget::EFFECTS);
+            let areas = self.image_areas_within(&node, &mut left);
+            if left.is_some() {
+                return areas;
+            }
+            // Past the budget, every placement is a rectangle.
+            self.image_areas_within(&node, &mut None)
+        })
+    }
+
+    /// [`Self::image_areas`] with silhouettes taken from `left`, which the images of all the fills and
+    /// strokes share. When one does not fit, `left` becomes `None` and nothing is made. With `None` to
+    /// begin with, the images are rectangles.
+    fn image_areas_within(&self, n: &Node, left: &mut Option<Budget>) -> Option<Node> {
+        let silhouettes = left.is_some();
         if let Some(group) = self.placed_group(n) {
             let mut group = Arc::unwrap_or_clone(group);
             for c in group.children_mut()?.iter_mut() {
-                if let Some(areas) = self.image_areas(c) {
+                if let Some(areas) = self.image_areas_within(c, left) {
                     *c = Arc::new(areas);
+                }
+                if silhouettes && left.is_none() {
+                    return None;
                 }
             }
             return Some(group);
@@ -2654,23 +2674,30 @@ impl<'s, 'd> Drawn<'s, 'd> {
             placed.transform(m, Scaling { strokes: true, stroke_scale: Some(widest), ..Default::default() });
             placed
         };
-        let children = self.image_area(&stage.node).and_then(|area| {
-            let mut left = Budget::EFFECTS;
-            if art_cost(&area).anchors > left.shared_by(stage.maps.len()).anchors {
+        // An image without a place takes nothing from the budget.
+        let silhouette = if silhouettes && !stage.maps.is_empty() { self.image_area(&stage.node) } else { None };
+        let children = silhouette.and_then(|area| {
+            // Stays `None` unless all the placements fit.
+            let mut room = left.take()?;
+            if art_cost(&area).anchors > room.shared_by(stage.maps.len()).anchors {
                 return None;
             }
             let mut placed_areas = Vec::new();
             for &m in &stage.maps {
                 let placed = place(&area, m);
                 let cost = art_cost(&placed);
-                if !left.fits(cost) {
+                if !room.fits(cost) {
                     return None;
                 }
-                left = left.minus(cost);
+                room = room.minus(cost);
                 placed_areas.push(Arc::new(placed));
             }
+            *left = Some(room);
             Some(placed_areas)
         });
+        if silhouettes && left.is_none() {
+            return None;
+        }
         let children = children.unwrap_or_else(|| {
             self.image_rectangle(&stage.node).map_or_else(Vec::new, |area| stage.maps.iter().map(|&m| Arc::new(place(&area, m))).collect())
         });
@@ -4681,6 +4708,35 @@ mod tests {
         let mut made = vec![];
         areas.walk(&mut |c| made.extend(c.path_data().map(PathData::anchor_count)));
         assert_eq!(made, [4, 4]);
+    }
+
+    /// Two fills whose silhouettes fit the budget one at a time, but not together.
+    #[test]
+    fn the_areas_of_the_images_of_two_fills_share_the_anchor_budget() {
+        use craft_geom::{Point, SubPath};
+        use vectorcraft_doc::color::Color;
+
+        let doc = Document::new(100.0, 100.0);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let past = Budget::EFFECTS.shared_by(64).anchors + 1;
+        for (anchors, drawn) in [(5, 5), (past, 4)] {
+            let top = (0..anchors - 2).map(|i| Point::new(40.0 * i as f64 / (anchors - 3) as f64, 0.0));
+            let points: Vec<Point> = top.chain([Point::new(40.0, 20.0), Point::new(0.0, 20.0)]).collect();
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, true)), look);
+            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+            fill.effects = vec![
+                effect(crate::RASTERIZE, serde_json::json!({"background": "transparent"})),
+                effect("distort.transform", serde_json::json!({"moveH": 1, "copies": 31})),
+            ];
+            n.appearance.items = vec![AppearanceItem::Fill(fill.clone()), AppearanceItem::Fill(fill)];
+            STAGES_MADE.set(0);
+            let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            assert_eq!(STAGES_MADE.get(), 2, "the rectangles use the stages already made");
+            let mut made = vec![];
+            areas.walk(&mut |c| made.extend(c.path_data().map(|p| Budget::of(p).anchors)));
+            assert_eq!(made, [drawn; 64], "{anchors} anchors");
+        }
     }
 
     #[test]
