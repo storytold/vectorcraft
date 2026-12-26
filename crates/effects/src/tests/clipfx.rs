@@ -1596,7 +1596,7 @@ fn perspective_type_clips_where_its_glyphs_paint() {
 fn a_perspective_type_stroke_does_not_widen_the_outer_clip_in_an_export() {
     let region = |stroke| {
         let mut text = painted_type(3, true, stroke);
-        let NodeKind::Text(t) = &mut text.kind else { unreachable!() };
+        let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
         // Stretch the type so the stroke bakes to a filled outline.
         t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
         t.runs[0].style.stroke_width = 20.0;
