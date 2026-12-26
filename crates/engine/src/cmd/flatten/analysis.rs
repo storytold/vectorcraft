@@ -9,7 +9,7 @@ use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
-    Rect, effects, isolated_doc, stroke_brush, try_outline_strokes_with_retry,
+    Rect, effects, isolated_doc, shapes, stroke_brush, try_outline_strokes_with_retry,
 };
 
 /// Clip and page checks for failed outlines. The prepared art has its own ancestors inside each
@@ -1931,16 +1931,37 @@ pub(super) fn painted_clips(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
 }
 
 /// Whether clip group or clipping layer `n` can show something in the region of its clipping path:
-/// paint or effects of its own, or a member after the clipping path ([`can_show`]).
+/// paint or effects of its own, or a member after the clipping path ([`can_show`]) that has something to
+/// draw ([`has_nothing_to_draw`]).
 fn region_shows(n: &Node, parent_knockout: bool) -> bool {
     let knockout = n.knocks_out(parent_knockout);
-    has_own_look(n) || n.children().into_iter().flatten().skip(1).any(|c| can_show(c, knockout))
+    has_own_look(n) || n.children().into_iter().flatten().skip(1).any(|c| can_show(c, knockout) && !has_nothing_to_draw(c))
+}
+
+/// Whether `n` is a path without paint or effects, or a group or layer without a look of its own
+/// ([`has_own_look`]) whose visible members are such objects and whose clipping path paints nothing.
+fn has_nothing_to_draw(n: &Node) -> bool {
+    // An Image Trace object can show its hidden source image.
+    // The effects of a fill at 0% opacity can paint, as Rasterize's white background does.
+    let row_effects = n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
+    let plain = n.extras().trace.is_none() && !uses_hidden_members(n) && !has_own_look(n) && !row_effects;
+    let group = plain && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    effects::is_unpainted_path(n)
+        || (group
+            && n.children().into_iter().flatten().enumerate().all(|(i, c)| {
+                if i == 0 && n.clips() {
+                    let paint = c.clip_paint();
+                    !c.visible || (paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none())
+                } else {
+                    !c.visible || has_nothing_to_draw(c)
+                }
+            }))
 }
 
 /// Whether group or layer `n` draws paint of its own, or has visible effects and visible art under
-/// them: an effect such as Rasterize can paint behind art at 0% opacity.
+/// them: an effect such as Rasterize can paint behind art at 0% opacity. Crop Marks go around hidden art too.
 fn has_own_look(n: &Node) -> bool {
-    let art = || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| c.visible);
+    let art = || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| c.visible || effects::has_crop_marks(n));
     n.appearance.paints_members() || (n.appearance.effects.iter().any(|e| e.visible) && art())
 }
 
@@ -2320,10 +2341,24 @@ fn may_draw(n: &Node, parent_knockout: bool) -> bool {
     if uses_hidden_members(n) { n.visible && (n.opacity > 0.0 || parent_knockout) } else { can_show(n, parent_knockout) }
 }
 
-/// Clear the effects of `n`, of its fills and strokes, and of the art in it and in its opacity masks.
+/// Whether effect `e` can paint where the art it applies to draws nothing, as a white Rasterize background
+/// and an SVG filter can ([`effects::raster_effects_draw`]).
+fn paints_without_art(e: &Effect) -> bool {
+    let white = || effects::raster_effects(std::slice::from_ref(e)).iter().any(|fx| matches!(fx, effects::RasterFx::Rasterize(r) if r.white));
+    e.visible && (e.id == effects::SVG_FILTER || (e.id == effects::RASTERIZE && white()))
+}
+
+/// Clear the effects of `n`, of its fills and strokes, of the frame of type, and of the art in it and in
+/// its opacity masks.
 fn clear_all_effects(n: &mut Node) {
-    n.appearance.effects.clear();
-    n.appearance.items.iter_mut().for_each(|row| row.effects_mut().clear());
+    let clear = |a: &mut Appearance| {
+        a.effects.clear();
+        a.items.iter_mut().for_each(|row| row.effects_mut().clear());
+    };
+    clear(&mut n.appearance);
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint.as_deref_mut().into_iter().for_each(clear);
+    }
     n.children_mut().into_iter().flatten().for_each(|c| clear_all_effects(Arc::make_mut(c)));
     if n.extras().mask.is_some()
         && let Some(mask) = n.extras_mut().mask.as_mut()
@@ -2332,27 +2367,46 @@ fn clear_all_effects(n: &mut Node) {
     }
 }
 
+/// What keeps the size of `n`, art that does not show, for the effects around it, without effects of its
+/// own: `n` itself, or a path of its visual bounds when a live object in it would be evaluated. `None`
+/// when it has no size.
+fn unpainted_stand_in(n: &Node) -> Option<Node> {
+    if !vectorcraft_doc::live::subtree_has_live(n) {
+        let mut n = n.clone();
+        clear_all_effects(&mut n);
+        return Some(n);
+    }
+    let mut stand_in = Node::path(n.id, shapes::rectangle(n.visual_bounds()?), Appearance::default());
+    (stand_in.visible, stand_in.opacity) = (n.visible, n.opacity);
+    Some(stand_in)
+}
+
 /// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
 /// opacity, the groups and layers that show nothing, a clipping path that paints nothing included, and the
 /// effects of rows that do not paint, but for those of clipping paths. The clipping path of a group that
 /// shows something stays, and so do the members of compound shapes and live objects. An object at 0%
 /// opacity stays as it is in a knockout group, where it removes the art below it, and in an object that
 /// draws with its shape, where a row at 0% opacity stays too. `clear` tells whether `n` is in one of
-/// those. When `n` itself or the art of an opacity mask cannot draw, it stays without its effects.
+/// those. When `n` itself or the art of an opacity mask cannot draw, it stays without its effects, and so
+/// does art without paint ([`has_nothing_to_draw`]). In a group or layer whose effects measure its members,
+/// such as Crop Marks, what is taken out leaves an unpainted object of its size ([`unpainted_stand_in`]).
 pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     fn visit_root(n: &mut Node, clear: ClearShape) {
-        if clear.shows() || may_draw(n, false) {
-            visit(n, clear, true);
-        } else {
+        let draws = clear.shows() || may_draw(n, false);
+        if draws {
+            visit(n, clear, true, false);
+        }
+        if !draws || (!clear.shows() && has_nothing_to_draw(n)) {
             clear_all_effects(n);
         }
     }
-    // `drawn`: nothing around `n` keeps what it draws at 0% opacity.
-    fn visit(n: &mut Node, clear: ClearShape, drawn: bool) {
+    // `drawn`: nothing around `n` keeps what it draws at 0% opacity. `measured`: the effects of a group or
+    // layer around `n` measure it.
+    fn visit(n: &mut Node, clear: ClearShape, drawn: bool, measured: bool) {
         // The knockout shape of an object is what its rows paint.
         if !clear.in_shapes() {
             for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0) {
-                row.effects_mut().clear();
+                row.effects_mut().retain(paints_without_art);
             }
         }
         if n.extras().mask.is_some()
@@ -2375,6 +2429,7 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
             painted: !clips && (clear.painted || n.appearance.paints_members()),
             effects: clear.effects || effects_use_shapes(n),
         };
+        let measured = measured || effects_mix_members(n);
         let Some(children) = n.children_mut() else { return };
         let mut first = clips;
         children.retain_mut(|c| {
@@ -2385,8 +2440,13 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
             // A knockout shape that follows the opacity removes nothing at 0%.
             let removes = c.opacity > 0.0 || !c.knockout_shape;
             let shows = if clear.in_shapes() { c.visible } else { drawn && removes && may_draw(c, clear.knockout) };
-            if shows {
-                visit(Arc::make_mut(c), clear, drawn);
+            if shows && !clear.shows() && has_nothing_to_draw(c) {
+                clear_all_effects(Arc::make_mut(c));
+            } else if shows {
+                visit(Arc::make_mut(c), clear, drawn, measured);
+            } else if measured && let Some(stand_in) = unpainted_stand_in(c) {
+                *c = Arc::new(stand_in);
+                return true;
             }
             shows
         });
@@ -2537,12 +2597,10 @@ pub(super) fn clips_unpainted_art(d: &Document, id: NodeId) -> bool {
 }
 
 /// Whether nothing paints object `holder` of `d`, or the region of that clip group or clipping layer,
-/// for its opacity: it is [`fully_transparent`], and so is each group or layer around it with a fill or
-/// stroke of its own. Those paint the shapes of their members whatever the members' opacity.
+/// for its opacity: it [`draws_nothing_at_opacity`], and no fill or stroke of a group or layer around it
+/// that draws paints its shape ([`ClearShape::painted`]).
 pub(super) fn region_unpainted(d: &Document, holder: NodeId) -> bool {
-    let around = d.ancestry(holder).unwrap_or_default();
-    let painted = |id: &NodeId| d.node(*id).is_some_and(|n| n.appearance.paints_members()) && !fully_transparent(d, *id);
-    fully_transparent(d, holder) && !around.iter().any(painted)
+    draws_nothing_at_opacity(d, holder) && !clear_shape(d, holder).painted
 }
 
 /// Whether type `id` of `d` draws nothing for its opacity or that of the groups and layers around it
@@ -2570,7 +2628,7 @@ fn clipped_away(d: &Document, n: &Node) -> bool {
 /// Whether object `id` of `d`, or a group or layer around it, is at 0% opacity and removes no art below
 /// it. A member of a knockout group, or of a page that is one, removes the art below it at any opacity,
 /// unless its opacity and mask define its knockout shape ([`Node::knockout_shape`]).
-fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
+pub(super) fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
     let mut in_knockout = d.page_knockout;
     d.ancestry(id).into_iter().flatten().filter_map(|id| d.node(id)).any(|n| {
         let removes = in_knockout && !n.knockout_shape;
@@ -3212,6 +3270,33 @@ mod tests {
             n.opacity = opacity;
             drop_hidden_art(&mut n, ClearShape { knockout: false, painted, effects });
             assert_eq!(n.children().unwrap().len(), kept, "{opacity} {painted} {effects}");
+        }
+    }
+
+    /// A group whose effects measure its members keeps its bounds when a hidden member loses its effects.
+    /// A hidden live object is not evaluated: a path of its size takes its place.
+    #[test]
+    fn hidden_members_keep_the_size_of_a_group_with_crop_marks() {
+        let square = |id, x: f64| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+        for live in [false, true] {
+            let mut hidden = if live {
+                Node::new(NodeId(3), NodeKind::Blend { children: vec![square(4, 80.0), square(5, 200.0)], spec: Default::default() })
+            } else {
+                (*square(3, 200.0)).clone()
+            };
+            hidden.visible = false;
+            hidden.appearance.effects.push(effect("distort.roughen"));
+            let mut n = Node::group(NodeId(1), vec![square(2, 0.0), Arc::new(hidden)]);
+            n.appearance.effects.push(effect("cropMarks"));
+            let bounds = n.visual_bounds();
+            drop_hidden_art(&mut n, ClearShape::default());
+            assert_eq!(n.visual_bounds(), bounds, "live: {live}");
+            let hidden = &n.children().unwrap()[1];
+            assert!(!hidden.visible && hidden.appearance.effects.is_empty() && !vectorcraft_doc::live::subtree_has_live(hidden), "live: {live}");
         }
     }
 
