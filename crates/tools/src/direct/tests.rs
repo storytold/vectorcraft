@@ -255,6 +255,49 @@ fn a_press_on_a_clipping_path_takes_its_segment_over_the_art() {
     assert!(names(&a, art) && !names(&a, clip), "{a:?}");
 }
 
+/// Beside the edge of a locked clipping path, a press takes the segment that shows within reach past
+/// a nearer one that the mask hides, and a drag holds it there. With only the hidden one in reach it
+/// takes the whole path, or that segment where its stroke paints the spot pressed.
+#[test]
+fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
+    use vectorcraft_doc::{Appearance, Color, Node, Paint};
+    // The last press lies within reach of the hidden segment's stroke, beside its paint.
+    let cases = [(1.0, (499.0, 450.0), Some(0)), (1.0, (499.0, 430.0), None), (8.0, (499.0, 430.0), Some(1)), (6.0, (495.5, 430.0), None)];
+    for (width, (x, y), segment) in cases {
+        let (mut d, _, clip, art) = doc_with_masked_square();
+        d.node_mut(clip).unwrap().locked = true;
+        // The mask ends at x = 500, just short of the second segment.
+        let line = |y: f64| {
+            let points = [Point::new(420.0, y), Point::new(500.5, y), Point::new(500.5, 420.0)];
+            let stroked = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), width);
+            Node::path(art, PathData::single(craft_geom::SubPath::polyline(&points, false)), stroked)
+        };
+        *d.node_mut(art).unwrap() = line(452.0);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let at = Point::new(x, y);
+        assert_eq!(hit_test(&d, at, c.selection_hit_options()).map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
+        let press = PointerEvent::new(PointerKind::Down, x, y);
+        let down = DirectSelectionTool::new(false).pointer(&c, &press);
+        let taken = match segment {
+            Some(seg) => Action::Exec("select.segments".into(), json!({"id": art.0, "segments": [[0, seg]]})),
+            None => Action::Exec("select.set".into(), json!({"ids": [art.0]})),
+        };
+        assert_eq!(down, vec![taken], "at {at:?} with a stroke {width} pt wide");
+        if segment == Some(0) {
+            // Held by the pointer once an edit has moved the shown segment away.
+            let mut moved = d.clone();
+            *moved.node_mut(art).unwrap() = line(453.0);
+            for (now, held) in [(&d, Point::new(499.0, 452.0)), (&moved, at)] {
+                let mut tool = DirectSelectionTool::new(false);
+                tool.press_shown(&c, &cx(now, &s, &p), &press);
+                let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+                assert!(grab.distance(held) < 1e-3, "{grab:?}");
+            }
+        }
+    }
+}
+
 /// #3748: in isolation mode Direct Selection and Group Selection take the art that the
 /// isolated clip group hides outside its mask, and a drag from there moves it; outside
 /// isolation mode a press there does not take it.

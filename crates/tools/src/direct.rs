@@ -1315,6 +1315,8 @@ struct SegmentHit {
     seg: usize,
     t: f64,
     curved: bool,
+    /// Its shown point nearest to the pointer, where a clipping mask hides a nearer part of the path.
+    past_hidden: Option<Point>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1500,15 +1502,45 @@ fn partial_grid(cx: &ToolContext) -> MoveSnap {
     MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(cx.edges_measure()))
 }
 
-/// The segment of path `id` nearest to `p`, where the hit test found its stroke.
+/// The segment of path `id` nearest to `p`, where the hit test found its stroke. Where a clipping
+/// mask hides its nearest point ([`Masks`]), it is the one whose shown part comes nearest within the
+/// selection tolerance; where none does, the hidden one if its stroke paints `p`.
 fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
+    let masks = Masks::new(cx);
     let pd = drawn::path(cx.doc, id)?;
-    let (si, seg, t, ..) = pd.nearest(p)?;
+    let (si, seg, t, at, _) = pd.nearest(p)?;
+    let hidden = !masks.show(id)(at);
+    let shown = if hidden { masks.nearest_segment(id, &pd, p, cx.pick_tol()) } else { None };
+    if hidden && shown.is_none() && !stroke_paints(cx, id, p) {
+        return None;
+    }
+    let (si, seg, t) = shown.unwrap_or((si, seg, t));
     let sp = pd.subpaths.get(si)?;
     let n = sp.anchors.len();
     let (i0, i1) = (seg.checked_rem(n)?, (seg + 1).checked_rem(n)?);
     let (a, b) = (sp.anchors.get(i0)?, sp.anchors.get(i1)?);
-    Some(SegmentHit { si, seg, t, curved: a.has_out() || b.has_in() })
+    let past_hidden = shown.map(|_| sp.segment(seg).eval(t));
+    Some(SegmentHit { si, seg, t, curved: a.has_out() || b.has_in(), past_hidden })
+}
+
+/// Does a press at `p` on a segment hold the same point on the art `shown` and on the art there is
+/// `now` ([`edge_still_held`]), also where that point is one past a hidden part of the path?
+fn segment_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool {
+    let past_hidden = |cx: &ToolContext| {
+        let leaf = hit_test(cx.doc, p, cx.selection_hit_options())?.leaf;
+        segment_at(cx, compound_part_hit(cx.doc, leaf, p, cx.pick_tol()).unwrap_or(leaf), p)?.past_hidden
+    };
+    edge_still_held(shown, now, p)
+        && match (past_hidden(shown), past_hidden(now)) {
+            (Some(was), Some(is)) => was.distance(is) <= now.tol(0.01),
+            (was, is) => was.is_none() && is.is_none(),
+        }
+}
+
+/// Whether a stroke of path `id`, or of the compound path it is a part of, paints `p` itself.
+fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point) -> bool {
+    hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol: 0.0, ..cx.selection_hit_options() })
+        .is_some_and(|h| h.kind == HitKind::Stroke && cx.doc.ancestry(id).is_some_and(|chain| chain.contains(&h.leaf)))
 }
 
 /// With General › Double-Click Adds Anchor Points on, a plain
@@ -2529,7 +2561,7 @@ impl DirectSelectionTool {
         let still = |at: Point| anchor_stands(&Masks::new(shown), now, at);
         match &mut self.state {
             State::MoveAnchors { start, grab, segment, .. } => {
-                if !(if *segment { edge_still_held(shown, now, ev.pos) } else { still(*grab) }) {
+                if !(if *segment { segment_still_held(shown, now, ev.pos) } else { still(*grab) }) {
                     *grab = *start;
                 }
             }
@@ -2870,7 +2902,8 @@ impl DirectSelectionTool {
                 } else {
                     // Held by the segment itself, so the segment is what lands on a
                     // ruler guide or lines up, not the pressed spot beside it (#3701).
-                    State::MoveAnchors { start: p, grab: hold_point(cx, &h, p), began: false, segment: true }
+                    let grab = s.past_hidden.unwrap_or_else(|| hold_point(cx, &h, p));
+                    State::MoveAnchors { start: p, grab, began: false, segment: true }
                 };
                 if ev.mods.shift {
                     return vec![Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}))];
