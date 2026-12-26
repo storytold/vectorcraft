@@ -131,16 +131,19 @@ fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
 /// Whether a reader takes `a` and `b` for one font family: their case doesn't tell them apart
 /// (<https://www.w3.org/TR/css-fonts-4/#font-family-casing>).
 pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    folded_family(a).eq(folded_family(b))
+}
+
+/// The letters of a font family's name without their case, the same for every name [`same_family`]
+/// takes for one family.
+pub(crate) fn folded_family(name: &str) -> impl Iterator<Item = char> {
     // Letters with several lowercase forms (`σ`, `ς`) and those written as two (`ß`) have one each this way.
     // The dotless `ı` is a letter apart from `i`, whose capital it shares.
-    fn folded(name: &str) -> impl Iterator<Item = char> {
-        name.chars().flat_map(|c| {
-            let (dotless, cased) = if c == 'ı' { (Some(c), None) } else { (None, Some(c)) };
-            let cased = cased.into_iter().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase);
-            dotless.into_iter().chain(cased)
-        })
-    }
-    folded(a).eq(folded(b))
+    name.chars().flat_map(|c| {
+        let (dotless, cased) = if c == 'ı' { (Some(c), None) } else { (None, Some(c)) };
+        let cased = cased.into_iter().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase);
+        dotless.into_iter().chain(cased)
+    })
 }
 
 impl FaceNames {
