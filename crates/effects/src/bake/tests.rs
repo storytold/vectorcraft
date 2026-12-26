@@ -3964,6 +3964,20 @@ fn a_groups_own_paint_counts_the_outlines_of_type_for_each_paint() {
     }
 }
 
+/// A group's own gradient counts no lines for type without glyph outlines.
+#[test]
+fn a_groups_own_gradient_counts_no_lines_for_type_without_outlines() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let point = TextObject::point(Point::new(20.0, 60.0), "  ", CharStyle::default());
+    let member = Node::new(NodeId(71), NodeKind::Text(Box::new(point)));
+    let mut group = Node::group(NodeId(70), vec![Arc::new(member)]);
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    group.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
+    // GUARDS: only the two text bytes count for type without glyph outlines.
+    assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2);
+}
+
 /// A gradient that repeats across a group counts, for each shape of the group, the runs that cross it.
 #[test]
 fn a_groups_own_repeating_gradient_counts_the_runs_over_each_shape() {

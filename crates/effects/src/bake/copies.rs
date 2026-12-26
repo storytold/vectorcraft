@@ -256,9 +256,9 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             _ => own.saturating_sub(paint_lines(art)),
         };
         let clips = art.clips();
-        // A path, a compound path with its members, a compound shape and type are one shape each.
+        // A path, a compound path with its members, a compound shape and type with outlines are one shape each.
         let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
-        let mut shapes = usize::from(whole);
+        let mut shapes = usize::from(whole && (!matches!(art.kind, NodeKind::Text(_)) || shape > 0));
         let group_paint = has_plain_group_paint(art);
         for (i, c) in art.children().into_iter().flatten().enumerate() {
             // A clip group's shape is that of its clipping path, its first member.
