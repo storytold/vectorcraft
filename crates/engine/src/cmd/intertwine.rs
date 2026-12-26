@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Intertwine"],
             None,
-            "{ids?: two or more objects, in any order (default: the selection)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
+            "{ids?: two or more objects (in any order; default: the selection)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
             has_selection,
             make
         ),
