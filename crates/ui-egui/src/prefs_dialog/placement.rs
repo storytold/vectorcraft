@@ -305,7 +305,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Menus", &["menuToggleCheckmarks"]),
-            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
+            section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "compactTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
             section("Language", &["interfaceLanguage", "uiDirection"]),
