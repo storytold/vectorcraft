@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::{Document, LinkInfo};
@@ -433,7 +434,7 @@ impl<'a> Collector<'a> {
                     local.insert(file.path.clone(), existing);
                     continue;
                 }
-                let Some(mut bytes) = file.bytes else {
+                let Some(mut bytes) = file.bytes.map(|shared| Arc::try_unwrap(shared).unwrap_or_else(|shared| shared.to_vec())) else {
                     lines.push(format!("{}: not found ({shown}), not copied", file.name));
                     self.missing.push(if depth == 0 { file.name.clone() } else { format!("{} ({shown_source})", file.name) });
                     continue;

@@ -791,14 +791,76 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
         return (Status::Ok, Some(f));
     }
+    // Links that find one file (by other paths, or showing other image keys) are told from it by
+    // one read and hash within an operation ([`ProbeReads`]).
+    if let Some(h) = &l.hash
+        && let Some(known) = ProbeReads::hash_of(&f)
+    {
+        return (if *h == known { Status::Ok } else { Status::Modified }, Some(f));
+    }
     let Ok(bytes) = f.read() else { return (Status::Missing, None) };
     let same = match &l.hash {
-        Some(h) => *h == hash_bytes(&bytes),
+        Some(h) => {
+            let hash = hash_bytes(&bytes);
+            ProbeReads::keep(&f, &hash);
+            *h == hash
+        }
         // Linked before links kept a hash: the image the file decodes to.
         None => g.document.is_none() && super::place::dcs::raster(&bytes, Some(&f.path)).is_ok_and(|img| img.key == g.key),
     };
     f.bytes = Some(bytes);
     (if same { Status::Ok } else { Status::Modified }, Some(f))
+}
+
+/// A file [`probe`] read: its real path, size and time.
+type ProbedFile = (String, u64, Option<u64>);
+
+thread_local! {
+    /// The hash of each file [`probe`] read within the operation holding a [`ProbeReads`].
+    static PROBED: std::cell::RefCell<Option<BTreeMap<ProbedFile, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The files [`probe`] has read on this thread.
+    static PROBE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive (the outermost one on a thread), [`probe`] reads and hashes each file once, however
+/// many links find it: a document can hold thousands of links with other keys to one file.
+pub(crate) struct ProbeReads(bool);
+
+impl ProbeReads {
+    pub(crate) fn begin() -> Self {
+        Self(PROBED.with(|p| p.borrow_mut().replace(BTreeMap::new()).is_none()))
+    }
+
+    fn key(f: &Found) -> ProbedFile {
+        let real = std::fs::canonicalize(&f.path).map_or_else(|_| f.path.clone(), |p| p.to_string_lossy().into_owned());
+        (real, f.size, f.modified)
+    }
+
+    fn hash_of(f: &Found) -> Option<String> {
+        PROBED.with(|p| p.borrow().as_ref()?.get(&Self::key(f)).cloned())
+    }
+
+    fn keep(f: &Found, hash: &str) {
+        #[cfg(test)]
+        PROBE_READS.with(|n| n.set(n.get() + 1));
+        PROBED.with(|p| {
+            if let Some(known) = p.borrow_mut().as_mut() {
+                known.insert(Self::key(f), hash.to_string());
+            }
+        });
+    }
+}
+
+impl Drop for ProbeReads {
+    fn drop(&mut self) {
+        if self.0 {
+            PROBED.with(|p| *p.borrow_mut() = None);
+        }
+    }
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -878,13 +940,17 @@ pub(crate) struct LinkedFile {
     pub found_path: Option<String>,
     /// Read from where the file is found, else the pixels the document holds when they are the
     /// file's own; `None` when neither.
-    pub bytes: Option<Vec<u8>>,
+    /// Shared by the links that find the same file.
+    pub bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// Every file the linked images of `d` (looking from `base`) show, in the layers, symbols and
 /// patterns, once each.
 pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
     let mut seen = std::collections::BTreeSet::new();
+    // The bytes of each file found, by where: links with different stored paths (or keys) that find
+    // one file hold one copy of it, not one each.
+    let mut read: BTreeMap<String, Option<Arc<Vec<u8>>>> = BTreeMap::new();
     groups(d, None)
         .into_iter()
         .filter(|g| seen.insert(g.link.path.clone()))
@@ -902,7 +968,20 @@ pub(crate) fn linked_files(d: &Document, base: LinkBase) -> Vec<LinkedFile> {
             let own = |b: &&ImageBlob| !b.is_proxy() && (named.is_some_and(|f| f.mime == b.mime) || postscript(b));
             let found = locate(&g.link, base);
             let found_path = found.as_ref().map(|f| f.path.clone());
-            let bytes = found.and_then(|mut f| f.read().ok()).or_else(|| d.images.get(&g.key).filter(own).map(|b| b.bytes.to_vec()));
+            let bytes = found
+                .and_then(|mut f| {
+                    // Paths that lead to one file (`a/../b`, links) are one.
+                    let real = std::fs::canonicalize(&f.path).map_or_else(|_| f.path.clone(), |p| p.to_string_lossy().into_owned());
+                    match read.get(&real) {
+                        Some(shared) => shared.clone(),
+                        None => {
+                            let shared = f.read().ok().map(Arc::new);
+                            read.insert(real, shared.clone());
+                            shared
+                        }
+                    }
+                })
+                .or_else(|| d.images.get(&g.key).filter(own).map(|b| Arc::new(b.bytes.to_vec())));
             LinkedFile { path: g.link.path.clone(), name: g.link.name().to_string(), found_path, bytes }
         })
         .collect()
@@ -1849,6 +1928,15 @@ type ImageReads = BTreeMap<String, (String, RasterImage)>;
 /// The file at `f` read for a link like `base` (its image decoded, or the one `reads` holds for
 /// the same file content).
 fn read_image(f: &mut Found, base: &LinkInfo, reads: &mut ImageReads) -> Result<FileRead> {
+    // The file was read and hashed already in this operation and its image is held: no read again.
+    if f.bytes.is_none()
+        && let Some(hash) = ProbeReads::hash_of(f)
+        && let Some((held, img)) = reads.get(&f.path)
+        && *held == hash
+    {
+        let img = img.clone();
+        return Ok((f.link_hashed(hash, base), img));
+    }
     let bytes = f.read()?;
     let hash = hash_bytes(&bytes);
     let img = match reads.get(&f.path) {
@@ -3135,6 +3223,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     // away from its path or read again.
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
     let mut image_reads = ImageReads::new();
+    let _probes = ProbeReads::begin();
     let mut groups = groups(d, None).into_iter();
     loop {
         // The caller discards the result on cancellation.
@@ -3549,6 +3638,7 @@ pub(crate) fn with_hidden_paths_named<'a>(d: &'a Document, base: LinkBase) -> Co
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let ids = ids_param(p, "ids", "links.check")?;
+    let _probes = ProbeReads::begin();
     let (mut missing, mut modified) = (0, 0);
     let mut links = vec![];
     for g in groups(&st.doc, ids.as_deref()).iter().filter(|g| !g.ids.is_empty()) {
@@ -3583,6 +3673,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let (mut reads, mut missing) = (vec![], vec![]);
     let mut warnings = vec![];
     let mut image_reads = ImageReads::new();
+    let _probes = ProbeReads::begin();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
         vectorcraft_doc::cancel::check()?;
@@ -5976,6 +6067,57 @@ mod tests {
         std::fs::remove_file(dir.file("two.png")).unwrap();
         let (bytes, warnings, _) = output(&linked(&[("moved/two.png", &two)]), &mixed);
         assert!(bytes == png(4, 2, RED) && warnings == 1, "the file of a link that isn't exported");
+    }
+
+    #[test]
+    fn links_that_find_one_file_hold_one_copy_of_its_bytes() {
+        let dir = Folder::new("shared-linked-bytes");
+        let path = dir.file("pic.png");
+        write(&path, &png(40, 20, RED));
+        std::fs::create_dir_all(dir.file("sub")).unwrap();
+        let mut s = crate::tests::links::session();
+        let (_a, b) = (crate::tests::links::place(&mut s, &path), crate::tests::links::place(&mut s, &path));
+        // The second names the file by another path, and shows another image key.
+        let st = s.doc_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let NodeKind::Image(im) = &mut doc.node_mut(b).unwrap().kind else { panic!("an image") };
+        im.key = "another-key".into();
+        im.link.as_mut().unwrap().path = format!("{}/../pic.png", dir.file("sub"));
+        let files = linked_files(&st.doc, LinkBase::file(Some(&path)));
+        assert_eq!(files.len(), 2, "two stored paths");
+        let (x, y) = (files[0].bytes.as_ref().unwrap(), files[1].bytes.as_ref().unwrap());
+        assert!(Arc::ptr_eq(x, y), "one copy of the bytes");
+    }
+
+    #[test]
+    fn links_to_one_file_are_told_from_it_by_one_read() {
+        let dir = Folder::new("probe-one-read");
+        let path = dir.file("pic.png");
+        write(&path, &png(40, 20, RED));
+        std::fs::create_dir_all(dir.file("sub")).unwrap();
+        let mut s = crate::tests::links::session();
+        let ids: Vec<_> = (0..6).map(|_| crate::tests::links::place(&mut s, &path)).collect();
+        let st = s.doc_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        for (i, id) in ids.iter().enumerate() {
+            // Each shows its own image key, finds the file by its own path and remembers other bytes.
+            let NodeKind::Image(im) = &mut doc.node_mut(*id).unwrap().kind else { panic!("an image") };
+            let link = im.link.as_mut().unwrap();
+            im.key = format!("key-{i}");
+            link.path = format!("{}/{}../pic.png", dir.file("sub"), "./".repeat(i));
+            link.hash = Some("what the file held before".into());
+            link.size = None;
+            link.modified = None;
+        }
+        let st = s.doc().unwrap();
+        let _probes = ProbeReads::begin();
+        PROBE_READS.with(|n| n.set(0));
+        let found = groups(&st.doc, None);
+        assert_eq!(found.len(), 6, "six links");
+        for g in &found {
+            assert_eq!(probe(g, LinkBase::of(st)).0, Status::Modified);
+        }
+        assert_eq!(PROBE_READS.with(std::cell::Cell::get), 1, "the file is read once");
     }
 
     #[test]
