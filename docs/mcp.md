@@ -12448,6 +12448,8 @@ path), its perspective, flow around wrap objects, text wrap, slice options and a
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
 removing the resolved wrap moves the lines, or moves words from one frame of a threaded text to another; to keep that flow, add the wrap objects with the text as a graphic.
+When a file ends a frame of a threaded text early and a wrap object moves words out of a later frame, the `warning` can leave out this flow until the text is edited,
+so its absence does not show that the item keeps the flow of such a text.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
