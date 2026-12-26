@@ -7,7 +7,7 @@
 //! around the outline and snaps to one it comes near. The Selection tool hits the widgets and the
 //! canvas draws them from the same geometry.
 
-use craft_geom::{Affine, Line, ParamCurve, Point};
+use craft_geom::{Affine, Line, ParamCurve, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, Selection};
 
@@ -192,6 +192,8 @@ pub fn double_click(cx: &ToolContext, p: Point) -> Option<Action> {
 pub struct PieDrag {
     widget: PieWidget,
     start: Point,
+    /// How far the widget lies from where the press found it ([`Self::on_resized`]): the drag keeps that offset.
+    offset: Vec2,
     began: bool,
     /// The angle the last preview set.
     angle: f64,
@@ -209,7 +211,16 @@ impl PieDrag {
     /// Start a drag when the press `ev` is on a pie widget of the selection.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let widget = PieWidget::at_point(cx, ev.pos)?;
-        Some(Self { widget, start: ev.pos, began: false, angle: 0.0, at: ev.pos, target: None })
+        Some(Self { widget, start: ev.pos, offset: Vec2::ZERO, began: false, angle: 0.0, at: ev.pos, target: None })
+    }
+
+    /// The drag of the same widget of the ellipse as it is `now`, for a press that also resized it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_resized(self, now: &ToolContext) -> Self {
+        match PieWidget::for_tool(now).into_iter().find(|w| (w.id, w.end) == (self.widget.id, self.widget.end)) {
+            Some(widget) => Self { offset: widget.at - self.widget.at, widget, ..self },
+            None => self,
+        }
     }
 
     /// The ellipse each preview applies to (the document as the drag began, or as a command during
@@ -232,8 +243,9 @@ impl PieDrag {
             self.began = true;
             out.push(Action::Begin("Live Shape".into()));
         }
-        let raw = ellipse.angle_toward(p);
-        self.angle = cx.smart_guides.then(|| ellipse.snap_tick(p, cx.snap_tol(), other)).flatten().unwrap_or(raw);
+        let toward = p + self.offset;
+        let raw = ellipse.angle_toward(toward);
+        self.angle = cx.smart_guides.then(|| ellipse.snap_tick(toward, cx.snap_tol(), other)).flatten().unwrap_or(raw);
         self.target = Some((ellipse, other));
         self.at = p;
         let mut params = json!({ "id": self.widget.id.0 });

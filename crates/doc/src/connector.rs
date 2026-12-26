@@ -284,9 +284,24 @@ pub struct Connector {
     pub route: Route,
     pub start: Option<Binding>,
     pub end: Option<Binding>,
-    /// A copy that lost one link keeps its placed path until a port moves or an endpoint is edited.
+    /// A copy that lost one link, or came from a placed file or a symbol instance, keeps its path
+    /// until a port moves away from its end or an endpoint is edited. An edit clears it for a copy
+    /// attached at both ends whose path is the route between its ports.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_copied_route: bool,
+}
+
+impl Node {
+    /// Sets [`Connector::keep_copied_route`] for the attached connectors in this art, a copy that is
+    /// placed by a transform: a turned elbow route keeps its slant.
+    pub fn keep_connector_routes(&mut self) {
+        if let Some(connector) = self.extras_if_any().and_then(|extras| extras.connector.as_mut()) {
+            connector.keep_copied_route = connector.start.is_some() || connector.end.is_some();
+        }
+        for child in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(child).keep_connector_routes();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +435,29 @@ mod tests {
         assert_eq!(c.end.unwrap().object, ch[0].id);
         assert_ne!(ch[0].id, group.children().unwrap()[0].id);
         assert!(doc.connectors);
+    }
+
+    #[test]
+    fn a_copy_attached_at_both_ends_keeps_its_drawn_route_only_when_the_source_does() {
+        use std::sync::Arc;
+        for kept in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let shape = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+            let a = Node::path(doc.alloc_id(), shape(0.0), Appearance::default_art());
+            let b = Node::path(doc.alloc_id(), shape(100.0), Appearance::default_art());
+            let line = Route::Straight.path(Point::new(40.0, 10.0), Point::new(100.0, 10.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(doc.alloc_id(), line, Appearance::default_art());
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: a.id, port: Port::Right }),
+                end: Some(Binding { object: b.id, port: Port::Left }),
+                keep_copied_route: kept,
+            });
+            let copies = doc.reid_connector_parts(&[Arc::new(a), Arc::new(b), Arc::new(wire)]);
+            let copied = copies[2].extras().connector.unwrap();
+            assert_eq!([copied.start, copied.end].map(|end| end.map(|end| end.object)), [Some(copies[0].id), Some(copies[1].id)]);
+            assert_eq!(copied.keep_copied_route, kept);
+        }
     }
 
     fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {

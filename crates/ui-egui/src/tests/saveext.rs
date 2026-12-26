@@ -450,6 +450,114 @@ fn a_name_given_its_extension_writes_at_once_when_no_file_is_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another program creates the picked file while the options dialog after the save panel is open:
+/// its OK asks before replacing that file. Cancel leaves the file as it was, and OK replaces it.
+fn assert_asks_about_a_file_created_meanwhile(tag: &str, cmd: &str, typed: &str, streams: bool) {
+    let (mut app, picker, dir) = on_disk(tag);
+    if streams {
+        app.services.stream_shared = Some(Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+            std::fs::File::create(p).and_then(|mut f| fill(&mut f)).map_err(|e| e.to_string())
+        }));
+    }
+    app.run("select.all", json!({})).unwrap();
+    for proceed in [false, true] {
+        save_with(&mut app, &picker, cmd, json!({}), (&in_dir(&dir, typed), None));
+        let path = dialog_path(&app).expect("the options dialog is open");
+        std::fs::write(&path, b"another program's file").unwrap();
+        answer_top(&mut app, &[], true);
+        // An export asks while its options dialog closes, so the question opens in the next frame.
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        picks::draw_dialogs(&mut app, &ctx);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd} {typed}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd} {typed}: nothing is written while it asks");
+        answer_replace(&mut app, proceed);
+        let kept = std::fs::read(&path).unwrap() == b"another program's file";
+        assert_eq!(kept, !proceed, "{cmd} {typed}, OK: {proceed}");
+        if !proceed {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_export_asks_about_a_file_created_while_its_options_are_open() {
+    assert_asks_about_a_file_created_meanwhile("meanwhile-export", "document.exportSelection", "card.png", false);
+    assert_asks_about_a_file_created_meanwhile("meanwhile-export-bare", "document.exportSelection", "card", false);
+}
+
+#[test]
+fn save_as_asks_about_a_file_created_while_its_options_are_open() {
+    assert_asks_about_a_file_created_meanwhile("meanwhile-save", "file.saveAs", "card.vectorcraft", false);
+    assert_asks_about_a_file_created_meanwhile("meanwhile-stream", "file.saveAs", "card.vectorcraft", true);
+}
+
+/// View PDF after Saving opens nothing while the save asks about another program's file, and the PDF
+/// once OK has written it.
+#[test]
+fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
+    let (mut app, _, dir) = on_disk("meanwhile-view");
+    let path = in_dir(&dir, "card.pdf");
+    vectorcraft_engine::cmd::fileio::expect_new(&path);
+    std::fs::write(&path, b"another program's file").unwrap();
+    let params = json!({"path": path, "viewAfterSaving": true});
+    io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::SaveAs, params).unwrap();
+    crate::background::wait_all(&mut app);
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]));
+    assert_eq!(app.pending_url, None, "another program's file is not opened");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    assert!(app.pending_url.as_deref().is_some_and(|url| url.ends_with("/card.pdf")), "{:?}", app.pending_url);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name picked for an export that is canceled in its options is an ordinary name again: an export
+/// given that path replaces the file another program puts there later, without asking.
+#[test]
+fn a_canceled_export_leaves_no_name_to_ask_about() {
+    let (mut app, picker, dir) = on_disk("meanwhile-canceled");
+    app.run("select.all", json!({})).unwrap();
+    save_with(&mut app, &picker, "document.exportSelection", json!({}), (&in_dir(&dir, "card.png"), None));
+    let path = dialog_path(&app).expect("the options dialog is open");
+    let id = open_dialogs(&app).pop().unwrap().id;
+    cancel_dialog(&mut app, id);
+    std::fs::write(&path, b"another program's file").unwrap();
+    let r = app.run("file.exportAs", json!({"format": "png", "path": path})).unwrap();
+    assert!(r.get("pending").is_none(), "{r}");
+    assert_eq!(std::fs::read(&path).unwrap()[1..4], *b"PNG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export of several files asks about one that another program creates while the ones before it
+/// are written. OK replaces that one and leaves the finished files alone.
+#[test]
+fn an_export_asks_about_a_later_file_created_while_the_first_is_written() {
+    let (mut app, _, dir) = on_disk("meanwhile-later");
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let writes = Rc::new(RefCell::new(0));
+    let count = writes.clone();
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        *count.borrow_mut() += 1;
+        if p.ends_with("Art-Artboard-1.png") {
+            std::fs::write(p.replace("Art-Artboard-1.png", "Art-B.png"), b"another program's file").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let (first, second) = (in_dir(&dir, "Art-Artboard-1.png"), in_dir(&dir, "Art-B.png"));
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "path": in_dir(&dir, "Art.png")})).unwrap();
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![second.clone()]));
+    assert_eq!(std::fs::read(&second).unwrap(), b"another program's file");
+    let written = std::fs::read(&first).unwrap();
+    assert_eq!(written[1..4], *b"PNG");
+    answer_replace(&mut app, true);
+    assert_eq!(std::fs::read(&second).unwrap()[1..4], *b"PNG", "OK replaces it");
+    assert_eq!(std::fs::read(&first).unwrap(), written);
+    assert_eq!(*writes.borrow(), 2, "the finished file is not written again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Save a Copy, Export Selection, Export for Office and Export As's OK ask the same way before
 /// replacing a file that a name given its extension names, and the question's OK writes it.
 #[test]
@@ -483,6 +591,150 @@ fn every_write_through_a_save_panel_asks_before_replacing() {
     answer_replace(&mut app, true);
     assert_eq!(dialog_path(&app).as_deref(), Some("/tmp/out.png"));
     assert!(w.borrow().is_empty());
+}
+
+/// An [`on_disk`] app with a second, 200 by 160 document behind the first, 100 by 100 one, whose Save for Web to the
+/// name `art` asks whether to replace the `art.png` that is there → (the app, the folder, that file).
+fn web_export_asking(tag: &str) -> (VectorcraftApp, PathBuf, PathBuf) {
+    let (mut app, picker, dir) = on_disk(tag);
+    let art = dir.join("art.png");
+    std::fs::write(&art, b"the old art").unwrap();
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    save_with(&mut app, &picker, "file.saveForWeb", json!({"format": "png24"}), (&in_dir(&dir, "art"), None));
+    assert_eq!(replace_asked(&app).as_deref(), Some("art.png"));
+    (app, dir, art)
+}
+
+/// The OK of the question about a file there exports the document that asked, also when another one was made active
+/// while the question was open.
+#[test]
+fn the_replace_question_exports_the_document_that_asked() {
+    let (mut app, dir, art) = web_export_asking("export-front");
+    let asked = app.session.active().unwrap().uid;
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&art).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(written.starts_with(b"\x89PNG"), "OK replaces the file: {}", app.ui.status);
+    // The width and height of a PNG's header.
+    let size = |at: usize| u32::from_be_bytes(written[at..at + 4].try_into().unwrap());
+    assert_eq!((size(16), size(20)), (100, 100), "the first document is exported");
+    assert_eq!(app.session.active().unwrap().uid, asked, "the exported document is in front");
+}
+
+/// The OK of the question about a file there exports nothing once the document that asked was closed or reverted, and
+/// the status bar says why.
+#[test]
+fn the_replace_question_exports_nothing_without_the_document_that_asked() {
+    for close in [true, false] {
+        let (mut app, dir, art) = web_export_asking(if close { "export-closed" } else { "export-reverted" });
+        if close {
+            assert!(app.session.close_document(0));
+        } else {
+            app.session.active_mut().unwrap().reverts += 1;
+        }
+        answer_replace(&mut app, true);
+        crate::background::wait_all(&mut app);
+        let kept = std::fs::read(&art).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, b"the old art", "closed: {close}");
+        let why = if close { crate::file_asks::closed() } else { crate::file_asks::reverted() };
+        assert_eq!(app.ui.status, why, "closed: {close}");
+    }
+}
+
+/// An [`on_disk`] app whose save panel answer asks whether to replace the `proof.pdf` that is there, for a requester
+/// that hears why its file is not written → (the app, the folder, what the requester heard).
+fn proof_asking(tag: &str) -> (VectorcraftApp, PathBuf, Written) {
+    use crate::file_asks::Owner;
+
+    let (mut app, picker, dir) = on_disk(tag);
+    std::fs::write(dir.join("proof.pdf"), b"the old proof").unwrap();
+    let told = Written::default();
+    let t = told.clone();
+    let ask = |app: &mut VectorcraftApp| {
+        let reply = io::save::ask_save_path(
+            app,
+            craft::host::PickRequest::save("font specimen").file_name("proof.pdf"),
+            Owner::Document,
+            ("pdf".into(), |_| false),
+            |path| Ok(path.to_string_lossy().into_owned()),
+            Some(move |_: &mut VectorcraftApp, error: &str| t.borrow_mut().push(error.to_string())),
+            |_, _| panic!("nothing is exported"),
+        );
+        Ok::<_, String>(reply)
+    };
+    save_via(&mut app, &picker, ask, (&in_dir(&dir, "proof"), None));
+    assert_eq!(replace_asked(&app).as_deref(), Some("proof.pdf"));
+    (app, dir, told)
+}
+
+/// The part of the app that asked for the file hears in English why the replace question's OK does not go on.
+#[test]
+fn the_replace_question_tells_the_requester_that_its_document_closed() {
+    let (mut app, dir, told) = proof_asking("told");
+    assert!(app.session.close_document(0));
+    answer_replace(&mut app, true);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(*told.borrow(), ["The document was closed while its file dialog was open"]);
+    assert_eq!(app.ui.status, crate::file_asks::closed());
+}
+
+/// When a plug-in run keeps the document that asked from being made active, the requester and the status bar give
+/// that refusal, not that the document was closed.
+#[test]
+fn the_replace_question_tells_the_requester_that_a_plugin_holds_the_documents() {
+    let (mut app, dir, told) = proof_asking("held");
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    super::plugin_runs::hold_documents(&mut app);
+    answer_replace(&mut app, true);
+    let kept = std::fs::read(dir.join("proof.pdf")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    assert_eq!(*told.borrow(), [busy.as_str()]);
+    assert_eq!(app.ui.status, busy);
+    assert_eq!(kept, b"the old proof");
+    assert_eq!(app.session.active_index(), Some(1), "the other document stays active");
+}
+
+/// Export for Office draws its picture before the save panel opens. The replace question's OK writes it also after
+/// the document closed, but not over the file that document was read from with losses.
+#[test]
+fn the_replace_question_checks_the_file_a_closed_document_was_read_from() {
+    for own in [false, true] {
+        let (mut app, picker, dir) = on_disk(if own { "office-source" } else { "office-other" });
+        let art = dir.join("art.png");
+        std::fs::write(&art, b"the old art").unwrap();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(in_dir(&dir, if own { "art.png" } else { "elsewhere.eps" }));
+        st.import_losses = vec!["hidden layers".into()];
+        save_with(&mut app, &picker, "document.exportForOffice", json!({"ppi": 72}), (&in_dir(&dir, "art"), None));
+        assert_eq!(replace_asked(&app).as_deref(), Some("art.png"), "own file: {own}");
+        assert!(app.session.close_document(0));
+        answer_replace(&mut app, true);
+        let kept = std::fs::read(&art).unwrap() == b"the old art";
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, own, "own file: {own}: {}", app.ui.status);
+        assert_eq!(app.ui.status.contains("hidden layers"), own, "{}", app.ui.status);
+    }
+}
+
+/// A file made before its save panel opened is written after the replace question, whatever document is open then.
+#[test]
+fn the_replace_question_writes_a_file_made_before_its_document_closed() {
+    let (mut app, picker, dir) = on_disk("made");
+    let notes = dir.join("notes.css");
+    std::fs::write(&notes, b"the old notes").unwrap();
+    let write = |app: &mut VectorcraftApp| io::write_named(app, None, "notes.css", b"the new notes".to_vec(), |_, path| Ok(json!({"path": path})));
+    save_via(&mut app, &picker, write, (&in_dir(&dir, "notes"), None));
+    assert_eq!(replace_asked(&app).as_deref(), Some("notes.css"));
+    assert!(app.session.close_document(0));
+    answer_replace(&mut app, true);
+    let written = std::fs::read(&notes).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(written, b"the new notes", "{}", app.ui.status);
 }
 
 /// Export As to a format without Use Artboards (a template holds the whole document) gives the

@@ -352,7 +352,7 @@ pub(crate) fn distorted_art_budgeted(n: &Node, density: Density, reserve: Option
     if let Some(e) = plain.extras_if_any() {
         e.mask = None;
     }
-    let mut art = crate::live::warp_image_pieces(&plain, im, &|p| p, k, (n.extras().pixelated, false), Some(density.overlap), reserve);
+    let mut art = crate::live::warp_image_pieces(&plain, im, &|p| p, (k, None), (n.extras().pixelated, false), Some(density.overlap), reserve);
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
