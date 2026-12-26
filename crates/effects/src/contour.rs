@@ -90,6 +90,8 @@ pub struct ContourField {
     edges: Vec<Edge>,
     ramp: Ramp,
     contour: ContourGradient,
+    /// The allowed distance error as a fraction of the gradient's distance.
+    mix_error_fraction: f64,
     dither: bool,
     has_translucent_stops: bool,
 }
@@ -138,8 +140,25 @@ impl ContourField {
         let edges = flattened(&path, tolerance(cells_per_point.recip()), tolerance(bounds.width().max(bounds.height()) / COARSE_SIDE));
         let edges = edges.ok_or(ContourRasterError)?;
         let ramp = Ramp::new(&g.gradient, rgb);
+        let mut mix_error_fraction: f64 = 1.0 / 256.0;
+        for pair in g.gradient.stops.windows(2) {
+            let [a, b] = pair else { continue };
+            let (start, end) = (f64::from(a.offset), f64::from(b.offset));
+            let mut limit = |span| {
+                if span > 0.0 {
+                    mix_error_fraction = mix_error_fraction.min(span / 16.0);
+                }
+            };
+            if a.has_moved_midpoint() {
+                let midpoint = f64::from(a.half_mix_offset(b));
+                limit(midpoint - start);
+                limit(end - midpoint);
+            } else {
+                limit(end - start);
+            }
+        }
         let has_translucent_stops = g.gradient.stops.iter().any(|stop| stop.opacity < 1.0);
-        Ok(Some(Self { bounds, region, edges, ramp, contour, dither: fill && g.gradient.dither, has_translucent_stops }))
+        Ok(Some(Self { bounds, region, edges, ramp, contour, mix_error_fraction, dither: fill && g.gradient.dither, has_translucent_stops }))
     }
 
     /// The box around what the gradient paints.
@@ -279,6 +298,7 @@ impl ContourField {
             cells,
             radius: BLOCKS.map(|side| 0.5 * side as f64 * diagonal),
             reach: self.contour.distance,
+            mix_error: self.contour.distance * self.mix_error_fraction,
             outward: self.is_outward(),
             near: [self.edges.clone(), Vec::new(), Vec::new(), Vec::new()],
             squares: Vec::new(),
@@ -312,6 +332,8 @@ struct Sampler<F> {
     radius: [f64; BLOCKS.len()],
     /// The gradient's distance.
     reach: f64,
+    /// The largest distance error allowed when mixing between measured points.
+    mix_error: f64,
     outward: bool,
     /// All edges, then the ones that can be nearest to a cell of the current block of each side.
     near: [Vec<Edge>; BLOCKS.len() + 1],
@@ -417,9 +439,9 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
         let count = self.near.last().map_or(0, Vec::len);
         let points = |step: i64| ((side / step + 1) * (side / step + 1)) as usize;
         // A mix misses the distance by at most half the diagonal between the points it mixes. Points
-        // are only as far apart as keeps that within one of 256 levels of the ramp.
+        // are only as far apart as keeps that within 1/256 of the ramp and 1/16 of its narrowest span.
         let [.., radius] = self.radius;
-        let close = |step: i64| radius * step as f64 / side as f64 <= self.reach / 256.0;
+        let close = |step: i64| radius * step as f64 / side as f64 <= self.mix_error;
         let mixes = count * (side * side) as usize > MAX_BLOCK_WORK && close(2);
         if let Some(inside) = side_of_outline.filter(|_| mixes) {
             // Many edges about as near as each other, as around the center of a circle: measure a few
@@ -908,6 +930,63 @@ mod tests {
             });
             assert!(compared > 1000, "{direction:?}: the ramp covers {compared} cells");
         }
+    }
+
+    /// A narrow band near the center of a dense polygon keeps its hard edges.
+    #[test]
+    fn a_dense_outline_keeps_a_narrow_band_between_hard_stops() {
+        let polygon: Vec<_> = (0..256)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 256.0;
+                Point::new(4.0 + 64.0 * angle.cos(), 4.0 + 64.0 * angle.sin())
+            })
+            .collect();
+        let mut path = BezPath::new();
+        path.move_to(polygon[0]);
+        for &point in &polygon[1..] {
+            path.line_to(point);
+        }
+        path.close_path();
+
+        let reach = 2048.0;
+        let (start, end) = (60.0, 62.0);
+        let mut g = paint(reach, ContourDirection::Inward);
+        g.gradient.stops = vec![
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop::new((start / reach) as f32, Color::BLACK),
+            GradientStop::new((start / reach) as f32, Color::WHITE),
+            GradientStop::new((end / reach) as f32, Color::WHITE),
+            GradientStop::new((end / reach) as f32, Color::BLACK),
+            GradientStop::new(1.0, Color::BLACK),
+        ];
+        let field = ContourField::new(&g, &path, false, 1.0, true, &Color::to_rgb).unwrap().expect("the polygon fills an area");
+        // All 256 edges are nearly equidistant from the block center, so 256 * 8 * 8 exceeds
+        // MAX_BLOCK_WORK, as do the nine points of a 4-cell step. The ramp-wide allowance alone
+        // is 8 cells, enough for a 2-cell step (half diagonal 1.41) or an 8-cell step (5.66).
+        // The latter mixes the four corner distances, about 58.34 from the outline and thus
+        // below the band, while the center of cell (4, 0) is about 60.46 from it, inside the band.
+        let cells = Cells { x0: 0, y0: 0, x1: 8, y1: 8 };
+        let (colors, _) = sampled(&field, Affine::IDENTITY, cells);
+        let mut in_band = 0;
+        for y in cells.y0..cells.y1 {
+            for x in cells.x0..cells.x1 {
+                let p = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let distance = polygon
+                    .iter()
+                    .zip(polygon.iter().cycle().skip(1))
+                    .map(|(&a, &b)| {
+                        let edge = b - a;
+                        let t = ((p - a).dot(edge) / edge.hypot2()).clamp(0.0, 1.0);
+                        (p - (a + edge * t)).hypot()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let inside = (start..end).contains(&distance);
+                in_band += usize::from(inside);
+                let expected = if inside { [255, 255, 255, 255] } else { [0, 0, 0, 255] };
+                assert_eq!(colors[cells.index(x, y)].rgba, expected, "cell ({x}, {y}) is {distance} from the outline");
+            }
+        }
+        assert!(in_band > 0);
     }
 
     /// A row of cells whose centers are level with corners passes into the shape once there.

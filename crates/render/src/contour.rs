@@ -312,8 +312,8 @@ pub fn contour_fallbacks() -> usize {
     COUNTED.get().fallbacks
 }
 
-/// How many contour gradients have been drawn at a lower resolution ([`FrameStats::contour_reduced`])
-/// on this thread so far, as [`contour_fallbacks`] counts.
+/// How many contour gradients this thread has drawn at a lower resolution to fit the cell or work
+/// limit ([`FrameStats::contour_reduced`]), counted as in [`contour_fallbacks`].
 pub fn contour_reductions() -> usize {
     COUNTED.get().reduced
 }
@@ -353,8 +353,8 @@ impl Renderer {
 }
 
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
-/// draft, a picture whose cells depend on the frame's size, and one with fewer cells because more
-/// take too much work, are counted in `stats`.
+/// draft, a picture whose cells depend on the frame's size, and a reduction to fit the cell or work
+/// limit are counted in `stats`.
 fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
@@ -422,7 +422,7 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     }
     // A draft is drawn again once the drag ends, and that frame counts the gradient if it is still
     // drawn at a lower resolution.
-    if !draft && (known || limit.is_some()) {
+    if !draft && (grid.lowered || known || limit.is_some()) {
         stats.add_contours(ContourCounts::REDUCED);
     }
     if drafted {
@@ -950,20 +950,19 @@ mod tests {
     #[test]
     fn a_picture_past_the_limit_depends_on_the_frames_size() {
         let doc = square(craft_geom::Point::ORIGIN);
-        let view_sized = |limit| {
+        let counts = |limit| {
             CELL_LIMIT.with(|l| l.set(limit));
             PICTURES.with(|c| c.borrow_mut().clear());
             let mut renderer = Renderer::new();
             let mut frame = |side| {
                 renderer.render(&doc, side, side, Affine::scale(1.0), &crate::RenderOptions::default());
-                assert_eq!(renderer.stats.contour_reduced, 0, "sampling it does not take too much work");
-                renderer.stats.view_sized
+                (renderer.stats.view_sized, renderer.stats.contour_reduced)
             };
             let sizes = (frame(400), frame(100));
             CELL_LIMIT.with(|l| l.set(MAX_CELLS));
             sizes
         };
-        assert_eq!(view_sized(MAX_CELLS), (0, 0));
-        assert_eq!(view_sized(300 * 300), (1, 0), "the whole frame, then a part of it");
+        assert_eq!(counts(MAX_CELLS), ((0, 0), (0, 0)));
+        assert_eq!(counts(300 * 300), ((1, 1), (0, 0)), "the whole frame, then a part of it");
     }
 }

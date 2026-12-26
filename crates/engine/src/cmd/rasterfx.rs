@@ -232,8 +232,8 @@ pub(crate) fn contour_counts() -> (usize, usize) {
 }
 
 /// The notes for the contour gradients drawn since [`contour_counts`] stood at `before`:
-/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution because its outline is
-/// too dense to sample at the drawing's own.
+/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution to fit the cell or
+/// work limit.
 pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &'static str> {
     let (fallbacks, reduced) = contour_counts();
     let coarser = effects::contour::ContourRaster::REDUCED_WARNING;

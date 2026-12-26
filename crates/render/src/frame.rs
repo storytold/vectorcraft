@@ -223,9 +223,9 @@ pub struct FrameStats {
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
-    /// Contour gradients drawn at a lower resolution than the view's because their outline is so dense
-    /// that sampling it takes too much work: thin parts of them may be missing. A frame that draws
-    /// them from a kept raster counts them too. A draft ([`Self::drafted`]) does not add to this count.
+    /// Contour gradients drawn at a lower resolution than the view's to fit the cell or work limit.
+    /// Thin parts may be missing. A frame that draws them from a kept raster counts them too.
+    /// A draft ([`Self::drafted`]) does not add to this count.
     pub contour_reduced: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
