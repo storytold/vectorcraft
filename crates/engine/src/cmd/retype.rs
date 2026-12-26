@@ -2044,7 +2044,7 @@ fn join_in_line_face(
     let own = near_in_face(pc, indexes, tolerance, face);
     let joined = join(l, pc, &own);
     let cut_short = |ix: &RetypeIndex| is_spent(ix) && ix.has_near_candidates_in(&pc.path, face);
-    *truncated |= !joined && tolerance > 0.0 && may_reach(l, pc) && indexes.iter().any(cut_short);
+    *truncated |= !joined && tolerance > 0.0 && indexes.iter().any(cut_short) && may_reach(l, pc);
     joined.then_some(own)
 }
 
@@ -2237,8 +2237,9 @@ fn apply_retry(parts: &mut Vec<Vec<GlyphMatch>>, matched: Vec<Vec<GlyphMatch>>, 
     changed
 }
 
-/// Puts `ms` in the order [`RetypeIndex::near_matches`] gives: the upright glyphs first, then the
-/// closest, then by face, here in the order the faces come in `ms`, and by character.
+/// Puts the exact fits of `ms` first, and both kinds in the order [`RetypeIndex::near_matches`] gives:
+/// the upright glyphs first, then the closest, then by face, here in the order the faces come in `ms`,
+/// and by character.
 fn sort_near(ms: &mut [GlyphMatch]) {
     let mut places: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for m in ms.iter() {
@@ -2246,7 +2247,10 @@ fn sort_near(ms: &mut [GlyphMatch]) {
         places.entry(m.face.id()).or_insert(next);
     }
     let place = |m: &GlyphMatch| places.get(&m.face.id()).copied();
-    ms.sort_by(|a, b| a.is_turned().cmp(&b.is_turned()).then(a.residual.total_cmp(&b.residual)).then(place(a).cmp(&place(b))).then(a.ch.cmp(&b.ch)));
+    ms.sort_by(|a, b| {
+        let kind = b.exact.cmp(&a.exact).then(a.is_turned().cmp(&b.is_turned()));
+        kind.then(a.residual.total_cmp(&b.residual)).then(place(a).cmp(&place(b))).then(a.ch.cmp(&b.ch))
+    });
 }
 
 /// Where near matching ran out of comparisons.
@@ -2359,6 +2363,19 @@ fn match_pieces(
         }
     });
     (found, ran_out)
+}
+
+/// The outlines [`retry_cut`] compares again, each a number in `pieces` and its contour groups. `cut`
+/// gives the place in `groups` of each outline cut short, by id. One read as `united` letters stays as
+/// it is read.
+fn still_cut<'a>(
+    pieces: &[Piece],
+    groups: &'a [Vec<BezPath>],
+    cut: &std::collections::HashMap<NodeId, usize>,
+    united: &std::collections::HashSet<usize>,
+) -> Vec<(usize, &'a [BezPath])> {
+    let numbered = pieces.iter().enumerate().filter(|(i, _)| !united.contains(i));
+    numbered.filter_map(|(i, pc)| Some((i, groups.get(*cut.get(&pc.id)?)?.as_slice()))).collect()
 }
 
 /// Compares the outlines `cut` (each a number in `pieces` and its contour groups) again in `indexes`,
@@ -2770,13 +2787,8 @@ fn match_shapes(
         inks::read(&search, others, inks::Near::left(&near_wanted, &indexes), room, loaded)?
     };
     truncated |= other.limited;
-    // The outlines cut short take what those letters left. One read as united letters stays as read.
-    let again: Vec<(usize, &[BezPath])> = pieces
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !united.contains(i))
-        .filter_map(|(i, pc)| Some((i, groups.get(*cut.get(&pc.id)?)?.as_slice())))
-        .collect();
+    // The outlines cut short take what those letters left.
+    let again = still_cut(&pieces, &groups, &cut, &united);
     let (new_votes, limited) = retry_cut(&pieces, &again, &mut found, &mut rescued, &indexes, &other, tolerance)?;
     spent |= limited;
     let votes = new_votes.unwrap_or(votes);

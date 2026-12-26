@@ -1213,6 +1213,55 @@ fn outlines_cut_short_take_what_the_other_ink_leaves() {
 }
 
 #[test]
+fn the_second_comparison_stays_within_what_the_other_ink_leaves() {
+    use std::collections::HashSet;
+    use vectorcraft_text::{
+        FontDb,
+        retype::{NEAR_WORK, RetypeIndex},
+    };
+    let mut s = session();
+    let (_, _, outline) = traced_t_and_y(&mut s);
+    let db = FontDb::with_font_dirs(vec![]);
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::lookup_keys(std::iter::once((&outline.path, &[][..])), tolerance);
+    // The comparisons left for the lookups in the font of a line, in the index of the outline and in
+    // those of the other ink, whose letters took `used` and left `kept` in each of their indexes.
+    let left = |used: u64, kept: &[u64]| {
+        let indexes = [RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near)];
+        let kept = kept.iter().map(|work| RetypeIndex::default().with_near_work(*work)).collect();
+        let other = super::inks::OtherInk { used, indexes: kept, ..Default::default() };
+        let (mut found, mut rescued) = ([vec![]], HashSet::from([0]));
+        let pieces = std::slice::from_ref(&outline);
+        let (votes, limited) = super::retry_cut(pieces, &[(0, &[])], &mut found, &mut rescued, &indexes, &other, tolerance).unwrap();
+        assert!(!found[0].is_empty() && votes.is_some() && !limited, "the outline matches nearly");
+        assert!(rescued.is_empty(), "its new matches replace those found in the fonts beside it");
+        indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect::<Vec<u64>>()
+    };
+    let cost = NEAR_WORK - left(0, &[])[0];
+    assert!(cost > 0, "the outline takes comparisons");
+    // Three indexes share the rest. One holds more than its share, and one holds less.
+    let used = NEAR_WORK / 2;
+    let rest = NEAR_WORK - used - cost;
+    let share = rest / 3;
+    assert_eq!(left(used, &[used, 5]), [rest - share - 5, share, 5]);
+}
+
+#[test]
+fn outlines_read_as_united_letters_are_not_compared_again() {
+    use std::collections::{HashMap, HashSet};
+    let mut s = session();
+    let (letter, _, outline) = traced_t_and_y(&mut s);
+    // The letter is first here, so every outline's number is one more than its place in `groups`.
+    let outlines = (0..4).map(|i| super::Piece { id: NodeId(1_000_000 + i), ..outline.clone() });
+    let pieces: Vec<super::Piece> = std::iter::once(letter).chain(outlines).collect();
+    let groups: Vec<Vec<kurbo::BezPath>> = (0..4).map(|n| vec![outline.path.clone(); n]).collect();
+    let cut: HashMap<NodeId, usize> = (1..4).map(|i| (NodeId(1_000_000 + i as u64), i)).collect();
+    let again = super::still_cut(&pieces, &groups, &cut, &HashSet::from([3]));
+    let again: Vec<(usize, usize)> = again.iter().map(|(i, groups)| (*i, groups.len())).collect();
+    assert_eq!(again, [(2, 1), (4, 3)], "the first outline is not cut short, and the third is united letters");
+}
+
+#[test]
 fn a_closer_glyph_from_the_retry_comes_first() {
     use vectorcraft_text::{FontDb, retype::GlyphMatch};
     let db = FontDb::with_font_dirs(vec![]);
@@ -1232,9 +1281,10 @@ fn a_closer_glyph_from_the_retry_comes_first() {
         pose_residual: residual,
     };
     let mut parts = vec![vec![glyph('I', 0.02, 0.0)]];
-    assert!(super::apply_retry(&mut parts, vec![vec![glyph('l', 0.01, 0.0), glyph('i', 0.03, 0.0), glyph('z', 0.0, 1.0)]], true));
+    let exact = GlyphMatch { exact: true, ..glyph('d', 0.0, 2.0) };
+    assert!(super::apply_retry(&mut parts, vec![vec![glyph('l', 0.01, 0.0), glyph('i', 0.03, 0.0), glyph('z', 0.0, 1.0), exact]], true));
     let order: Vec<char> = parts[0].iter().map(|m| m.ch).collect();
-    assert_eq!(order, ['l', 'I', 'i', 'z'], "the upright ones first, then the closest");
+    assert_eq!(order, ['d', 'l', 'I', 'i', 'z'], "the exact one first, then the upright ones, the closest first");
 }
 
 #[test]
@@ -1272,15 +1322,15 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
         assert_eq!((own.is_some(), truncated), (!reported, reported), "{work} comparisons");
         assert_eq!(m.set_in_lines(&asked, false).truncated, reported, "{work} comparisons");
     }
-    // A shape that the line's font has no glyph for, one on the next row and one with another paint
-    // than the line.
+    // With comparisons left, a shape that the line's font has no glyph for.
     let mut m = matched(NEAR_WORK);
     m.pieces[1].path = comb;
     assert!(!m.set_in_lines(&asked, false).truncated);
-    // Nor has it one of two contours among the glyphs indexed for the T and the y.
+    // With none left, a shape of two contours: no glyph indexed for the T and the y has as many.
     let mut m = matched(0);
     m.pieces[1].path.extend(y.path.iter());
     assert!(!m.set_in_lines(&asked, false).truncated);
+    // A shape on the next row, and one with another paint than the line.
     let mut m = matched(0);
     let row = kurbo::Affine::translate((0.0, 3.0 * t.path.bounding_box().height()));
     m.pieces[1].path = row * y.path.clone();

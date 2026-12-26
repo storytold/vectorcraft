@@ -577,7 +577,7 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
 
 /// Matches each of `others` again in all of `indexes`: a letter that matched in one set of fonts can take
 /// the font the letters beside it matched in. An index without comparisons left doesn't give its near
-/// matches again, so the ones in `found` then stay, after the new ones.
+/// matches again, so the ones in `found` then stay, among the new ones ([`apply_retry`]).
 pub(super) fn match_in_every(indexes: &[RetypeIndex], others: &[Piece], found: &mut [Vec<Vec<GlyphMatch>>], tolerance: f64) -> Result<()> {
     let every: Vec<&RetypeIndex> = indexes.iter().collect();
     for (pc, parts) in others.iter().zip(found) {
