@@ -805,6 +805,36 @@ fn top_level_pattern_replacement_keeps_gradient_stop_swatch() {
     assert!(matches!(doc.swatch("Linked Cyan"), Some(s) if s.global && s.paint == Paint::solid(cyan)));
 }
 
+/// Page art with a spot ink stands in for an unread object beside a placed PDF whose ink has the same
+/// name: it takes that ink's swatch when the colors are the same but for rounding, else one of its own
+/// with a number. The file opens from its layers either way.
+#[test]
+fn page_art_with_the_ink_of_a_placed_pdf_keeps_editing_layers() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf};
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let kept = format!("{}\n{}", square(10, 10), placed_pdf(&pdf, 0.0, 50.0));
+    let unread = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10));
+    let art = native(&(layer("Hidden", false, &kept) + &layer("Mixed", true, &unread)));
+    for (color, want, inks) in [(Color::cmyk(0.0, 0.99999, 0.0, 0.0), "Harbor", 1), (Color::cmyk(1.0, 0.0, 0.0, 0.0), "Harbor 2", 2)] {
+        let mut page = pdf_part(50.0, 86.0);
+        page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true });
+        let id = page.layers[0].children().unwrap()[0].id;
+        let paint = Paint::Solid { color, swatch: Some("Harbor".into()), tint: 1.0 };
+        let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
+        page.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() }.into();
+
+        let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{want}: {notes:?}");
+        assert_eq!(names(&doc), ["Hidden", "Mixed"], "{want}");
+        let replacement = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
+        let fill = replacement.appearance.fill().map(|f| &f.paint);
+        assert!(matches!(fill, Some(Paint::Solid { swatch: Some(link), .. }) if link == want), "{want}: {fill:?}");
+        assert_eq!(doc.swatches_iter().filter(|s| s.spot).count(), inks, "{want}");
+    }
+}
+
 /// Two independently imported copies of the same tile have different node IDs.
 fn page_with_named_pattern(native_art: &str, different: bool) -> Document {
     use vectorcraft_color::Paint;
@@ -2175,6 +2205,107 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
     // Without symbols, the PDF part's (none) stay.
     let (d, warnings, _) = crate::layered_ai(&private(&native("")), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(d.symbols.is_empty(), "{warnings:?}");
+}
+
+/// A symbol library whose symbol holds a placed PDF brings the PDF's pattern, under a name the page's
+/// patterns don't have, and the swatch of its spot ink, which the pattern's tile paints with. The
+/// objects of the tile take ids of the document.
+#[test]
+fn an_ai_symbol_library_brings_the_patterns_and_inks_of_its_placed_pdfs() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf, tiling_pattern};
+    use vectorcraft_color::Paint;
+
+    let tile = tiling_pattern(1, &harbor("0 1 0 0"), "/CS0 cs 1 scn 0 0 1 1 re f 0 0 1 rg 1 0 1 1 re f");
+    let pdf = patterned_pdf(&[&tile], "", "/Pattern cs /P0 scn 1 2 4 6 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let library = format!(
+        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+    );
+    let mut page = pdf_part(10.0, 86.0);
+    page.patterns.push(PatternDef::new("Placed Pattern", vec![]));
+    let (d, warnings, read) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+    assert!(!read, "{warnings:?}");
+    assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+    assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Placed Pattern", "Placed Pattern 2"]);
+    let mut painted = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(&d.symbols[0].art, &mut |paint| {
+        if let Paint::Pattern { pattern, .. } = paint {
+            painted.push(pattern.clone());
+        }
+    });
+    assert_eq!(painted, ["Placed Pattern 2"]);
+    assert_eq!(d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Harbor"]);
+    let mut links = vec![];
+    for n in &d.patterns[1].art {
+        vectorcraft_doc::swatches::visit_node_paints(n, &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), .. } = paint {
+                links.push(link.clone());
+            }
+        });
+    }
+    assert_eq!(links, ["Harbor"]);
+    let mut ids = vec![];
+    for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
+        all_ids(n, &mut ids);
+    }
+    let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
+/// The spot ink of a placed PDF in a symbol library takes the page's spot swatch of its name when the
+/// colors are the same but for rounding, else a swatch with a number.
+#[test]
+fn an_ai_symbol_librarys_placed_ink_takes_the_pages_swatch_of_its_color() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf};
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let library = format!(
+        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+    );
+    for (color, want) in [(Color::cmyk(0.0, 0.99999, 0.0, 0.0), &["Harbor"][..]), (Color::cmyk(1.0, 0.0, 0.0, 0.0), &["Harbor", "Harbor 2"][..])] {
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, want);
+        let mut links = vec![];
+        vectorcraft_doc::swatches::visit_node_paints(&d.symbols[0].art, &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), .. } = paint {
+                links.push(link.clone());
+            }
+        });
+        assert_eq!(links.iter().map(String::as_str).collect::<Vec<_>>(), want[want.len() - 1..]);
+    }
+}
+
+/// A separated image of a placed PDF in a symbol library names its plate after the swatch its ink gets
+/// beside the page's swatch of that name in another color, also when the ink's name is as long as a
+/// plate's can be.
+#[test]
+fn an_ai_symbol_librarys_separated_image_names_its_plate_after_its_swatch() {
+    use super::ai::tests::{placed_pdf, separated_image_pdf_in};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::separated::MAX_NAME;
+
+    let long = "x".repeat(MAX_NAME);
+    for (ink, number) in [("Harbor", "Harbor 2".to_string()), (long.as_str(), super::ai::plates::numbered(&long, 2))] {
+        let defs = symbol_def("Placed", &placed_pdf(&separated_image_pdf_in(ink), -8154.5, 8256.5), 5);
+        let library = format!(
+            "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+        );
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: ink.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, [ink, number.as_str()]);
+        let mut plates = vec![];
+        d.visit_images(|_, image| plates.extend(d.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
+        assert_eq!(plates, [number]);
+    }
 }
 
 /// The export type (1 Graphic, any other number Movie Clip) and 9-slice guides of each symbol, in

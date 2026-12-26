@@ -3556,9 +3556,23 @@ area type and type on a path), and what can't be is left out with a warning. Non
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
 as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
 whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
-left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
-content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
-(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. The patterns it paints
+with come in as patterns named `Placed Pattern`, `Placed Pattern 2` and so on, one for each different tile however many
+placed PDFs have it, and its spot inks stay linked to spot swatches: an ink takes the spot swatch of its name when the
+color is the same, else a new one, numbered when its name is taken, and a separated image names its plate after that
+swatch. That holds for placed PDFs on layers and in symbols. When the file opens from its page art, the brushes, graphic
+styles and pattern swatches read from the editing data don't keep the patterns and spot inks of the placed PDFs in them:
+what such a pattern paints is not drawn, and the colors of the inks are not linked. At most 1,024 spot inks of placed
+PDFs are kept, and the colors of the others are not linked, with a warning. A separated image's plate for one of the others gets a
+number when its name is another color's, so it doesn't show in that color. At most 4,096 patterns of placed PDFs are
+kept: what the others paint is not drawn, with a warning, and a symbol with one of them isn't kept. A symbol that holds
+such content also isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past
+its page (its strokes included), holds type, or takes more than the limit for symbols, the tiles of its patterns
+included. What the PDF of a symbol that isn't kept adds to the 1,024 inks and the 4,096 patterns depends on where the
+symbol is left out.
+It adds nothing when the symbol was left out before the PDF is read, when the PDF fails one of these checks, when one of
+its patterns is past the limit, or when its objects take the file past the 4,000,000. It adds both when the symbol is
+left out after the PDF came in. The symbol's instances
 then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
 one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
 appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is

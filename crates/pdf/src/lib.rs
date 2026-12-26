@@ -189,6 +189,10 @@ pub struct ImportOptions {
     /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
     /// numbers gives a solid stroke either way.
     pub strokes_in_range: bool,
+    /// The document has the default swatches, and a spot ink with the name of one gets a numbered
+    /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
+    /// the file, for a caller that names them among the swatches of a document of its own.
+    pub default_swatches: bool,
 }
 
 impl Default for ImportOptions {
@@ -205,6 +209,7 @@ impl Default for ImportOptions {
             embedded_fonts: true,
             line_outlines: true,
             strokes_in_range: true,
+            default_swatches: true,
         }
     }
 }

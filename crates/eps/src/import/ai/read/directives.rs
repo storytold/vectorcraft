@@ -4,6 +4,7 @@ use super::super::brush;
 use super::art::{four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::Dictionaries;
+use super::placed_pdf::PlacedParts;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
@@ -751,7 +752,8 @@ impl<'a> Reader<'a> {
         sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
-        // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
+        // Our writer explicitly declares symbol-art space, so those definitions can retain paint. The
+        // patterns of placed PDFs are placed in the symbol's space as their art is.
         // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
         // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
@@ -766,7 +768,7 @@ impl<'a> Reader<'a> {
             && !sub.images_incomplete
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)));
+            && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, self.placed_parts.as_ref(), 0)));
         if !whole {
             let boxes = self.doc.symbol_boxes();
             let bounds = kids.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
@@ -1075,7 +1077,8 @@ impl<'a> Reader<'a> {
     /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
     /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
     /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
-    /// horizontal blocks and the styles of its runs
+    /// horizontal blocks and the styles of its runs, with the patterns and spot inks kept from placed
+    /// PDFs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1089,6 +1092,7 @@ impl<'a> Reader<'a> {
         sub.type_cut_work = self.type_cut_work;
         sub.member_looks.left = self.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
@@ -1114,6 +1118,7 @@ impl<'a> Reader<'a> {
         self.type_cut_work = sub.type_cut_work;
         self.member_looks.left = sub.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1322,17 +1327,17 @@ pub(crate) fn symbol_art_member(n: &Node) -> Option<&Arc<Node>> {
 }
 
 /// Whether `n`, an object in it or the art of an opacity mask in it is filled or stroked with a
-/// pattern.
-fn paints_pattern(n: &Node, depth: usize) -> bool {
+/// pattern other than those of placed PDFs in `placed`.
+fn paints_pattern(n: &Node, placed: Option<&PlacedParts>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
-    let pattern = |p: &super::Paint| matches!(p, super::Paint::Pattern { .. });
+    let pattern = |p: &super::Paint| matches!(p, super::Paint::Pattern { pattern, .. } if placed.is_none_or(|parts| !parts.has_pattern(pattern)));
     n.appearance.items.iter().any(|item| match item {
         super::AppearanceItem::Fill(f) => pattern(&f.paint),
         super::AppearanceItem::Stroke(s) => pattern(&s.paint),
-    }) || n.extras().mask.as_ref().is_some_and(|m| paints_pattern(&m.art, depth + 1))
-        || n.children().into_iter().flatten().any(|c| paints_pattern(c, depth + 1))
+    }) || n.extras().mask.as_ref().is_some_and(|m| paints_pattern(&m.art, placed, depth + 1))
+        || n.children().into_iter().flatten().any(|c| paints_pattern(c, placed, depth + 1))
 }
 
 /// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
@@ -1715,6 +1720,23 @@ mod tests {
             reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
             let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, kept, "{nodes}");
+        }
+    }
+
+    /// The spot ink of a placed PDF past the objects limit isn't kept, so it takes no place from the
+    /// inks of the PDFs after it.
+    #[test]
+    fn a_placed_pdf_past_the_objects_limit_keeps_no_ink() {
+        use crate::import::ai::tests::{harbor, patterned_pdf, placed_pdf};
+        let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), &"/CS0 cs 1 scn 1 2 4 6 re f ".repeat(5));
+        let section = symbol_section("Large", &placed_pdf(&pdf, -8104.0, 8257.0));
+        for (nodes, kept) in [(0, true), (MAX_NODES - 5, false)] {
+            let mut reader = Reader::new(b"");
+            reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+            reader.nodes = nodes;
+            reader.define_symbol(section.as_bytes());
+            assert_eq!(reader.doc.symbols.len(), usize::from(kept), "{nodes}");
+            assert_eq!(reader.placed_parts.as_ref().map(PlacedParts::is_empty), Some(!kept), "{nodes}");
         }
     }
 

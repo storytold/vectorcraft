@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
 
@@ -6,7 +6,7 @@ use crate::PageFonts;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
-    scale_symbol_art,
+    same_ink, scale_symbol_art,
 };
 use super::slots::LAYERS_UNREAD;
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
@@ -859,7 +859,7 @@ fn use_styles(
         doc.images.entry(key).or_insert(blob);
     }
     // Keep the visible page's swatches. The style paints and their tiles follow the same imported ink name.
-    let renamed = merge_file_inks(doc, swatches, false, None);
+    let renamed = merge_file_inks(doc, swatches, false, None, vec![]);
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
     if !renamed.is_empty() {
         for item in styles.iter_mut().flat_map(|style| &mut style.appearance.items) {
@@ -909,7 +909,8 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
-/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows and
+/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows, the
+/// patterns the placed PDFs in them paint with, without swatches of their own, and
 /// the global and spot colors it is linked to that `doc` has no such swatch for (a color whose name
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
@@ -934,8 +935,9 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
-    warnings.extend(guides_warning);
+    let Some(read) = ai::symbols(data, doc, names) else { return };
+    let ai::Symbols { symbols, guides_warning, inks_warning, mut images, patterns, swatches, canvas_scale, own_size } = read;
+    warnings.extend(guides_warning.into_iter().chain(inks_warning));
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
@@ -945,13 +947,21 @@ fn use_symbols(
     if let Some(k) = k {
         scale_symbol_art(&mut symbols, k);
     }
+    // An ink gets no name that a plate without a swatch has, which would then take its color.
+    let inks: HashSet<&str> = swatches.iter().map(|s| s.name.as_str()).collect();
+    let plates = images.values().flat_map(vectorcraft_doc::ImageBlob::spot_plates).map(|(name, _)| name);
+    let plates: Vec<String> = plates.filter(|name| !inks.contains(name.as_str())).collect();
+    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks), plates);
+    // The plates of separated images follow their inks as the paints do.
+    let plates: Vec<_> = if renamed.is_empty() { vec![] } else { images.keys().map(|key| (key.clone(), &renamed)).collect() };
+    let shown = ai::plates::rename(&mut images, plates);
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
-    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
     for (mut symbol, options) in symbols.into_iter().zip(options) {
         let mut art = reid_page_art(doc, &symbol.art);
+        ai::plates::show(&mut art, &shown);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
@@ -959,15 +969,30 @@ fn use_symbols(
         options.give(doc, &symbol.name);
         doc.symbols.push(symbol);
     }
+    for mut pattern in patterns {
+        for n in &mut pattern.art {
+            let mut art = reid_page_art(doc, n);
+            ai::plates::show(&mut art, &shown);
+            if !renamed.is_empty() {
+                vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
+            }
+            *n = Arc::new(art);
+        }
+        doc.patterns.push(pattern);
+    }
     // Symbols that hold instances of themselves can't be drawn: those instances go.
     doc.limit_depth_noting(warnings);
 }
 
+/// Adds the colors `swatches` of a file's editing data to those of `doc`, under names that neither
+/// another color, those still to add included, nor `reserved` has. Returns the new names of those that
+/// `doc` has under another one.
 fn merge_file_inks(
     doc: &mut Document,
     swatches: Vec<vectorcraft_color::Swatch>,
     replace_defaults: bool,
     aliases: Option<&HashMap<String, String>>,
+    reserved: Vec<String>,
 ) -> HashMap<String, String> {
     // A conflicting color takes a default swatch's place only when replacement was requested.
     // Other collisions, including color group names, give the incoming ink a free name.
@@ -982,9 +1007,15 @@ fn merge_file_inks(
     for have in doc.swatches_iter().chain([registration]) {
         known.entry(have.name.clone()).or_insert_with(|| have.clone());
     }
-    let mut names = doc.free_swatch_names();
-    let mut renamed = HashMap::new();
+    let mut taken: HashSet<String> = known.keys().cloned().chain(doc.swatch_groups.iter().map(|g| g.name.clone())).chain(reserved).collect();
+    // The names that colors to add keep: no color added before them is numbered to one of these.
+    let mut kept: HashSet<String> = swatches.iter().map(|s| s.name.clone()).filter(|name| !taken.contains(name)).collect();
+    taken.extend(kept.iter().cloned());
+    let (mut renamed, mut next) = (HashMap::new(), HashMap::new());
     for s in swatches {
+        // A name in brackets keeps the document's swatch, except from a spot ink in another color.
+        let in_brackets = s.name.starts_with('[') && s.name.ends_with(']');
+        let reserved = in_brackets && (!s.spot || s.name == registration.name);
         if let Some(alias) = aliases.and_then(|a| a.get(&s.name))
             && known.get(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
         {
@@ -992,15 +1023,16 @@ fn merge_file_inks(
             continue;
         }
         match known.get(&s.name) {
-            Some(have) if have == &s || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
-            Some(have) if is_default(have) => {
+            // A spot ink takes a swatch of its name and color, but for rounding.
+            Some(have) if have == &s || same_ink(have, &s) || reserved => {}
+            Some(have) if !in_brackets && is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
                     default.clone_from(&s);
                     known.insert(s.name.clone(), s);
                 }
             }
             _ => {
-                let name = names.take(&s.name);
+                let name = if kept.remove(&s.name) { s.name.clone() } else { ai::free_swatch_name(&mut taken, &mut next, &s.name) };
                 if name != s.name {
                     renamed.insert(s.name.clone(), name.clone());
                 }
@@ -1266,7 +1298,7 @@ mod merge_inks_tests {
             ink("Alias", 0.1),
         ];
         let aliases = HashMap::from([("Alias".to_string(), "Red".to_string())]);
-        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases));
+        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases), vec![]);
         assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 2", 0.5), ink("Inks 2", 0.6), ink("New", 0.3), ink("New 2", 0.4)]);
         let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
         assert_eq!(renamed, HashMap::from([pair("Red", "Red 2"), pair("Inks", "Inks 2"), pair("New", "New 2"), pair("Alias", "Red")]));
@@ -1281,10 +1313,46 @@ mod merge_inks_tests {
         let default = defaults.into_iter().find(|s| !s.name.starts_with('[')).unwrap();
         let name = default.name.clone();
         doc.swatches = vec![ink("Red", 0.1), default].into();
-        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None);
+        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None, vec![]);
         let second = format!("{name} 2");
         assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink(&name, 0.7), ink(&second, 0.8)]);
         assert_eq!(renamed, HashMap::from([(name, second)]));
+    }
+
+    /// A numbered ink takes no name that a plate without a swatch has.
+    #[test]
+    fn a_files_ink_takes_no_reserved_name() {
+        let mut doc = document();
+        let renamed = merge_file_inks(&mut doc, vec![ink("Red", 0.5), ink("New", 0.3)], false, None, vec!["Red 2".to_string()]);
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 3", 0.5), ink("New", 0.3)]);
+        assert_eq!(renamed, HashMap::from([("Red".to_string(), "Red 3".to_string())]));
+    }
+
+    /// A numbered ink takes no name that a later ink of the file has: two inks in one color stay apart.
+    #[test]
+    fn a_files_ink_takes_no_name_of_a_later_one() {
+        let mut doc = document();
+        let renamed = merge_file_inks(&mut doc, vec![ink("Red", 0.5), ink("Red 2", 0.5)], false, None, vec![]);
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 3", 0.5), ink("Red 2", 0.5)]);
+        assert_eq!(renamed, HashMap::from([("Red".to_string(), "Red 3".to_string())]));
+    }
+
+    /// A spot ink with the name in brackets of a swatch in another color gets a number and leaves that
+    /// swatch as it is, also a default one. A process color of such a name takes the document's
+    /// swatch, and so does `[Registration]`.
+    #[test]
+    fn a_files_spot_ink_with_a_name_in_brackets_gets_a_number() {
+        let mut doc = document();
+        let (defaults, _) = default_swatches(doc.color_mode.model());
+        let none = defaults.into_iter().find(|s| s.name == "[None]").unwrap();
+        let own = vec![none, ink("[Dye]", 0.1), ink("[Gray]", 0.1)];
+        doc.swatches = own.clone().into();
+        let process = Swatch { spot: false, ..ink("[Gray]", 0.5) };
+        let theirs = vec![ink("[None]", 0.5), ink("[Dye]", 0.5), process, ink("[Registration]", 0.5)];
+        let renamed = merge_file_inks(&mut doc, theirs, true, None, vec![]);
+        assert_eq!(doc.swatches.to_vec(), [own, vec![ink("[None] 2", 0.5), ink("[Dye] 2", 0.5)]].concat());
+        let pair = |name: &str| (name.to_string(), format!("{name} 2"));
+        assert_eq!(renamed, HashMap::from([pair("[None]"), pair("[Dye]")]));
     }
 
     #[test]
@@ -1292,7 +1360,7 @@ mod merge_inks_tests {
         const INKS: usize = 200;
         let mut doc = document();
         let before = swatch_scans();
-        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
+        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None, vec![]);
         assert_eq!(swatch_scans() - before, 0);
         assert_eq!(doc.swatches.len(), INKS + 1);
     }

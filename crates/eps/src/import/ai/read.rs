@@ -179,6 +179,7 @@ mod member_looks;
 mod on_path;
 mod ops;
 mod perspective;
+mod placed_pdf;
 mod raster;
 mod trace;
 mod types;
@@ -190,7 +191,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{slot_frame, slot_of};
+pub(crate) use document::{free_swatch_name, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -325,9 +326,10 @@ pub struct Structure {
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
     /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
-    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
-    /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
-    /// mixed inks. Only the notes of the file's own page report them.
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or that has gradients mixing a spot ink with
+    /// another ink and a spot ink that isn't kept (their stops may be unlinked), or a placed file that
+    /// shows only its preview, which may lack mixed inks. Only the notes of the file's own page
+    /// report them.
     pub mixed_inks: bool,
     /// The live graphs with labels of the text document whose styles the records customize: once the slots
     /// hold their type, the importer gives the graphs those styles ([`settle_label_styles`]).
@@ -1027,6 +1029,10 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
+    /// them: what a placed PDF paints with a pattern is unpainted, and the colors of its spot inks
+    /// aren't linked.
+    placed_parts: Option<placed_pdf::PlacedParts>,
     /// How many more objects with a Transform that makes copies this import may draw to check, and
     /// how much those may hold ([`super::CopyChecks`]).
     copy_checks: super::CopyChecks,
@@ -1494,6 +1500,7 @@ impl<'a> Reader<'a> {
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
             defs_only: false,
             mode_assumed: false,
