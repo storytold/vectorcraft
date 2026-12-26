@@ -2474,9 +2474,36 @@ fn a_saved_scale_or_flip_without_a_pivot_replays_about_the_center_of_the_box() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     sel(&mut s, &[a]);
-    for (id, p) in [("object.scale", json!({"sx": 50, "pivot": "middle"})), ("object.reflect", json!({"axis": 90, "pivot": 1}))] {
+    for (id, p) in [
+        ("object.scale", json!({"sx": 50, "pivot": "middle"})),
+        ("object.reflect", json!({"axis": 90, "pivot": 1})),
+        ("object.scale", json!({"sx": 50, "origin": [0, 0], "pivot": "middle"})),
+    ] {
         assert!(s.execute(id, &p).is_err(), "{id} {p}");
     }
+    // An origin takes the place of either center, and the journal adds no pivot to a step with one.
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0], "pivot": "box"})).unwrap();
+    assert!(near_rect(s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), Rect::new(0.0, 0.0, 20.0, 20.0)));
+    s.execute("object.scale", &json!({"sx": 50, "origin": [0, 0]})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
+}
+
+/// A ruler guide selected with a turned object counts toward the center of a flip, together with the
+/// object's bounds square to the page: about it, the object ends where the guide was.
+#[test]
+fn a_page_flip_with_a_guide_selected_acts_about_the_center_of_both() {
+    let mut s = session();
+    let a = id_of(&s.execute("path.create", &json!({"d": "M200 200 L300 200 L200 250 Z"})).unwrap());
+    sel(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let page = |s: &Session| s.doc().unwrap().doc.bounds_of(&[a], false).unwrap();
+    let before = page(&s);
+    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+    let want = Rect::new(100.0, before.y0, 100.0 + before.width(), before.y1);
+    assert!(near_rect(page(&s), want), "{before:?} became {:?}, not {want:?}", page(&s));
 }
 
 /// Once Reset Bounding Box squares the box, and for objects standing at different angles, Scale with

@@ -15644,15 +15644,17 @@ Object › Transform › Reset Bounding Box squares the box to the page. Any oth
 `pivot?: "page"|"box"` picks the center to act about, by default the one that `basis` names: `"page"` is the center of
 the selection's bounds square to the page, which X, Y, W and H measure, and a flip along the page's horizontal or vertical
 axis leaves those bounds in place, which a flip about a line at another angle may not; `"box"` is the center of the turned box.
-Without `ids` and without `objects: false`, unlocked ruler guides selected with the objects count toward either center. X, Y,
-W and H do not measure them, so a flip with a guide selected can move the objects' bounds: a rectangle from x = 0 to 100
-and a vertical guide at x = 200 flip about x = 100. Anchors selected with Direct Selection transform about their own center with either
-`pivot`; with `copy` or with `objects: false`, the center is that of the whole objects.
-Without `origin`, the journal entry records the `pivot` used. A saved step with neither `origin` nor `pivot` acts
-about the center of the turned box, or with anchors selected and no `copy` about the anchors' center, as it did when it was recorded. With `basis: "box"`, selections whose objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with
-`copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
-records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` plays along the
-page's axes. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale and
+Without `ids` and without `objects: false`, ruler guides that are selected with whole objects and can be edited count toward
+either center. X, Y, W and H do not measure them, so a flip with a guide selected can move the objects' bounds: a rectangle
+from x = 0 to 100 and a vertical guide at x = 200 flip about x = 100. Anchors selected with Direct Selection, and any
+objects selected whole with them, transform about the center of their common bounds with either `pivot`; with `copy` or with
+`objects: false`, a new step or one that has a `pivot` takes the center of all the objects, the ones that hold the anchors included.
+Without `origin`, the journal entry of a new step records the `pivot` used. A saved step with neither `origin` nor `pivot` acts
+about the center of the turned box, or with anchors selected and no `copy` about the center of those common bounds, as it did when
+it was recorded, and its new journal entry has no `pivot` either. With `basis: "box"`, selections whose objects stand at different angles, and anchors selected with Direct Selection, use the page's axes; with
+`copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry of a
+scale or of a named `axis` records the `basis` used, so a recorded action replays in the same frame; a saved step without
+`basis` plays along the page's axes. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale and
 Reflect dialogs, the Properties panel's flips and the `transform` tool act along the page's axes. The Properties panel's
 flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page. The
 Transform panel's flips, the Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the

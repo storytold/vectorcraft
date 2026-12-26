@@ -36,7 +36,8 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pivot {
     /// The center of the objects' box square to the page, which their X, Y, W and H measure. A flip
-    /// along the page's horizontal or vertical axis leaves that box where it is.
+    /// along the page's horizontal or vertical axis leaves that box where it is, unless ruler guides
+    /// selected with the objects count toward the center ([`objects_center`]).
     Page,
     /// The center of the bounding box, turned with rotated objects.
     Box,
