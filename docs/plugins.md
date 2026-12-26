@@ -1214,7 +1214,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 |---|---|---|
 | `selection.changed` | The selection in a document changed: other objects, anchors or segments, or nothing (`count` 0). | `{"type", "document", "count", "ids", "truncated"}`: `ids` lists the selected objects, at most 2,048 of them (`truncated` is then `true`), and is `null` without `doc.read`. |
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
-| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
+| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic or text item back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 | `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
@@ -1523,10 +1523,12 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
 - `fills`, `strokes`: the object's fills and strokes in paint order (bottom first); `null` is no paint. A stroke has its
   `paint`, `width` in points, `join` (`"miter"`, `"round"` or `"bevel"`), `cap` (`"butt"`, `"round"` or `"square"`)
   and `miterLimit`. Paints use the native file format's form: `{"type": "solid", "color", "swatch"?, "tint"?}`,
-  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Freeform", "stops": [{offset, color, opacity,
-  midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise"}, "geom"?, "angle", "freeform"?}`, `{"type": "pattern", "pattern",
-  "xf"?}`. Colours are `{"model": "rgb", r, g, b}`, `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0
-  white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
+  `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
+  color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
+  "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
+  "inward"|"outward"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors carry on past the ends
+  (`"Pad"`), and without `repeats` the stops run once. Colours are `{"model": "rgb", r, g, b}`,
+  `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
 - `bounds`: `[x0, y0, x1, y1]`, the geometric bounds (read only).
@@ -1811,7 +1813,10 @@ The host validates everything before the document changes: coordinates must be f
 most 100,000 objects and 4,000,000 anchors, 256 fills, strokes or gradient stops; colours, opacities and offsets are
 clamped into range, stroke weights to 0–1,000 pt and miter limits to 1–500; a pattern must exist in the document. A
 gradient stop's four process `plates` are clamped to 0–1 as well: a value that is not a number becomes 0, and an
-infinite one becomes 0 or 1 by its sign. A paint returned unchanged keeps its swatch link; any other paint is
+infinite one becomes 0 or 1 by its sign. A gradient's `aspect` is clamped to 0.005–327.67, the range of the gradient
+commands (a conic one's may be negative, clamped by its size), and a contour gradient's `distance` that is not above 0 and at most
+4,000,000 pt refuses the output. An `aspect` or `distance` past those limits that a gradient the plug-in was given
+already has is taken as it is. A paint returned unchanged keeps its swatch link; any other paint is
 unlinked, and each of its gradient stops then has no swatch, a tint of 1 and no `plates`. One refused effect record refuses the whole output.
 
 A filter's output may also hold `documentData`: any JSON of at most 1 MiB, which replaces what the plug-in keeps with
@@ -1895,7 +1900,7 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   ignored, as is a top-level `notice`. Any other key (`opacity`, `effects`, `guide`, `locked`, `name`, a top-level
   `documentData`…) refuses the result (an effect that declares `appearanceOutput` also takes `opacity`, `blend` and
   `effects`, [below](#opacity-blending-and-effects-on-pieces)), as does a key that a paint, its color, a gradient stop,
-  a gradient's placement or a freeform point does not have, such as `opacity` on a solid paint.
+  a gradient's placement or contour, or a freeform point does not have, such as `opacity` on a solid paint.
 - `fills` and `strokes` take the forms a filter returns ([Input](#input)). A piece without `fills` (or `strokes`) is
   painted with the ones the effect was given; an empty list paints none. Given ones replace the object's in order, as
   a filter's output sets them: an existing fill or stroke keeps its own effects, opacity and blending, and a new stroke
@@ -1913,14 +1918,19 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   path or compound path is hit-tested on its source path and appearance. On an object with no geometry effect of its
   own, Pathfinder effects and compound shapes use the object's path for an effect on a fill or stroke, as they do for
   every other effect on a fill or stroke; on an object that has one, they also use the pieces of a painted effect on a
-  fill or stroke. A 3D effect later in the stack uses the object's input path when the pieces name a swatch or pattern.
+  fill or stroke. A compound shape among the objects they combine gives the pieces of a painted effect in its own list,
+  unless that list also has a visible Pathfinder effect other than Trap, and stays one shape when only its fills or
+  strokes have a painted effect. A 3D effect later in the stack uses the object's input path when the pieces name a
+  swatch or pattern.
   Each piece counts against the budget of the object's geometry effects as well as its anchors, so all the painted
   effects in a stack make at most 100,000 pieces together; a run whose pieces would pass the budget draws its input as
   it was.
 - The result is checked whole before any of it is drawn: the limits of a filter's output (100,000 objects, 4,000,000
   anchors, 256 fills and 256 strokes per piece, 256 stops per gradient), finite numbers in range with nothing clamped
-  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, stroke
-  widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
+  (color components, tints, offsets, opacities, midpoints 0.13 to 0.87, stops in order of `offset`, `spread` one of
+  its names, `repeats` a whole number from 1 to 100, a gradient's `aspect` 0.005 to 327.67 or, for a conic one, also
+  -327.67 to -0.005, a contour gradient's `distance` above 0 and at most 4,000,000 pt, an `aspect` or a contour distance past those
+  limits only where a gradient the effect was given has it, stroke widths 0 to 1,000 pt, miter limits 1 to 500), and every swatch a solid paint, gradient or stop links to and every
   pattern named in the document. A gradient stop's `plates` need that stop's own link to a spot swatch of the document;
   the gradient's `swatch` does not link its stops. One fault refuses the whole result: that step of the stack draws
   its input as it was, the effect record stays, and `plugin.info`'s `lastError` names the plug-in and the field, for

@@ -497,7 +497,7 @@ impl Writer<'_> {
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
         let older = self.version.number().is_some();
-        let placed = im.link.is_some() && self.places_links();
+        let placed = self.image_placed(im);
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,

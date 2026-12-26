@@ -41,14 +41,9 @@ const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under th
 const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
-/// Shown with [`UNSUPPORTED_OBJECTS`] or [`TOO_DEEP`]: `craft-cdr` opens a PowerClip frame whose
-/// contents were all left out as a plain shape. Its warnings name neither the kinds of objects
-/// left out nor the frames that lost their contents, so this line is shown whenever objects were
-/// left out. Once `craft-cdr` reports which frames lost their contents, show it only for those.
-const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty, as plain shapes";
-/// The first version, in hundreds, whose PowerClip frames `craft-cdr` reads: earlier versions
-/// store their objects' styles inline, and the reader opens none of them as frames.
-const FRAMES_FROM: u16 = 400;
+/// Shown only when a PowerClip frame lost all it clips: the reader counts the frames whose contents
+/// it left out, and the mapping notes the frames whose contents it could not place or store.
+const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty";
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
 const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
@@ -134,10 +129,7 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
-    // Objects the reader or the mapping left out, a container left clipping nothing because the
-    // mapping could not place its text or place or store its bitmaps, or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || frames_emptied || d.warnings.contains(&Warning::TooDeep);
-    if d.version >= FRAMES_FROM && left_out {
+    if d.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -157,7 +149,7 @@ pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 }
 
 /// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// container was left clipping nothing because its bitmaps or text were left out.
+/// container was left clipping nothing because the mapping left out its contents.
 fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bitmaps_cut: &str) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);

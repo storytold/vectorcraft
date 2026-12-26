@@ -38,12 +38,12 @@ pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
-pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
+pub(super) use copies::{copied_anchor_limit, instance_ids};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -117,7 +117,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -242,6 +242,12 @@ struct Charges {
     kept_image_shapes: ImageRoom,
     /// [`Writer::image_bytes_left_out`].
     image_bytes_left_out: usize,
+    /// [`Writer::image_effects_short`], and those of them in the definitions written.
+    image_effects_short: usize,
+    kept_image_effects_short: usize,
+    /// [`Writer::effects_left_out`], and those of them in the definitions written.
+    effects_left_out: usize,
+    kept_effects_left_out: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -253,8 +259,6 @@ struct Charges {
     kept_freeform_patches: usize,
     piece_stops: usize,
     kept_piece_stops: usize,
-    /// [`Writer::image_effects_short`].
-    image_effects_short: bool,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
     /// The reader's checks of Transform's copies left ([`Writer::copies_left`]), and those that the
@@ -413,12 +417,18 @@ pub(super) struct Writer<'a> {
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
     definition_image_shapes: ImageRoom,
-    /// An image with shadows, glows, feathers and blurs alone was written without them for the object
-    /// limit or the limit on image data, which have room for them without [`Self::image_shapes`]
-    /// ([`Self::room_without_shapes`]).
-    image_effects_short: bool,
     /// The image data of all images left out for the limit on it, those tried again included.
     image_bytes_left_out: usize,
+    /// How many images with shadows, glows, feathers and blurs alone were written without them for the
+    /// object limit or the limit on image data, which have room for them without
+    /// [`Self::image_shapes`] ([`Self::room_without_shapes`]).
+    image_effects_short: usize,
+    /// How many of those are in the pattern and symbol definitions written.
+    definition_image_effects_short: usize,
+    /// How many objects were written without their effects ([`Self::effects`], [`EFFECTS`]), and how
+    /// many of them are in the pattern and symbol definitions written.
+    effects_left_out: usize,
+    definition_effects_left_out: usize,
     /// An image was left out for the limit on image data.
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
@@ -783,7 +793,7 @@ impl<'a> Writer<'a> {
             asset_written: HashSet::new(),
             asset_order: vec![],
             asset_refused: HashSet::new(),
-            texts: texts::TextDoc::for_setup(&doc.setup),
+            texts: texts::TextDoc::for_document(doc),
             wraps_held: HashSet::new(),
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
@@ -877,8 +887,11 @@ impl<'a> Writer<'a> {
             shaped_effects_written: false,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
-            image_effects_short: false,
             image_bytes_left_out: 0,
+            image_effects_short: 0,
+            definition_image_effects_short: 0,
+            effects_left_out: 0,
+            definition_effects_left_out: 0,
             image_left_out: false,
             shortfalls: 0,
             definition_objects: 0,
@@ -1027,6 +1040,10 @@ impl<'a> Writer<'a> {
             image_shapes: self.image_shapes,
             kept_image_shapes: self.definition_image_shapes,
             image_bytes_left_out: self.image_bytes_left_out,
+            image_effects_short: self.image_effects_short,
+            kept_image_effects_short: self.definition_image_effects_short,
+            effects_left_out: self.effects_left_out,
+            kept_effects_left_out: self.definition_effects_left_out,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -1034,7 +1051,6 @@ impl<'a> Writer<'a> {
             kept_freeform_patches: self.definition_freeform_patches,
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
-            image_effects_short: self.image_effects_short,
             meshes: self.mesh_order.len(),
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
@@ -1053,21 +1069,22 @@ impl<'a> Writer<'a> {
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
     /// image out for the limit on image data, or went past it with the first copies of other images:
-    /// without those effects the limit may have room for every image. So too where Transforms
-    /// left no room for the shadows, glows, feathers and blurs of another image, unless an image with
-    /// Transforms or a Warp has such effects too, which it would lose.
+    /// without those effects the limit may have room for every image.
     pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
-        let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
-        let short = self.image_shapes_written && self.image_effects_short && !self.shaped_effects_written;
-        self.fewer_image_effects().filter(|_| cut || short)
+        self.fewer_image_effects().filter(|_| self.image_left_out || self.payload_bytes > images::max_image_data())
     }
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
     /// objects each, left art out for the object limit with nothing else written in its place
     /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
-    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count. So too where Transforms and
+    /// Warps left no room for the shadows, glows, feathers and blurs of another image
+    /// ([`Self::image_effects_short`]), unless an image with Transforms or a Warp has such effects too,
+    /// which it would lose.
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
-        self.fewer_image_effects().filter(|_| self.left_out.saturating_sub(self.replaced) > self.missing_anchors)
+        let left_out = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
+        let short = self.image_shapes_written && self.image_effects_short > 0 && !self.shaped_effects_written;
+        self.fewer_image_effects().filter(|_| left_out || short)
     }
 
     /// Whether `more` would fit within the limits if the images with Transforms or a Warp written so far
@@ -1115,6 +1132,8 @@ impl<'a> Writer<'a> {
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
+        self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
+        self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -1127,8 +1146,8 @@ impl<'a> Writer<'a> {
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
     /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]), the
-    /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]), whether they left
-    /// another image no room for its effects ([`Self::image_effects_short`]) and the document's own
+    /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images they left
+    /// without room for their effects ([`Self::image_effects_short`]) and the document's own
     /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
     /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
@@ -1151,8 +1170,7 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
-        // An image in a definition written since may be the one without room for its effects.
-        self.image_effects_short = c.image_effects_short || (self.image_effects_short && self.definition_objects > c.kept_objects);
+        self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
@@ -1437,6 +1455,7 @@ impl<'a> Writer<'a> {
         self.hidden_effects(n);
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
+            self.effects_left_out += 1;
             self.warn(EFFECTS);
         }
     }
@@ -1721,7 +1740,8 @@ impl<'a> Writer<'a> {
             self.kept_instances(n, &mut kept);
             self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&kept))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
             self.designs.give_back(&records);
             return None;
@@ -1858,7 +1878,10 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
+            let doc = self.doc;
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, n, written, Affine::IDENTITY);
+            let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
+            self.take_made_copies(made);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
@@ -3100,25 +3123,24 @@ impl<'a> Writer<'a> {
             s.push_str(if stroke { " XS" } else { " Xs" });
             return self.line(&s);
         }
-        let doc = self.doc;
         if let Some(name) = swatch
-            && let Some(sw) = doc.swatch(name).filter(|s| s.global || s.spot)
-            && let Paint::Solid { color: full, swatch: None, .. } = sw.paint
+            && let Some((full, spot)) = ai_ops::full_color(self.doc, name)
         {
             let mut s = String::new();
-            self.named(&mut s, name, full, *tint, sw.spot, stroke);
+            self.named(&mut s, name, full, *tint, spot, stroke);
             return self.body.push_str(&s);
         }
         self.plain_color(*color, stroke);
     }
 
-    /// A color that names no swatch: `g` (gray), `k` (CMYK), else `c m y k r g b Xa` (RGB, and Lab
-    /// as RGB, in the working RGB space), with its CMYK equivalent (an RGB color's from its
+    /// A color that names no swatch, in the document's color model ([`ai_ops::in_mode`]): `g`
+    /// (gray), `k` (CMYK, and any color but gray in a CMYK document), else `c m y k r g b Xa` (RGB,
+    /// and Lab as RGB, in the working RGB space), with its CMYK equivalent (an RGB color's from its
     /// values as written, a Lab color's from its Lab values).
     fn plain_color(&mut self, color: Color, stroke: bool) {
         let s = &mut self.body;
         let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
-        match color {
+        match ai_ops::in_mode(color, self.doc.color_mode) {
             // Gray is ink coverage; the format's gray is lightness.
             Color::Gray { k } => {
                 ps::push_num(s, f64::from(1.0 - unit(k)));

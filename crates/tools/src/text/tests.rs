@@ -882,6 +882,40 @@ fn a_styled_paste_over_the_same_text_takes_its_formatting() {
     assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
 }
 
+/// Copied type marked as the clipboard's is pasted with `text.paste`. The caret moves once the
+/// command has run, and stays where it was when the command failed.
+#[test]
+fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
+    let (mut d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let before = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let copy = json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": true});
+    assert_eq!(tool.check_option("copy", &copy), Ok(()));
+    assert!(tool.check_option("copy", &json!({"runs": [], "clipboard": 1})).is_err());
+    tool.set_option("copy", &copy);
+    let acts = tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(what)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!((cmd.as_str(), params), ("text.paste", &json!({"id": id.0, "start": 1, "end": 2, "clear": []})));
+    assert_eq!(what, "text.paste");
+    // The typing the tool commits first draws the type too, and moves nothing.
+    tool.drew(&cx(&before, &sel, &p), id);
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    // The paste failed and the option is set again: nothing is on its way any more.
+    tool.set_option("copy", &json!([]));
+    tool.notify(&cx(&before, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    tool.set_option("copy", &copy);
+    tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+    edit::replace_text(t, 1, 2, "xyz", None);
+    tool.notify(&cx(&d, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (4, 4));
+}
+
 #[test]
 fn insert_font_applies_only_to_the_next_text_input() {
     let (mut d, id, mut tool) = editing("abc");
@@ -1750,6 +1784,24 @@ fn a_click_away_from_empty_new_type_discards_it_and_makes_none() {
     let (sel, p) = (Selection::default(), paint());
     let acts = click(&mut tool, &cx(&d, &sel, &p), 400.0, 400.0);
     assert_eq!(acts, vec![Action::Exec("text.discardEmpty".into(), json!({"id": id.0}))]);
+}
+
+/// Selecting other characters of new type with the `textSelection` option goes on with its edit; selecting
+/// characters of another type object ends it.
+#[test]
+fn a_text_selection_in_the_same_new_type_leaves_it_new() {
+    let (mut d, id, mut tool) = editing("Hi");
+    let other = d.alloc_id();
+    let select = |tool: &mut TypeTool, id: NodeId| tool.set_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type(), "type that was there before the edit");
+    tool.set_new_type(true);
+    select(&mut tool, id);
+    assert!(tool.edits_new_type());
+    select(&mut tool, other);
+    assert!(!tool.edits_new_type());
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type());
 }
 
 /// Area Type and Type on a Path: a click on a path while other type is being edited ends the
