@@ -681,7 +681,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.rotateToSelection",
         "Rotate View to Selection",
         "",
-        "{} turn the view about the center of the canvas to the angle the selected objects share (selectionRotation in document.inspect, 0 when they differ), so their bounding box is square to the window; returns {angle}",
+        "{} turn the view about the center of the canvas to the angle of the selection's bounding box as the canvas shows it, so the box is square to the window: the angle the selected objects share, those inside another selected one left out, and 0 when their angles differ or anchors are selected; returns {angle}",
     ),
     ("view.rotateReset", "Reset Rotate View", "Cmd+Shift+1", "{}"),
     (

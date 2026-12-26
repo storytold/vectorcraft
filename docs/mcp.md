@@ -18007,8 +18007,12 @@ Reset Rotate View is the command `view.rotateReset`:
 ```
 
 `view.rotateToSelection` (desktop app, View › Rotate View to Selection) turns the view about the center of the canvas to
-the angle the selected objects share (`selectionRotation` in `document.inspect`, 0 when their angles differ), so their
-bounding box is square to the window. It returns `{angle}`, and with nothing selected it returns "nothing selected".
+the angle of the selection's bounding box as the canvas shows it, so the box is square to the window. That is the angle
+the selected objects share, and 0 when their angles differ. An object inside another selected one is left out, so a
+blend selected with one of its keys gives the blend's angle. With anchors selected it is 0, as their box is square to
+the page. `selectionRotation` in `document.inspect` is the same angle, except that a key that a blend turns, or an
+object inside one, counts there at the angle it is stored at. It returns `{angle}`, and with nothing selected it
+returns "nothing selected". These are VectorCraft's own rules.
 
 `view.statusBarShow` (desktop app, the Show menu that a click on the status bar's info field opens) chooses what that
 field shows, with `show` set to one of these values:
@@ -23330,7 +23334,10 @@ written. Settings saved before these options load with their defaults.
 ### Rotated bounding boxes
 
 Every object keeps the angle of its own axes (counter-clockwise degrees; `document.inspect` reports it as a node's
-`rotation`, and the selection's shared angle as `selectionRotation`, 0 when the selected objects differ). Transforms
+`rotation`, and the angle of the selection's box as `selectionRotation`: the angle the selected objects share, those
+inside another selected one left out, and 0 when their angles differ or anchors are selected. Both take a key that a
+blend turns, or an object inside one, at the angle it is stored at, which can differ from the angle of the box that the
+canvas draws for it). Transforms
 turn it with the object while its path geometry is still baked, so after a rotation the bounding box and its handles
 stay square to it, as in the reference app. `object.distort` turns it as the warp turns the object at its center
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
