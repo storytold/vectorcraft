@@ -1018,11 +1018,7 @@ impl<'a> Reader<'a> {
         // with nothing to check the stroke against.
         let drawn;
         let look = if varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. }) {
-            let mut copy = look.clone();
-            if let Some(children) = copy.children_mut() {
-                children.clear();
-            }
-            drawn = copy;
+            drawn = without_children(look);
             &drawn
         } else {
             look
@@ -2234,6 +2230,15 @@ fn draws_once_shown(
 /// on a path or a compound path, outside a brush's art, with one of `checks` left?
 fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
     matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && checks > 0
+}
+
+/// A copy of `n` with nothing in it.
+fn without_children(n: &Node) -> Node {
+    let mut copy = n.clone();
+    if let Some(children) = copy.children_mut() {
+        children.clear();
+    }
+    copy
 }
 
 /// Is `object` a symbol instance in a symbol's art? It keeps its drawn look: whether the file has the
