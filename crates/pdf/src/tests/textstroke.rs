@@ -1286,11 +1286,16 @@ fn a_stroke_over_another_glyph_of_an_actual_text_span_unlike_that_of_its_type_is
     let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
     let after = |own: &str| in_span("AB", &format!("0 Tr {a} {b} /M gs 1 Tr {a} {own} {b}"));
     let types = [(1.0, vec![drawn("AB", true, None)]), (1.0, vec![drawn("AB", false, Some((false, 3.0)))])];
-    for (own, want) in [("", None), ("0 0 1 RG", Some(blue)), ("1 w", Some(black))] {
+    for (own, blend, want) in [
+        ("", BlendMode::Multiply, None),
+        ("0 0 1 RG", BlendMode::Multiply, Some(blue)),
+        ("1 w", BlendMode::Multiply, Some(black)),
+        ("/S gs", BlendMode::Screen, Some(black)),
+    ] {
         let content = after(own);
-        let d = with_states("/M << /BM /Multiply >>", &content);
+        let d = with_states("/M << /BM /Multiply >> /S << /BM /Screen >>", &content);
         assert_eq!(drawn_types(&d), types, "{content}");
-        let want: Vec<Outline> = want.into_iter().map(|color| (BlendMode::Multiply, "stroke", color)).collect();
+        let want: Vec<Outline> = want.into_iter().map(|color| (blend, "stroke", color)).collect();
         assert_eq!(outlines(&d), want, "{content}");
     }
     let stroked = Some((false, 3.0));

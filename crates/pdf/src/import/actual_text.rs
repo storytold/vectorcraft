@@ -5,8 +5,11 @@
 
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
-use super::state::{Builder, GlyphRun, GlyphText, HeldStroke};
-use super::{Affine, AppearanceItem, BezPath, HashMap, HashSet, Look, Node, Paint, Placement, Rect, StrokeProps, TextLine, Upright};
+use super::state::{Builder, GlyphRun, GlyphText, HeldStroke, same_stroke};
+use super::stretched::same_ctm;
+use super::{
+    Affine, AppearanceItem, BezPath, BlendMode, HashMap, HashSet, Look, MaskSpec, Node, Paint, Placement, Rect, StrokeProps, TextLine, Upright,
+};
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -97,11 +100,31 @@ pub(super) struct ActualText {
 
 /// How the strokes over the glyphs of a part of the replacement come in ([`ActualText::stroked`]).
 enum PartStroke {
-    /// The stroke over the glyph that took the part is on the text of the part, in this look and at
-    /// this opacity. It draws the strokes like it over the part's other glyphs.
-    Type(Arc<Look>, f32),
-    /// All as outlines: one over another glyph of the part came first.
+    /// The text of the part draws strokes that match these settings.
+    Type { look: Arc<Look>, opacity: f32, blend: BlendMode, mask: Option<Arc<MaskSpec>>, pen: Option<StrokeProps>, ctm: Affine },
+    /// A stroke over a non-owner glyph requires outlines for the part.
     Outlines,
+}
+
+impl PartStroke {
+    fn from_type(g: &SpanGlyph, outline: &SpanOutline, blend: BlendMode, mask: Option<&Arc<MaskSpec>>) -> Self {
+        Self::Type { look: g.look.clone(), opacity: g.opacity, blend, mask: mask.cloned(), pen: outline.stroke.clone(), ctm: outline.ctm }
+    }
+
+    /// Does the text of the part draw this stroke?
+    fn draws(&self, g: &SpanGlyph, outline: &SpanOutline, blend: BlendMode, mask: Option<&Arc<MaskSpec>>) -> bool {
+        let Self::Type { look, opacity, blend: own_blend, mask: own_mask, pen, ctm } = self else { return false };
+        let same_mask = match (own_mask.as_ref(), mask) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        *own_blend == blend
+            && same_mask
+            && g.strokes_as(look, *opacity)
+            && (look.stroke.as_ref().is_some_and(|s| s.round_pen)
+                || (same_stroke(pen.as_ref(), outline.stroke.as_ref()) && same_ctm(*ctm, outline.ctm, true)))
+    }
 }
 
 /// What a span drew last at a place ([`ActualText::spot`]).
@@ -367,10 +390,10 @@ impl ActualText {
 
     /// Stroke `g`, which is `blank` where it shows nothing, goes on the line of the glyph it is over,
     /// the last one filled at its place ([`Builder::hold_stroke`]).
-    fn stroked_on_line(&mut self, g: &SpanGlyph, blank: bool) {
+    fn stroked_on_line(&mut self, g: &SpanGlyph, outline: &SpanOutline, blank: bool, blend: BlendMode, mask: Option<&Arc<MaskSpec>>) {
         let Some(fill) = self.unstroked.get_mut(&g.place()).and_then(VecDeque::pop_back) else { return };
         if fill.owner {
-            self.stroked.insert(fill.part.start, PartStroke::Type(g.look.clone(), g.opacity));
+            self.stroked.insert(fill.part.start, PartStroke::from_type(g, outline, blend, mask));
         } else if !blank {
             self.stroked.entry(fill.part.start).or_insert(PartStroke::Outlines);
         }
@@ -1134,11 +1157,11 @@ impl Builder<'_> {
                 first: (0, 0),
             };
             if self.hold_stroke(h) {
-                self.actual.stroked_on_line(g, spaces.is_some());
+                self.actual.stroked_on_line(g, o, spaces.is_some(), self.blend, self.mask.as_ref());
                 return;
             }
         }
-        let textless = self.take_filled_part(g, spaces.is_some());
+        let textless = self.take_filled_part(g, &outline, spaces.is_some());
         self.settle_strokes();
         self.glyphs.close();
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -1164,7 +1187,7 @@ impl Builder<'_> {
     /// than any there, and a glyph over others at the same place ([`Again::Over`]). A `blank` glyph
     /// shows nothing. The strokes over glyphs filled before draw their part again from its start, and
     /// any other glyph goes on where the glyphs before them were ([`ActualText::repeat`]).
-    fn take_filled_part(&mut self, g: &SpanGlyph, blank: bool) -> bool {
+    fn take_filled_part(&mut self, g: &SpanGlyph, outline: &SpanOutline, blank: bool) -> bool {
         if g.over {
             self.repeat_span(None);
             return true;
@@ -1188,12 +1211,12 @@ impl Builder<'_> {
         };
         let stroked = self.actual.stroked.get(&fill.part.start);
         if fill.owner && !matches!(stroked, Some(PartStroke::Outlines)) {
-            self.actual.stroked.insert(fill.part.start, PartStroke::Type(g.look.clone(), g.opacity));
+            self.actual.stroked.insert(fill.part.start, PartStroke::from_type(g, outline, self.blend, self.mask.as_ref()));
             self.repeat_span(Some((fill.part.start, fill.first)));
             self.actual.pending = Some(fill.part);
             return false;
         }
-        let by_type = matches!(stroked, Some(PartStroke::Type(look, opacity)) if g.strokes_as(look, *opacity));
+        let by_type = stroked.is_some_and(|stroke| stroke.draws(g, outline, self.blend, self.mask.as_ref()));
         if stroked.is_none() && !blank {
             self.actual.stroked.insert(fill.part.start, PartStroke::Outlines);
         }

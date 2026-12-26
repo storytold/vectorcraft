@@ -3229,9 +3229,11 @@ impl<'p> Builder<'p> {
 /// Is `stroke`, over a glyph of an ActualText span, unlike the one on the text of the glyph's part, which
 /// is at index `own` of `glyphs` ([`TextLine::strokes_by_type`])? It is when that text has none.
 fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
-    // Two pens under two matrices may draw one line.
-    let line = |g: &GlyphRun| g.stroke.as_ref().map(|pen| type_stroke(g.paint.clone(), pen, g.ctm));
-    let alike = |own: &GlyphRun| same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own) == line(stroke);
+    // Compare round pens in document space.
+    let line = |g: &GlyphRun| g.stroke.as_ref().map(|pen| type_stroke(g.paint.clone(), pen, g.ctm)).filter(|s| s.round_pen);
+    let alike = |own: &GlyphRun| {
+        same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
+    };
     !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
 }
 
