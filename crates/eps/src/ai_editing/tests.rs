@@ -19317,6 +19317,142 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
     }
 }
 
+/// The opacity mask of a shadowed image counts whole where the object limit has room for only a part of
+/// it, with the group that holds its art when that has a name. Writing the image below as its drawn look
+/// saves one object: with one too few, that keeps the shadow, and with two too few it would not, so the
+/// image below keeps its Warp and Transform. The mask's path without points takes no room.
+#[test]
+fn a_masked_shadow_takes_the_room_of_effects_only_where_its_whole_mask_fits() {
+    for (name, clip, with_symbol) in [("", false, false), ("Shade", false, false), ("", true, false), ("", false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        if with_symbol {
+            let art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+            doc.symbols.push(Symbol { dynamic: false, name: "Tile".into(), art: Arc::new(art) });
+            // The first instance charges the definition before the writer estimates the mask.
+            let placed = instance(&mut doc, "Tile", Affine::translate((100.0, 10.0)));
+            put(&mut doc, placed);
+        }
+        let effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0})), fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+        let below = warped_photo(&mut doc, effects);
+        put(&mut doc, below);
+        let above = warped_photo(&mut doc, vec![drop_shadow()]);
+        let mut members: Vec<_> = (0..4)
+            .map(|i| square(&mut doc, Rect::new(20.0 * f64::from(i), 10.0, 20.0 * f64::from(i) + 10.0, 90.0), SKY))
+            .collect();
+        members.push(Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(SKY), Paint::None, 0.0)));
+        if with_symbol {
+            members.push(instance(&mut doc, "Tile", Affine::translate((0.0, 10.0))));
+        }
+        if clip {
+            members.insert(0, clipping(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 100.0))));
+        }
+        let art = group(&mut doc, members, clip);
+        put(&mut doc, with_mask(above, named(art, name)));
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        for (fewer, kept) in [(0, [2, 1]), (1, [0, 1]), (2, [2, 0])] {
+            let what = format!("{name:?}, clip {clip}, symbol {with_symbol}, {fewer} fewer");
+            let out = export_within(&doc, &opts(), all - fewer).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), kept[1] == 0, "{what}: {:?}", out.warnings);
+            let (back, _) = crate::ai_alone(&out.program).unwrap();
+            let art = back.layers[0].children().unwrap();
+            assert_eq!(art.len(), 2 + usize::from(with_symbol), "{what}: {:#?}", lines(&back));
+            let art = &art[usize::from(with_symbol)..];
+            assert_eq!(art.iter().map(|n| n.appearance.effects.len()).collect::<Vec<_>>(), kept, "{what}: {:#?}", lines(&back));
+            let mask_members = 4 + usize::from(clip) + usize::from(with_symbol);
+            assert!(
+                mask_art_in(&art[1]).is_some_and(|m| {
+                    matches!(&m.kind, NodeKind::Group { children, clip: clipped } if *clipped == clip && children.len() == mask_members)
+                }),
+                "{what}: {:?}",
+                art[1]
+            );
+        }
+    }
+}
+
+/// Applying the Warp and Transform of both images makes room for the shadow and its whole opacity mask.
+#[test]
+fn a_masked_shadow_takes_the_room_of_effects_inside_and_below_its_mask() {
+    let mut doc = Document::new(200.0, 100.0);
+    let effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0})), fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    let below = warped_photo(&mut doc, effects.clone());
+    put(&mut doc, below);
+    let above = warped_photo(&mut doc, vec![drop_shadow()]);
+    let mut members = vec![warped_photo(&mut doc, effects)];
+    for i in 0..4 {
+        let x = 20.0 * f64::from(i);
+        members.push(square(&mut doc, Rect::new(x, 10.0, x + 10.0, 90.0), SKY));
+    }
+    let art = group(&mut doc, members, false);
+    put(&mut doc, with_mask(above, art));
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, live) in [(0, 2), (2, 0)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS || w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        let [shadow] = above.appearance.effects.as_slice() else { panic!("{fewer} fewer: {:?}", above.appearance) };
+        assert_eq!(shadow.id, "stylize.dropShadow");
+        let mask = mask_art_in(above).unwrap();
+        let [inside, squares @ ..] = mask.children().unwrap().as_slice() else { panic!("{fewer} fewer: {mask:?}") };
+        assert_eq!(squares.len(), 4, "{fewer} fewer: {mask:?}");
+        assert!(squares.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{fewer} fewer: {mask:?}");
+        assert!(!images_under(inside).is_empty(), "{fewer} fewer: {mask:?}");
+        assert_eq!([below.appearance.effects.len(), inside.appearance.effects.len()], [live; 2], "{fewer} fewer: {:#?}", lines(&back));
+    }
+}
+
+/// A linked image in the opacity mask of a shadowed image counts as the embedded image it is written
+/// as, which takes less image data than a placed file's preview: with room for that, an image with a
+/// Transform below it is written moved, and the shadow stays live.
+#[test]
+fn a_linked_image_in_the_mask_of_a_shadowed_image_counts_as_embedded() {
+    let mut doc = Document::new(200.0, 200.0);
+    for effect in [fx("distort.transform", serde_json::json!({"moveH": 20.0})), drop_shadow()] {
+        let mut n = speckled_photo(&mut doc);
+        if effect.id == "stylize.dropShadow" {
+            let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/mask.png"));
+            let at = Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]);
+            let art = image_node(&mut doc, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), at, link);
+            n = with_mask(n, art);
+        }
+        n.appearance.effects = vec![effect];
+        put(&mut doc, n);
+    }
+    // The image below once, the one above twice, and the one in the mask.
+    let limit = 3 * (SPECKLED_WHOLE - 2) + 16 * 16 * 3 + 2;
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGE_DATA), "{warnings:?}");
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [0, 1], "{:#?}", lines(&back));
+}
+
+/// An image with a Warp whose alpha channel opens as an opacity mask, as that of an ink's tints does,
+/// is written as its drawn look, which opening would keep, and takes none of the reader's checks: with
+/// one left, the image after it keeps its Warp.
+#[test]
+fn a_warped_image_with_an_ink_and_an_alpha_channel_takes_no_check() {
+    let mut doc = document_with_checks_left(1);
+    let red = solid(Color::rgb(0.835, 0.0, 0.078));
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: red, global: true, spot: true });
+    let ink = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+    let mut tinted = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 128)], 3, ink, false);
+    let arc = || vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    tinted.appearance.effects = arc();
+    put(&mut doc, tinted);
+    let photo = warped_photo(&mut doc, arc());
+    put(&mut doc, photo);
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let art = back.layers[0].children().unwrap();
+    let kept: Vec<usize> = art[art.len() - 2..].iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [0, 1], "{notes:?}");
+}
+
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,
 /// whose opacity mask takes the room, or would cost it a shadow of its own.
 #[test]
@@ -19336,7 +19472,23 @@ fn a_transform_that_saves_no_shadow_stays_live() {
         n.appearance.effects = effects;
         put(&mut shadowed, n);
     }
-    for (what, doc, limit, kept) in [("a mask", masked, 2 * large + small, [1, 0]), ("its own shadow", shadowed, 4 * large - 1, [2, 0])] {
+    // An ink's tints with an alpha channel in the mask: two bytes for each of three pixels.
+    let mut tinted = Document::new(200.0, 200.0);
+    let red = Color::rgb(0.835, 0.0, 0.078);
+    tinted.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+    let below = warped_photo(&mut tinted, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+    put(&mut tinted, below);
+    let mut above = speckled_photo(&mut tinted);
+    above.appearance.effects = vec![drop_shadow()];
+    let ink = Paint::Solid { color: red, swatch: Some("Red Ink".into()), tint: 1.0 };
+    let art = colorized_image(&mut tinted, &[(0, 255), (128, 255), (255, 128)], 3, ink, false);
+    put(&mut tinted, with_mask(above, art));
+    let cases = [
+        ("a mask", masked, 2 * large + small, [1, 0]),
+        ("an ink's mask", tinted, 2 * large + small + 3 * 2 + 2 - 1, [1, 0]),
+        ("its own shadow", shadowed, 4 * large - 1, [2, 0]),
+    ];
+    for (what, doc, limit, kept) in cases {
         let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
         let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
         writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));

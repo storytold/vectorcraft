@@ -466,16 +466,21 @@ impl Writer<'_> {
     /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
     /// hide the effects around the image, and Warps and Transforms don't bend or move it.
     pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
+        self.written_image_bytes(n, im).and_then(|(bytes, masked)| (!masked).then_some(bytes))
+    }
+
+    /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, and whether its
+    /// alpha channel opens as an opacity mask. `None` when its pixels can't be read.
+    pub(super) fn written_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<(usize, bool)> {
         let doc = self.doc;
         let blob = doc.image_blob(im)?;
         let read = self.samples(blob)?;
         let placed = self.image_placed(im);
         let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
         let samples = &written.0;
-        if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
-            return None;
-        }
-        Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
+        let masked = !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_)));
+        let bytes = if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) };
+        Some((bytes, masked))
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a

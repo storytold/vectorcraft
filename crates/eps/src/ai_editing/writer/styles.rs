@@ -13,7 +13,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::bez::subpaths;
-use craft_geom::{BezPath, FillRule, Rect, Shape};
+use craft_geom::{BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
@@ -1398,11 +1398,14 @@ impl Writer<'_> {
     /// reader's checks go: an image with a Warp takes one of them, as an envelope does
     /// ([`Self::envelope`]); with none left, or with a Warp that would read back with another map
     /// ([`warp_map_changes`]), it is written as its drawn look, with a warning. One whose pixels
-    /// can't be read takes none: it is written as its gray outline ([`Self::image`]). An image with
-    /// shadows, glows, feathers and blurs alone ([`raster_effects_image`]) takes none either, and is
-    /// written once, without its effects, when the data has no room for it twice, in the group of its
-    /// drawn look and as itself ([`Self::style_image_bytes`]), or for all the document's images with
-    /// such effects written so ([`Self::image_effects`]). One with Transforms, or with a Warp and
+    /// can't be read takes none: it is written as its gray outline ([`Self::image`]). Nor does one
+    /// whose alpha channel opens as an opacity mask ([`Self::style_image_bytes`]), which is written as
+    /// its drawn look, as the reader would keep it.
+    ///
+    /// An image with shadows, glows, feathers and blurs alone ([`raster_effects_image`]) takes none
+    /// either, and is written once, without its effects, when the data has no room for it twice, in the
+    /// group of its drawn look and as itself ([`Self::style_image_bytes`]), or for all the document's
+    /// images with such effects written so ([`Self::image_effects`]). One with Transforms, or with a Warp and
     /// such effects, a Transform, another Warp or an opacity mask, takes the checks it needs
     /// ([`checks_of`]) and needs room as well ([`Self::shape_check_left`]).
     pub(super) fn check_left(&mut self, n: &Node, orig: &Node) -> bool {
@@ -1422,22 +1425,24 @@ impl Writer<'_> {
             if !past && self.has_room(twice.objects) {
                 return true;
             }
-            if self.room_without_shapes(twice) {
+            if self.room_without_shapes(twice, ImageRoom::default()) {
                 let whole = twice.plus(self.mask_room(orig));
-                if self.room_without_shapes(whole) && self.style_holds(n, orig) {
+                if self.room_without_shapes(whole, ImageRoom::default()) && self.style_holds(n, orig) {
                     self.count_short(past);
                 }
             }
             return false;
         }
-        let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
-        if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
+        let NodeKind::Image(im) = &orig.kind else { return true };
+        let shown = self.doc.shown_image(orig, im);
+        if !warped_image(orig) || !self.image_readable(&shown) {
             return true;
         }
-        let doc = self.doc;
-        if let NodeKind::Image(im) = &orig.kind
-            && !self.image_readable(&doc.shown_image(orig, im))
-        {
+        if self.style_image_bytes(orig, &shown).is_none() {
+            return false;
+        }
+        let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
+        if self.checks_left > 0 && !map_changes {
             return true;
         }
         self.drawn_warps += usize::from(!map_changes);
@@ -1445,20 +1450,48 @@ impl Writer<'_> {
         false
     }
 
-    /// The room that the art of `orig`'s opacity mask takes, at least: an object for each object and
-    /// group in it, and the data of its images.
+    /// A lower bound on the objects in `orig`'s opacity mask, and the data of its images, embedded as
+    /// [`Self::mask`] writes them. A plain root group counts only where it is written as a group.
+    /// Art whose size is known only when written (type, live objects, and art cut by a clipping
+    /// object other than a path) counts as less than it takes.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
-        let (doc, mut room) = (self.doc, ImageRoom::default());
-        if let Some(mask) = &orig.extras().mask {
-            mask.art.walk(&mut |m| {
-                let bytes = match &m.kind {
-                    NodeKind::Image(im) => self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0),
-                    _ => 0,
-                };
-                room = room.plus(ImageRoom { objects: 1, bytes });
-            });
+        fn room(w: &mut Writer<'_>, n: &Node) -> ImageRoom {
+            let with_points = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+            let objects = match &n.kind {
+                NodeKind::Group { children, clip } => {
+                    let (objects, members) = if *clip {
+                        let Some((first, rest)) = children.split_first() else { return ImageRoom { objects: 1, bytes: 0 } };
+                        let Some((path, _)) = super::clip_path(first) else { return ImageRoom { objects: 1, bytes: 0 } };
+                        let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                        (1 + super::clip_object_count(&subpaths, None, None), rest)
+                    } else {
+                        (1, children.as_slice())
+                    };
+                    return members.iter().fold(ImageRoom { objects, bytes: 0 }, |total, c| total.plus(room(w, c)));
+                }
+                NodeKind::Path { path, guide: true, .. } => with_points(path),
+                NodeKind::Path { path, .. } => super::object_count(with_points(path)),
+                NodeKind::Compound { .. } => super::object_count(with_points(&compound_path(n))),
+                NodeKind::Image(_) if !n.is_distorted_image() => 1,
+                NodeKind::SymbolInstance { symbol, .. } if w.doc.symbols.iter().any(|s| &s.name == symbol) => 1,
+                _ => 0,
+            };
+            let bytes = if let NodeKind::Image(im) = &n.kind {
+                w.written_image_bytes(n, &w.doc.shown_image(n, im)).map_or(0, |(bytes, _)| bytes)
+            } else {
+                n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c).bytes))
+            };
+            ImageRoom { objects, bytes }
         }
-        room
+
+        let Some(mask) = &orig.extras().mask else { return ImageRoom::default() };
+        self.hidden += 1;
+        let mut needed = room(self, &mask.art);
+        self.hidden -= 1;
+        if self.plain_mask_root(&mask.art) && mask.art.children().is_some_and(|c| c.len() != 1) {
+            needed.objects = needed.objects.saturating_sub(1);
+        }
+        needed
     }
 
     /// Whether `orig`, a [`raster_effects_image`] (`n` as baking left it), has an art style that holds
@@ -1789,6 +1822,7 @@ impl Writer<'_> {
         if !self.take_art(1 + own, long_text(name.len())) {
             return Styling::NoRoom;
         }
+        let mask_taken_out = std::mem::take(&mut self.mask_taken_out);
         let shaped = shaped_image(orig);
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
@@ -1895,12 +1929,15 @@ impl Writer<'_> {
         }
         self.images_fit = images_fit;
         let mut cut = self.art_left_out_since(charges);
+        // Only the mask in this object's dictionary contributes to its retry.
+        self.mask_taken_out = super::MaskRoom::default();
         if !cut {
             self.lent_bound = lent.map(|names| (orig.id, names));
             self.dictionary(orig);
             // Its opacity mask is left out when its art has no room.
             cut = self.art_left_out_since(charges);
         }
+        let taken_out = std::mem::replace(&mut self.mask_taken_out, mask_taken_out);
         // An image with effects had room beside its drawn look ([`Self::check_left`]): what its opacity
         // mask holds went past the limit, and there may be room for the mask without the effects.
         let past = self.payload_bytes > super::images::max_image_data();
@@ -1922,7 +1959,9 @@ impl Writer<'_> {
             return Styling::Written;
         }
         let missing = self.missing_since(charges);
-        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(missing);
+        let short_data = past || missing.bytes > 0;
+        let missing = missing.plus(taken_out.total);
+        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(missing, taken_out.shapes);
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
@@ -1944,7 +1983,7 @@ impl Writer<'_> {
             self.replaced_since(charges);
             self.image_effects_back(orig, charges, images, shortfalls);
             if crowded {
-                self.count_short(past || missing.bytes > 0);
+                self.count_short(short_data);
             }
             return Styling::Cut;
         }

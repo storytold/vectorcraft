@@ -309,6 +309,14 @@ impl ImageRoom {
     }
 }
 
+/// The room that the art of opacity masks taken out again took: all of it, and the part of it in
+/// [`Writer::image_shapes`].
+#[derive(Clone, Copy, Default)]
+struct MaskRoom {
+    total: ImageRoom,
+    shapes: ImageRoom,
+}
+
 pub(super) struct Writer<'a> {
     /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
     pub(super) template_settings: bool,
@@ -422,6 +430,8 @@ pub(super) struct Writer<'a> {
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
     definition_image_shapes: ImageRoom,
+    /// Room returned when opacity mask art is cut for a limit, including the share of its shaped images.
+    mask_taken_out: MaskRoom,
     /// How many images with shadows, glows, feathers and blurs alone were written without them for the
     /// limit on image data, where there is room for them without [`Self::image_shapes`]
     /// ([`Self::room_without_shapes`]), and how many of them are in the pattern and symbol definitions
@@ -896,6 +906,7 @@ impl<'a> Writer<'a> {
             shaped_effects_written: false,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
+            mask_taken_out: MaskRoom::default(),
             image_effects_short: 0,
             definition_image_effects_short: 0,
             image_effects_crowded: 0,
@@ -1119,11 +1130,12 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Whether `more` would fit within the limits if the images with Transforms or a Warp written so far
-    /// were written as their drawn looks alone ([`Self::image_shapes`]). `false` without such images.
-    fn room_without_shapes(&self, more: ImageRoom) -> bool {
-        let needed = ImageRoom { objects: self.objects, bytes: self.payload_bytes }.plus(more).less(self.image_shapes);
-        self.image_shapes != ImageRoom::default() && needed.objects <= self.max_objects && needed.bytes <= images::max_image_data()
+    /// Whether `more` would fit if shaped images in the written art and in `mask_shapes` took only
+    /// the room of their drawn looks. Returns `false` without such images.
+    fn room_without_shapes(&self, more: ImageRoom, mask_shapes: ImageRoom) -> bool {
+        let shapes = self.image_shapes.plus(mask_shapes);
+        let needed = ImageRoom { objects: self.objects, bytes: self.payload_bytes }.plus(more).less(shapes);
+        shapes != ImageRoom::default() && needed.objects <= self.max_objects && needed.bytes <= images::max_image_data()
     }
 
     /// The room that the art left out since `c` lacks, at least: one object for each piece of art, and
@@ -2080,6 +2092,18 @@ impl<'a> Writer<'a> {
         !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
     }
 
+    /// Is `art`, an opacity mask's, a plain group: not a clipping one, without a transparency, name,
+    /// lock, opacity mask or art style of its own? [`Self::mask`] writes the members of one alone,
+    /// unless it has one member.
+    fn plain_mask_root(&self, art: &Node) -> bool {
+        matches!(art.kind, NodeKind::Group { clip: false, .. })
+            && Xy::of(art) == Xy::PLAIN
+            && !art.locked
+            && art.name.as_deref().is_none_or(str::is_empty)
+            && art.extras().mask.is_none()
+            && !self.styled.contains_key(&art.id)
+    }
+
     /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
     fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
         let mut art = mask.art.clone();
@@ -2175,6 +2199,7 @@ impl<'a> Writer<'a> {
     /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
     /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        let mask_taken_out = self.mask_taken_out;
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
@@ -2193,13 +2218,7 @@ impl<'a> Writer<'a> {
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object, and so is one that
         // is written with the style of what its applied Pathfinder effects leave.
-        let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(&art) == Xy::PLAIN
-            && art.visible
-            && !art.locked
-            && art.name.as_deref().is_none_or(str::is_empty)
-            && art.extras().mask.is_none()
-            && !self.styled.contains_key(&art.id);
+        let plain = self.plain_mask_root(&art);
         let applied = plain && !self.in_look && self.applied_style(&art).is_some();
         let plain = plain && !applied;
         let members = match art.children() {
@@ -2227,7 +2246,12 @@ impl<'a> Writer<'a> {
         self.shown = shown_by;
         if self.art_left_out_since(charges) {
             // The art isn't written, nor are the variable bindings of its objects or its type's stories.
+            let before = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+            let shapes_before = self.image_shapes;
             self.give_back(charges, &lines);
+            let after = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+            self.mask_taken_out.total = self.mask_taken_out.total.plus(before.less(after));
+            self.mask_taken_out.shapes = self.mask_taken_out.shapes.plus(shapes_before.less(self.image_shapes));
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.texts_back(texts, typed);
@@ -2236,6 +2260,7 @@ impl<'a> Writer<'a> {
             // which take one object less than the group.
             if applied && !self.applied_groups.contains(&art.id) {
                 self.forget_left_out(charges);
+                self.mask_taken_out = mask_taken_out;
                 return self.mask(m);
             }
             return false;
