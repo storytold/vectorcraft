@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -749,12 +750,14 @@ impl Exporter<'_> {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         // A reader can leave out a transparency group in which nothing is painted.
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
-        let (mut pushes, isolated_children) = if unpainted {
-            (0, false)
+        let (mut pushes, isolation) = if unpainted {
+            (0, Isolation::None)
         } else {
             let grouped = (draws_members(n) && (n.isolate || n.blend != BlendMode::Normal || knockout)) || self.isolates_paints(n);
             transparency(s, &self.symbols, n, page, grouped, knockout)
         };
+        let outer_cover = self.inkless_covers;
+        self.inkless_covers |= !matches!(isolation, Isolation::None);
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
@@ -766,6 +769,7 @@ impl Exporter<'_> {
         {
             if !self.push_soft_mask(s, m, page) {
                 self.knockout = enclosing;
+                self.inkless_covers = outer_cover;
                 for _ in 0..pushes {
                     s.pop();
                 }
@@ -775,7 +779,7 @@ impl Exporter<'_> {
         }
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), isolated_children);
+                self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), matches!(isolation, Isolation::Children));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 self.clip_children(s, children, page);
@@ -799,6 +803,7 @@ impl Exporter<'_> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.knockout = enclosing;
+        self.inkless_covers = outer_cover;
         for _ in 0..pushes {
             s.pop();
         }
@@ -1139,6 +1144,15 @@ impl Exporter<'_> {
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
             page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
+        if colors.is_empty() {
+            let Some(cover) = self.inkless_cover() else { return true };
+            let Some(path) = to_path(s, &m.outline().to_bezpath()) else { return false };
+            s.set_stroke(None);
+            s.set_fill(Some(Fill { paint: cover.into(), opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+            s.draw_path(&path);
+            s.set_fill(None);
+            return true;
+        }
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
             for c in 0..m.cols as usize {
@@ -1334,12 +1348,24 @@ impl Exporter<'_> {
         }
         let pushes = self.clip_area(s, ((geometry, clip), rule), (opacity, mode), page);
         if let Paint::Gradient(g) = p {
+            let outer_overprint = self.gradient_overprint(opacity < 1.0);
             self.gradient_area(s, g, bounds, area, fill);
+            self.tiles_overprint = outer_overprint;
         }
         for _ in 0..pushes {
             s.pop();
         }
         true
+    }
+
+    /// Save the overprint state and disable gradient overprint when the gradient knocks out.
+    fn gradient_overprint(&mut self, knocks_out: bool) -> bool {
+        let outer = self.tiles_overprint;
+        if knocks_out {
+            self.warn_gradient_knocks_out();
+            self.tiles_overprint = false;
+        }
+        outer
     }
 
     /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
@@ -1715,8 +1741,18 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
+        // The line and its separate arrowheads take the stroke opacity once, as a group.
+        let grouped = matches!(&w.shape, WrittenShape::Fill(outlines) if outlines.len() > 1) && st.path_gradient().is_none() && st.opacity < 1.0;
+        let paint = if grouped && matches!(&st.paint, Paint::Gradient(_)) {
+            let outer_overprint = self.gradient_overprint(true);
+            let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
+            self.tiles_overprint = outer_overprint;
+            paint
+        } else {
+            self.paint(s, &st.paint, st.paint_bounds(bounds))
+        };
+        let Some(paint) = paint else { return };
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1743,8 +1779,8 @@ impl Exporter<'_> {
             }
             _ => {}
         }
-        match &w.shape {
-            WrittenShape::Stroke { width } => {
+        match (&w.shape, st.path_gradient()) {
+            (WrittenShape::Stroke { width }, _) => {
                 let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
@@ -1775,32 +1811,8 @@ impl Exporter<'_> {
                 };
                 self.draw_stroke(s, (bp, path), written, opaque_paint(&st.paint), page);
             }
-            WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
-                // A gradient along or across the stroke: slices clipped to its outlines, under
-                // the stroke's opacity as a group.
-                if let Some(ws) = stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement)
-                    && let Some(clip) = to_path(s, &ws.clip)
-                {
-                    self.warn("gradients along or across strokes are exported as slices of linear gradients");
-                    if st.opacity < 1.0 {
-                        s.push_opacity(norm(st.opacity));
-                        pushes += 1;
-                    }
-                    self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
-                    for (shape, slice) in &ws.slices {
-                        let b = shape.bounding_box();
-                        if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
-                            let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
-                            self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
-                        }
-                    }
-                    s.set_fill(None);
-                    s.pop();
-                }
-            }
-            WrittenShape::Fill(outlines) => {
-                // The line and its arrowheads overlap: they take the opacity once, as a group.
-                let grouped = outlines.len() > 1 && st.opacity < 1.0;
+            (WrittenShape::Fill(outlines), Some(g)) => self.stroke_slices(s, (bp, r), st, g, outlines, page),
+            (WrittenShape::Fill(outlines), None) => {
                 if grouped {
                     s.push_opacity(norm(st.opacity));
                     pushes += 1;
@@ -1817,6 +1829,83 @@ impl Exporter<'_> {
         }
         for _ in 0..pushes {
             s.pop();
+        }
+    }
+
+    /// Draw stroke `st` of `bp`, whose gradient `g` runs along or across it: slices clipped to its
+    /// `outlines`, under the stroke's opacity as a group. Where the gradient overprints, every slice is
+    /// written in the inks of the whole gradient ([`Self::slice_inks`]).
+    fn stroke_slices(
+        &mut self,
+        s: &mut Surface,
+        (bp, r): (&BezPath, FillRule),
+        st: &StrokeLayer,
+        g: &vectorcraft_color::GradientPaint,
+        outlines: &[BezPath],
+        page: Rect,
+    ) {
+        let overprinted = if st.opacity < 1.0 { None } else { self.overprinted_inks(g) };
+        let fallback = overprinted.is_none();
+        let (mut inks, slices) = if let Some((inks, ramp)) = overprinted {
+            let adjusted;
+            let st = match ramp {
+                Cow::Borrowed(_) => st,
+                Cow::Owned(g) => {
+                    adjusted = StrokeLayer { paint: Paint::Gradient(Box::new(g)), ..st.clone() };
+                    &adjusted
+                }
+            };
+            (inks, stroke::written_slices_in_inks(bp, r, st, outlines, self.tile_placement))
+        } else {
+            ([false; 4], stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement))
+        };
+        if let Some(ws) = slices
+            && let Some(clip) = to_path(s, &ws.clip)
+        {
+            self.warn("gradients along or across strokes are exported as slices of linear gradients");
+            let outer_overprint = self.tiles_overprint;
+            if fallback {
+                if outer_overprint && !self.prints_spot(&g.gradient.unrolled()) {
+                    self.warn_gradient_knocks_out();
+                }
+                self.tiles_overprint = false;
+            } else {
+                self.union_slice_inks(&mut inks, &ws.slices);
+            }
+            self.slice_inks = inks;
+            let translucent = st.opacity < 1.0;
+            if translucent {
+                s.push_opacity(norm(st.opacity));
+            }
+            self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
+            for (shape, slice) in &ws.slices {
+                let b = shape.bounding_box();
+                if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
+                    let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
+                    self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
+                }
+            }
+            self.tiles_overprint = outer_overprint;
+            self.slice_inks = [false; 4];
+            s.set_fill(None);
+            s.pop();
+            if translucent {
+                s.pop();
+            }
+        }
+    }
+
+    /// Add to `inks` the process inks of the `slices` of an overprinting gradient: the ends of a slice
+    /// can convert to inks the gradient's own stops do not use.
+    fn union_slice_inks(&mut self, inks: &mut [bool; 4], slices: &[(BezPath, Paint)]) {
+        for (_, slice) in slices {
+            let Paint::Gradient(g) = slice else { continue };
+            let colors = g.gradient.stops.iter().zip(g.gradient.drawn_stops()).filter_map(|(s, draws)| draws.then_some(s.color));
+            if let Some(slice_inks) = self.process_inks(colors) {
+                for (ink, used) in inks.iter_mut().zip(slice_inks) {
+                    *ink |= used;
+                }
+            }
         }
     }
 
@@ -1853,6 +1942,7 @@ impl Exporter<'_> {
                 s.push_blend_mode(blend(blend_mode));
                 pushes += 1;
             }
+            let outer_knockout = ex.brush_gradient_knockout;
             if st.opacity < 1.0 {
                 if ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal {
                     // The individual brush paints blend against the plate below the stroke.
@@ -1860,6 +1950,7 @@ impl Exporter<'_> {
                     s.push_mask(alpha);
                 } else {
                     s.push_opacity(norm(st.opacity));
+                    ex.brush_gradient_knockout = true;
                 }
                 pushes += 1;
             }
@@ -1867,6 +1958,7 @@ impl Exporter<'_> {
             for piece in &art {
                 ex.node(s, piece, page, false);
             }
+            ex.brush_gradient_knockout = outer_knockout;
             ex.tagging = tagging;
             ex.tagging.spell_out();
             for _ in 0..pushes {
@@ -1931,20 +2023,28 @@ fn ink_mixed_mesh(m: &vectorcraft_doc::live::GradientMesh) -> Option<vectorcraft
     fine
 }
 
-/// Opens the blend mode and the transparency group `n`, in the document of `symbols`, is drawn with
+/// What an object is drawn in, of the groups [`transparency`] opens: no isolated group, one around all
+/// of it, or one its children are to open.
+enum Isolation {
+    None,
+    Node,
+    Children,
+}
+
+/// Opens the blend mode and transparency group for `n` in the document of `symbols`
 /// (`grouped` when it can need a group at full opacity too, `knockout` when its children knock each
-/// other out). Returns how many were opened, and whether the children are to be drawn in an isolated
-/// group of their own: the knockout group of an unclipped group's elements is its isolated group too.
+/// other out). Returns the number of pushes and where isolation applies. The knockout group of an
+/// unclipped group's elements is its isolated group too.
 /// An opaque knockout group in Normal mode that does not isolate opens no group: its elements are
 /// drawn on the art below it, in a knockout group without `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, bool) {
+fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, Isolation) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
         pushes += 1;
     }
-    let mut isolated_children = false;
+    let mut isolation = Isolation::None;
     if n.opacity < 1.0 || grouped {
         if !n.isolate && n.blends_through_in(symbols) {
             // Not isolated: blending inside reaches the art below the group.
@@ -1954,16 +2054,18 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, gr
         } else if n.opacity < 1.0 {
             s.push_opacity(norm(n.opacity));
             pushes += 1;
+            isolation = Isolation::Node;
         } else if knockout && !n.isolate && n.blend == BlendMode::Normal {
             // A knockout group that does not isolate: its elements start from the art below it.
         } else if knockout && matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
-            isolated_children = true;
+            isolation = Isolation::Children;
         } else {
             s.push_isolated();
             pushes += 1;
+            isolation = Isolation::Node;
         }
     }
-    (pushes, isolated_children)
+    (pushes, isolation)
 }
 
 /// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).

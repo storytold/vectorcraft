@@ -710,6 +710,17 @@ pub struct WrittenSlices {
 /// gradient is opaque the slices overlap a little, so viewers that antialias every shape show no
 /// seams. `None` without such a gradient.
 pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath]) -> Option<WrittenSlices> {
+    painted_slices(bp, rule, st, outlines, Slice::paint)
+}
+
+/// [`written_slices`], each slice painted as `paint` gives it.
+fn painted_slices(
+    bp: &BezPath,
+    rule: FillRule,
+    st: &StrokeLayer,
+    outlines: &[BezPath],
+    paint: fn(&Slice, &Gradient) -> Paint,
+) -> Option<WrittenSlices> {
     let g = &st.path_gradient()?.gradient;
     let clip = match outlines {
         [one] => one.clone(),
@@ -720,7 +731,7 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
     let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
         .into_iter()
         .map(|s| {
-            let paint = s.paint(&unrolled);
+            let paint = paint(&s, &unrolled);
             (s.shape, paint)
         })
         .collect();
@@ -731,9 +742,27 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
 /// and reach into their neighbors, by the same lengths there as others do, however much `placed`
 /// enlarges them.
 pub fn written_slices_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath], placed: Affine) -> Option<WrittenSlices> {
-    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return written_slices(bp, rule, st, outlines) };
+    placed_slices(bp, rule, st, outlines, placed, Slice::paint)
+}
+
+/// [`written_slices_placed`] for a writer of inks: each slice ends in the amounts of ink the gradient
+/// has there ([`Slice::paint_in_inks`]).
+pub fn written_slices_in_inks(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath], placed: Affine) -> Option<WrittenSlices> {
+    placed_slices(bp, rule, st, outlines, placed, Slice::paint_in_inks)
+}
+
+/// [`written_slices_placed`], each slice painted as `paint` gives it.
+fn placed_slices(
+    bp: &BezPath,
+    rule: FillRule,
+    st: &StrokeLayer,
+    outlines: &[BezPath],
+    placed: Affine,
+    paint: fn(&Slice, &Gradient) -> Paint,
+) -> Option<WrittenSlices> {
+    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return painted_slices(bp, rule, st, outlines, paint) };
     let outlines: Vec<_> = outlines.iter().map(|outline| back.inverse() * outline).collect();
-    let mut written = written_slices(&path, rule, &large, &outlines)?;
+    let mut written = painted_slices(&path, rule, &large, &outlines, paint)?;
     written.clip.apply_affine(back);
     for (shape, paint) in &mut written.slices {
         shape.apply_affine(back);

@@ -52,7 +52,7 @@ use images::png_16_bit;
 #[cfg(test)]
 pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
-pub(crate) use paint::INK_COVERAGE;
+pub(crate) use paint::{GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
@@ -184,6 +184,16 @@ pub(crate) struct Exporter<'a> {
     /// Whether what is drawn is in a form or a pattern cell marked to overprint: a tiling pattern filled
     /// there overprints too ([`Self::overprinted_tiles`]).
     tiles_overprint: bool,
+    /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
+    /// draws its objects in a knockout group, or in an isolated transparency group.
+    inkless_covers: bool,
+    /// Whether what is drawn is the art of a brush stroke in the group of the stroke's opacity: the
+    /// group knocks out what is below it, so gradients and meshes there warn and are not written in
+    /// their inks alone.
+    brush_gradient_knockout: bool,
+    /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices uses: a slice
+    /// that lacks one of them knocks it out, as the gradient does where the ink is 0%.
+    slice_inks: [bool; 4],
     /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
     /// unless they can overprint.
     tiles_knock_out: bool,

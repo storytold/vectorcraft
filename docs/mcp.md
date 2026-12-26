@@ -11013,14 +11013,20 @@ export, Overprint Preview, Separations Preview and printed separations, its fill
 keep overprinting in composite print with Overprints set to Simulate, and Print Ink Fixes' `removeWhiteOverprint`
 leaves it overprinting. EPS export (`overprints: "preserve"`, the default) turns overprinting on for a colorized image's
 color as it does for fills and strokes, except a paper white color with `discardWhiteOverprint` on, which knocks out;
-EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an overprinting
-colorized image in a gray or CMYK color in only the process inks the color puts down, and EPS export does too (one
-DeviceN image at Level 3, one Separation image per ink at Level 2). In a PDF/A file every image
-colored with a spot color or [Registration] is written in process colors without the spot inks, whether or not it
-overprints, and an overprinting spot, gray or CMYK color knocks out the art below it, each with a warning. The previews and printed separations show a
-colorized image knocking out when it has a visible effect of its own other than a warp or a geometry effect (a drop
-shadow, a glow, a raster effect or a color adjustment). PDF and EPS export leave raster effects out and still
-overprint such an image.
+EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an overprinting colorized image in a
+gray or CMYK color in only the process inks the color puts down, and EPS export does too (one DeviceN image at Level
+3, one Separation image per ink at Level 2). An overprinting gradient, or a gradient mesh in the art of an
+overprinting brush stroke, is written in PDF in only the process inks its colors put down: a cyan to white gradient
+leaves the magenta below it, and an ink that is 0% at only some stops knocks out there. Gradients with RGB or Lab
+colors, gradients in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones
+along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as images or slices or in
+a clipped area still knock out, with a warning, and so do process gradients and meshes in the art of a brush stroke
+below 100% opacity. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning. These are
+VectorCraft's own rules. In a PDF/A file every image colored with a spot color or [Registration] is written in process
+colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
+art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has
+a visible effect of its own other than a warp or a geometry effect (a drop shadow, a glow, a raster effect or a color
+adjustment). PDF and EPS export leave raster effects out and still overprint such an image.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setOverprint","params":{"ids":[12],"stroke":true}}}
