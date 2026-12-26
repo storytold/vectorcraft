@@ -94,7 +94,7 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(top) = top else {
             let label = "Stencil Bridges";
             if removed {
-                return Err(EngineError::Other(format!("{label}: the Pathfinder effects of the selected art leave nothing")));
+                return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
             }
             return Err(EngineError::Other(format!("{label}: select paths, compound paths, groups or text")));
         };

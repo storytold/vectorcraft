@@ -13346,8 +13346,14 @@ with or without an effect. An object whose effect leaves nothing (such as
 Crop on a compound shape) is an operand without area: Intersect with it gives an empty result. When no other shape is
 left, the error says that the effects leave nothing. A hidden effect is ignored, and so is a Trap effect with no other
 Pathfinder effect after it; the traps of an earlier one are among the shapes the next effect combines. Past the limits
-of a live Pathfinder the canvas draws the members without the effect, and they take part without it: hidden ones too in
-the Shape Modes and Pathfinder operations, as in any group, but not in Trap. In a clipping layer
+of a live Pathfinder the canvas draws the members without the effect, and they take part without it. In the Shape Modes
+and the Pathfinder operations, the geometry effects of a group, layer or compound shape itself (a warp, an Offset Path,
+or a Transform with its copies, within the limits of the live effects) reshape what takes part too, after its Pathfinder
+effects. Blends, envelopes and symbol instances inside it then take part as the art they draw, and groups inside it pass
+their opacity and blend mode to their shapes. A shape in it that its effects leave nothing of is an operand without area.
+Hidden objects take no part. The result replaces a group with everything in it, so a hidden member goes with the group,
+as an image in it does; a selected object that is hidden, that is inside a hidden group or layer, or that shows nothing
+because all its members are hidden, stays as it is, and an operation on such objects alone reports an error. In a clipping layer
 inside a group, the clipping path is one of the shapes the effect combines and does not clip the result, as on the
 canvas; past those limits it clips the members that take part. Trap also takes a compound shape as its area in its own
 paint. The open lines that Outline leaves of a group take part as open paths: the Shape Modes close each one with a
@@ -13440,7 +13446,7 @@ envelopes) the members of one live compound shape, each in shape mode `mode` (`"
 `"intersect"` or `"exclude"`). It draws, prints and exports as the area its members make from the backmost up (a blend
 as its steps, an envelope as its distorted art, an object with a warp or another geometry effect as it draws, each
 updated when the member is edited), painted with its own
-appearance, which it takes from the topmost member not in Subtract (with every member subtracting, the backmost); a
+appearance, which it takes from the topmost shown member not in Subtract (with every member subtracting, the backmost); a
 fill or stroke given to it or to a member paints the compound shape. Open paths are closed, so a straight line encloses
 no area and contributes no area to the shape. When a member is or holds such a path, the reply's `warning` says so
 and names Object › Path › Outline Stroke. The members stay editable (Direct Selection,
