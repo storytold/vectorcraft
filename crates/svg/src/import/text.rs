@@ -43,6 +43,7 @@ use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
@@ -267,6 +268,98 @@ fn solid(c: svgtypes::Color) -> Paint {
 
 fn parse_transform(s: Option<&str>) -> Affine {
     s.and_then(|s| svgtypes::Transform::from_str(s).ok()).map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f])).unwrap_or(Affine::IDENTITY)
+}
+
+/// The longest language tag read from a file, in bytes: what BCP 47 asks readers with a limit to
+/// take at least (RFC 5646 §4.4.1, https://www.rfc-editor.org/rfc/rfc5646#section-4.4.1). Every
+/// character of a text holds its language while the text is read.
+const MAX_LANGUAGE_TAG: usize = 35;
+
+/// The language element `n` sets itself: its `xml:lang`, else its `lang` in no namespace, which an
+/// `xml:lang` on the same element overrides (SVG 2 §5.11.3,
+/// https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs).
+fn own_language<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // A lookup by local name alone also finds the `lang` of other namespaces.
+    let plain = || n.attributes().find(|a| a.namespace().is_none() && a.name() == "lang").map(|a| a.value());
+    n.attribute((roxmltree::NS_XML_URI, "lang")).or_else(plain)
+}
+
+/// The irregular language tags: old registrations that the grammar lists one by one, as they don't
+/// have the form of the others (RFC 5646 §2.1, https://www.rfc-editor.org/rfc/rfc5646#section-2.1).
+const IRREGULAR_TAGS: [&str; 17] = [
+    "en-GB-oed",
+    "i-ami",
+    "i-bnn",
+    "i-default",
+    "i-enochian",
+    "i-hak",
+    "i-klingon",
+    "i-lux",
+    "i-mingo",
+    "i-navajo",
+    "i-pwn",
+    "i-tao",
+    "i-tay",
+    "i-tsu",
+    "sgn-BE-FR",
+    "sgn-BE-NL",
+    "sgn-CH-DE",
+];
+
+/// Whether `tag` has the form of a language tag (RFC 5646 §2.1,
+/// https://www.rfc-editor.org/rfc/rfc5646#section-2.1): a language, then optional extended
+/// languages, script, region, variants, extensions and private use, or private use alone; or one of
+/// [`IRREGULAR_TAGS`]. A language of four to eight letters is none: the grammar sets them aside and
+/// no language has one (§2.2.1), so a name such as `German` is not taken for a tag.
+fn is_language_tag(tag: &str) -> bool {
+    if IRREGULAR_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        return true;
+    }
+    let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let payload = |s: &str, min: usize| (min..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let private = |s: &str| s.eq_ignore_ascii_case("x");
+    let mut subtags = tag.split('-').peekable();
+    let Some(language) = subtags.next() else { return false };
+    if private(language) {
+        return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+    }
+    if !(2..=3).contains(&language.len()) || !alpha(language) {
+        return false;
+    }
+    for _ in 0..3 {
+        subtags.next_if(|s| s.len() == 3 && alpha(s));
+    }
+    subtags.next_if(|s| s.len() == 4 && alpha(s));
+    subtags.next_if(|s| (s.len() == 2 && alpha(s)) || (s.len() == 3 && digits(s)));
+    while subtags.next_if(|s| payload(s, 5) || (payload(s, 4) && s.starts_with(|c: char| c.is_ascii_digit()))).is_some() {}
+    // Each extension is one character and its subtags; private use takes the rest.
+    while let Some(singleton) = subtags.next() {
+        if private(singleton) {
+            return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
+        }
+        if singleton.len() != 1 || !payload(singleton, 1) || subtags.next_if(|s| payload(s, 2)).is_none() {
+            return false;
+        }
+        while subtags.next_if(|s| payload(s, 2)).is_some() {}
+    }
+    true
+}
+
+/// Language tag `tag` of a file as [`CharStyle::language`] holds it: a language of the Character
+/// panel's list by its tag there (`None` for the default one, and for English with no region), and
+/// another tag as the file writes it. `None` for an empty tag, which names no language, for one
+/// that isn't a language tag and for one longer than [`MAX_LANGUAGE_TAG`].
+fn char_language(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if tag.len() > MAX_LANGUAGE_TAG || tag.eq_ignore_ascii_case("en") || !is_language_tag(tag) {
+        return None;
+    }
+    match LANGUAGES.iter().position(|(_, t, _)| t.eq_ignore_ascii_case(tag)) {
+        Some(0) => None,
+        Some(i) => LANGUAGES.get(i).map(|(_, t, _)| t.to_string()),
+        None => Some(tag.to_string()),
+    }
 }
 
 /// Character attributes an element gives its text.
@@ -682,6 +775,7 @@ fn use_slot(
         .map(|a| (a.name().to_string(), a.value().to_string()))
         .collect();
     own.extend(cx.css.declared(style_u).iter().filter(|(k, _)| k.as_str() != "transform").map(|(k, v)| (format!("style {k}"), v.clone())));
+    own.extend(style_u.attribute((roxmltree::NS_XML_URI, "lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
     own.sort();
     let key = (shared, style_u.parent_element().map(|p| p.id()), own);
     if let Some(slot) = inst.memo.get(&key) {
@@ -941,6 +1035,10 @@ struct Ctx {
     /// The first strong characters of each `<text>` read so far, by the `<text>`
     /// ([`Self::first_strong_rtl`]).
     strong: RefCell<HashMap<roxmltree::NodeId, Rc<FirstStrong>>>,
+    /// The language each element read so far sets ([`Self::language`]), by the element that sets
+    /// it. The styles of a `<use>` instance share it, so each value is read once however many
+    /// elements inherit it.
+    languages: Rc<RefCell<HashMap<roxmltree::NodeId, Option<String>>>>,
     /// The path each `<textPath>` read so far follows ([`Self::text_path`]); `None` where it has
     /// no usable one. The styles of a `<use>` instance share it, so each path is found and parsed
     /// once however many `<use>` elements show its text.
@@ -970,6 +1068,8 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times [`Ctx::language`] has read an element's language tag on this thread.
+    static LANGUAGE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many characters of font names [`letters`] has read on this thread.
     static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many font names [`Ctx::named_face`] has looked up on this thread.
@@ -992,6 +1092,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: Rc::default(),
             paths: Rc::default(),
             ids: Rc::default(),
             named_faces: Rc::default(),
@@ -1016,6 +1117,7 @@ impl Ctx {
             weights: RefCell::default(),
             elems: RefCell::default(),
             strong: RefCell::default(),
+            languages: self.languages.clone(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
             named_faces: self.named_faces.clone(),
@@ -1222,6 +1324,7 @@ impl Ctx {
         st.baseline_shift = parent + own;
         let (char_direction, bidi_notes) = self.char_direction(n);
         st.char_direction = char_direction;
+        st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
         }
@@ -1233,6 +1336,20 @@ impl Ctx {
         let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, drop, stroke_first, bidi_notes });
         self.elems.borrow_mut().insert(n.id(), e.clone());
         e
+    }
+
+    /// The language of element `n`'s characters: the nearest element that sets one decides, also
+    /// with a value that names none.
+    fn language(&self, n: XNode) -> Option<String> {
+        let (setter, tag) = self.lineage(n).find_map(|a| Some((a.id(), own_language(a)?)))?;
+        if let Some(known) = self.languages.borrow().get(&setter) {
+            return known.clone();
+        }
+        #[cfg(test)]
+        LANGUAGE_READS.set(LANGUAGE_READS.get() + 1);
+        let language = char_language(tag);
+        self.languages.borrow_mut().insert(setter, language.clone());
+        language
     }
 
     /// How far the alphabetic baseline of the characters of element `n`, in style `st`, is below the
@@ -1626,15 +1743,46 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        let collapse = |n: XNode| {
-            n.descendants().filter(XNode::is_text).filter_map(|c| c.text()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let text = paras.iter().map(|p| collapse(*p)).collect::<Vec<_>>().join("\n");
-        if text.trim().is_empty() {
+        // Every run takes the first paragraph's style, with the language of its own characters.
+        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        let mut runs = vec![TextRun::new("", style)];
+        let mut blank = true;
+        for (i, p) in paras.iter().enumerate() {
+            if i > 0
+                && let Some(r) = runs.last_mut()
+            {
+                r.text.push('\n');
+            }
+            // White space collapses to one space between words, across the paragraph's spans. The
+            // space has the language of its first character, as in [`Self::collect`].
+            let mut started = false;
+            let mut space: Option<Option<String>> = None;
+            for c in p.descendants().filter(XNode::is_text) {
+                let language = self.language(c.parent_element().unwrap_or(*p));
+                for ch in c.text().unwrap_or("").chars() {
+                    if ch.is_whitespace() {
+                        if started && space.is_none() {
+                            space = Some(language.clone());
+                        }
+                        continue;
+                    }
+                    if std::mem::take(&mut blank)
+                        && let Some(first) = runs.last_mut()
+                    {
+                        first.style.language.clone_from(&language);
+                    }
+                    if let Some(of_space) = space.take() {
+                        push_in_language(&mut runs, ' ', of_space.as_deref());
+                    }
+                    started = true;
+                    push_in_language(&mut runs, ch, language.as_deref());
+                }
+            }
+        }
+        if blank {
             return None;
         }
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
-        let mut obj = TextObject::point(Point::ZERO, &text, style);
+        let mut obj = with_runs(runs);
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
         obj.xf = parse_transform(r.attribute("transform")) * origin;
         let servers = vec![(None, None); obj.runs.len()];
@@ -1788,6 +1936,7 @@ impl Ctx {
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
         let mut breaks: Vec<Break> = vec![];
         let mut para_styles: Vec<ParaStyle> = vec![];
+        let mut placed = false;
         let mut rest = vec![];
         if let Some((tp, followed)) = path {
             let bp = &followed.path;
@@ -1916,17 +2065,18 @@ impl Ctx {
             let whole = cells.clone();
             let mut ys = vec![];
             let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &drop, &anchor_of, &pin, &mut obj, &mut ys);
+            placed = places_characters(&x, &b);
             (breaks, para_styles) = (b, p);
             if !unplaced.is_empty() {
                 // One object cannot put every absolutely placed character on its x: the text becomes
                 // several, the first of them `obj`.
                 let mut pieces = split(&whole, &x, &y, &dx, &dy, &drop, &ys, &anchor_of, &pin, unplaced).into_iter();
                 if let Some(first) = pieces.next() {
-                    (obj, cells, breaks, para_styles) = (first.obj, first.cells, first.breaks, first.paras);
+                    (obj, cells, breaks, para_styles, placed) = (first.obj, first.cells, first.breaks, first.paras, first.placed);
                 }
                 rest = pieces
                     .map(|mut p| {
-                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin);
+                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin, p.placed);
                         (p.obj, servers)
                     })
                     .collect();
@@ -1936,7 +2086,7 @@ impl Ctx {
                 ));
             }
         }
-        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin);
+        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin, placed);
         // The placeholder covers the text (laid out when a paint server needs its bounding box).
         let bounds = |o: &TextObject| if paints.is_empty() { o.bounds() } else { Some(o.xf.transform_rect_bbox(measure(o).bounds)) };
         let b = rest.iter().filter_map(|(o, _)| bounds(o)).fold(bounds(&obj), |all, b| Some(all.map_or(b, |a| a.union(b)))).unwrap_or_default();
@@ -1999,9 +2149,15 @@ pub(super) fn size_scale(t: &TextObject, xf: Affine) -> f64 {
 }
 
 /// Make text space `k` times larger and the transform `1 / k` times smaller, so the type draws
-/// the same at `k` times its size (and leading, baseline shift, character strokes and path): the
-/// size the Character panel shows is the size it draws at.
+/// the same at `k` times its size (and leading, baseline shift, indents, character strokes and
+/// path): the size the Character panel shows is the size it draws at. The character strokes'
+/// numbers, now at their last scale, are kept within the ranges a document takes.
 pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
+    // The indents that put lines on their own anchors ([`place`], [`keep_reader_anchors`]).
+    for p in std::iter::once(&mut t.para).chain(&mut t.paras) {
+        p.left_indent *= k;
+        p.right_indent *= k;
+    }
     for r in &mut t.runs {
         let st = &mut r.style;
         st.size *= k;
@@ -2009,6 +2165,7 @@ pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
         st.baseline_shift *= k;
     }
     t.scale_char_strokes(k);
+    t.runs.iter_mut().for_each(|r| r.style.keep_stroke_in_range());
     let up = Affine::scale(k);
     match &mut t.kind {
         TextKind::OnPath { path, .. } | TextKind::Area { frame: path } => path.transform(up),
@@ -2082,15 +2239,25 @@ fn place(
 }
 
 /// Gives `obj` the runs of `cells` with `breaks`, its paragraph styles and its paragraph
-/// directions; returns the paint indices of its runs.
-fn finish(obj: &mut TextObject, cells: &[Cell], breaks: &[Break], para_styles: Vec<ParaStyle>, pin: &dyn Fn(&mut TextObject)) -> Vec<Key> {
+/// directions; returns the paint indices of its runs. `placed`: its characters are placed on their
+/// own ([`places_characters`]), so [`lines`] put each line where a reader draws it.
+fn finish(
+    obj: &mut TextObject,
+    cells: &[Cell],
+    breaks: &[Break],
+    para_styles: Vec<ParaStyle>,
+    pin: &dyn Fn(&mut TextObject),
+    placed: bool,
+) -> Vec<Key> {
     let (runs, servers) = assemble(cells, breaks).0;
     obj.runs = runs;
     if !para_styles.is_empty() {
         obj.set_paragraph_styles(para_styles);
     }
     pin(obj);
-    keep_reader_anchors(obj);
+    if !placed {
+        keep_reader_anchors(obj);
+    }
     servers
 }
 
@@ -2100,6 +2267,8 @@ struct Piece {
     cells: Vec<Cell>,
     breaks: Vec<Break>,
     paras: Vec<ParaStyle>,
+    /// [`places_characters`] of the piece.
+    placed: bool,
 }
 
 /// How many times [`split`] cuts a piece before the characters kerning cannot place; a piece that
@@ -2143,9 +2312,10 @@ fn split(
         let mut pdy = dy[r.clone()].to_vec();
         pdy[0] = 0.0;
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
-        let (breaks, paras, unplaced) =
-            place(&mut cells, &x[r.clone()], &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
-        (Piece { obj, cells, breaks, paras }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
+        let px = &x[r.clone()];
+        let (breaks, paras, unplaced) = place(&mut cells, px, &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
+        let placed = places_characters(px, &breaks);
+        (Piece { obj, cells, breaks, paras, placed }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
     };
     let mut done = vec![];
     let mut todo = vec![(0..cells.len(), unplaced, 0)];
@@ -2395,52 +2565,83 @@ fn lines(
     (Justify::Left, line_left[0], starts, unplaced)
 }
 
-/// Centred and right-aligned lines of point type `obj` where a reader draws them. `text-anchor`
-/// aligns a line's advance, which ends after the letter spacing of its last character (SVG
-/// export anchors lines so); VectorCraft aligns a line without that tracking
-/// ([`vectorcraft_text::LineInfo::trailing`]). Each such line moves back by its share of it: the
-/// type moves when every line moves alike, otherwise each paragraph's right indent takes the
-/// tracking (a line of imported point type is a paragraph). A right-to-left paragraph's lines
-/// keep all their tracking in the layout (`trailing` is 0), so they stay where they are and their
-/// whole advance sits on the anchor. Browsers add that letter spacing
+/// Whether text with these `x` positions and line `breaks` has characters placed on their own
+/// inside a line: each line after the first starts at an x of its own, and any other x is one.
+fn places_characters(x: &[Option<f64>], breaks: &[Break]) -> bool {
+    x.iter().skip(1).flatten().count() > breaks.len()
+}
+
+/// Lines of point type `obj` where a reader draws them. `text-anchor` aligns a line's whole
+/// advance, with the spaces at its end and the letter spacing after its last character (SVG
+/// export anchors lines so). VectorCraft leaves that tracking out
+/// ([`vectorcraft_text::LineInfo::trailing`]), and also the spaces at the end of a right-to-left
+/// line, which it draws left of the line, or after a right-to-left character. Each line moves by
+/// how far the edge or middle it is aligned by is from that of its advance: the type moves when
+/// every line moves alike, otherwise each paragraph's indent takes the move (a line of imported
+/// point type is a paragraph). Browsers add the letter spacing after the last character
 /// today; CSS WG issue 1518 and Firefox bugs 1907305 and 1913554 may drop it at a line's end.
 fn keep_reader_anchors(obj: &mut TextObject) {
-    let share = |j: Justify| match j {
-        Justify::Center => 0.5,
-        Justify::Right => 1.0,
-        _ => 0.0,
-    };
-    // Laid out only when a line may move: tracked type with a centred or right-aligned paragraph.
-    if !matches!(obj.kind, TextKind::Point)
-        || obj.vertical
-        || obj.runs.iter().all(|r| r.style.tracking == 0.0)
-        || obj.paragraph_styles().iter().all(|p| share(p.justify) == 0.0)
-    {
+    if !matches!(obj.kind, TextKind::Point) || obj.vertical {
         return;
     }
+    let aligned = |j: Justify| matches!(j, Justify::Center | Justify::Right);
     let plain = obj.plain_text();
-    // Each line's paragraph, its tracking left out and how far that moves it.
-    let lines: Vec<(usize, f64, f64)> = measure(obj)
+    let mut styles = obj.paragraph_styles();
+    // Laid out only when a line may move: a centered or right-aligned one that is tracked or ends in
+    // a space, or a right-to-left one that ends in a space. A line separator (U+2028) ends a line too.
+    let tracked = obj.runs.iter().any(|r| r.style.tracking != 0.0);
+    let space = |c: char| c.is_whitespace() || c == '\u{200B}';
+    let may_move = plain.split('\n').zip(&styles).any(|(para, style)| {
+        let spaced = para.split('\u{2028}').any(|line| line.ends_with(space));
+        (aligned(style.justify) && (tracked || spaced)) || (spaced && vectorcraft_text::paragraph_is_rtl(para, style.direction))
+    });
+    if !may_move {
+        return;
+    }
+    let lay = measure(obj);
+    // Each line's paragraph and how far right the line moves. A blank line or one of only spaces
+    // draws nothing, so it needs no move and no indent of its own.
+    // The lines are in text order, so each one's paragraph is counted on from the line before.
+    let (mut para, mut counted) = (0, 0);
+    let mut lines: Vec<(usize, f64)> = lay
         .lines
         .iter()
-        .map(|l| {
-            let para = plain.get(..l.start).map_or(0, |before| before.matches('\n').count());
-            let trailing = if l.trailing.is_finite() { l.trailing } else { 0.0 };
-            (para, trailing, share(obj.para_at(para).justify) * trailing)
+        .filter(|l| plain.get(l.start..l.end).is_some_and(|line| !line.chars().all(space)))
+        .filter_map(|l| {
+            para += plain.get(counted..l.start)?.matches('\n').count();
+            counted = l.start;
+            // A line's glyphs are laid out in the order they are drawn, from the left.
+            let glyphs = lay.glyphs.get(l.glyph_start..l.glyph_end)?;
+            let (first, last) = (glyphs.first()?, glyphs.last()?);
+            let left = l.x0 - first.origin.x;
+            let right = l.x1 - l.trailing - (last.origin.x + last.advance);
+            let moves = match styles.get(para)?.justify {
+                Justify::Center => (left + right) / 2.0,
+                Justify::Right => right,
+                _ => left,
+            };
+            Some((para, finite(moves)))
         })
         .collect();
-    let Some(&(_, _, first)) = lines.first() else { return };
-    if first == 0.0 && lines.iter().all(|l| l.2 == 0.0) {
+    // A line separator (U+2028) breaks a paragraph into several lines, which share its indents: its
+    // first line keeps its anchor.
+    lines.dedup_by_key(|l| l.0);
+    let Some(&(_, first)) = lines.first() else { return };
+    // Less than this is rounding.
+    const EPS: f64 = 1e-9;
+    if lines.iter().all(|l| l.1.abs() < EPS) {
         return;
     }
-    if lines.iter().all(|l| (l.2 - first).abs() < 1e-9) {
-        obj.xf *= Affine::translate((-first, 0.0));
+    if lines.iter().all(|l| (l.1 - first).abs() < EPS) {
+        obj.xf *= Affine::translate((first, 0.0));
         return;
     }
-    let mut styles = obj.paragraph_styles();
-    for &(para, trailing, moves) in &lines {
-        if let Some(style) = styles.get_mut(para).filter(|_| moves != 0.0) {
-            style.right_indent += trailing;
+    for &(para, moves) in lines.iter().filter(|l| l.1.abs() >= EPS) {
+        let Some(style) = styles.get_mut(para) else { continue };
+        match style.justify {
+            Justify::Center => style.right_indent -= 2.0 * moves,
+            Justify::Right => style.right_indent -= moves,
+            _ => style.left_indent += moves,
         }
     }
     obj.set_paragraph_styles(styles);
@@ -2528,6 +2729,17 @@ impl FirstStrong {
     fn of(&self, n: roxmltree::NodeId) -> Option<bool> {
         let span = self.spans.get(&n)?;
         self.next.get(span.start).copied().flatten().filter(|&(at, _)| at < span.end).map(|(_, rtl)| rtl)
+    }
+}
+
+/// Add `ch` to the last of `runs`, or in a new run of the same style where its language differs.
+fn push_in_language(runs: &mut Vec<TextRun>, ch: char, language: Option<&str>) {
+    let Some(last) = runs.last_mut() else { return };
+    if last.style.language.as_deref() == language {
+        last.text.push(ch);
+    } else {
+        let style = CharStyle { language: language.map(str::to_string), ..last.style.clone() };
+        runs.push(TextRun::new(ch.to_string(), style));
     }
 }
 

@@ -11,8 +11,8 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let format = args.next().unwrap_or_else(|| "svg".into());
+    let mut args = std::env::args_os().skip(1);
+    let format = args.next().map_or_else(|| "svg".into(), |a| a.into_string().unwrap());
     let mut files: Vec<PathBuf> = args.map(PathBuf::from).collect();
     if files.is_empty() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");

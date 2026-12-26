@@ -10,7 +10,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::cmyk::{Inks, jpeg_components};
 use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask};
 
-use super::graphics::{Space, process};
+use super::graphics::{Space, paint_bytes, process};
 use super::interp::{Interp, matrix_of};
 use super::lex::{Lexer, find, hex_decode};
 use super::obj::{DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
@@ -21,5 +21,6 @@ mod ops;
 mod pixels;
 
 pub(crate) use filters::Stream;
+pub(crate) use ops::coarse;
 #[cfg(test)]
-pub(crate) use ops::{max_data, measured, with_data_limit};
+pub(crate) use ops::{last_split, max_data, measured, with_data_limit};

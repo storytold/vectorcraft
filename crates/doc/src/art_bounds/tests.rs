@@ -2,7 +2,7 @@ use craft_geom::{Affine, Point, shapes};
 use vectorcraft_color::{Color, Paint};
 
 use super::*;
-use crate::{Appearance, Effect, LineCap, NodeKind, RepeatSpec, SYMBOL_NINE_SLICE, Symbol, SymbolNineSlice};
+use crate::{Appearance, Effect, LineCap, NodeKind, RepeatSpec, SYMBOL_NINE_SLICE, SYMBOL_SIZES, Symbol, SymbolNineSlice};
 
 /// How many objects `f` measures.
 fn measured<R>(f: impl FnOnce() -> R) -> (R, usize) {

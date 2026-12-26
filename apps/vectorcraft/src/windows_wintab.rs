@@ -6,7 +6,9 @@
 //! reference describes the context, packet and message calls used here
 //! (<https://developer-docs.wacom.com/docs/icbt/windows/wintab/wintab-reference/>), and the
 //! Windows Ink comparison says the wheel comes only through Wintab
-//! (<https://developer-support.wacom.com/hc/en-us/articles/12844630619415-Windows-Ink>).
+//! (<https://developer-support.wacom.com/hc/en-us/articles/12844630619415-Windows-Ink>). It serves
+//! pens that send pointer messages; one whose driver has Windows Ink turned off is read, with its
+//! wheel, by [`crate::windows_tablet`], and the two never have a context open at once.
 //!
 //! - Nothing here runs until the active tool draws with a brush or tip that varies with the
 //!   finger wheel (Stylus Wheel), as the app says through [`set_wheel_used`]: until then pen
@@ -625,7 +627,7 @@ fn message(message: u32, wparam: usize, lparam: isize) -> Message {
 }
 
 #[cfg(windows)]
-pub use win::{forget, msg_hook, pen_wheel, set_wheel_used, wheel_pen};
+pub use win::{forget, is_active, msg_hook, pen_wheel, set_wheel_used, wheel_pen};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -748,7 +750,7 @@ mod win {
 
     /// Whether this app is the active one: the foreground window belongs to this thread, which
     /// runs every window of the app.
-    fn is_active() -> bool {
+    pub fn is_active() -> bool {
         // SAFETY: `GetForegroundWindow` takes no arguments.
         let foreground = unsafe { GetForegroundWindow() };
         // SAFETY: `GetWindowThreadProcessId` takes any handle value, and no process id is asked for.

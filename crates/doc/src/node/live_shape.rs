@@ -639,6 +639,14 @@ pub struct Scaling {
     /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
     /// masks, scales whole.
     pub repeater_extent: bool,
+    /// With `strokes`: what strokes, dashes and effects scale by, instead of the transform's mean
+    /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
+    /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
+    pub stroke_scale: Option<f64>,
+    /// The bounding box keeps the angle it has: a shear slants the axes instead of turning them,
+    /// so no single angle describes them. Set for shear operations; every other transform tracks
+    /// where it takes the object's x axis, as before.
+    pub keep_box_angle: bool,
 }
 
 impl Scaling {
@@ -649,7 +657,20 @@ impl Scaling {
 
     /// The mean scale of `a` when it scales (isn't 1): what strokes, effects and corners scale by.
     pub fn factor(a: Affine) -> Option<f64> {
-        let k = a.determinant().abs().sqrt();
+        Self::scales(a.determinant().abs().sqrt())
+    }
+
+    /// What strokes, dashes and effects scale by under `a`: `stroke_scale`, or the mean scale of `a`.
+    /// `None` when `strokes` is off or nothing changes.
+    pub(crate) fn stroke_factor(&self, a: Affine) -> Option<f64> {
+        if !self.strokes {
+            return None;
+        }
+        self.stroke_scale.map_or_else(|| Self::factor(a), Self::scales)
+    }
+
+    /// `k` when it isn't 1.
+    fn scales(k: f64) -> Option<f64> {
         ((k - 1.0).abs() > 1e-9).then_some(k)
     }
 }

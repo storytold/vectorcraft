@@ -125,6 +125,7 @@ fn a_sharp_step_in_a_shading_reads_back_sharp() {
     for (x, want) in [(73.0, red), (72.0, red), (75.0, blue), (76.0, blue)] {
         let t = geom.param_at(GradientKind::Linear, Point::new(x, 100.0));
         let got = g.gradient.sample(t as f32).0.to_rgb();
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(got.iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 0.02), "x {x}: {got:?}");
     }
 }
@@ -152,6 +153,7 @@ fn many_runs_read_back_as_runs() {
             let x = 20.0 + 0.4 * (run + u);
             let t = geom.param_at(GradientKind::Linear, Point::new(x, 100.0));
             let got = g.gradient.sample(t as f32).0.to_rgb();
+            // test-lint: allow all-unguarded got and want are [f32; 3]
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.05), "run {run} at {u}: {got:?}");
         }
     }
