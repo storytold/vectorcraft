@@ -1,0 +1,3 @@
+# Bounds and pointer coverage of placed Rasterize images
+
+Use Preview Bounds measures a member's Rasterize image where Transform draws it, including the width of strokes at that scale. The member's 64-image limit includes copies made by enclosing groups, and its image paths share a budget of 2,000,000 anchors and 8,000,000 estimated lines in their final placements. When either limit is exceeded, Rasterize makes an image of the reshaped art. The pointer follows the image where it is drawn. An unclipped white background covers the full image rectangle, while a white image with Create Clipping Mask follows the filled outline of the path. If the placed silhouettes exceed the geometry budget for pointer coverage, the pointer uses the image rectangles for all placements.

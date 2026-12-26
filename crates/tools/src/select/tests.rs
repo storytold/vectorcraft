@@ -5772,17 +5772,23 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
 
 /// The margin of a Rasterize image that a Transform effect turns is where the image is drawn, for an
 /// object alone and in a group whose Transform effect moves it by 10 pt: the corners of the turned square
-/// of an image on white. An image without a background paints only the art, its wide stroke included,
-/// which is no margin.
+/// of an unclipped image on white. Clipping to the circle clears those corners. An image without a
+/// background paints only the art, its wide stroke included, which is no margin.
 #[test]
 fn selection_edge_raster_margin_follows_a_placed_image() {
     use vectorcraft_doc::{Appearance, Effect, Node};
     let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
-    for (background, grouped) in [("white", false), ("white", true), ("transparent", false), ("transparent", true)] {
+    for (background, clipping_mask, grouped) in [
+        ("white", false, false),
+        ("white", false, true),
+        ("white", true, false),
+        ("transparent", false, false),
+        ("transparent", false, true),
+    ] {
         let mut d = Document::new(400.0, 400.0);
         let mut id = d.alloc_id();
         let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
-        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background});
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background, "clippingMask": clipping_mask});
         n.appearance.effects = vec![effect("rasterize", raster), effect("distort.transform", json!({"rotate": 45}))];
         if background == "transparent" {
             n.appearance.stroke_mut().unwrap().width = 20.0;
@@ -5797,20 +5803,20 @@ fn selection_edge_raster_margin_follows_a_placed_image() {
         s.set([id]);
         let c = cx(&d, &s, &paint);
         let center = Point::new(if grouped { 160.0 } else { 150.0 }, 150.0);
-        // The image on white reaches 51 pt from the center on each side, and 72 pt to each corner. The circle
+        // The unclipped white image reaches 51 pt from the center on each side and 72 pt to each corner. The circle
         // with the wide stroke reaches 60 pt.
         let cases = match background {
-            "white" => [((65.0, 0.0), true, "a corner of the image"), ((55.0, 30.0), false, "beside a side of the image")],
+            "white" => [((65.0, 0.0), !clipping_mask, "a corner of the image"), ((55.0, 30.0), false, "beside a side of the image")],
             _ => [((58.0, 10.0), false, "the stroke"), ((65.0, 0.0), false, "beside the stroke")],
         };
         for (at, over, what) in cases {
-            assert_eq!(over_raster_margin(&c, center + Vec2::from(at)), over, "{background}, grouped {grouped}: {what}");
+            assert_eq!(over_raster_margin(&c, center + Vec2::from(at)), over, "{background}, clipped {clipping_mask}, grouped {grouped}: {what}");
         }
         if !grouped {
             // In the strip that shears, right of the object's own box.
             let b = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
             let shears = |y: f64| shear_edge(&c, &b, Point::new(208.0, y), Mods::default()).is_some();
-            assert_eq!(shears(160.0), background == "transparent", "{background}: on the image");
+            assert_eq!(shears(160.0), background == "transparent" || clipping_mask, "{background}, clipped {clipping_mask}: on the image");
             assert!(shears(180.0), "{background}: beside the image");
         }
     }

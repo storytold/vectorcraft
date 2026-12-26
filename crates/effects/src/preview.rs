@@ -393,11 +393,11 @@ pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
-/// the paths do. An image on white or with other effects in it, or of type or an image, is a rectangle,
-/// and an image of a path alone is that path, or a rectangle too when the path in all its places is past
-/// [`Budget::EFFECTS`]. When the images are those of fills and strokes, or raster effects paint around
-/// them, it is the group that draws them ([`placed_image_group`]) with such a group for each image in it,
-/// and its other members as they are. `None` when no Transform effect places an image of `n`.
+/// the paths do. An image of a path alone follows its painted art. A white image clipped to the path
+/// follows its filled outline. Other images use rectangles, as do paths whose anchors or estimated lines
+/// in all their places exceed [`Budget::EFFECTS`]. For images of fills and strokes, or when raster
+/// effects paint around the images, the drawing group ([`placed_image_group`]) keeps its other members
+/// and uses these areas for each placed image. `None` when no Transform effect places an image of `n`.
 pub fn placed_image_areas(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     Drawn::new(symbols).image_areas(n)
 }
@@ -2648,38 +2648,91 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return Some(group);
         }
         let stage = self.raster_stage(n)?;
-        let area = self.image_area(&stage.node, stage.maps.len());
-        let place = |m: &Affine| {
-            let mut placed = area.clone()?;
-            let widest = vectorcraft_doc::image_quad::max_stretch(*m);
-            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(widest), ..Default::default() });
-            Some(Arc::new(placed))
+        let place = |area: &Node, m: Affine| {
+            let mut placed = area.clone();
+            let widest = vectorcraft_doc::image_quad::max_stretch(m);
+            placed.transform(m, Scaling { strokes: true, stroke_scale: Some(widest), ..Default::default() });
+            placed
         };
-        let mut areas = Node::group(n.id, stage.maps.iter().filter_map(place).collect());
+        let children = self.image_area(&stage.node).and_then(|area| {
+            let mut left = Budget::EFFECTS;
+            if art_cost(&area).anchors > left.shared_by(stage.maps.len()).anchors {
+                return None;
+            }
+            let mut placed_areas = Vec::new();
+            for &m in &stage.maps {
+                let placed = place(&area, m);
+                let cost = art_cost(&placed);
+                if !left.fits(cost) {
+                    return None;
+                }
+                left = left.minus(cost);
+                placed_areas.push(Arc::new(placed));
+            }
+            Some(placed_areas)
+        });
+        let children = children.unwrap_or_else(|| {
+            self.image_rectangle(&stage.node)
+                .map_or_else(Vec::new, |area| stage.maps.iter().map(|&m| Arc::new(place(&area, m))).collect())
+        });
+        let mut areas = Node::group(n.id, children);
         let shadow = serde_json::json!({"x": 0, "y": 0, "blur": 0, "opacity": 100});
         areas.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
         areas.extras_mut().mask = n.extras().mask.clone();
         Some(areas)
     }
 
-    /// The area that the image made of `n` paints before Transform effects put it in `places` places, as in
-    /// [`placed_image_areas`]. `None` when it paints nothing.
-    fn image_area(&self, n: &Node, places: usize) -> Option<Node> {
+    /// The silhouette of the image made of `n`, before Transform effects place it.
+    fn image_area(&self, n: &Node) -> Option<Node> {
+        let rule = match &n.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+            _ => return None,
+        };
+        let raster = own_raster(n);
+        let object = drawn_rasterize(&raster.object);
+        if let Some((RasterFx::Rasterize(z), before)) = object.split_last()
+            && z.white
+            && z.clipping_mask
+            && before.iter().all(|fx| !matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask))
+            && self.placed_group(n).is_none()
+        {
+            // The object stack clips to the filled path, including when only a stroke paints.
+            let outline = self.raster_clip(n, None, &object)?;
+            let bounds = self.image_bounds(n)?;
+            let area = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
+            if bounds.contains_rect(outline.bounding_box()) {
+                return Some(area);
+            }
+            // An unpainted clipping path limits the outline to the image without adding coverage.
+            let clip = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::default());
+            return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(area)], clip: true }));
+        }
+        if raster.iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
+            let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
+            art.extras_mut().mask = None;
+            return Some(art);
+        }
+        None
+    }
+
+    /// A filled path for the image's painted bounds before Transform effects place it.
+    fn image_rectangle(&self, n: &Node) -> Option<Node> {
+        Some(Self::filled_image_area(n.id, craft_geom::shapes::rectangle(self.image_bounds(n)?), FillRule::NonZero))
+    }
+
+    fn image_bounds(&self, n: &Node) -> Option<Rect> {
+        let measure = |c: &Node| self.visual_bounds(c);
+        self.apart(|| self.paint(n, Affine::IDENTITY, &mut || measure(n), &measure, true))?.bounds
+    }
+
+    fn filled_image_area(id: NodeId, path: PathData, rule: FillRule) -> Node {
         use vectorcraft_doc::color::{Color, Paint};
 
-        let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if leaf && own_raster(n).iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
-            let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
-            if Budget::EFFECTS.shared_by(places).fits(art_cost(&art)) {
-                art.extras_mut().mask = None;
-                return Some(art);
-            }
-        }
-        let measure = |c: &Node| self.visual_bounds(c);
-        let painted = self.apart(|| self.paint(n, Affine::IDENTITY, &mut || measure(n), &measure, true))?;
         let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
         let look = Appearance { items: vec![fill], ..Appearance::default() };
-        Some(Node::path(n.id, craft_geom::shapes::rectangle(painted.bounds?), look))
+        let mut area = Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false });
+        area.appearance = look.into();
+        area
     }
 
     /// See [`bounds_in`].
@@ -4583,6 +4636,63 @@ mod tests {
             areas.walk(&mut |c| made.extend(c.path_data().map(|p| Budget::of(p).anchors)));
             assert_eq!(made, [drawn; 64], "{anchors} anchors");
         }
+    }
+
+    /// A scale can put the lines of the silhouettes over their shared budget.
+    #[test]
+    fn the_areas_of_scaled_images_share_the_placed_line_budget() {
+        use craft_geom::{Anchor, SubPath};
+        use vectorcraft_doc::color::Color;
+
+        let curves = 50_000;
+        let anchors = (0..=curves).map(|i| {
+            let x = f64::from(2 * i - curves);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let path = PathData::single(SubPath::new(anchors.collect(), true));
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), path, look);
+        let mut scaled = n.clone();
+        scaled.transform(Affine::scale(40.0), true);
+        let share = Budget::EFFECTS.shared_by(2);
+        let placed = art_cost(&scaled);
+        assert!(share.fits(art_cost(&n)) && Budget::EFFECTS.fits(placed) && placed.lines > share.lines);
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        n.appearance.effects = vec![
+            effect(crate::RASTERIZE, serde_json::json!({"background": "transparent"})),
+            effect("distort.transform", serde_json::json!({"scaleH": 4000, "scaleV": 4000})),
+            effect("distort.transform", serde_json::json!({"moveH": 1, "copies": 1})),
+        ];
+        let doc = Document::new(100.0, 100.0);
+        let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+        let mut made = vec![];
+        areas.walk(&mut |c| made.extend(c.path_data().map(PathData::anchor_count)));
+        assert_eq!(made, [4, 4]);
+    }
+
+    #[test]
+    fn a_clipped_white_image_with_a_scaled_fill_paints_only_inside_the_image() {
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), look);
+        n.appearance.items[0].effects_mut().push(effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50})));
+        n.appearance.effects = vec![
+            effect(crate::RASTERIZE, serde_json::json!({"background": "white", "clippingMask": true})),
+            effect("distort.transform", serde_json::json!({"moveH": 60})),
+        ];
+        let doc = Document::new(300.0, 300.0);
+        let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+        let area = &areas.children().unwrap()[0];
+        let NodeKind::Group { children, clip: true } = &area.kind else { panic!("expected the outline clipped to the image") };
+        let (clip, _) = crate::clip_outline(&children[0]).unwrap();
+        let (outline, _) = crate::clip_outline(&children[1]).unwrap();
+        let blank = Point::new(165.0, 120.0);
+        assert_ne!(outline.winding(blank), 0);
+        assert_eq!(clip.winding(blank), 0);
+        assert_ne!(clip.winding(Point::new(180.0, 120.0)), 0);
     }
 
     /// The fill that replaces a trimmed stroke keeps the stroke's opacity, blend mode, visibility and overprint.
