@@ -1,6 +1,7 @@
 use super::encoding::{
     Ink, ParaSettings, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese,
-    invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text, unit, writable,
+    invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text, unit,
+    writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
