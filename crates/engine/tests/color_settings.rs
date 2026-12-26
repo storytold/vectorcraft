@@ -971,13 +971,20 @@ fn a_script_reads_the_color_settings_but_does_not_change_them() {
     let change = json!({"command": "edit.colorSettings", "params": {"bpc": !before.bpc}});
     let square = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
     let files = json!({"command": "action.batch", "params": {"commands": [square, change]}});
-    let actions = json!([{"set": "Set", "name": "Step", "steps": [square, change]}, {"set": "Set", "name": "Files", "steps": [files]}]);
+    // A step saved by an older version can hold a null, which reads as a setting left out.
+    let reads = json!({"command": "edit.colorSettings", "params": {"bpc": null}});
+    let actions = json!([
+        {"set": "Set", "name": "Step", "steps": [square, change]},
+        {"set": "Set", "name": "Files", "steps": [files]},
+        {"set": "Set", "name": "Reads", "steps": [reads]}
+    ]);
     let source = format!(
         "vc.log(vc.run('edit.colorSettings', {{}}).bpc);\
          function t(f) {{ try {{ f(); vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} }}\
          t(function () {{ vc.run('edit.colorSettings', {}); }});\
          t(function () {{ app.doScript('Step', 'Set'); }});\
-         t(function () {{ app.doScript('Files', 'Set'); }});",
+         t(function () {{ app.doScript('Files', 'Set'); }});\
+         t(function () {{ app.doScript('Reads', 'Set'); }});",
         change["params"]
     );
     let art = s.doc().unwrap().doc.clone();
@@ -986,7 +993,8 @@ fn a_script_reads_the_color_settings_but_does_not_change_them() {
         before.bpc,
         "a script cannot run `edit.colorSettings`",
         "step 2 of “Step” runs `edit.colorSettings`, which a script cannot run",
-        "step 1.2 of “Files” runs `edit.colorSettings`, which a script cannot run"
+        "step 1.2 of “Files” runs `edit.colorSettings`, which a script cannot run",
+        "ran"
     ]);
     assert_eq!(r["log"], expected);
     assert_eq!(s.doc().unwrap().doc.layers, art.layers, "no step of the action ran");

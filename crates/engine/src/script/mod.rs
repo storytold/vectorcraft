@@ -228,11 +228,12 @@ pub fn refused_to_scripts(id: &str) -> bool {
 
 /// Whether a script may not run the command `id` with `params`: one [`refused_to_scripts`] names, or
 /// one that only reads what is outside the documents with some params and changes it with these:
-/// `edit.colorSettings` given a setting, and `text.spelling.importDictionary` without `preview`.
+/// `edit.colorSettings` given a setting, and `text.spelling.importDictionary` without `preview`. A
+/// null setting changes nothing: a saved step reads it as left out, and other calls refuse it.
 pub(crate) fn refused_call(id: &str, params: &Value) -> bool {
     refused_to_scripts(id)
         || match id {
-            "edit.colorSettings" => params.as_object().is_some_and(|p| !p.is_empty()),
+            "edit.colorSettings" => params.as_object().is_some_and(|p| p.values().any(|v| !v.is_null())),
             "text.spelling.importDictionary" => params["preview"] != true,
             _ => false,
         }
