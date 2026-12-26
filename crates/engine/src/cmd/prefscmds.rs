@@ -13,6 +13,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_par
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
+use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -200,7 +201,6 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
-    p!("cornerToolUsesLastRadius", "General", "Options", "Corner Tool Uses Last Corner Radius", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
@@ -278,6 +278,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
+    p!(
+        "arrowKeysNudgeAfterLayersClick",
+        "Selection & Anchor Display",
+        "Selection",
+        "Arrow Keys Nudge Artwork After a Click in the Layers Panel",
+        bool
+    ),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
@@ -387,8 +394,22 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
-    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
-    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
+    p!(
+        always "holding Shift or Alt over a curve with the Measure & Inspect tool",
+        "measureCurveNormals",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Show Curve Normals",
+        bool
+    ),
+    p!(
+        at "Measure & Inspect Tool Options: Curve Normal Divisions",
+        "measureCurveNormalDivisions",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Curve Normal Divisions",
+        int(DIVISIONS_RANGE.0 as i64, DIVISIONS_RANGE.1 as i64)
+    ),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
@@ -397,7 +418,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
-    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!(at "Snapping menu: Mark Size Reference and Clear Size Reference", "snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
@@ -483,7 +504,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
-    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High"), ("system", "System")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -549,7 +570,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
-    p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
+    p!(
+        at "File › Export Selection as Multiple Assets…",
+        "exportSelectionPerObject",
+        "File Handling",
+        "",
+        "Export Selection: One Asset Per Object",
+        bool
+    ),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -654,6 +682,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Convert to Artboards Offset",
         len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
     ),
+    // The Artboards panel: a plain click on a row also chooses the Artboard tool.
+    p!("artboardsPanelSelectsTool", "General", "Artboards Panel", "Artboards Panel Click Selects the Artboard Tool", bool),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {
@@ -1100,7 +1130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside, cornerToolUsesLastRadius) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -1125,7 +1155,7 @@ pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPri
 pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
-const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
+const REMOVED_PREFS: [&str; 2] = ["addToolMenuBeside", "cornerToolUsesLastRadius"];
 
 /// The scratch disk choices that are not folders.
 pub const SCRATCH_CHOICES: [&str; 2] = ["Startup", "None"];

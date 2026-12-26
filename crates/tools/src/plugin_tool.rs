@@ -367,6 +367,11 @@ impl Tool for PluginTool {
         self.id
     }
 
+    /// Each event the plug-in is told carries the pressure.
+    fn reads_pen(&self) -> bool {
+        true
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => self.press(cx, EventKind::Down, ev),

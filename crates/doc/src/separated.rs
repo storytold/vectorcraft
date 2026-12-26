@@ -438,7 +438,7 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
         }
-        let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
+        let data = crate::cmyk::gray_samples(&mut d, n)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
         if cancellable {
             crate::cancel::progress_step("Reading image plates");

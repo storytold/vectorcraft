@@ -1,10 +1,12 @@
 use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
-    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
-    Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_OUTLINED, MAX_PATH,
+    MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips,
+    ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
+use vectorcraft_doc::stroke_geometry::stretched::FileLine;
 
 impl Interp<'_> {
     /// User space → document space.
@@ -302,11 +304,46 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Stroke `bp` (document space) with the graphics state's line. The transform applies to the
+    /// line as well as to the path (PLRM 3rd ed., `stroke` and `setlinewidth` in chapter 8), so one
+    /// that stretches makes a line wider in one direction than in another: it is drawn as its
+    /// outline, filled, unless a stroke of one weight draws the same.
     pub(super) fn stroke_path(&mut self, bp: BezPath) -> Res {
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
         }
-        let mut st = self.stroke_layer()?;
+        let line = self.line();
+        self.out.sized |= line.stretch().is_some();
+        let (weight, dashes) = match line.one_weight(&bp) {
+            Some(scales) => scales,
+            None => {
+                if self.out.outlined < MAX_OUTLINED
+                    && let Some(outline) = self.outline_within_limits(&bp)?
+                {
+                    let points = outline.elements().len();
+                    self.out.outlined = self.out.outlined.saturating_add(points);
+                    if points == 0 {
+                        // The line paints nothing: it lies in a gap of its dashes, or has no length.
+                        return Ok(());
+                    }
+                    if points < MAX_PATH {
+                        let mut mean = self.stroke_layer(self.scale(), self.scale())?;
+                        mean.keep_in_range();
+                        // The outline and the stroke kept with it each have a copy of the paint.
+                        let bytes = super::paint_bytes(&mean.paint);
+                        self.spend_bytes(bytes)?;
+                        self.keep(bytes.saturating_mul(2))?;
+                        if !self.out.line_outline(bp, mean, outline, &self.g.clips) {
+                            self.unalloc(bytes.saturating_mul(2));
+                        }
+                        return Ok(());
+                    }
+                }
+                self.out.warn(MEAN_WEIGHTS);
+                (self.scale(), self.scale())
+            }
+        };
+        let mut st = self.stroke_layer(weight, dashes)?;
         st.keep_in_range();
         let bytes = super::paint_bytes(&st.paint);
         self.keep(bytes)?;
@@ -316,22 +353,54 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// The stroke the graphics state draws, in document space. Each entry of the dash pattern it
-    /// copies counts as an operation, and its paint by the bytes copied. The weight and dashes are
-    /// the program's, also past the ranges a document takes: `strokepath` makes an outline of them,
-    /// and [`Self::stroke_path`] keeps those of the strokes it draws in range.
-    pub(super) fn stroke_layer(&mut self) -> Res<StrokeLayer> {
+    /// The graphics state's line.
+    fn line(&self) -> FileLine {
+        FileLine { xf: self.xf(), width: self.g.width, cap: self.g.cap, dashed: !self.g.dash.is_empty(), enlarged: self.out.enlarged }
+    }
+
+    /// The outline of the graphics state's line along `bp` (document space), to be filled by the
+    /// non-zero rule. The path, the dashes and the outline count against the operation budget. A
+    /// line with too many dashes to cut, or with curves too far away to measure, is outlined
+    /// without them.
+    pub(super) fn stroke_outline(&mut self, bp: &BezPath) -> Res<BezPath> {
+        Ok(self.outline_of_line(bp, false)?.unwrap_or_default())
+    }
+
+    /// [`Self::stroke_outline`], or `None` for a line whose dashes are too many to cut, or whose
+    /// curves are too many or too far away for an outline of bounded size.
+    fn outline_within_limits(&mut self, bp: &BezPath) -> Res<Option<BezPath>> {
+        self.outline_of_line(bp, true)
+    }
+
+    fn outline_of_line(&mut self, bp: &BezPath, within_limits: bool) -> Res<Option<BezPath>> {
+        self.out.sized = true;
+        let line = self.line();
+        let k = line.outline_scale();
+        let st = self.stroke_layer(k, k)?;
+        // The path, the dashes and the outline count as elements, the path before it is measured.
+        let points = bp.elements().len();
+        self.spend_elements(points)?;
+        let Some((outline, elements)) = line.outline(bp, st, within_limits) else { return Ok(None) };
+        self.spend_elements(elements.saturating_sub(points))?;
+        Ok(Some(outline))
+    }
+
+    /// The graphics state's line as a stroke whose weight is `weight` times and whose dashes are
+    /// `dashes` times as large. Each entry of the dash pattern it copies counts as an operation, and
+    /// its paint by the bytes copied. The weight and dashes are the program's, also past the ranges a
+    /// document takes: `strokepath` makes an outline of them, and [`Self::stroke_path`] keeps those
+    /// of the strokes it draws in range.
+    fn stroke_layer(&mut self, weight: f64, dashes: f64) -> Res<StrokeLayer> {
         self.spend(self.g.dash.len() as u64)?;
         self.spend_bytes(super::paint_bytes(&self.g.paint))?;
-        let k = self.scale();
-        let w = self.g.width * k;
+        let w = self.g.width * weight;
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
         st.cap = self.g.cap;
         st.join = self.g.join;
         st.miter_limit = miter_limit_in_range(self.g.miter);
         st.overprint = self.g.overprint;
-        let pattern: Vec<f64> = self.g.dash.iter().map(|d| d * k).collect();
-        let dash = Dash { pattern, offset: self.g.dash_offset * k, align_corners: false };
+        let pattern: Vec<f64> = self.g.dash.iter().map(|d| d * dashes).collect();
+        let dash = Dash { pattern, offset: self.g.dash_offset * dashes, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);
         Ok(st)
     }

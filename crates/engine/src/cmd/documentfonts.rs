@@ -484,7 +484,10 @@ pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<Arc<CompletedSearch
 /// thread; open documents are laid out again at the next [`Session::poll_fonts`].
 /// Returns `None` when there is no available Fonts folder to search.
 pub(crate) fn load(d: &Document, beside: Option<&str>) -> Option<Loaded> {
-    let search = Search::new(d, fonts_folder(beside)?, None);
+    let folder = fonts_folder(beside)?;
+    // A font still being looked for among the installed ones is not lacking.
+    let _wait = vectorcraft_text::FontWait::current().waiting().enter();
+    let search = Search::new(d, folder, None);
     let found = search.read();
     let (mut held, mut notes) = (None, found.notes);
     hold(&mut held, found.faces);
@@ -667,6 +670,33 @@ mod tests {
         assert!(FontDb::global().has_family(family), "the snapshot still uses the font");
         drop(snapshot);
         assert!(!FontDb::global().has_family(family), "the snapshot released the font");
+    }
+
+    /// A prepared export of 3D assets still draws in the font next to its document after that document closes.
+    #[test]
+    fn a_prepared_3d_export_keeps_the_fonts_of_a_closed_document() {
+        let dir = vectorcraft_testkit::TempDir::new("document-font-3d-export");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Extruded Sans";
+        let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "BesideExtruded-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Solid.ttf"), bytes).unwrap();
+        let path = dir.join("doc.vectorcraft");
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("text.create", &json!({"x": 10, "y": 40, "text": "H", "font": family})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"depth": 20.0}})).unwrap();
+        s.execute("assets.add3D", &json!({})).unwrap();
+        let st = s.doc_mut().unwrap();
+        let (held, _, _) = load(&st.doc, path.to_str()).unwrap();
+        st.document_fonts = held;
+        assert_eq!(rows(st.document_fonts.as_ref())[0]["family"], family);
+
+        let export = s.prepare_mesh_export(&json!({})).unwrap();
+        assert!(s.close_document(0));
+        assert!(FontDb::global().has_family(family), "the export still uses the font");
+        drop(export);
+        assert!(!FontDb::global().has_family(family), "the export released the font");
     }
 
     /// The document in front can have a composite font named like the font next to another document:

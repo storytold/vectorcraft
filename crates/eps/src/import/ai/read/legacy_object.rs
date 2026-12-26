@@ -181,13 +181,21 @@ impl Reader<'_> {
             }
         }
         for n in &mut art {
+            // The state around the object is not the one its art was read with.
+            self.own_states.insert(n.id, n.visible);
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }
         // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
         self.legacy_clip = match art.as_slice() {
             // One with a transparency of its own keeps it. A path's knockout group setting draws nothing.
-            [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. }) && n.opacity == 1.0 && n.blend == BlendMode::Normal => Some(n.id),
+            [n] if !clips.is_empty()
+                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_))
+                && n.opacity == 1.0
+                && n.blend == BlendMode::Normal =>
+            {
+                Some(n.id)
+            }
             _ => None,
         };
         self.legacy_apart = art.last().filter(|_| art.len() > 1).map(|n| (n.id, art.iter().any(|n| shows(n, &self.hidden_ids))));
@@ -251,6 +259,9 @@ impl Reader<'_> {
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of
     /// the object that the group stood for, with its name separate from the slot's story.
     pub(super) fn legacy_clipping_slot(&mut self, group: &Node, mut slot: Node) -> Node {
+        if let Some(own) = self.own_states.get(&group.id).copied() {
+            self.own_states.insert(slot.id, own && slot.visible);
+        }
         slot.visible &= group.visible;
         slot.locked |= group.locked;
         if self.hidden_ids.remove(&group.id) {

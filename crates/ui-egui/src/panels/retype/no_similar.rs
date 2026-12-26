@@ -7,7 +7,7 @@ use crate::VectorcraftApp;
 
 pub(super) fn reset(_: &mut VectorcraftApp) {}
 
-pub(super) fn look(_: &mut VectorcraftApp) {}
+pub(super) fn look(_: &mut VectorcraftApp, _: Option<craft_geom::Rect>, _: &[usize]) {}
 
 pub(crate) fn poll(_: &mut VectorcraftApp) {}
 

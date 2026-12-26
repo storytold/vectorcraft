@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
-    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind,
-    Obj, Paint, PathData, PatternDef, Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
+    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node,
+    NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
 /// A colour space.
@@ -243,12 +243,23 @@ pub(crate) struct Out {
     pub(in super::super) elements: usize,
     /// How many of them are in the cells of the pattern swatches.
     in_swatches: usize,
+    /// Path elements of the outlines made of lines so far (see [`MAX_OUTLINED`](super::MAX_OUTLINED)).
+    pub(super) outlined: usize,
+    /// How many times larger than it is drawn what is drawn is shown: more than 1 in the cell of a
+    /// pattern that its matrix enlarges.
+    pub(super) enlarged: f64,
+    /// Whether what is drawn (since [`Interp::tiling`](super::Interp) last asked) depends on
+    /// [`Self::enlarged`].
+    pub(super) sized: bool,
     /// The path the last object was filled with: a stroke of the same path right after joins it.
     pub(super) merge: Option<BezPath>,
     /// The last clip, when it can be the first of a repeated pair: see [`Self::repeats_clip`].
     pub(super) last_clip: Option<LastClip>,
     /// The last clip, once another one repeated it.
     pub(super) repeated: Option<LastClip>,
+    /// Each [`LINE_OUTLINE`] as a stroke of the line's mean weight with round joins, with the id and
+    /// name of the outline: along the whole path, over the fill under it ([`STROKED_FILL`]).
+    pub line_strokes: HashMap<NodeId, Arc<Node>>,
     /// Process colours painted, by model (the document opens in CMYK when most are).
     pub cmyk: usize,
     pub rgb: usize,
@@ -324,6 +335,8 @@ pub(super) struct Tiling {
     /// The placement ([`Out::cell`]) its cell was drawn at, and the images drawn in it.
     pub cell: Affine,
     pub images: Images,
+    /// The [`Out::enlarged`] its cell was drawn for, when that shaped its art.
+    pub size: Option<f64>,
     /// The most memory its cell had at one time while it was drawn, and the operations it took (see
     /// [`super::Interp::used`]).
     pub cost: (usize, u64),
@@ -467,9 +480,13 @@ impl Out {
             too_deep: 0,
             elements: 0,
             in_swatches: 0,
+            outlined: 0,
+            enlarged: 1.0,
+            sized: false,
             merge: None,
             last_clip: None,
             repeated: None,
+            line_strokes: HashMap::new(),
             cmyk: 0,
             rgb: 0,
             swatch_colors: (0, 0),
@@ -680,6 +697,32 @@ impl Out {
             self.merge = Some(bp);
         }
         added
+    }
+
+    /// Fill `outline`, the outline of a line that no stroke of one weight draws, in the color of
+    /// `mean`, the line as a stroke of its mean weight along `bp`: a path named [`LINE_OUTLINE`].
+    /// The object just filled with the line itself (`bp`) under the same clips, which a stroke
+    /// would join, is named [`STROKED_FILL`]. `false` when the outline was left out.
+    #[must_use]
+    pub(super) fn line_outline(&mut self, bp: BezPath, mean: StrokeLayer, outline: BezPath, clips: &[Arc<Clip>]) -> bool {
+        let at = self.drawn.len();
+        let filled = self.merge.as_ref() == Some(&bp);
+        let added = self.fill(outline, FillRule::NonZero, mean.paint.stroke_as_fill(), mean.overprint, clips);
+        self.merge = None;
+        let Some((before, [(over, line), ..])) = self.drawn.split_at_mut_checked(at).filter(|_| added) else { return false };
+        line.name = Some(LINE_OUTLINE.into());
+        if filled
+            && let Some((under, fill)) = before.last_mut()
+            && under.iter().map(|c| c.id).eq(over.iter().map(|c| c.id))
+        {
+            fill.name = Some(STROKED_FILL.into());
+        }
+        // Without the spikes of its joins, which are of other lengths once the line is stretched.
+        let items = vec![AppearanceItem::Stroke(StrokeLayer { join: LineJoin::Round, ..mean })];
+        let mut stroke = Node::path(line.id, PathData::from_bezpath(&bp), Appearance { items, ..Appearance::default() });
+        stroke.name.clone_from(&line.name);
+        self.line_strokes.insert(line.id, Arc::new(stroke));
+        true
     }
 
     /// Stroke `bp` with `st`: joins the object just filled with the same path, under the same

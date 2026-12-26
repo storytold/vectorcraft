@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fontfiles::uses_font;
 use vectorcraft_engine::file_access::{AutomationRoots, confine};
 use vectorcraft_engine::font_install::{Caller, Cancel, INSTALL, OwnFonts, REMOVE};
 use vectorcraft_text::FontDb;
@@ -60,9 +61,21 @@ fn a_drawn_font_is_installed_used_updated_and_removed() {
 }
 
 fn life_of_a_font(dir: &Path) {
+    // Type that was set before the font was there, by its family, full and PostScript names.
+    let typed = [("Drawn Proof", "Regular"), ("Drawn Proof Regular", "Regular"), ("DrawnProof-Regular", "Bold"), ("Drawn Proof", "Bold")];
+    let typed = typed.map(|(font, style)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+        s.execute("text.create", &json!({"x": 20, "y": 40, "text": "A", "font": font, "style": style})).unwrap();
+        s
+    });
+    let uses = |s: &Session| uses_font(&s.doc().unwrap().doc, "Drawn Proof", &["Regular"]);
+    assert_eq!(typed.each_ref().map(uses), [true, false, false, false], "no font has the other names yet");
+
     let mut s = drawing(dir, "Drawn Proof");
     let installed = s.execute(INSTALL, &json!({})).unwrap();
     assert_eq!((&installed["changed"], &installed["format"], &installed["glyphs"]), (&json!(true), &json!("ttf"), &json!(1)), "{installed}");
+    assert_eq!(typed.each_ref().map(uses), [true, true, true, false], "Bold is another style that the font stands in for");
 
     // Type is set in it at once. The type is outside the artboard of the A, whose artwork has to be paths.
     let id = s.execute("text.create", &json!({"x": 400, "y": 40, "text": "A", "font": "Drawn Proof"})).unwrap()["id"].as_u64().unwrap();
