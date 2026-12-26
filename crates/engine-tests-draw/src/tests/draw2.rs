@@ -2310,6 +2310,29 @@ fn a_fitted_knife_cut_has_no_step_where_two_pieces_meet() {
     assert!(crossings.iter().all(|y| (y - crossings[0]).abs() < 1e-6), "{crossings:?}");
 }
 
+/// Two small squares of a clipping path run opposite ways, so the place where they overlap is
+/// empty. It stays empty when the Knife cuts the large square beside them.
+#[test]
+fn a_clipping_path_keeps_a_small_empty_overlap_away_from_a_knife_cut() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 6000.0, 5000.0);
+    let d = "M100 100H4100V4100H100Z M5000 100H5010V110H5000Z M5009.5 109V119H5019.5V109Z";
+    let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let fills = |s: &Session| {
+        let outline = path(s, mask).to_bezpath();
+        [(5005.0, 105.0), (5015.0, 115.0), (5009.75, 109.5)]
+            .map(|(x, y)| craft_geom::hit::fill_contains(&outline, FillRule::NonZero, Point::new(x, y)))
+    };
+    let before = path(&s, mask);
+    assert_eq!(fills(&s), [true, true, false], "before");
+    s.execute("path.knife", &json!({"points": [[2000, 90], [2000, 4110]]})).unwrap();
+    assert_ne!(path(&s, mask), before, "the large square is cut");
+    assert_eq!(fills(&s), [true, true, false], "after");
+}
+
 /// The Eraser takes a corner off one square of a clipping path. A piece cut out of the other square
 /// before that stays separate at the next Knife cut, whichever way the squares run.
 #[test]
