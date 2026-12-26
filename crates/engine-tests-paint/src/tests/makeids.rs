@@ -99,12 +99,30 @@ fn make_commands_refuse_an_object_in_ids_that_cannot_be_edited() {
 
 /// A layer is not an object, so an object named together with its layer is checked too.
 #[test]
-fn a_locked_object_named_with_its_layer_is_refused() {
-    for command in ["object.intertwine.make", "object.repeat.grid", "livePaint.make", "object.blend.make"] {
+fn a_locked_or_hidden_object_named_with_its_layer_is_refused() {
+    for state in ["locked", "hidden"] {
+        for (command, params) in [
+            ("object.repeat.grid", json!({})),
+            ("object.blend.make", json!({})),
+            ("object.envelope.makeWithWarp", json!({})),
+            ("object.envelope.makeWithMesh", json!({})),
+            ("object.envelope.makeWithTopObject", json!({})),
+            ("livePaint.make", json!({})),
+            ("livePaint.merge", json!({})),
+            ("livePaint.fill", json!({"point": [20, 20], "color": "#00ff00"})),
+            ("object.intertwine.make", json!({})),
+        ] {
+            let (mut s, first, second) = two_rectangles();
+            let layer = s.doc().unwrap().doc.parent_of(second).unwrap();
+            protect(&mut s, second, state);
+            let mut given = params;
+            given["ids"] = json!([layer.0, first.0, second.0]);
+            refused(&mut s, command, &given, &refusal(second));
+        }
         let (mut s, first, second) = two_rectangles();
         let layer = s.doc().unwrap().doc.parent_of(second).unwrap();
-        protect(&mut s, second, "locked");
-        refused(&mut s, command, &json!({"ids": [layer.0, first.0, second.0]}), &refusal(second));
+        protect(&mut s, second, state);
+        refused(&mut s, "object.objectsOnPath.attach", &json!({"path": first.0, "ids": [layer.0, second.0]}), &refusal(second));
     }
 }
 

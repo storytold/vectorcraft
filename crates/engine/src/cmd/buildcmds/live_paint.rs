@@ -281,8 +281,8 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     } else {
         build_children(d, sources, options.max_gap())?
     };
-    // The group keeps its name, lock, visibility, transparency, appearance, opacity mask, graphic
-    // style link and the rest; its children are made again and its Gap Options set to the merged ones.
+    // The group keeps its name, transparency, appearance, opacity mask, graphic style link and the
+    // rest; its children are made again and its Gap Options set to the merged ones.
     let mut g = old;
     set_parts(&mut g, children, roots);
     if let Some(ch) = g.children_mut() {
