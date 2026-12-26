@@ -72,6 +72,7 @@ pub(crate) mod point_options;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
+pub(crate) mod smart_guides;
 pub(crate) mod snapping_presets;
 mod state;
 mod submenus;
@@ -88,7 +89,7 @@ pub use entries::{
     shown_label,
 };
 pub use invoke::{click_target, invoke};
-pub(crate) use invoke::{graph_dialog, story_start};
+pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};

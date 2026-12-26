@@ -134,6 +134,38 @@ fn a_rebound_command_shows_its_new_key_in_the_menu_bar() {
     assert_ne!(shown, old);
 }
 
+/// Whether the submenu among `nodes`, at any depth, whose first row runs `command` can be opened.
+fn submenu_enabled(nodes: &[Node], command: &str) -> Option<bool> {
+    nodes.iter().find_map(|node| match node {
+        Node::Submenu { children, enabled, .. } => match children.first() {
+            Some(Node::Item(it)) if it.command.id == command => Some(*enabled),
+            _ => submenu_enabled(children, command),
+        },
+        _ => None,
+    })
+}
+
+/// View › Smart Guides › Construction Guide Angles is dimmed in the menu bar while Construction Guides is off, and
+/// View › Smart Guides itself still opens.
+#[test]
+fn the_construction_guide_angles_submenu_is_dimmed_with_its_rows() {
+    let mut m = Mac::new(true);
+    let shown = |m: &Mac| {
+        let bar = m.fake.last();
+        ["view.smartGuides.constructionAngles", "view.smartGuides"]
+            .map(|first| bar.menus.iter().find_map(|menu| submenu_enabled(&menu.children, first)).unwrap_or_else(|| panic!("no submenu of {first}")))
+    };
+    let mut set = |on: bool| {
+        m.app.run("prefs.set", json!({"key": "constructionGuides", "value": on})).unwrap();
+        m.frame(vec![]);
+        m.frame(vec![]);
+        shown(&m)
+    };
+    assert_eq!(set(true), [true, true]);
+    assert_eq!(set(false), [false, true]);
+    assert_eq!(set(true), [true, true]);
+}
+
 /// While the Type tool types, a chord given to one of its own commands is not an item's key equivalent, which AppKit
 /// would run in place of the tool's command. The item has the chord again once the typing ends. A double press of the
 /// chord counts too: AppKit would run the item on both presses.
