@@ -2920,7 +2920,7 @@ impl RepeatSpec {
             RepeatKind::Repeater(grid) => {
                 let f = &grid.flips;
                 let flips = f.rows_horizontal || f.columns_horizontal || f.rows_vertical || f.columns_vertical;
-                turns_copies(grid) || (flips && !keeps_axes(Affine::rotate(grid.angle.to_radians())))
+                turns_copies(grid) || (flips && !keeps_axes(craft_geom::rotate_deg(grid.angle)))
             }
         }
     }
