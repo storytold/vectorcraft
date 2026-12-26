@@ -47,7 +47,7 @@ const FEATURES: &[Feature] = &[
     Feature {
         id: "0.28.infiniteCanvas",
         name: tl_later!("Infinite Canvas"),
-        line: tl_later!("Draw as far out as you like. Choose the Infinite canvas when you make a new document."),
+        line: tl_later!("Draw as far out as you like. In New Document, set Canvas to Infinite under Advanced Options."),
         light: include_bytes!("../../../assets/whats-new/infinite-canvas-light.png"),
         dark: include_bytes!("../../../assets/whats-new/infinite-canvas-dark.png"),
         shows: Shows::Command("file.newDialog"),
@@ -89,7 +89,7 @@ const FEATURES: &[Feature] = &[
     Feature {
         id: "0.28.levelGuides",
         name: tl_later!("Level Guides While Rotating"),
-        line: tl_later!("A guide appears when one of the object's edges is level or upright as you rotate it."),
+        line: tl_later!("With Smart Guides on, a guide appears when an edge of the object is level or upright as you rotate it."),
         light: include_bytes!("../../../assets/whats-new/level-guides-light.png"),
         dark: include_bytes!("../../../assets/whats-new/level-guides-dark.png"),
         shows: Shows::Setting("rotationLevelGuides"),

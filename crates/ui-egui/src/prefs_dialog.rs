@@ -450,7 +450,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     app.prefs = Some(Box::new(w));
 }
 
-/// Opens the window at the setting `key`: its page, scrolled to its row, which is marked as a search result is.
+/// Opens the window on the page of the setting `key` and picks the setting there as a search result is picked.
 /// A key that no page shows opens nothing.
 pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
     let (page, _) = placement::place(key).ok_or_else(|| format!("Preferences has no setting {key}"))?;
