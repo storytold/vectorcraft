@@ -700,8 +700,9 @@ impl Work {
         })
     }
 
-    /// [`Self::matches`] with the snapshot and the fonts they belong to.
-    fn read(self, db: &FontDb, pieces: Pieces, script: Option<Script>, found: Installed) -> Result<Read> {
+    /// [`Self::matches`] with the snapshot and the fonts they belong to. `scans`: [`installed_scans`]
+    /// before the search that gave `found`.
+    fn read(self, db: &FontDb, pieces: Pieces, script: Option<Script>, (found, scans): (Installed, Option<u64>)) -> Result<Read> {
         // The search's own progress is over, and how many parts there are to read is not known.
         vectorcraft_doc::cancel::progress(0, 0, "Retype: matching shapes");
         let mut fonts = available(db);
@@ -713,7 +714,7 @@ impl Work {
             fonts = now;
             matches = self.matches(db, pieces, script, found)?;
         }
-        Ok(Read { fonts, matches, work: self })
+        Ok(Read { fonts, scans, matches, work: self })
     }
 }
 
@@ -792,6 +793,8 @@ pub(super) enum Matches {
 struct Read {
     work: Work,
     fonts: (u64, u64),
+    /// [`installed_scans`] before the installed fonts were searched, none when they were not.
+    scans: Option<u64>,
     matches: Matches,
 }
 
@@ -820,10 +823,16 @@ impl RetypeFound {
         s.retype_hand_off = None;
     }
 
-    /// Checks whether the available fonts still match those the search uses. The caller checks this
-    /// before [`Self::hand_in`] and runs the search again if the fonts change.
+    /// Checks whether the available fonts still match those the search uses, and whether the installed
+    /// fonts were not cataloged again since it began. The caller checks this before [`Self::hand_in`]
+    /// and runs the search again if the fonts change.
     pub fn fonts_current(&self) -> bool {
-        self.read.as_ref().is_none_or(|read| read.fonts == available(FontDb::global()))
+        self.fonts_current_in(FontDb::global())
+    }
+
+    /// [`Self::fonts_current`] with the fonts of `db`.
+    fn fonts_current_in(&self, db: &FontDb) -> bool {
+        self.read.as_ref().is_none_or(|read| read.fonts == available(db) && read.scans.is_none_or(|scans| scans == installed_scans(db)))
     }
 
     /// What it read, as the commands report it.
@@ -835,6 +844,12 @@ impl RetypeFound {
 /// Which fonts are available in `db`: its [`FontDb::id`] and [`FontDb::generation`].
 fn available(db: &FontDb) -> (u64, u64) {
     (db.id(), db.generation())
+}
+
+/// How many times the installed fonts of `db` have been cataloged. The first time counts from the start,
+/// since a search that reads the installed fonts waits for it. Loading a font does not change the count.
+fn installed_scans(db: &FontDb) -> u64 {
+    db.catalog().completed_scans().max(1)
 }
 
 /// What a search limited to `script` (none for every one) found for the active document of `s`,
@@ -1003,8 +1018,10 @@ impl RetypeSearch {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(work.content.coord_limit());
         let pieces = work.pieces()?;
         vectorcraft_doc::cancel::check()?;
+        // Fonts installed while the search runs are not in it: a scan that ends after this makes it stale.
+        let scans = work.installed.then(|| installed_scans(db));
         let installed = if work.installed { self.search_fonts(db, work.images.then_some(pieces.0.as_slice()))? } else { Installed::default() };
-        let read = work.clone().read(db, pieces, self.script, installed.clone())?;
+        let read = work.clone().read(db, pieces, self.script, (installed.clone(), scans))?;
         // A cancel in the last part read leaves nothing to hand over.
         vectorcraft_doc::cancel::check()?;
         Ok(RetypeFound { read: Some(read), doc: self.doc, script: self.script, installed })

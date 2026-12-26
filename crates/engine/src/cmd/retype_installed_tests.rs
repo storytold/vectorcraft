@@ -1035,6 +1035,34 @@ fn a_run_is_not_current_once_a_font_is_added() {
     }
 }
 
+/// The matching after a scan has its fonts, but the search of the installed fonts before it does not.
+#[test]
+fn a_run_is_not_current_once_the_installed_fonts_are_scanned_during_it() {
+    for cmd in READERS {
+        for scan in [false, true] {
+            let s = joined_letters(false);
+            let db = std::sync::Arc::new(FontDb::with_font_dirs(vec![]));
+            // The first scan is done, so the one during the run is another.
+            db.catalog().rescan();
+            let run = super::RetypeRun::prepare(&s, cmd, &json!({})).unwrap().unwrap();
+            // Once, so the shapes matched again have the same fonts as the result.
+            let (scanned, fonts) = (std::rc::Rc::new(std::cell::Cell::new(false)), db.clone());
+            let seen = scanned.clone();
+            super::super::ON_READ.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if !seen.replace(true) && scan {
+                        fonts.catalog().rescan();
+                    }
+                }));
+            });
+            let found = run.search().run_in(&db);
+            super::super::ON_READ.with(|hook| *hook.borrow_mut() = None);
+            assert!(scanned.get(), "{cmd}: the run reads the letters");
+            assert_eq!(found.unwrap().fonts_current_in(&db), !scan, "{cmd}, scanned: {scan}");
+        }
+    }
+}
+
 /// A contour with more elements than a glyph may have has no glyph's key, and can be letters united
 /// into one contour.
 #[test]

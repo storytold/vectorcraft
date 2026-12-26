@@ -25100,7 +25100,8 @@ longer than 0.4 seconds. Selected images are traced on that thread too, includin
 shapes are matched and the letters that touch or are united are read there.
 Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage, font search
 before its next file or the reading of letters before its next part, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts and letters the
-search found, without reading the installed fonts or the letters again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
+search found, without reading the installed fonts or the letters again. If fonts were added, or the installed fonts
+scanned again, while it ran, the search first runs again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
