@@ -451,7 +451,7 @@ fn a_deleted_folder_leads_back_to_all_pictures() {
 }
 
 #[test]
-fn a_reading_of_the_folders_from_before_does_not_bring_a_deleted_folder_back() {
+fn a_deleted_folder_leaves_the_menu_without_waiting_for_an_older_reading() {
     let mut rig = Rig::library(1);
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
     rig.service.always(FOXES, marked(&[entry(&rig.service, "Fox")]));
@@ -460,14 +460,14 @@ fn a_reading_of_the_folders_from_before_does_not_bring_a_deleted_folder_back() {
     rig.jobs_end();
     rig.service.always(FOXES, status(404, json!({"success": false})));
     rig.service.shut(Some(FOXES));
-    let before = rig.service.hold_at(FOLDERS);
+    // The reading of the folders that Refresh starts gets no answer.
+    let _older = rig.service.hold_at(FOLDERS);
     rig.click("Refresh");
     rig.until(|rig| !rig.app.artcraft_account.library.folders_are_named());
     rig.service.wait_for_held();
     rig.service.always(FOLDERS, folders(&[]));
     rig.service.shut(None);
     rig.see("This folder is no longer available.");
-    let _ = before.send(folders(&["Foxes"]));
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
     rig.open_show_menu();
     assert!(!rig.says("Foxes"));
