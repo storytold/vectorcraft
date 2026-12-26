@@ -654,3 +654,29 @@ fn thin_scattered_art_can_be_sampled_within_render_limits() {
         }
     }
 }
+
+#[test]
+fn sampling_charges_the_display_and_ink_passes() {
+    use vectorcraft_doc::ColorMode;
+    use vectorcraft_effects::render_allowance::{Allowance, with_allowance};
+
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for mono in [false, true] {
+            for clip in [false, true] {
+                let (mut d, mut n) = doc(10.0, 10.0, json!({}));
+                d.color_mode = mode;
+                n.appearance.effects.clear();
+                let mut ht = Halftone::from_params(&json!({}));
+                ht.mono = mono;
+                ht.clip = clip;
+                let display = if mode == ColorMode::Cmyk { 2 } else { 1 };
+                let passes = if mono { display } else { 2 } + if clip { display } else { 0 };
+                let allowance = Allowance { images: 1, pixels: 10 * 10 * passes, refused: false };
+                let (read, left) = with_allowance(allowance, || super::read(&d, vec![n], &ht, Rect::new(10.0, 10.0, 20.0, 20.0), 1.0, false));
+                assert!(read.is_some());
+                assert!(!left.refused);
+                assert_eq!(left.pixels, 0, "{mode:?}, mono {mono}, clip {clip}");
+            }
+        }
+    }
+}

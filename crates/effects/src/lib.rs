@@ -52,6 +52,7 @@ mod placed;
 mod placement;
 pub mod preview;
 mod raster;
+pub mod render_allowance;
 mod reshape;
 mod revolve;
 mod solids;
