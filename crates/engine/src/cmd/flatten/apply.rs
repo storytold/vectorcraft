@@ -373,18 +373,33 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
     };
     let mut known: HashMap<NodeId, Option<Rect>> = HashMap::new();
     let mut clip_bounds = |id: NodeId| *known.entry(id).or_insert_with(|| clip_bounds(id));
+    let symbols = d.symbol_boxes();
     let reaches = roots.iter().zip(ids).map(|(root, &id)| {
         let shows = !shows_nothing(src, id, root) || (src.is_visible(id) && clear_shape(src, id).shows());
-        let own = reach(root).filter(|_| shows)?;
+        let own = craft_geom::union_opt(reach(root), placed_bounds(root, &symbols)).filter(|_| shows)?;
         let clipped = clip_ancestors(src, id).into_iter().try_fold(own, |r, clip| clip_bounds(clip).map(|b| r.intersect(b)))?;
         (clipped.area() > 0.0).then_some(clipped)
     });
     let reaches: Vec<Option<Rect>> = reaches.collect();
+    drop(symbols);
     note_past_shared_limit(d, &roots, &reaches, faces, &mut incomplete, o);
     if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
         *children = roots;
     }
     incomplete
+}
+
+/// The visual bounds of the visible art of `n`, its symbol instances measured by their art in `symbols`.
+fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rect> {
+    if !n.visible || n.is_guide() {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, placed_bounds(c, symbols)))
+        }
+        _ => n.visual_bounds_with(symbols),
+    }
 }
 
 /// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
@@ -4941,6 +4956,20 @@ mod tests {
             effects::with_repeater_allowance(cost, note);
             assert_eq!(incomplete, expected, "see-through: {see_through}");
         }
+    }
+
+    /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.
+    #[test]
+    fn placed_bounds_hold_the_visible_art_of_symbols() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), Appearance::default());
+        let (art, mut hidden) = (square(0.0), square(500.0));
+        hidden.visible = false;
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let xf = Affine::translate((100.0, 0.0));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(instance), Arc::new(hidden)]);
+        assert_eq!(placed_bounds(&group, &d.symbol_boxes()), Some(Rect::new(100.0, 0.0, 140.0, 40.0)));
     }
 
     /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
