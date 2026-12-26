@@ -125,7 +125,8 @@ fn every_spec_matches_a_prefs_field_and_back() {
         // Defaults validate against their own spec.
         assert!(validate(sp.key, &obj[sp.key]).is_ok(), "default of `{}` fails validation", sp.key);
     }
-    for k in obj.keys() {
+    // `defaultsVersion` says which defaults the file was saved with; it is not a preference to set.
+    for k in obj.keys().filter(|k| *k != "defaultsVersion") {
         assert!(PREF_SPECS.iter().any(|s| s.key == k) || PREF_GROUPS.contains(&k.as_str()), "Prefs field `{k}` has no spec");
     }
     for c in PREF_CATEGORIES {

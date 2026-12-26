@@ -762,7 +762,7 @@ impl Renderer {
         };
         let sx = image.width as f64 / pm.width().max(1) as f64;
         let sy = image.height as f64 / pm.height().max(1) as f64;
-        let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+        let quality = if f.opts.smooths_image(f.view * xf) { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
         ctx.set_paint(vello_cpu::Image {
             image: vello_cpu::ImageSource::Pixmap(pm),
             sampler: peniko::ImageSampler { quality, ..Default::default() },

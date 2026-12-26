@@ -1142,7 +1142,7 @@ impl Renderer {
         }
         if hashed.images {
             let o = f.opts;
-            (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.trace_views, o.progressive_placed).hash(&mut h);
+            (doc.images, self.dim_images.map(f32::to_bits), o.image_smoothing(), o.trace_views, o.progressive_placed).hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             (o.mark_undecoded_images, o.hard_image_masks).hash(&mut h);
@@ -1185,7 +1185,7 @@ impl Renderer {
             ));
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
             let overprints = crate::proof::overprints(f.opts);
-            (vectorcraft_text::layout_inputs(), overprints, highlights, o.smooth_images).hash(&mut h);
+            (vectorcraft_text::layout_inputs(), overprints, highlights, o.image_smoothing()).hash(&mut h);
             if overprints {
                 f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
             }

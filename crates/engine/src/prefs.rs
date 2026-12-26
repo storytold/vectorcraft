@@ -607,7 +607,7 @@ pub struct Prefs {
     /// `smooth_bitmaps` applies, in Pixel Preview too.
     pub anti_aliased_bitmaps: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
-    /// larger than their pixels are smoothed (on by default); off, each of their pixels shows as a
+    /// larger than their pixels are smoothed; off, the default, each of their pixels shows as a
     /// hard-edged square (#10712). It applies whenever Pixel Preview does not draw its own pixel
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
@@ -784,6 +784,11 @@ pub struct Prefs {
     /// field: resetting the preferences keeps it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tool_settings_version: u32,
+    /// The version of the defaults these preferences were saved with: [`DEFAULTS_VERSION`], or 0
+    /// when they were saved without one. [`Prefs::migrate_defaults`] updates older ones once. Not a
+    /// Preferences dialog field: resetting the preferences keeps it.
+    #[serde(default)]
+    pub defaults_version: u32,
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
@@ -933,6 +938,10 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
+/// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
+pub const DEFAULTS_VERSION: u32 = 1;
+
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
@@ -964,6 +973,17 @@ impl Prefs {
             saved.insert("pickColorFrom".into(), Value::from("swatches"));
         }
         self.mark_tool_settings_current();
+    }
+
+    /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
+    /// Every preference is saved with its value, changed or not, so before version 1 a saved
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
+    /// this one is kept.
+    pub fn migrate_defaults(&mut self) {
+        if self.defaults_version < 1 {
+            self.smooth_bitmaps = false;
+        }
+        self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
 
     /// Record that [`Self::tool_settings`], when any is stored, is in this version's form.
@@ -1241,7 +1261,7 @@ impl Default for Prefs {
             pdf_import_embedded_fonts: true,
             svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
-            smooth_bitmaps: true,
+            smooth_bitmaps: false,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             pdf_text_as_for_ai: false,
@@ -1294,6 +1314,7 @@ impl Default for Prefs {
             show_on_shape_creation: false,
             tool_settings: Default::default(),
             tool_settings_version: 0,
+            defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),

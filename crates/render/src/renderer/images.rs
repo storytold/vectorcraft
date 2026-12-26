@@ -302,8 +302,8 @@ impl Renderer {
                 f64::from(ay + u32::from(pm.height())) * sy,
             )
             .intersect(rect);
-            let quality =
-                if f.opts.smooth_images && !pixelated && !hard && !bilevel { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+            let smooth = f.opts.smooths_image(f.view * im.xf) && !pixelated && !hard && !bilevel;
+            let quality = if smooth { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
             let sampler = peniko::ImageSampler { quality, ..Default::default() };
             ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
             match area {
