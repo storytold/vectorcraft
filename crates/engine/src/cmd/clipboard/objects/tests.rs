@@ -1649,7 +1649,7 @@ fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
 }
 
 /// 256 placed documents fill the room for PNGs. Each copy in a Repeater counts, and so does one in a
-/// mask or in the art of a symbol. A hidden one in a group does not count.
+/// mask, in the art of a symbol or hidden in a group.
 #[test]
 fn placed_files_charge_png_work_through_containers() {
     use super::budget::{NoRoom, SymbolBudget};
@@ -1659,7 +1659,7 @@ fn placed_files_charge_png_work_through_containers() {
     let placed = clip.nodes[0].clone();
     let mut hidden = placed.clone();
     hidden.visible = false;
-    let group = Node::group(NodeId(9002), vec![Arc::new(placed.clone()), Arc::new(hidden)]);
+    let group = Node::group(NodeId(9002), vec![Arc::new(hidden)]);
     let repeat = Node::new(NodeId(9003), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(group.clone())], 3, Some(40.0))));
     let mut masked = Node::group(NodeId(9004), vec![]);
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new(repeat.clone(), true)));

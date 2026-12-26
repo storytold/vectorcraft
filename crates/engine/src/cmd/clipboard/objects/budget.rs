@@ -141,10 +141,11 @@ impl SymbolBudget {
     /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
     /// holds its art and with what the instances in that art show, all the way down. What a Repeat holds
     /// counts for each of its copies. With `drawn`, what a PNG of `n` draws: placed documents count too
-    /// ([`PLACED_FILE_OBJECTS`]), and hidden members and disabled opacity masks do not.
+    /// ([`PLACED_FILE_OBJECTS`]), and disabled opacity masks do not. Hidden members count, because the
+    /// steps of a blend draw them.
     fn shown(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
         let mut all = 0_u64;
-        for c in n.children().into_iter().flatten().filter(|c| !drawn || c.visible) {
+        for c in n.children().into_iter().flatten() {
             all = all.saturating_add(self.shown(doc, c, drawn));
         }
         match &n.kind {
@@ -221,7 +222,7 @@ pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
     weight_for(doc, n, false)
 }
 
-/// [`weight`], without the hidden members and disabled opacity masks when `drawn`.
+/// [`weight`], without the disabled opacity masks when `drawn`.
 fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
     let more = match &n.kind {
         NodeKind::Path { path, .. } => anchor_objects(path),
@@ -232,7 +233,7 @@ fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
         _ => 0,
     };
     let mut total = (more as u64).saturating_add(1);
-    for child in n.children().into_iter().flatten().filter(|c| !drawn || c.visible) {
+    for child in n.children().into_iter().flatten() {
         total = total.saturating_add(weight_for(doc, child, drawn));
     }
     if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
