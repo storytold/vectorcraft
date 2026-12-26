@@ -1213,6 +1213,21 @@ fn automation_does_not_uncover_a_library_that_is_behind_a_tab_or_minimized() {
 }
 
 #[test]
+fn a_command_before_the_person_uncovers_the_library_does_not_blank_it() {
+    let mut rig = Rig::with_lakes(1);
+    rig.open_library();
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    rig.settle();
+    rig.app.run("select.all", json!({})).unwrap();
+    assert!(!rig.library_showing());
+    // What a click on the tab does.
+    let to_front = craft::behavior::dock::Action::activate(ARTCRAFT_LIBRARY_ID.to_owned());
+    crate::panel_docking::apply(&mut rig.app, None, vec![to_front]).unwrap();
+    assert!(rig.library_showing() && !crate::artcraft_account::library_comes_by_automation(&rig.app));
+}
+
+#[test]
 fn an_injected_click_on_the_tab_does_not_uncover_the_library() {
     let mut rig = Rig::library(1);
     rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();

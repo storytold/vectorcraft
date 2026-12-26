@@ -877,6 +877,10 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 /// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
+    // Every command comes here, also the person's.
+    if changes.is_empty() {
+        return None;
+    }
     let error = crate::panel_docking::keeping_artcraft_library_shut(app, true, |app| {
         changes.iter().find_map(|change| apply_script_change(app, change).err())
     })?;
