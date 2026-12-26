@@ -1882,7 +1882,7 @@ impl<'a> Reader<'a> {
             }
             // Three levels: the clipping path, the group of the frames and a frame.
             if at + over + 3 > vectorcraft_doc::MAX_DEPTH && holds_linked_group(n, &self.linked_clips) {
-                let frames = take_deep_type(n, (&self.linked_clips, &self.masked_looks), &mut self.legacy_slot_ids, copies);
+                let frames = take_deep_type(n, false, (&self.linked_clips, &self.masked_looks), &mut self.legacy_slot_ids, copies);
                 // With no part left it isn't a clipping path over the next ones.
                 over += usize::from(frames.is_some());
                 apart.insert(*i, frames);
@@ -4219,6 +4219,14 @@ fn clips_alone(n: &Node) -> bool {
 /// Give `n`, type taken out of `group`, what every object of the group gets when it goes: its transparency, text wrap and
 /// opacity mask.
 fn take_shared(n: &mut Node, group: &Node) {
+    take_look(n, group);
+    if let Some(mask) = &group.extras().mask {
+        n.extras_mut().mask = Some(mask.clone());
+    }
+}
+
+/// Give `n`, type taken out of `group`, the transparency and the text wrap of the group.
+fn take_look(n: &mut Node, group: &Node) {
     // As in [`Reader::ungrouped_type`], which leaves Knockout Group out too.
     n.opacity *= group.opacity;
     if group.blend != BlendMode::Normal || group.isolate {
@@ -4226,12 +4234,8 @@ fn take_shared(n: &mut Node, group: &Node) {
     }
     n.isolate |= group.isolate;
     n.knockout_shape |= group.knockout_shape;
-    let of = group.extras();
-    if let Some(wrap) = of.wrap {
+    if let Some(wrap) = group.extras().wrap {
         n.extras_mut().wrap = Some(wrap);
-    }
-    if let Some(mask) = &of.mask {
-        n.extras_mut().mask = Some(mask.clone());
     }
 }
 
@@ -4255,11 +4259,14 @@ fn holds_linked_group(n: &Node, linked: &HashMap<NodeId, NodeId>) -> bool {
 /// Take the groups of linked type out of `shape`, a clipping path made of type and paths ([`Reader::type_compound`]) → their
 /// frames, which go after it. Beside paths the other type goes too, and `shape` is the path or the compound path that they
 /// are without type: it is less deep, and can be read as one with other clipping paths. Without paths, the other type still
-/// clips. The frames that go get the transparency, the text wrap and the opacity mask of `shape` ([`take_shared`]), which
-/// keeps its own. `None` when no part is left: the frames stay in `shape`, which is no clipping path then. `linked`: the
-/// frames of such type; `looks`, `ids` and `copies`: as in [`linked_type_frames`].
+/// clips. What goes gets the transparency, the text wrap and the opacity mask of `shape` ([`take_shared`]), which keeps its
+/// own. Other type without a mask of its own gets that mask when it goes right `beside` the shape, as deep as the shape's:
+/// elsewhere the mask can be too deep for the document, which counts that of other type. `None` when no part is left: the
+/// frames stay in `shape`, which is no clipping path then. `linked`: the frames of such type; `looks`, `ids` and `copies`: as
+/// in [`linked_type_frames`].
 fn take_deep_type(
     shape: &mut Node,
+    beside: bool,
     (linked, looks): (&HashMap<NodeId, NodeId>, &std::collections::BTreeMap<NodeId, Node>),
     ids: &mut HashMap<NodeId, NodeId>,
     copies: &mut usize,
@@ -4277,15 +4284,19 @@ fn take_deep_type(
     }
     // The parts are shown and unlocked in `shape`, which has the state that the file gives them all.
     if !rest.is_empty() {
-        let frames = art.iter().filter(|n| linked.contains_key(&n.id)).count();
-        *copies = copies.saturating_add(shared_weight(shape, looks).saturating_mul(frames));
+        let (whole, wrap) = (shared_weight(shape, looks), usize::from(shape.extras().wrap.is_some()));
         for n in &mut art {
             let n = Arc::make_mut(n);
             n.visible &= shape.visible;
             n.locked |= shape.locked;
             // An opacity mask can be too deep for other type, where the file would be refused ([`deepest`]).
-            if linked.contains_key(&n.id) {
+            // Other type has one mask of its own already or none.
+            let masked = linked.contains_key(&n.id) || (beside && n.extras().mask.is_none());
+            *copies = copies.saturating_add(if masked { whole } else { wrap });
+            if masked {
                 take_shared(n, shape);
+            } else {
+                take_look(n, shape);
             }
         }
     }
@@ -4337,7 +4348,7 @@ fn unclip_linked_type(
         && *clip
         && let Some(shape) = children.first_mut().filter(|c| holds_linked_group(c, linked))
     {
-        let frames = take_deep_type(Arc::make_mut(shape), (linked, looks), ids, copies);
+        let frames = take_deep_type(Arc::make_mut(shape), true, (linked, looks), ids, copies);
         *clip = frames.is_some();
         children.splice(1..1, frames.into_iter().flatten());
         any = true;
@@ -4589,6 +4600,39 @@ mod tests {
             assert_eq!(matches!(shape.kind, NodeKind::Compound { .. }), any && paths > 0, "{paths} paths, at {level}");
             assert_eq!(shape.children().unwrap().iter().map(|n| n.extras().shape_mode).collect::<Vec<_>>(), modes, "{paths} paths, at {level}");
         }
+    }
+
+    /// Other type that leaves a clipping path with linked type keeps the transparency and the text wrap of that path, which
+    /// count for it too. It has the opacity mask where it goes right beside the path, as deep as the path's own.
+    #[test]
+    fn other_type_that_leaves_a_clipping_path_keeps_its_look() {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let linked: HashMap<NodeId, NodeId> = [12, 13].map(|id| (NodeId(id), NodeId(13))).into();
+        // The wrap and the one object of the mask's art count for each frame, and for the other type what it has.
+        for (beside, weight) in [(true, 6), (false, 5)] {
+            let text = Node::new(NodeId(16), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "A", Default::default()))));
+            let mut shape = group_of(10, vec![group_of(11, vec![leaf(12), leaf(13)], false), text, leaf(14)], false);
+            (shape.opacity, shape.blend, shape.isolate) = (0.5, BlendMode::Multiply, true);
+            shape.extras_mut().wrap = Some(TextWrap { offset: 3.0, invert: false });
+            shape.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf(30), true)));
+            let mut copies = 0;
+            let art = take_deep_type(&mut shape, beside, (&linked, &Default::default()), &mut HashMap::new(), &mut copies).unwrap();
+            assert_eq!(art.iter().map(|n| n.id.0).collect::<Vec<_>>(), [12, 13, 16], "beside: {beside}");
+            for n in &art {
+                let look = (n.opacity, n.blend, n.isolate, n.extras().wrap.map(|w| w.offset));
+                assert_eq!(look, (0.5, BlendMode::Multiply, true, Some(3.0)), "{:?}, beside: {beside}", n.id);
+                assert_eq!(n.extras().mask.is_some(), beside || n.id != NodeId(16), "{:?}, beside: {beside}", n.id);
+            }
+            assert_eq!(copies, weight, "beside: {beside}");
+        }
+        // Type with an opacity mask of its own keeps it.
+        let mut text = Node::new(NodeId(16), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "A", Default::default()))));
+        text.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf(31), true)));
+        let mut shape = group_of(10, vec![group_of(11, vec![leaf(12), leaf(13)], false), text, leaf(14)], false);
+        shape.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf(30), true)));
+        let art = take_deep_type(&mut shape, true, (&linked, &Default::default()), &mut HashMap::new(), &mut 0).unwrap();
+        let masks: Vec<_> = art.iter().map(|n| n.extras().mask.as_ref().map(|m| m.art.id.0)).collect();
+        assert_eq!(masks, [Some(30), Some(30), Some(31)]);
     }
 
     /// A compound path of one path, as the reader makes of the paths beside type in a compound path. The path has the next id.
