@@ -705,13 +705,13 @@ fn warped_images_keep_document_keys_and_hidden_images_apart() {
     let mut warped = crate::reshape::WarpedImages::new();
     warped.reserve(&layer);
     crate::reshape::mark_warped_images(&mut layer, &lift, &none, false, &mut 0, &mut warped);
-    assert_eq!(warped.bounds(&layer), before);
+    assert_eq!(warped.bounds(None, &layer), before);
     // A shown image is measured by the pieces it is cut into.
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2)]);
     let mut warped = crate::reshape::WarpedImages::new();
     warped.reserve(&art);
     crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
-    let measured = warped.bounds(&art);
+    let measured = warped.bounds(None, &art);
     crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
     assert_eq!(measured, art.geometric_bounds());
     assert!(measured.is_some_and(|b| b.y0 < -3.9), "{measured:?}");

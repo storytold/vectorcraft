@@ -16943,7 +16943,8 @@ clips them add no reach past its boundary, or past the shape a distorted boundar
 effects, such as a Drop Shadow, still do. An object that holds
 Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
 envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
-of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+of their own, and the art of at most 4,096 symbol instances is measured. In an image that Transform effects after a
+Rasterize effect place several times, both count once for all the places. All the passes, with every place, together take at most
 2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
 makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
@@ -19494,16 +19495,18 @@ on the same object, or its own grid exceeds the size limits, Expand Appearance r
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
-When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
-they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
-copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image or a
+symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
+on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
 raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type and
-images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
-a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
-its inline graphics.
+Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
+or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
+frame, without its inline graphics. When a fill or stroke of the object that paints has a raster effect of its own,
+such as Drop Shadow, the canvas still moves the image with its pixel grid, but PDF export, SVG export and Expand
+Appearance make a new image of the result on a grid square to the page.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
@@ -19533,8 +19536,9 @@ the earlier ones inside it. The 1,001 places are then counted from that Rasteriz
 image an earlier one is inside, with each Rasterize after a Transform effect counted as a raster effect. At most
 eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
-As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
-with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
+place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
+the instance. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
