@@ -690,15 +690,35 @@ pub(crate) fn selected_spines(cx: &ToolContext) -> Vec<(NodeId, PathData)> {
 /// The spine point under `p` that no mask hides ([`Masks`]): (blend, anchor, where it is). While one
 /// of a blend's key objects is selected, the canvas marks its whole spine, so each point of it counts;
 /// for a key that is itself a blend, the canvas marks that blend's spine instead.
+///
+/// The spine stays at the blend's own place, also where geometry effects draw the blend elsewhere
+/// ([`drawn_by_effects`]). The canvas shows only the spine of a blend that is selected or has a
+/// selected key, so any other blend that such effects draw takes the press only where its art is
+/// drawn frontmost under `p`, whatever the preferences for selecting objects are.
 fn hit_spine_point(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, Point)> {
     let masks = Masks::new(cx);
     let is_blend = |id: NodeId| cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
+    let under =std::cell::LazyCell::new(|| {
+        let drawn = vectorcraft_doc::hit::HitOptions { path_only: false, type_path_only: false, painted_live_art_only: true, ..cx.hit_options() };
+        hit_test(cx.doc, p, drawn)
+    });
+    let shows_spine = |id: NodeId| cx.selection.contains(id) || cx.selection.objects.iter().any(|key| cx.doc.parent_of(*key) == Some(id));
+    let takes =
+        |id: NodeId| shows_spine(id) || !drawn_by_effects(cx, id) || under.as_ref().is_some_and(|hit| hit.leaf == id || hit.ancestry.contains(&id));
     spines(cx).into_iter().find_map(|(id, path)| {
         let shows = masks.show(id);
         let marked = || cx.selection.objects.iter().any(|key| cx.doc.parent_of(*key) == Some(id) && !is_blend(*key));
         let (_, ai, a) = path.anchors().find(|(_, _, a)| a.p.distance(p) <= tol && (shows(drawn_transform(cx.doc, id) * a.p) || marked()))?;
-        Some((id, ai, a.p))
+        takes(id).then_some((id, ai, a.p))
     })
+}
+
+/// Do geometry effects of object `id`, or of a group or layer that holds it, reshape or move it on the
+/// canvas? Outline view draws no effects, nor does a layer whose Preview is off, on itself or inside it.
+fn drawn_by_effects(cx: &ToolContext, id: NodeId) -> bool {
+    let Some(chain) = cx.doc.ancestry(id).filter(|_| !cx.outline) else { return false };
+    let nodes = chain.iter().filter_map(|a| cx.doc.node(*a));
+    nodes.take_while(|n| !matches!(n.kind, NodeKind::Layer { preview: false, .. })).any(|n| vectorcraft_effects::has_geometry(&n.appearance.effects))
 }
 
 /// The segment of a selected blend's spine passing within `tol` of `p`: (blend, segment, t, whether
@@ -1550,8 +1570,7 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
 /// whole, each where it is drawn: as Use Preview Bounds says for where it goes, and their geometric
 /// bounds for its Smart Guides.
 fn partial_grid(cx: &ToolContext) -> MoveSnap {
-    let shown = drawn::shown_selection(cx.doc, cx.selection);
-    let bounds = |m| vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown, m);
+    let bounds = |m| vectorcraft_effects::preview::drawn_anchor_bounds_with(cx.selection, cx.doc, m);
     MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(cx.edges_measure()))
 }
 

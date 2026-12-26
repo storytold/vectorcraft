@@ -19,7 +19,7 @@ use crate::{
 };
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
+pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
