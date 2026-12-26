@@ -90,7 +90,7 @@ fn slot(n: &El) -> Option<usize> {
 
 /// Adds the section properties in the paragraphs of `n`, those that [`Reader::block`] reads outside
 /// tables, to `ends`, each with whether its paragraph mark was deleted or moved away.
-fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<(Option<&'a El>, bool)>) {
+pub(super) fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<(Option<&'a El>, bool)>) {
     if depth > MAX_DEPTH {
         return;
     }

@@ -46,7 +46,8 @@
 //!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas,
 //!   and that of a DrawingML table ([`shape_text`]), is that of a text box too.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
-//!   boxes, and their automatic marks are text, at the reference and in the note.
+//!   boxes, and their automatic marks are text, at the reference and in the note, with the number
+//!   formats, starting numbers and restarts of the document ([`numbers`]).
 //! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
 //!   once, after the notes, and a page number in it is the result its field holds.
 //! - Symbol characters (`w:sym`, [`symbols`]): each one is its character in the font it names.
@@ -66,10 +67,10 @@
 //! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
 //! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
 //! can't be read. Settings that only the page background asks for come after the headers and footers,
-//! whose text is placed. A document whose package lacks the numbering, styles or theme part that a
-//! relationship names is placed without what that part holds, with a warning. Tables, content controls
-//! and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested
-//! deeper.
+//! whose text is placed. Notes are numbered without settings that can't be read, with a warning. A
+//! document whose package lacks the numbering, styles or theme part that a relationship names is placed
+//! without what that part holds, with a warning. Tables, content controls and other containers nested
+//! more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
@@ -87,6 +88,7 @@ mod headers;
 mod lists;
 mod merged;
 mod notes;
+mod numbers;
 pub(super) mod pictures;
 mod shape_text;
 mod symbols;
@@ -223,6 +225,9 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     // text boxes are placed, share their limits with those of the theme and the picture bullets.
     let alone = !theme_drawings.into_iter().chain(numbering_drawings).any(pictures::shown_in_other_parts);
     notes = notes::read(&zip, &main, body.map(|body| r.refers(body, alone)).unwrap_or_default(), &mut room, cmd);
+    // The settings are read for the notes only when there are some to place.
+    let noted = notes.iter().flatten().any(|part| part.is_ok());
+    let note_numbers = if noted { numbers::read(&zip, &main, &doc, &mut room, cmd) } else { numbers::Numbering::default() };
     headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
     let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
     // The pictures of the theme and the picture bullets take what the text leaves.
@@ -234,6 +239,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     }
     if let Some(body) = body {
         r.notes = notes::Notes::new(&notes);
+        r.notes.numbering = note_numbers;
         r.pictures.define(body);
         r.block(body, 0);
         r.text_boxes();
@@ -304,13 +310,17 @@ fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cm
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
 }
 
-/// What the settings part (§17.15.1.78) says of how the document's pages look.
+/// What the settings part (§17.15.1.78) says of how the document's pages look and its notes are
+/// numbered.
 #[derive(Clone, Copy, Default)]
 struct Settings {
     /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`, §17.10.1).
     even_and_odd: bool,
     /// The pages show the document's background (`w:displayBackgroundShape`, §17.15.1.25).
     background: bool,
+    /// How the footnotes and the endnotes are numbered (`w:footnotePr`, §17.11.12, and `w:endnotePr`,
+    /// §17.11.4).
+    notes: [numbers::Properties; 2],
 }
 
 /// How much the parts that hold a document's text can unpack to together.
@@ -358,7 +368,11 @@ impl Room {
         };
         let settings = self.read(zip, &name, &["settings"], "the document's settings", cmd)?;
         let is_on = |name: &str| child(&settings, name).is_some_and(on);
-        Ok(Settings { even_and_odd: is_on("evenAndOddHeaders"), background: is_on("displayBackgroundShape") })
+        Ok(Settings {
+            even_and_odd: is_on("evenAndOddHeaders"),
+            background: is_on("displayBackgroundShape"),
+            notes: numbers::Properties::of(Some(&settings)),
+        })
     }
 
     /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
@@ -1050,6 +1064,9 @@ impl<'a> Reader<'a> {
         } else {
             self.joined = Some((self.para, mark));
         }
+        if let Some(ppr) = ppr {
+            self.notes.numbering.end_paragraph(ppr);
+        }
     }
 
     /// Has the paragraph or cell being written got text on its line?
@@ -1212,6 +1229,9 @@ impl<'a> Reader<'a> {
             chars.apply(&props, false);
         }
         for c in r.elements() {
+            if self.full {
+                return;
+            }
             match local(c) {
                 Some("t") => {
                     // A line end in the XML is a space: only `w:br` and `w:cr` break the line.
@@ -1302,6 +1322,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.end_story();
+        self.notes.numbering.in_boxes = true;
         // The next text box is the last one.
         let mut boxes: Vec<&'a El> = self.boxes.drain(..).rev().collect();
         while !self.full

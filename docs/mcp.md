@@ -19998,9 +19998,9 @@ deep, and a document with more than 4 MiB of text (markers placed as text includ
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
 damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
 without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
-whose settings part can't be read is placed too, with a warning when a section has a header or footer for even pages,
-which then have none of their own, and one when the document has a page background other than plain white, which its
-pages may show. A document that names a numbering,
+whose settings part can't be read is placed too, with a warning when it has notes with automatic numbers, which are then
+those of a document without settings (one whose package doesn't have the part has them without this warning), one when a section has a header or footer for even pages, which then have none of their own, and one when the
+document has a page background other than plain white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
 answers `format: "docx"`.
@@ -20040,11 +20040,24 @@ table without text is left out. Table styles, fills and borders are not placed.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
-it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
-iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
-and is not counted. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
-document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
-that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
+it comes right after it. The automatic marks are text, at the reference and in the note, with the number format, the
+starting number and the restarts at sections that the document's settings or the section of the reference give (each
+property of the section in place of the document's), or 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through
+the document. A starting number is that of the document's first note and of the first one after each restart. The formats
+are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
+Numbers in the formats `bullet`, `bahtText`, `dollarText` and `decimalHalfWidth` are 1, 2, 3 for footnotes and endnotes
+alike, without a warning. Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
+(`mc:Fallback`, of the innermost block that has a format VectorCraft has), or else are 1, 2, 3 or i, ii, iii, and the
+warning names each kind of number written in this way once; numbers that restart on each page restart at each section that starts
+on a new page (not at one of the type `continuous` or `nextColumn`), and are named when an earlier note could be on the
+same page; and when the document's settings are there but can't be read, the numbers are those of a document without
+them. A starting number of 0 is 1, and one that isn't a whole number from 0 to 65,535 counts as left out: that of a
+section gives way to the document's, and that of the document to 1. A number format that isn't one of those the file
+format lists counts as left out in the same way, without a warning, unless its compatibility block
+(`mc:AlternateContent`) has a listed one after it, as in `mc:Fallback`, which then counts. A note referred to in a text box counts after the main text's, in the last
+section. These are VectorCraft's own rules. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
+and is not counted. The place of the notes is VectorCraft's own rule. A note is placed once, and another reference to it
+repeats its number. A note that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
 the text of a note, a header or a footer, was left out, and when the footnotes or the endnotes were left out because
 their part is missing, damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB
@@ -20054,7 +20067,8 @@ endnotes are left out. A notes part that the text doesn't refer to, or that is i
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
 count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't placed because an earlier form is. In a
 document with picture bullets, or whose theme has pictures, one in a form that a picture in an earlier form takes the
-place of does count.
+place of does count. When the footnotes or the endnotes that the text refers to can be read, the document's settings take
+theirs after the endnotes.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
@@ -20078,8 +20092,9 @@ type has no pages. A plain white background, or one without a color or another f
 settings aren't read for it. A theme color goes before the color written beside it: one other than `light1` and
 `background1`, or a darker shade of these (`w:themeShade`), isn't plain white. For any background that has a warning,
 `warnings` says that it was left out when the settings show it on the pages (`w:displayBackgroundShape`), and also when
-the settings can't be read, such as when they don't fit in what the other parts leave of the 16 MiB. Unless a section
-has a header or footer for even pages, the settings come after the headers and footers in that.
+the settings can't be read, such as when they don't fit in what the other parts leave of the 16 MiB. Unless the
+text refers to footnotes or endnotes that can be read or a section has a header or footer for even pages, the settings
+come after the headers and footers in that.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol

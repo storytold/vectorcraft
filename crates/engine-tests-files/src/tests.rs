@@ -26,6 +26,7 @@ mod document_move;
 mod docx_backgrounds;
 mod docx_headers;
 mod docx_merged_cells;
+mod docx_note_numbers;
 mod docx_notes;
 mod docx_picture_bullets;
 mod docx_picture_opacity;
