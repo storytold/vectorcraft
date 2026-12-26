@@ -15,6 +15,7 @@ use vectorcraft_doc::{Appearance, Artboard, ArtboardSide, Document, LAYER_COLORS
 use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
+use super::intertwine::Placed;
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, checked_id, checked_ids_param, checked_node, checked_nodes_param, cmd,
     color_value, f64_or, has_doc, has_selection, ids_param, index, object_param, ok, str_param, switch_or,
@@ -834,10 +835,10 @@ fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMo
 /// `top` is: beside it in its layer, or on top of the layer holding its group. The Live Paint groups
 /// and Intertwine groups the rows leave are settled as `layer.move` settles them. Returns its id.
 fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: NodeId, live_paint: LivePaintMove) -> Result<NodeId> {
-    let from: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|id| (*id, d.parent_of(*id))).collect();
     let left = super::intertwine::groups_of(d, ids);
     let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
     let holder = d.layer_containing(top);
+    let placed = Placed::leaving(d, ids, holder);
     let mut layer = make_layer(d, None);
     let lid = layer.id;
     if beside {
@@ -856,7 +857,7 @@ fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: Node
             d.insert(holder, usize::MAX, layer)
         })?;
     }
-    super::intertwine::settle_members(d, &from, &left)?;
+    super::intertwine::settle_members(d, &placed, &left)?;
     live_paint.finish(d, sel, ids)?;
     Ok(lid)
 }
@@ -913,11 +914,15 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
         }
     }
     let Ok(live_paint) = collect_plan(d, &roots, top) else { return false };
-    // Layers and plain groups give up any other row. For a row inside another kind of object, such as
-    // a Repeater, the move is tried on a copy of the document. So it is for a row inside a Shaper
-    // Group or a Live Paint group that may have nothing left to be made again from
-    // ([`draws_without`]). A Shaper Group left with no original shape is removed there too, which
-    // can take a Template Repeater's last source.
+    can_leave(d, &roots, |copy| collect_rows(copy, &mut Selection::default(), &roots, top, live_paint))
+}
+
+/// Whether the rows `roots` ([`row_roots`]) can go where `leave` moves them in a document. Layers and
+/// plain groups give up any row. For a row inside another kind of object, such as a Repeater, `leave`
+/// is tried on a copy of the document. So it is for a row inside a Shaper Group or a Live Paint group
+/// that may have nothing left to be made again from ([`draws_without`]). A Shaper Group left with no
+/// original shape is removed there too, which can take a Template Repeater's last source.
+pub(super) fn can_leave<T>(d: &Document, roots: &[NodeId], leave: impl FnOnce(&mut Document) -> Result<T>) -> bool {
     let moved: HashSet<NodeId> = roots.iter().copied().collect();
     let gives_up =
         |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && draws_without(n, &moved));
@@ -926,11 +931,9 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
     if above.iter().all(gives_up) {
         return true;
     }
-    let mut copy = Document::clone(d);
+    let mut copy = d.clone();
     copy.clear_checked_templates();
-    collect_rows(&mut copy, &mut Selection::default(), &roots, top, live_paint).is_ok()
-        && super::shaper::refresh(d, &mut copy).is_ok()
-        && copy.recheck_template_sources().is_ok()
+    leave(&mut copy).is_ok() && super::shaper::refresh(d, &mut copy).is_ok() && copy.recheck_template_sources().is_ok()
 }
 
 /// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
@@ -1129,7 +1132,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Where each moved row comes from (a copy has a new id, so it comes from nowhere), and the
     // Intertwine groups it leaves.
-    let from: std::collections::HashMap<NodeId, Option<NodeId>> = ids.iter().map(|i| (*i, d.parent_of(*i))).collect();
+    let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     let moved = s.edit(label, |d, sel| {
         // A copy takes nothing from where it is.
@@ -1140,7 +1143,12 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &ids {
                     let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
                     // A copied layer's ruler guides are copied with it.
-                    nodes.push(Arc::new(d.reid(&n)));
+                    let mut n = d.reid(&n);
+                    // A copy outside the live object or compound path the row is in has its text wrap.
+                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                        n.extras_mut().wrap = Some(wrap);
+                    }
+                    nodes.push(Arc::new(n));
                 }
                 nodes
             } else {
@@ -1168,8 +1176,8 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
             if copy {
                 super::typecmd::refresh_bounds_of(d, &out);
             }
-            let placed: Vec<(NodeId, Option<NodeId>)> = out.iter().map(|o| (*o, from.get(o).copied().flatten())).collect();
-            super::intertwine::settle_members(d, &placed, &left)?;
+            let copies: Vec<Placed> = if copy { out.iter().copied().map(Placed::copy).collect() } else { vec![] };
+            super::intertwine::settle_members(d, if copy { &copies } else { &rows }, &left)?;
             Ok(out)
         })?;
         let out = live_paint.finish(d, sel, &out)?;
@@ -1200,8 +1208,8 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
 /// before the move, which refuses what does not go there, then applied inside an edit.
 pub(super) struct NodeMove {
     id: NodeId,
-    /// The container the object leaves.
-    from: Option<NodeId>,
+    /// The object with the container it leaves.
+    placed: Vec<Placed>,
     parent: Option<NodeId>,
     index: usize,
     /// The compound path the object, a path, goes into.
@@ -1263,7 +1271,7 @@ impl NodeMove {
         }
         let live_paint = LivePaintMove::plan(d, &[id], parent, false)?;
         let left = super::intertwine::groups_of(d, &[id]);
-        Ok(Self { id, from, parent, index, into, paint, from_aligned, out_of, left, live_paint })
+        Ok(Self { id, placed: Placed::leaving(d, &[id], parent), parent, index, into, paint, from_aligned, out_of, left, live_paint })
     }
 
     /// The name of the undo step of a move by itself.
@@ -1275,7 +1283,7 @@ impl NodeMove {
     /// alignment it has in its new place. Objects of `sel` that the move left hidden, locked or gone
     /// are deselected.
     pub(super) fn apply(self, d: &mut Document, sel: &mut Selection) -> Result<()> {
-        let Self { id, from, parent, index, into, paint, from_aligned, out_of, left, live_paint } = self;
+        let Self { id, placed, parent, index, into, paint, from_aligned, out_of, left, live_paint } = self;
         d.keep_template_sources(&[id], |d| d.move_node(id, parent, index))?;
         if let Some((c, appearance)) = paint
             && let Some(n) = d.node_mut(c)
@@ -1311,7 +1319,7 @@ impl NodeMove {
                 m.extras_mut().pixel_aligned = true;
             }
         }
-        super::intertwine::settle_members(d, &[(id, from)], &left)?;
+        super::intertwine::settle_members(d, &placed, &left)?;
         live_paint.finish(d, sel, &[id])?;
         sel.prune(d);
         sel.deselect_uneditable(d);
