@@ -60,7 +60,7 @@ pub fn tone_curve_points(v: Option<&Value>) -> Vec<(f32, f32)> {
 struct Tone {
     color: Color,
     /// `color`'s inks through the active color settings ([`Color::inks`]), or black ink alone for RGB
-    /// black: what several tones mix in.
+    /// black: what several tones mix in. Zeros for a tone on its own, which mixes with nothing.
     cmyk: [f32; 4],
     /// The swatch the colour is of, if any.
     swatch: Option<String>,
@@ -80,7 +80,7 @@ pub struct Duotone {
 impl Duotone {
     /// `None` without an active tone (the effect then leaves the colours as they are).
     pub(crate) fn parse(p: &Value) -> Option<Self> {
-        let tones: Vec<Tone> = p
+        let mut tones: Vec<Tone> = p
             .get("tones")
             .and_then(Value::as_array)
             .into_iter()
@@ -89,16 +89,20 @@ impl Duotone {
             .filter(|t| t.is_object() && flag(t, "active", true))
             .map(|t| {
                 let color = finite(color_param(t, Color::BLACK));
-                // A tone stands for an ink, so black, the dialog's first tone, is the black ink.
-                let inks = if color == Color::BLACK { [0.0, 0.0, 0.0, 1.0] } else { color.inks() };
-                let cmyk = inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
                 let pts = tone_curve_points(t.get("curve"));
                 let swatch = t.get("swatch").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-                Tone { color, cmyk, swatch, curve: sample(|x| curve_at(&pts, x)) }
+                Tone { color, cmyk: [0.0; 4], swatch, curve: sample(|x| curve_at(&pts, x)) }
             })
             .collect();
         if tones.is_empty() {
             return None;
+        }
+        if tones.len() > 1 {
+            for tone in &mut tones {
+                // A tone stands for an ink, so black, the dialog's first tone, is the black ink.
+                let inks = if tone.color == Color::BLACK { [0.0, 0.0, 0.0, 1.0] } else { tone.color.inks() };
+                tone.cmyk = inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+            }
         }
         let mut d = Duotone { tones, skip_spot: flag(p, "skipSpot", false), rgb: Arc::new([]) };
         d.rgb = (0..LUT).map(|i| d.mix(i as f32 / (LUT - 1) as f32).to_rgb()).collect();
