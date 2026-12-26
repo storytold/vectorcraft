@@ -59,6 +59,7 @@ use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, sc
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::drawn::{shown_selection, transform_on_canvas};
+use crate::fit_text::DistanceDrag;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{
@@ -276,6 +277,8 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
+    /// The move drags text that follows a path, which changes its distance from the path.
+    distance_drag: Option<DistanceDrag>,
     /// The move's last preview showed a copy ([`ToolContext::drag_copies`]).
     move_copies: bool,
     /// Pattern mode used for the most recent bounding-box preview.
@@ -2897,7 +2900,9 @@ impl Tool for SelectionTool {
             State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
-            State::Moving { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
+            State::Moving { began: true, .. } if self.distance_drag.is_none() && cx.drag_copies(m.alt, self.move_copies) => {
+                return Cursor::SelectionCopy;
+            }
             State::Moving { began: true, .. } => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             State::Corner(_) => return Cursor::CornerRadius,
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
@@ -3417,7 +3422,7 @@ pub(crate) fn is_area_type(n: &vectorcraft_doc::Node) -> bool {
 /// Is `n` type on a path outside perspective (Direct Selection drags its path's anchors)?
 pub(crate) fn is_path_type(n: &vectorcraft_doc::Node) -> bool {
     n.extras().perspective.is_none()
-        && matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }))
+        && matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && t.fitted.is_none())
 }
 
 /// Can `n` be a frame of a thread: area type or type on a path, outside perspective?
@@ -3705,6 +3710,20 @@ impl SelectionTool {
             if p.distance(press) < Self::drag_threshold(cx) {
                 return out;
             }
+            self.distance_drag = if copy || exclude.is_some() { None } else { DistanceDrag::at(cx, press) };
+            if self.distance_drag.is_some() {
+                out.push(Action::Begin("Path Text Distance".into()));
+            }
+        }
+        if let Some(drag) = &mut self.distance_drag {
+            let (preview, distance) = drag.drag(cx, p);
+            self.measure = cx.measurement_labels.then_some((p, distance));
+            (self.last_move, self.moved, self.move_copies, self.snapped) = (None, None, false, false);
+            self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
+            out.push(preview);
+            return out;
+        }
+        if !began {
             let gather = match grip {
                 Grip::Point => MoveSnap::new,
                 Grip::Anchor => MoveSnap::by_anchor,

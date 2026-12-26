@@ -1898,6 +1898,8 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
         });
     let mut out = t.clone();
     out.kind = TextKind::OnPath { path, start, end: None };
+    // The shape's path replaces the one the text followed.
+    out.fitted = None;
     out.path_align = align;
     out.dynamic_text = true;
     if flip {

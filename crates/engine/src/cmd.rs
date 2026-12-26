@@ -42,6 +42,7 @@ pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;
+pub(crate) mod fitted_text;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
@@ -468,6 +469,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
+        v.extend(fitted_text::specs());
         v.extend(prefscmds::specs());
         v.extend(distortcmds::specs());
         v.extend(paint::proxy_specs());

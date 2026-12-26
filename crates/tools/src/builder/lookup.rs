@@ -23,6 +23,24 @@ pub fn is_live_paint(n: &Node) -> bool {
         && sources(n).is_some_and(|s| matches!(s.kind, NodeKind::Group { .. }))
 }
 
+/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
+/// as the source image of an Image Trace object.
+pub fn is_live_group(n: &Node) -> bool {
+    let x = n.extras();
+    n.is_compound_shape()
+        || x.trace.is_some()
+        || vectorcraft_doc::trace::is_trace_group(n)
+        || x.shaper.is_some()
+        || x.graph.is_some()
+        || x.dimension.is_some()
+        || x.flare.is_some()
+        || x.objects_on_path.is_some()
+        || x.generated.is_some()
+        || x.live_paint_gaps.is_some()
+        || x.clip_pieces
+        || is_live_paint(n)
+}
+
 /// Whether Live Paint can take `n` as it is: a Live Paint group, a path or compound path, or a
 /// group of those. Type, images, symbols, blends, meshes and the rest have to be converted to
 /// paths first (<https://helpx.adobe.com/illustrator/desktop/paint-and-fill/learn-painting-basics/create-live-paint-groups.html>);

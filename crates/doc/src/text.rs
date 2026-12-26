@@ -45,6 +45,7 @@ pub use para_style::{
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
 };
 pub use runs::PATH_LEAD_MAX;
+pub(crate) use runs::reverse_from_end;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
@@ -166,6 +167,12 @@ pub struct TextObject {
     /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
     #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
     pub type_path_paint: Option<Box<Appearance>>,
+    /// Type › Fit Text to Path (type on a path only): the object whose path the type path runs
+    /// along, and how far from it ([`crate::fitted_text`]). The engine puts the type path back along
+    /// it after each edit, and clears this when that object leaves the type's group. `None` for
+    /// other type, and saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted: Option<Box<crate::fitted_text::FittedPath>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,

@@ -547,6 +547,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ])
                         .collect(),
                 ),
+                c("Fit Text to Path", "type.fitTextToPath"),
+                c("Break Path Text Apart", "type.breakPathText"),
                 c("Dynamic Text", "type.dynamicText"),
                 sub(
                     "Dynamic Text Presets",

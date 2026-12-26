@@ -1159,6 +1159,7 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    t.fitted = None;
     // Paint is stored in document coordinates even though the frame is in text space.
     let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
     t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());

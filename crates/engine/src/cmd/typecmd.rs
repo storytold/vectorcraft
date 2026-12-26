@@ -2065,6 +2065,9 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
     }
+    if node.is_some_and(super::fitted_text::follows) {
+        return Err(bad(C, super::fitted_text::EDIT_ITS_PATH));
+    }
     // Anchors moved by no distance are no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
@@ -2099,6 +2102,9 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
+    }
+    if node.is_some_and(super::fitted_text::follows) {
+        return Err(bad(C, super::fitted_text::EDIT_ITS_PATH));
     }
     if proportional
         && let Some(path) = node.and_then(|n| n.anchor_path())

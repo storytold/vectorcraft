@@ -210,6 +210,7 @@ impl TextObject {
             file_fonts: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
+            fitted: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
@@ -660,8 +661,17 @@ impl TextObject {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         reach * (a.abs() + c.abs()).max(b.abs() + d.abs())
     }
+    /// Text that follows a path ([`Self::fitted`]) keeps its distance from it at the transform's
+    /// average scale (the square root of its area scale).
     pub fn transform(&mut self, a: Affine) {
         self.xf = a * self.xf;
+        let scale = a.determinant().abs().sqrt();
+        if let Some(fitted) = &mut self.fitted
+            && scale.is_finite()
+            && scale > 0.0
+        {
+            fitted.distance *= scale;
+        }
     }
     /// Type on a path's path in document space; None for other type.
     pub fn type_path(&self) -> Option<PathData> {
@@ -686,6 +696,11 @@ impl TextObject {
         } else {
             *start = 1.0 - e;
             *end = (s > 1e-9).then_some(1.0 - s);
+        }
+        // The type path stays where it is, now on the other side of the letters.
+        if let Some(fitted) = &mut self.fitted {
+            fitted.reversed = !fitted.reversed;
+            fitted.distance = -fitted.distance;
         }
         true
     }

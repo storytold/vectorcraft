@@ -27,11 +27,7 @@ thread_local! {
 
 // ---------- Image Trace ----------
 
-pub(crate) fn is_trace_group(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. })
-        && n.name.as_deref() == Some(TRACE_NAME)
-        && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
-}
+pub(crate) use vectorcraft_doc::trace::is_trace_group;
 
 /// Whether object `id` of `d` is the source image an Image Trace object keeps as its first child.
 pub(crate) fn is_trace_source(d: &Document, id: NodeId) -> bool {

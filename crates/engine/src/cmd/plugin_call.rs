@@ -305,6 +305,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("symbol.instance.selectPart", "path"),
     ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
+    ("type.fitTextToPath", "path"),
 ];
 
 /// Commands and the keys from the top of their params down to a key in [`FILE_KEYS`] that, there,
