@@ -669,9 +669,9 @@ impl Writer<'_> {
     pub(super) fn brush_art_held(&mut self, n: &Node) -> bool {
         self.art_brushes(n).iter().all(|name| {
             let Some(i) = self.brush_set.written.iter().position(|b| b.live && b.brush.name == *name) else { return false };
-            let left_out = self.left_out;
+            let counted = (self.left_out, self.replaced);
             let held = self.write_brush_art(i);
-            self.left_out = left_out;
+            (self.left_out, self.replaced) = counted;
             held
         })
     }

@@ -35,7 +35,8 @@ thread_local! {
 /// made: the appearance has effects, on the type or on a fill or stroke that shows, or dashes aligned
 /// to corners and path ends.
 pub fn art_strokes(appearance: &Appearance, is_art: impl Fn(&str) -> bool) -> Option<Vec<usize>> {
-    let shows = |s: &StrokeLayer| s.visible && s.width > 0.0 && !s.paint.is_none();
+    // One at 0% opacity draws nothing to weigh.
+    let shows = |s: &StrokeLayer| s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
     let art = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if shows(s) && s.brush.as_deref().is_some_and(&is_art));
     let strokes: Vec<usize> = appearance.items.iter().enumerate().filter(|(_, i)| art(i)).map(|(at, _)| at).collect();
     if strokes.is_empty() {
@@ -466,6 +467,8 @@ mod tests {
         let blur = |visible| Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2.0}), visible };
         assert_eq!(edited(&|_| ()), Some(vec![0, 1]));
         assert_eq!(edited(&|s| s.visible = false), Some(vec![1]));
+        // GUARDS: a stroke at 0% opacity was weighed, which nothing it draws could pass.
+        assert_eq!(edited(&|s| s.opacity = 0.0), Some(vec![1]));
         assert_eq!(edited(&|s| s.width = 0.0), Some(vec![1]));
         assert_eq!(edited(&|s| s.paint = Paint::None), Some(vec![1]));
         assert_eq!(edited(&|s| s.brush = Some("Nib".into())), Some(vec![1]));
