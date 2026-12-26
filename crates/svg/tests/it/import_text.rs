@@ -1799,6 +1799,85 @@ fn css_white_space_decides_which_spaces_are_kept() {
     assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
 }
 
+/// A `white-space` that isn't one leaves the one it follows, in the same declarations and in those of a rule, and the
+/// presentation attribute.
+#[test]
+fn an_invalid_white_space_overrides_none() {
+    let d = open(concat!(
+        "<style>.kept { white-space: pre; } .late { white-space: bogus !important; }</style>",
+        "<text y=\"10\" style=\"white-space:pre;white-space:bogus\">a  b</text>",
+        "<text y=\"30\" class=\"kept\" style=\"white-space:bogus\">c  d</text>",
+        "<text y=\"50\" class=\"late\" style=\"white-space:PRE-wrap\">e  f</text>",
+        "<text y=\"70\" white-space=\"pre\" style=\"white-space:bogus\">g  h</text>",
+        // One that a variable gives is known too late for that: the element inherits.
+        "<text y=\"90\" class=\"kept\" style=\"--ws:bogus;white-space:var(--ws)\">i  j</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c  d", "e  f", "g  h", "i j"]);
+}
+
+/// The values of the longhands are values too, one of each at most.
+#[test]
+fn white_space_takes_the_values_of_its_longhands() {
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:pre;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["collapse", "wrap", "nowrap collapse", "preserve-breaks"].map(read), ["a b"; 4]);
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["preserve", "Preserve nowrap", "wrap break-spaces"].map(read), ["a  b"; 3]);
+    assert_eq!(["preserve preserve", "pre nowrap", "wrap preserve wrap"].map(read), ["a b"; 3], "these aren't values");
+}
+
+/// A comment doesn't join the words beside it, and a no-break space is part of the value, in a `style` attribute, in a
+/// rule and in a variable.
+#[test]
+fn white_space_is_read_with_its_comments_and_no_break_spaces() {
+    for (value, shown) in [
+        ("pre/**/-wrap", "a b"),
+        ("pre/* one *//* two */-wrap", "a b"),
+        ("preserve\u{a0}", "a b"),
+        ("preserve\u{a0}!important", "a b"),
+        ("preserve ", "a  b"),
+        ("pre-wrap/* note */", "a  b"),
+        ("preserve/**/nowrap", "a  b"),
+    ] {
+        for (place, svg) in [
+            ("style", format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>")),
+            ("rule", format!("<style>text {{ white-space:normal;white-space:{value} }}</style><text y=\"10\">a  b</text>")),
+            ("variable", format!("<text y=\"10\" style=\"--ws:{value};white-space:var(--ws)\">a  b</text>")),
+        ] {
+            assert_eq!(texts(&open(&svg))[0].plain_text(), shown, "{place}: {value:?}");
+        }
+    }
+    // A comment in a selector is no descendant combinator.
+    let d = open("<style>.a/**/.b { white-space:pre }</style><text y=\"10\" class=\"a b\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a  b");
+    let d = open("<style>g/**/text { white-space:pre }</style><g><text y=\"10\">a  b</text></g>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+    // Braces in a value end no `style` attribute.
+    let d = open("<text y=\"10\" style=\"--c:{};white-space:normal;white-space:pre/**/-wrap\">a  b</text>");
+    assert_eq!(texts(&d)[0].plain_text(), "a b");
+}
+
+/// A value from a variable overrides an `!important` one where its declaration did, and no other.
+#[test]
+fn a_white_space_from_a_variable_stays_important() {
+    let d = open(concat!(
+        "<style>text { --ws: pre; } .one { white-space: normal !important; } .two.b { white-space: var(--ws) !important; }",
+        ".two { white-space: normal !important; }</style>",
+        "<text y=\"10\" class=\"one\" style=\"white-space:var(--ws)!important\">a  b</text>",
+        "<text y=\"30\" class=\"one\" style=\"white-space:var(--ws)\">c  d</text>",
+        "<text y=\"50\" class=\"two b\">e  f</text>",
+        "<text y=\"70\" style=\"white-space:normal!important;white-space:var(--ws)!important\">g  h</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c d", "e  f", "g  h"]);
+}
+
 #[test]
 fn placeholder_ids_never_clash_with_the_files() {
     let d = open(r#"<rect id="vectorcraft-text-0" width="5" height="5"/><text y="20">Safe</text>"#);

@@ -26,7 +26,7 @@ use std::rc::Rc;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::colors::{Given, Unread};
-use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments};
+use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments, strip_comments_in_declarations};
 use super::prepass::without_sheets;
 use super::{Edits, SVG_NS, budget};
 
@@ -126,7 +126,7 @@ enum Token<'v> {
     Close,
 }
 
-fn is_name(c: char) -> bool {
+pub(super) fn is_name(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_')
 }
 
@@ -181,13 +181,18 @@ pub(super) fn has_var(css: &str) -> bool {
     css.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var("))
 }
 
-/// `css` (a style sheet, or a `style` attribute) without the declarations of custom properties and
-/// those with a `var()`, and without comments. `None` when it has none.
+/// The `style` attribute `css` without the declarations of custom properties and those with a `var()`, and without
+/// comments. `None` when it has none.
 fn without_variables(css: &str) -> Option<String> {
+    without_variables_in(css, strip_comments_in_declarations)
+}
+
+/// [`without_variables`], for a style sheet too: `stripped` takes the comments out of it.
+fn without_variables_in(css: &str, stripped: fn(&str) -> String) -> Option<String> {
     if !css.contains("--") && !has_var(css) {
         return None;
     }
-    let css = strip_comments(css);
+    let css = stripped(css);
     let mut out = String::with_capacity(css.len());
     let mut left_out = false;
     // What the text so far ends with, white space aside: usvg reads no block or `style` attribute
@@ -398,11 +403,11 @@ impl Scope {
             } else {
                 Some(value.to_string())
             };
-            let value = replaced.and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            let value = replaced.and_then(|v| match css::trim_value(name, &v).to_ascii_lowercase().as_str() {
                 "initial" => None,
                 "inherit" | "unset" | "revert" | "revert-layer" => self.get(name),
                 // Too long to be used.
-                _ => Some(v.trim().into()).filter(|v: &Rc<str>| v.len() <= MAX_VALUE),
+                _ => Some(css::trim_value(name, &v).into()).filter(|v: &Rc<str>| v.len() <= MAX_VALUE),
             });
             out.insert(name, value);
         }
@@ -572,7 +577,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         }
         let counts = counts && self.open.last().is_some_and(|o| o.draws);
         match self.scope.replaced(value, Scope::get) {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            Ok(v) => match css::trim_value(name, &v).to_ascii_lowercase().as_str() {
                 "" | "unset" | "revert" | "revert-layer" => unset.to_string(),
                 "initial" if name == "paint-order" => "normal".into(),
                 "inherit" if name == "paint-order" => unset.to_string(),
@@ -582,6 +587,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 "initial" if name == "font-size" => "medium".into(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
+                v if name == "white-space" && !css::is_white_space(v) => unset.to_string(),
                 _ if font.is_some() => {
                     css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
                 }
@@ -630,13 +636,16 @@ impl<'a, 'i> Walk<'a, 'i> {
             if let Some(value) = own.filter(|v| has_var(v)) {
                 let value = self.value(name, value, unset, true);
                 let value = self.written(name, value);
-                style.push(format!("{name}:{value}"));
+                // Text import runs the cascade again, where this value has to win over any it won over here. usvg reads the
+                // others, and gives the importance of a value to what inherits it.
+                let important = if name == "white-space" { "!important" } else { "" };
+                style.push(format!("{name}:{value}{important}"));
                 set = Some(value);
             }
             // Browsers don't read a `var()` in a `transform` attribute.
             let attribute = n.attributes().find(|a| a.name() == name && a.namespace().is_none() && name != "transform");
             if let Some(a) = attribute.filter(|a| has_var(a.value())) {
-                let value = strip_comments(a.value());
+                let value = strip_comments_in_declarations(a.value());
                 let value = if is_valid(&value) { self.value(name, &value, unset, own.is_none()) } else { unset.to_string() };
                 // usvg takes the importance of the parent's value with `inherit`, over what overrides it here.
                 let value = if value == "inherit" && own.is_some() { "unset".to_string() } else { self.written(name, value) };
@@ -650,7 +659,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         let written = css::style(n).unwrap_or_default();
         let kept = without_variables(written);
         if kept.is_some() || !style.is_empty() {
-            let kept = kept.unwrap_or_else(|| strip_comments(written));
+            let kept = kept.unwrap_or_else(|| strip_comments_in_declarations(written));
             let wins = |d: &String| parse_decls(d).iter().all(|(name, value, _)| declared.get(name).is_none_or(|v| v == value));
             let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
             // One usvg can't read whole goes last, where it would win over those that override it.
@@ -749,7 +758,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
         .filter(|n| n.tag_name().name() == "style")
         .map(|n| (n, n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect()))
         .collect();
-    let plain: Vec<_> = sheets.iter().filter_map(|(n, css)| Some((*n, without_variables(css)?))).collect();
+    let plain: Vec<_> = sheets.iter().filter_map(|(n, css)| Some((*n, without_variables_in(css, strip_comments)?))).collect();
     if plain.is_empty() && !has_var(markers) && !elements().any(has_any) {
         return None;
     }

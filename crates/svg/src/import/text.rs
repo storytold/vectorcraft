@@ -47,7 +47,7 @@ use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
-use super::css::{Styles, XNode};
+use super::css::{self, Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
 use crate::xml_escape;
 
@@ -1518,11 +1518,11 @@ impl Ctx {
     /// Whether element `n` itself says that runs of spaces are kept: its `white-space`, else its
     /// `xml:space` (SVG 2 §11.10.3). `None` means that it inherits.
     fn keeps_spaces(&self, n: XNode) -> Option<bool> {
+        let kept = |word: &str| matches!(word, "pre" | "pre-wrap" | "break-spaces" | "preserve" | "preserve-spaces");
         match self.css.own(n, "white-space").map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("pre" | "pre-wrap" | "break-spaces") => Some(true),
-            Some("normal" | "nowrap" | "pre-line" | "initial") => Some(false),
             // The parent's setting, also where this element has an `xml:space`.
             Some("inherit" | "unset") => None,
+            Some(value) if !value.starts_with("revert") && css::is_white_space(value) => Some(value.split_ascii_whitespace().any(kept)),
             _ => n.attribute((roxmltree::NS_XML_URI, "space")).map(|v| v == "preserve"),
         }
     }
