@@ -135,7 +135,15 @@ pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
     shape_trail_steps(p).ok_or_else(|| bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"))
 }
 
-/// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
+/// Is one of `steps`, or of the shapes of a trail among them, a `standalonePaints` step?
+fn has_standalone_paints(steps: &[Value]) -> bool {
+    steps.iter().any(|step| {
+        step["standalonePaints"] == true
+            || (step["command"] == "shape.drawTrail" && step["params"]["commands"].as_array().is_some_and(|shapes| has_standalone_paints(shapes)))
+    })
+}
+
+/// Keep a trail as one recorded action,rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
     if s.batch_stash.is_none() {
@@ -400,7 +408,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         // The batch journals itself, whichever document it ends in.
         let mut entry = p.clone();
         if let Some(o) = entry.as_object_mut() {
-            let standalone_paints = cmds.iter().any(|step| step["standalonePaints"] == true);
+            let standalone_paints = has_standalone_paints(&cmds);
             o.insert("commands".into(), Value::Array(cmds));
             if remembers_each_paint && standalone_paints {
                 o.insert(REMEMBERS_EACH_PAINT.into(), json!(true));

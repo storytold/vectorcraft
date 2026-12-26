@@ -1555,7 +1555,10 @@ fn paint_on_type_in_a_symbol_instance_is_placed_in_the_symbol() {
             }
             let n = node(&s, inst);
             let o = n.extras().symbol_overrides.iter().find(|o| o.path == [path]).cloned().unwrap();
-            match (if key == "fill" { o.fill } else { o.stroke }).unwrap() {
+            let painted = (if key == "fill" { o.fill } else { o.stroke }).unwrap();
+            // A command that left the paint of the one before it would show another kind here.
+            assert_eq!(matches!(painted, Paint::Pattern { .. }), paint.get("pattern").is_some(), "{key} of {path}, selected {selected}: {painted:?}");
+            match painted {
                 Paint::Pattern { xf, .. } => {
                     for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
                         assert!(close(own * (xf * p), m * p), "{key} of {path}, selected {selected}: {xf:?}");
