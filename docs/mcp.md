@@ -19892,6 +19892,8 @@ the first `mc:Choice` whose `Requires` names only namespaces that are read, else
 text and drawings, of its shapes, groups and drawing canvases, locked ones included, and of extended symbols. When there is no such form, or
 it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be placed leaves its place
 to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read.
+Run properties in a form (`w:rPr`) format what that form holds. Those of the first form whose namespaces are read also
+format what the run holds outside its forms.
 Alternate content inside such a Choice counts by the forms that would be taken there: text in a later one, which stands
 for its pictures, neither rules the Choice out nor is placed from it. These rules are VectorCraft's own. A Choice is
 never taken when its `Requires` names no prefix, more than 16 or one that isn't declared.
@@ -19933,8 +19935,9 @@ it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB 
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
 count here, nor does one in a form of `mc:AlternateContent` that isn't taken. In a document with picture bullets, or whose
-theme has pictures, one in a form that a picture in an earlier form takes the place of does count. Every reference counts
-in a document that holds a field character in a form of what is in a run.
+theme has pictures, one in a form that a picture in an earlier form takes the place of does count. In such a document,
+when a picture in a form decides which references are read, every reference counts if a form of what is in a run holds
+a field character.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd

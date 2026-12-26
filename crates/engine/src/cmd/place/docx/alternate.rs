@@ -20,11 +20,14 @@
 //!   the text boxes can be those of a later one, and the pictures too when none of its own can be read.
 //! - Elements that aren't read, such as a page break, empty text or the mark of a comment, don't count
 //!   in either. Field characters and the marks of notes do.
+//! - Run properties in a form (`w:rPr`) are those of what that form holds. The ones of the first form
+//!   whose namespaces are read are also those of what the run holds outside its forms. A form of drawings
+//!   with properties, in it or in a form in it, isn't read as one of the same drawing as the others.
 
 use craft_xml::Scope;
 
 use super::pictures::LeftOutCounts;
-use super::{Chars, El, NAMESPACES, Reader, attr};
+use super::{Chars, El, NAMESPACES, Reader, attr, child};
 
 /// The namespaces, besides [`NAMESPACES`], of the shapes, groups and canvases, locked ones included,
 /// whose text boxes and pictures are read.
@@ -88,6 +91,11 @@ fn is_drawn(form: &El) -> bool {
 /// Can `form`, a form of what is inside a run, be taken?
 pub(super) fn can_be_taken(form: &El) -> bool {
     is_read(form) || is_drawn(form)
+}
+
+/// Has `form`, a form of what is inside a run, or a form in it, run properties of its own?
+fn has_rpr(form: &El) -> bool {
+    form.elements().any(|c| c.name == "w:rPr" || is_alternate(c) && forms(c).any(has_rpr))
 }
 
 /// How a form of what is inside a run is read.
@@ -176,21 +184,35 @@ impl<'a> Reader<'a> {
     pub(super) fn alternate(&mut self, n: &'a El, chars: Chars) -> Held {
         let before = self.left_out();
         let (mut held, mut first) = (Held::Nothing, None);
-        // The drawings of text that isn't shown aren't read.
-        let shown = !self.skipped(&chars);
-        // The forms that can be taken, and how each is read.
-        let read_as = |form: &El| if shown { Form::of(form) } else { is_read(form).then_some(Form::Content) };
-        let mut forms = forms(n).filter_map(|form| Some((form, read_as(form)?))).peekable();
-        while let Some((form, kind)) = forms.next() {
+        // Properties that the run has from a form of `n` are not those of the other forms.
+        let run_rpr = self.run_rpr;
+        let first_read = forms(n).find(|form| is_read(form)).and_then(|form| child(form, "rPr"));
+        let from_form = run_rpr.zip(first_read).is_some_and(|(run, form)| std::ptr::eq(run, form));
+        let chars = if from_form { self.run_chars(None) } else { chars };
+        // The forms that can be taken, and whether each has properties of its own.
+        let mut forms = forms(n).filter(|form| can_be_taken(form)).map(|form| (form, has_rpr(form))).peekable();
+        while let Some((form, own)) = forms.next() {
+            // The fonts of a form that isn't reached don't count toward the limit on fonts.
+            let rpr = child(form, "rPr").filter(|_| own);
+            let chars = rpr.map_or(chars, |rpr| self.run_chars(Some(rpr)));
+            // The drawings of text that isn't shown aren't read.
+            let shown = !self.skipped(&chars);
+            if !shown && !is_read(form) {
+                continue;
+            }
             // Tells a symbol left out of this form from one before it.
             self.symbols.left_out = false;
-            let read = if kind == Form::Drawing {
-                let next = std::iter::from_fn(|| forms.next_if(|(_, kind)| *kind != Form::Content));
-                let rest = next.filter(|(_, kind)| *kind == Form::Drawing).map(|(form, _)| form);
+            let read = if shown && Form::of(form) == Some(Form::Drawing) && !(own && is_read(form)) {
+                // Forms with properties of their own are read apart from the others.
+                let next = std::iter::from_fn(|| forms.next_if(|(form, other)| !own && !other && !is_content(form)));
+                let rest = next.map(|(form, _)| form).filter(|form| Form::of(form) == Some(Form::Drawing));
                 let found = self.pictures.read_forms(std::iter::once(form).chain(rest).collect());
                 self.found(found, chars)
             } else {
-                self.run_content(form, chars)
+                self.run_rpr = rpr.or(run_rpr);
+                let read = self.run_content(form, chars);
+                self.run_rpr = run_rpr;
+                read
             };
             let changed = self.symbols.left_out || self.pictures.left_out != before.0;
             self.symbols.left_out |= before.1;

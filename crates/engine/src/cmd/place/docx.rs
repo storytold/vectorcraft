@@ -715,6 +715,8 @@ struct Reader<'a> {
     /// and direct formatting.
     para: Para,
     base: Chars,
+    /// The properties of the run, or of the form of what is in one, being read, which can be in a form.
+    run_rpr: Option<&'a El>,
     /// Its mark's formatting, which its list marker takes.
     mark: Chars,
     /// Its list instance and level, until its marker is placed.
@@ -1207,7 +1209,13 @@ impl<'a> Reader<'a> {
 
     /// A run.
     fn run(&mut self, r: &'a El) {
-        let rpr = child(r, "rPr");
+        self.run_rpr = child(r, "rPr");
+        let chars = self.run_chars(self.run_rpr);
+        self.run_content(r, chars);
+    }
+
+    /// The formatting of a run of the paragraph with the properties `rpr`.
+    fn run_chars(&mut self, rpr: Option<&El>) -> Chars {
         let mut chars = self.base;
         let style = rpr
             .and_then(|n| contents(n).find(|c| local(c) == Some("rStyle")))
@@ -1221,7 +1229,7 @@ impl<'a> Reader<'a> {
             let props = self.run_props(n);
             chars.apply(&props, false);
         }
-        self.run_content(r, chars);
+        chars
     }
 
     /// What `r`, a run in formatting `chars` or a form of what is in one, holds.

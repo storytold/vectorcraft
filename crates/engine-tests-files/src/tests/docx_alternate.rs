@@ -169,6 +169,43 @@ fn another_form_of_a_symbol_that_cannot_be_read_is_taken() {
     }
 }
 
+/// The run properties in a form are those of what it holds: the ones of a form whose symbol can't be read
+/// don't format the text of the next form, whose own do.
+#[test]
+fn a_form_has_its_own_run_properties() {
+    let bold = "<w:rPr><w:b/></w:rPr>";
+    let italic = "<w:rPr><w:i/></w:rPr>";
+    let bad = sym_ex("", "1F600");
+    for (first, second, placed_text, style) in [
+        (bold, "", "aB", "Regular"),
+        ("", italic, "aB", "Italic"),
+        (bold, italic, "aB", "Italic"),
+        ("<w:rPr><w:vanish/></w:rPr>", "", "a", "Regular"),
+        ("", "<w:rPr><w:vanish/></w:rPr>", "a", "Regular"),
+    ] {
+        let forms = alternate(&[choice("w16se", &format!("{first}{bad}")), fallback(&format!("{second}{}", text("B")))]);
+        let (t, warnings) = placed(&paragraph(&[words("a"), run(&forms)].concat()), &[]);
+        assert_eq!((t.plain_text().as_str(), warnings), (placed_text, vec![]), "{first:?}, {second:?}");
+        assert_eq!(t.runs.last().map(|r| r.style.font_style.as_str()), Some(style), "{first:?}, {second:?}");
+    }
+    // A drawing that can't be read leaves its place to a form of a picture that is hidden, or not.
+    let missing = inline("rIdMissing", (60, 30));
+    let vanish = "<w:rPr><w:vanish/></w:rPr>";
+    let picture = inline("rId1", (60, 30));
+    for (rpr, placed_text) in [("", format!("a{ART}")), (bold, format!("a{ART}")), (vanish, "a".to_string())] {
+        let forms = alternate(&[choice("wps", &missing), fallback(&format!("{rpr}{picture}"))]);
+        for (case, forms) in [("a form", forms.clone()), ("a form in a form", alternate(&[choice("wps", &forms)]))] {
+            let (t, warnings) = placed(&paragraph(&[words("a"), run(&forms)].concat()), &[]);
+            assert_eq!((t.plain_text(), warnings), (placed_text.clone(), vec![]), "{case}, {rpr:?}");
+        }
+    }
+    // The run's own properties stay those of a form without any.
+    let forms = alternate(&[choice("w16se", &bad), fallback(&text("B"))]);
+    let (t, _) = placed(&paragraph(&run(&[bold, &forms].concat())), &[]);
+    assert_eq!(t.plain_text(), "B");
+    assert_eq!(t.runs.first().map(|r| r.style.font_style.as_str()), Some("Bold"));
+}
+
 /// Text and drawings are placed from the same form. A form of drawings that can't be read leaves its
 /// place to the next one, and one of a namespace that isn't read is taken when its drawings can be.
 #[test]
