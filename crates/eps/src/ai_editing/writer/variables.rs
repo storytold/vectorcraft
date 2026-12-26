@@ -339,12 +339,13 @@ impl Writer<'_> {
 
     /// The variables layer or object `n` is bound to that its XML id is written for: visibility
     /// variables, image variables when `n` was written as a placed file (`placed`, see
-    /// [`Self::placed`]), text variables when `n` was written as type (`typed`, see
-    /// [`Self::typed`]), and graph variables when `n` was written as a graph (`graphed`, see
-    /// [`Self::graphed`]). Only layers and objects of the document's own tree are bound, not copies
-    /// of them (symbol art, live objects' art, opacity masks' art, pattern tiles). In a live
-    /// envelope's contents only type directly in them is, to text variables (not type in a group
-    /// inside them): the reader binds them to the type it makes the envelope's contents of again.
+    /// [`Self::placed`]; `n` may be what an image's effects made of it, [`Self::styled`]), text
+    /// variables when `n` was written as type (`typed`, see [`Self::typed`]), and graph
+    /// variables when `n` was written as a graph (`graphed`, see [`Self::graphed`]). Only layers and
+    /// objects of the document's own tree are bound, not copies of them (symbol art, live objects'
+    /// art, opacity masks' art, pattern tiles). In a live envelope's contents only type directly in
+    /// them is, to text variables (not type in a group inside them): the reader binds them to the
+    /// type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
     /// variables, and the object in it the others ([`Self::bound_id`]). Type written with an art
     /// style is bound on the `%_` lines that hold it ([`Self::bound_type`]). An object at the top
@@ -364,9 +365,11 @@ impl Writer<'_> {
         if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
+        let image = |n: &Node| matches!(n.kind, NodeKind::Image(_));
+        let was_image = image(n) || self.styled.get(&n.id).is_some_and(|orig| image(orig));
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {
             Some(VariableKind::Visibility) => !in_contents && !in_marks && !layered,
-            Some(VariableKind::Image) => !in_contents && placed && matches!(n.kind, NodeKind::Image(_)),
+            Some(VariableKind::Image) => !in_contents && placed && was_image,
             Some(VariableKind::Text) => typed && matches!(n.kind, NodeKind::Text(_)) && contents.is_none_or(|contents| contents.member == n.id),
             Some(VariableKind::Graph) => !in_contents && graphed,
             Some(VariableKind::Unknown) | None => false,
