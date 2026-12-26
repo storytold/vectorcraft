@@ -3885,7 +3885,9 @@ space or an underscore for the hyphen, or without it.
 **Show Contour Gradient Type** in Preferences › General › Gradients (`showContourGradient` with
 `prefs.set`, off by default) adds the Contour type to the Gradient and Properties panels. While
 it is off, the panels show the type only for a paint that is a contour gradient. The paint
-commands take contour gradients either way.
+commands take contour gradients either way. The Gradient panel's menu has the same option as the UI
+command `ui.gradient.contourType {on?}`, which toggles it without `on`, returns the new state and,
+when it shows the type, ends the panel's Hide Options.
 
 `paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
 and optional `gradient.contour` settings. `paint.editGradient` can change either setting
@@ -16753,7 +16755,8 @@ it from outside. For `artboard.align` it is the bounds of the artboards together
 reference artboard, which stays where it is. Selected anchor points have no size and go to that edge, and so do the
 selected ruler guides that `object.align` moves with the other values. The General preference `alignOutsideEdges`
 (Show Outside Edge Align Buttons, off by default) adds the four buttons to the Align panel, the Control bar and the
-Properties panel. It only shows or hides the buttons: the commands and their UI commands work either way. This
+Properties panel. The UI command `ui.align.outsideEdgeButtons {on?}`, in the Align panel's menu, sets it too: without
+`on` it toggles, and it returns the new state. It only shows or hides the buttons: the commands and their UI commands work either way. This
 alignment is VectorCraft's own.
 
 ```json
@@ -16789,7 +16792,9 @@ following all the objects and placing them is limited too. A selection that need
 
 The command needs two or more objects selected whole, and at least two of them with an outline: it is an error with
 anchor points selected, and selected ruler guides stay where they are. The General preference `alignPushTogether` (Show Push Together Buttons, off by default)
-adds its two buttons to the Align panel's Distribute Spacing row. They send the Distribute Spacing value. The field
+adds its two buttons to the Align panel's Distribute Spacing row. The UI command `ui.align.pushTogetherButtons {on?}`,
+in the panel's menu, sets it too: without `on` it toggles, it returns the new state, and showing the buttons ends the
+panel's Hide Options. The buttons send the Distribute Spacing value. The field
 accepts only nonnegative values for objects, but a negative value entered for artboards is retained and sent. They
 are also the UI commands `align.pushTogetherVertical` and `align.pushTogetherHorizontal`, which work whether or not
 the buttons are shown and are an error with the Artboard tool chosen. Push Together is VectorCraft's own.
@@ -17912,6 +17917,10 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   Settings (`ui.warichuSettings`) opens with its Preview box on. The dialog writes its Preview box back to this
   preference when it closes, by OK or Cancel. The row is dimmed while `showEastAsianOptions` is off. It is
   VectorCraft's own option.
+- `showEastAsianOptions` and `showIndicOptions` (off by default): Show East Asian Options and Show Indic Options, which
+  show those type options in the Character and Paragraph panels and elsewhere. The UI commands
+  `type.eastAsianOptions {on?}` and `type.indicOptions {on?}`, in both panels' menus, set them too: without `on` they
+  toggle, they return the new state, and showing the options ends Hide Options in both panels.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or

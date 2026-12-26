@@ -3126,10 +3126,9 @@ mod tests {
         for checkmarks in [false, true] {
             let mut window = Window::new();
             window.app.session.prefs.menu_toggle_checkmarks = checkmarks;
-            for (id, before, after) in [
-                ("select.globalEdit", "Start Global Edit", "Stop Global Edit"),
-                ("object.envelope.editContents", "Edit Contents", "Edit Envelope"),
-            ] {
+            for (id, before, after) in
+                [("select.globalEdit", "Start Global Edit", "Stop Global Edit"), ("object.envelope.editContents", "Edit Contents", "Edit Envelope")]
+            {
                 window.app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 40, "height": 40})).unwrap();
                 if id == "object.envelope.editContents" {
                     window.app.run("object.envelope.makeWithWarp", json!({})).unwrap();
