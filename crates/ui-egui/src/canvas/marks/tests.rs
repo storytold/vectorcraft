@@ -662,6 +662,12 @@ fn font_metric_guides_follow_the_drawing() {
     app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZ"})).unwrap();
     assert_eq!(baseline(&mut app), None);
     assert_eq!(app.ui.status, "Invalid Unicode artboard name.");
+    app.ui.view.font_metric_guides = false;
+    assert_eq!(baseline(&mut app), None);
+    assert!(app.ui.status.is_empty(), "the reason goes with the guides");
+    app.ui.view.font_metric_guides = true;
+    assert_eq!(baseline(&mut app), None);
+    assert_eq!(app.ui.status, "Invalid Unicode artboard name.");
     app.session.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
     assert_eq!(baseline(&mut app), Some(240.0));
     assert!(app.ui.status.is_empty());

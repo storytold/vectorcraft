@@ -311,8 +311,10 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
     let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
     if guides_gate {
         m.metric_guides = metric_guides(app, view, win);
-    } else {
-        app.canvas.metric_guides = None;
+    } else if let Some(hidden) = app.canvas.metric_guides.take()
+        && hidden.error.is_some_and(|error| error == app.ui.status)
+    {
+        app.status("");
     }
     let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
