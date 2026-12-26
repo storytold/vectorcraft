@@ -62,6 +62,8 @@ pub(super) struct Start {
     anchor: usize,
     /// Its anchor has been read, in text that is placed, or it has none.
     pub(super) shown: bool,
+    /// Its anchor is in a cell that a merged cell covers.
+    pub(super) covered: bool,
     /// Its anchor could not be read, so whether it is in text that is left out isn't known.
     pub(super) unread_anchor: bool,
 }
@@ -76,6 +78,14 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
         any = true;
     }
     any
+}
+
+/// Marks the text boxes of `boxes` (ordered by anchor) anchored at `at` as in a covered cell.
+pub(super) fn cover(boxes: &mut [Start], at: usize) {
+    let first = boxes.partition_point(|b| b.anchor < at);
+    for b in boxes.iter_mut().skip(first).take_while(|b| b.anchor == at) {
+        b.covered = true;
+    }
 }
 
 /// The shape anchors (U+0008) of the story `text`: each one's character position, and its place in
@@ -140,7 +150,8 @@ pub(super) fn append(
         if anchor == Some(Anchor::LeftOut) {
             continue;
         }
-        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, unread_anchor: anchor == Some(Anchor::Unread) });
+        let unread_anchor = anchor == Some(Anchor::Unread);
+        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, covered: false, unread_anchor });
         text.extend(chars);
     }
     Ok(Some(out))
