@@ -649,6 +649,7 @@ impl Contents<'_> {
                 *action = Some("kern-group");
             }
         });
+        changed |= kerning_classes::show(ui, s, &st.doc, lang);
         changed
     }
 

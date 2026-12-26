@@ -6,6 +6,7 @@ pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, Nam
 use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
+pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
@@ -1094,6 +1095,24 @@ fn shape_proof(
     shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
+/// The kerning of two glyphs in the `GPOS` table of a font that this module compiled. As in a shaper, the first subtable
+/// that has the pair decides, so an individual pair comes before the classes of its glyphs, also when it is zero.
+fn pair_kerning(face: &ttf_parser::Face<'_>, left: ttf_parser::GlyphId, right: ttf_parser::GlyphId) -> i16 {
+    use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+    let lookups = face.tables().gpos.into_iter().flat_map(|gpos| gpos.lookups);
+    let mut subtables = lookups.flat_map(|lookup| lookup.subtables.into_iter::<PositioningSubtable<'_>>());
+    let adjustment = |subtable: PositioningSubtable<'_>| {
+        let PositioningSubtable::Pair(pair) = subtable else { return None };
+        let index = pair.coverage().get(left)?;
+        let (first, _) = match pair {
+            PairAdjustment::Format1 { sets, .. } => sets.get(index)?.get(right)?,
+            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(left), classes.1.get(right)))?,
+        };
+        Some(first.x_advance)
+    };
+    subtables.find_map(adjustment).unwrap_or(0)
+}
+
 /// Shape `line` of the text `bidi` analyzes with `shaper`, passing each glyph to `visit` in visual
 /// order → the line's advance in font units. Glyph 0 is a part of the text the font has no glyph for.
 fn shape_runs<'t>(
@@ -1139,13 +1158,9 @@ fn shape_runs<'t>(
                     != Some(ttf_parser::gdef::GlyphClass::Mark)
             };
             let first_spacing = shaped.glyph_infos().iter().position(|glyph| kerning_glyph(&glyph)).unwrap_or(0);
-            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().get(first_spacing))
-                && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
-                && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
-            {
-                amount
-            } else {
-                0
+            let gap_before = match (previous, shaped.glyph_infos().get(first_spacing)) {
+                (Some(left), Some(first)) => pair_kerning(face, left, ttf_parser::GlyphId(first.glyph_id as u16)),
+                _ => 0,
             };
             x += i32::from(gap_before);
             previous = shaped.glyph_infos().iter().rfind(kerning_glyph).map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
@@ -1896,10 +1911,11 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, mut features } =
         parse_font_options(p, saved, cmd, false, suggest || matches!(format, "png" | "csv" | "web"))?;
     if suggest && p.get("features").is_none() {
-        // Saved metrics for characters a sequence override leaves unmapped do not
+        // Saved metrics and kerning classes for characters a sequence override leaves unmapped do not
         // affect the outlines; suggestions list those characters as unmapped.
         let mapped: BTreeSet<char> = glyph_artboards(&st.doc, sequence).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
+        features.kerning_classes.retain_mapped(|ch| mapped.contains(&ch));
     }
     if suggest {
         // Suggestions check the font metrics as Save Settings and export check them.
@@ -1929,7 +1945,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             sample.clone()
         };
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
-        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
+        let classes = &letters.plan.kerning_classes;
+        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, classes, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
         // Exported fonts give the nonbreaking space the space glyph, so neither counts as unmapped.
         let unmapped: String =
@@ -6690,6 +6707,87 @@ mod tests {
         let draw = |pairs: &str| proof(&export(&letters, "Proof", pairs, "ttf")?, "AΩ", &letters, &Features::default());
         assert!(draw("")? != draw("AΩ -60")?);
         Ok(())
+    }
+
+    /// A, V and Ω with 500-unit advances. V and Ω are one right class, -80 after A.
+    fn classed_letters() -> Result<Letters, String> {
+        let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block.clone()), ('V', block.clone()), ('Ω', block)]);
+        let mut features = Features::default();
+        features.kerning_classes.set_class(true, "A", "A")?;
+        features.kerning_classes.set_class(false, "V", "VΩ")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: -80 });
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    #[test]
+    fn spacing_proof_reads_kerning_classes_and_their_exceptions() -> Result<(), String> {
+        let letters = classed_letters()?;
+        // V follows A in one run of text. Ω starts a run of another script, which the shaper does not kern with A.
+        for (pairs, sample, second) in
+            [("", "AV", 420), ("", "AΩ", 420), ("AV 0", "AV", 500), ("AΩ 0", "AΩ", 500), ("AV 0", "AΩ", 420), ("", "VA", 500)]
+        {
+            let bytes = export(&letters, "Proof", pairs, "ttf")?;
+            let rows = spacing_proof(&bytes, sample, &letters, &Features::default())?;
+            assert_eq!(rows[1].origin, second, "{sample} with the pairs {pairs:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suggestions_leave_out_saved_class_members_that_another_sequence_does_not_map() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block)])?, None);
+        let features = json!({"kerningClasses": {
+            "left": [{"name": "A", "glyphs": ["A"]}],
+            "right": [{"name": "V", "glyphs": ["V"]}],
+            "pairs": [{"left": "A", "right": "V", "amount": -30}],
+        }});
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "features": features}))?;
+        // W takes the place of V on the second artboard.
+        let result = session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AWV"}))?;
+        assert_eq!(result["unmapped"], "V");
+        // Classes that the request itself gives must fit its mapping.
+        assert!(session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AW", "features": features})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn font_settings_keep_kerning_classes_and_refuse_unusable_ones() {
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = |classes: Value| json!({"family": "Proof", "features": {"kerningClasses": classes}});
+        let saved = |session: &crate::Session| session.doc().unwrap().doc.unknown.get(KEY).cloned();
+
+        let classes = json!({
+            "left": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "right": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "pairs": [{"left": "Diagonal", "right": "Diagonal", "amount": -30}],
+        });
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], true);
+        assert_eq!(saved(&session).unwrap()["features"]["kerningClasses"], classes);
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], false);
+
+        let before = saved(&session);
+        for (unusable, message) in [
+            (json!(null), "object"),
+            (json!({"groups": []}), "groups"),
+            (json!({"left": [{"name": "B", "glyphs": ["B"]}]}), "\nB"),
+            (json!({"left": [{"name": "A", "glyphs": ["A"]}, {"name": "Also A", "glyphs": ["A"]}]}), "\nA"),
+            (json!({"pairs": [{"left": "None", "right": "None", "amount": -30}]}), "\nNone"),
+        ] {
+            let error = session.execute("document.setFontSettings", &settings(unusable)).unwrap_err().to_string();
+            assert!(error.contains(message), "{message:?} in {error}");
+        }
+        assert_eq!(saved(&session), before);
+
+        // Settings without the field clear the classes and are saved without it.
+        session.execute("document.setFontSettings", &json!({"family": "Proof"})).unwrap();
+        assert!(saved(&session).unwrap()["features"].get("kerningClasses").is_none());
     }
 
     #[test]

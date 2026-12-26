@@ -435,9 +435,12 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
     let (ascent, descent) = metrics.vertical(letters.baseline);
     let space = metrics.space_advance;
     let mut kern = std::collections::BTreeMap::<char, Vec<(char, i16)>>::new();
+    let mut individual = std::collections::BTreeSet::new();
     for (a, b, n) in crate::design::parse_pairs(pairs)? {
         kern.entry(a).or_default().push((b, n));
+        individual.insert((a, b));
     }
+    let classes = &letters.plan.kerning_classes;
     let slug = family.replace(' ', "");
     let style = letters.plan.style.label();
     let angle = letters.plan.italic_angle;
@@ -476,6 +479,11 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             for (right, value) in entries {
                 let _ = write!(svg, r#"<hkern g1="{}" g2="{}" k="{}"/>"#, glyph_name(left), glyph_name(right), -i32::from(value));
             }
+        }
+        // SVG names no order for elements that share a pair, so a class pair leaves the individual pairs out.
+        let names = |glyphs: Vec<char>| glyphs.into_iter().map(glyph_name).collect::<Vec<_>>().join(",");
+        for (left, right, value) in classes.pairs_without(&individual)? {
+            let _ = write!(svg, r#"<hkern g1="{}" g2="{}" k="{}"/>"#, names(left), names(right), -i32::from(value));
         }
         svg.push_str("</font></defs></svg>");
         return Ok(svg.into_bytes());
@@ -550,8 +558,35 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         }
         values.push_str("</dict>");
     }
+    // A group with one of these prefixes is a kerning class, and a pair of two glyphs comes before a pair of groups.
+    let group = |side: u8, name: &str| format!("public.kern{side}.{}", vectorcraft_svg::xml_escape(name));
+    let mut class_pairs = std::collections::BTreeMap::<&str, Vec<(&str, i16)>>::new();
+    for pair in &classes.pairs {
+        class_pairs.entry(pair.left.as_str()).or_default().push((pair.right.as_str(), pair.amount));
+    }
+    for (left, entries) in class_pairs {
+        let _ = write!(values, "<key>{}</key><dict>", group(1, left));
+        for (right, value) in entries {
+            let _ = write!(values, "<key>{}</key><integer>{value}</integer>", group(2, right));
+        }
+        values.push_str("</dict>");
+    }
     values.push_str("</dict>");
     put("kerning.plist", plist(&values));
+    if !classes.is_empty() {
+        let mut groups = String::from("<dict>");
+        for (side, classes) in [(1, &classes.left), (2, &classes.right)] {
+            for class in classes {
+                let _ = write!(groups, "<key>{}</key><array>", group(side, &class.name));
+                for ch in class.glyphs.iter().flat_map(|glyph| glyph.chars()) {
+                    let _ = write!(groups, "<string>{}</string>", glyph_name(ch));
+                }
+                groups.push_str("</array>");
+            }
+        }
+        groups.push_str("</dict>");
+        put("groups.plist", plist(&groups));
+    }
     vectorcraft_zip::store(&files)
 }
 
@@ -781,6 +816,95 @@ mod tests {
             assert!(export(&sample(), "Proof", "A  -20", format).is_err(), "{format}");
         }
     }
+    /// A, Á, V and W with one class of each side at -80, on which no feature or axis is set.
+    fn classed() -> Result<Letters, String> {
+        use crate::{kerning::PairAdjustment, opentype::Features};
+        let mut letters = sample();
+        let glyph = letters[&'A'].clone();
+        letters.glyphs.extend("ÁVW".chars().map(|ch| (ch, glyph.clone())));
+        let mut features = Features::default();
+        features.kerning_classes.set_class(true, "A & Á", "AÁ")?;
+        features.kerning_classes.set_class(false, "V", "VW")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "A & Á".into(), right: "V".into(), amount: -80 });
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    /// How much the kerning of the font `bytes` changes the advance of the first glyph of `text`.
+    fn kerned(bytes: &[u8], text: &str) -> Result<i32, String> {
+        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|error| error.to_string())?;
+        let data = harfrust::ShaperData::new(&font);
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        Ok(shaped.glyph_positions().first().ok_or("No glyph was shaped.")?.x_advance - 600)
+    }
+
+    #[test]
+    fn compiled_fonts_kern_classes_and_let_an_individual_pair_replace_them() -> Result<(), String> {
+        let letters = classed()?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            for (text, amount) in [("AV", -80), ("ÁW", -80), ("VA", 0), ("AA", 0)] {
+                assert_eq!(kerned(&bytes, text)?, amount, "{format} {text}");
+            }
+            // The pairs of A do not take the class adjustment from the other glyphs after A.
+            let bytes = export(&letters, "Proof", "AV 0, ÁV -20, VA 15", format)?;
+            for (text, amount) in [("AV", 0), ("ÁV", -20), ("AW", -80), ("ÁW", -80), ("VA", 15)] {
+                assert_eq!(kerned(&bytes, text)?, amount, "{format} {text} with pairs");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_fonts_keep_kerning_classes_and_their_exceptions() -> Result<(), String> {
+        let letters = classed()?;
+        let svg = String::from_utf8(export(&letters, "Proof", "AV 0", "svg")?).map_err(|error| error.to_string())?;
+        for kern in [
+            r#"<hkern g1="uni0041" g2="uni0056" k="0"/>"#,
+            r#"<hkern g1="uni0041" g2="uni0057" k="80"/>"#,
+            r#"<hkern g1="uni00C1" g2="uni0056,uni0057" k="80"/>"#,
+        ] {
+            assert!(svg.contains(kern), "{kern} in {svg}");
+        }
+        assert_eq!(svg.matches("<hkern ").count(), 3);
+
+        let data = export(&letters, "Proof", "AV 0", "ufoz")?;
+        let files = vectorcraft_zip::entries(&data)?;
+        let read = |name: &str| {
+            let file = files.iter().find(|(file, _)| file == name).ok_or_else(|| format!("Missing {name}"))?;
+            String::from_utf8(file.1.clone()).map_err(|error| error.to_string())
+        };
+        let groups = read("Proof.ufo/groups.plist")?;
+        assert!(groups.contains("<key>public.kern1.A &amp; Á</key><array><string>uni0041</string><string>uni00C1</string></array>"), "{groups}");
+        assert!(groups.contains("<key>public.kern2.V</key><array><string>uni0056</string><string>uni0057</string></array>"), "{groups}");
+        let kerning = read("Proof.ufo/kerning.plist")?;
+        assert!(kerning.contains("<key>uni0041</key><dict><key>uni0056</key><integer>0</integer></dict>"), "{kerning}");
+        assert!(kerning.contains("<key>public.kern1.A &amp; Á</key><dict><key>public.kern2.V</key><integer>-80</integer></dict>"), "{kerning}");
+        Ok(())
+    }
+
+    #[test]
+    fn every_format_refuses_classes_with_unmapped_characters_and_positioned_marks() -> Result<(), String> {
+        let mut letters = classed()?;
+        letters.glyphs.remove(&'W');
+        for format in ["ttf", "otf", "woff2", "svg", "ufoz"] {
+            assert!(export(&letters, "Proof", "", format).is_err_and(|error| error.ends_with("\nW")), "{format}");
+        }
+        let mut letters = sample();
+        letters.glyphs.insert('\u{301}', letters[&'A'].clone());
+        let mut features =
+            crate::opentype::Features { base_anchors: "A=top:300:700".into(), mark_anchors: "\u{301}=top:300:0".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        assert!(export(&letters, "Proof", "", "ttf").is_ok());
+        features.kerning_classes.set_class(true, "Mark", "\u{301}")?;
+        features.apply(&mut letters)?;
+        assert!(export(&letters, "Proof", "", "ttf").is_err_and(|error| error.contains("mark positioning")));
+        Ok(())
+    }
+
     #[test]
     fn sparse_character_map_returns_an_error() {
         let mut letters = sample();
