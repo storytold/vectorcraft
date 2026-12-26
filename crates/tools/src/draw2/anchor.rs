@@ -28,7 +28,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_doc::hit::WHOLE_SEGMENT;
 
 use super::{FEEDBACK, anchor_owners, hit_owner_anchor, hit_owner_segment, insert_anchor, remove_anchor};
-use crate::direct::{Masks, hit_handle_over, nearest_shown};
+use crate::direct::{Masks, hit_handle_over, may_reach, nearest_shown};
 use crate::guides::{DrawSnap, HandleSnap};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use craft_geom::constrain_angle_from;
@@ -233,7 +233,8 @@ struct ScissorsPiece {
     /// Where the piece starts and ends on the segment.
     from: f64,
     to: f64,
-    /// The piece itself.
+    /// The whole segment, and the piece itself.
+    whole: CubicBez,
     c: CubicBez,
     /// The point of the piece nearest to the pointer, and its squared distance from it.
     t: f64,
@@ -261,7 +262,7 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                 let piece = |(from, to): (f64, f64)| {
                     let c = if (from, to) == WHOLE_SEGMENT { whole } else { whole.subsegment(from..to) };
                     let near = c.nearest(raw, 1e-6);
-                    ScissorsPiece { dist_sq: near.distance_sq, id, si, seg, from, to, c, t: near.t }
+                    ScissorsPiece { dist_sq: near.distance_sq, id, si, seg, from, to, whole, c, t: near.t }
                 };
                 match &masks {
                     Some(masks) => segments.extend(masks.shown_ranges(&PathSeg::Cubic(whole)).into_iter().map(piece)),
@@ -274,7 +275,7 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
     // A validated candidate lies on its segment, or where snapping moved it by at most this.
     let allowance = cx.snapping_tolerance.max(cx.grid_step() * std::f64::consts::FRAC_1_SQRT_2);
     let mut best: Option<(f64, Point)> = None;
-    for ScissorsPiece { dist_sq, id, si, seg, from, to, c, t } in segments {
+    for ScissorsPiece { dist_sq, id, si, seg, from, to, whole, c, t } in segments {
         if let Some((best_sq, _)) = best
             && dist_sq.sqrt() - allowance >= best_sq.sqrt()
         {
@@ -301,9 +302,16 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
             ts.push(c.inv_arclen(want, 1e-3));
             ts.push(c.inv_arclen(total - want, 1e-3));
         }
-        // Where a mask cuts the segment there is no anchor to take the click.
+        // Where a mask cuts the segment there is no anchor to take the click, so the piece's own ends
+        // count. An anchor at the segment's end can still take the clicks on the start of a piece
+        // that lies apart from it: look just past its hit region too, where the piece holds that.
         if (from, to) != WHOLE_SEGMENT {
             ts.extend([0.0, 1.0]);
+            let length = whole.arclen(1e-3);
+            if length > want {
+                let past = [want, length - want].map(|s| whole.inv_arclen(s, 1e-3));
+                ts.extend(past.into_iter().filter(|t| (from..=to).contains(t)).map(|t| (t - from) / (to - from)));
+            }
         }
         if cx.snap_to_grid {
             let stride = cx.grid_step().max(total / 256.0);
@@ -549,8 +557,6 @@ impl AnchorTool {
     /// When nothing can be cut, the anchor at `p`, else the nearest segment hit, so `path.split`
     /// reports why. What `masks` hide of the path takes no cut.
     fn scissors_path_cut(masks: &Masks, id: NodeId, p: Point, segment_tol: Option<f64>, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
-        use craft_geom::kurbo::Rect;
-
         let path = drawn::path(masks.cx.doc, id)?;
         let clips = LazyCell::new(|| masks.around(id));
         let shows = |a: Point| clips.as_deref().is_none_or(|clips| clips.contains_inclusive(a));
@@ -576,9 +582,7 @@ impl AnchorTool {
                 let mut subpath_segment: Option<(ScissorsCut, (bool, f64))> = None;
                 for seg in 0..sp.segment_count() {
                     let c = sp.segment(seg);
-                    // A segment lies inside its control points' box: skip one too far away.
-                    let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2).inflate(tol, tol);
-                    if p.x < reach.x0 || p.x > reach.x1 || p.y < reach.y0 || p.y > reach.y1 {
+                    if !may_reach(c, p, tol) {
                         continue;
                     }
                     let Some((t, d)) = nearest_shown(clips.as_deref(), c, p, tol) else { continue };

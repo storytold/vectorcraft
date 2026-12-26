@@ -5418,6 +5418,41 @@ fn select_behind_is_measured_once_for_a_point() {
     assert_eq!(MEASURED_PARTS.get() - before, 1, "measured for the first ask only");
 }
 
+/// A hover on a clipped path looks at the shown parts of the segments near the pointer only, and in
+/// Outline view, where no mask counts, at none.
+#[test]
+fn a_hover_on_a_clipped_path_measures_only_the_segments_near_the_pointer() {
+    let (d, _, _, art) = doc_with_masked_square();
+    let away = (0..300).map(|i| Point::new(600.0 + f64::from(i % 2) * 40.0, 100.0 + f64::from(i)));
+    let points: Vec<Point> = [Point::new(420.0, 450.0), Point::new(480.0, 450.0)].into_iter().chain(away).collect();
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let outline = ToolContext { outline: true, ..c };
+    for (c, looked_at) in [(c, 1), (outline, 0)] {
+        let before = MEASURED_SEGMENTS.get();
+        let hit = Masks::new(&c).nearest_segment(art, &path, Point::new(450.0, 451.0), c.pick_tol());
+        assert_eq!(hit.map(|(si, seg, _)| (si, seg)), Some((0, 0)), "outline: {}", c.outline);
+        assert_eq!(MEASURED_SEGMENTS.get() - before, looked_at, "outline: {}", c.outline);
+    }
+}
+
+/// A curve on a clipped path is taken where it bulges to, far from both of its anchors.
+#[test]
+fn a_clipped_curve_is_taken_far_from_its_anchors() {
+    let (d, _, _, art) = doc_with_masked_square();
+    let (from, to) = (Point::new(410.0, 420.0), Point::new(490.0, 420.0));
+    let start = Anchor::with_handles(from, from, Point::new(410.0, 480.0));
+    let end = Anchor::with_handles(to, Point::new(490.0, 480.0), to);
+    let path = PathData::single(craft_geom::SubPath::new(vec![start, end], false));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let bulge = path.subpaths[0].segment(0).eval(0.5);
+    let (si, seg, t) = Masks::new(&c).nearest_segment(art, &path, bulge + Vec2::new(0.0, 1.0), c.pick_tol()).unwrap();
+    assert_eq!((si, seg), (0, 0));
+    assert!((t - 0.5).abs() < 1e-3, "{t}");
+}
+
 #[test]
 fn select_behind_updates_after_handle_geometry_changes() {
     use vectorcraft_doc::{Appearance, Node};

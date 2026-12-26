@@ -839,9 +839,10 @@ impl<'a, 'd> Masks<'a, 'd> {
     /// same distance, the first one wins.
     pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64)> {
         let (si, seg, t, ..) = path.nearest(p).filter(|(.., d)| *d <= tol)?;
-        let Some(masks) = self.around(id) else { return Some((si, seg, t)) };
+        let Some(masks) = self.around(id).filter(|masks| !masks.is_empty()) else { return Some((si, seg, t)) };
         let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
-        let shown = segments.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
+        let near = segments.filter(|(.., c)| may_reach(*c, p, tol));
+        let shown = near.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
         shown.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(si, seg, t, _)| (si, seg, t))
     }
 }
@@ -1102,10 +1103,26 @@ fn nearest_anchor(masks: &Masks, id: NodeId, pd: &PathData, p: Point, tol: f64) 
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
 }
 
+/// Whether segment `c` may pass within `tol` of `p`: it lies inside its control points' box, so one
+/// whose box is farther away does not.
+pub(crate) fn may_reach(c: CubicBez, p: Point, tol: f64) -> bool {
+    let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2).inflate(tol, tol);
+    (reach.x0..=reach.x1).contains(&p.x) && (reach.y0..=reach.y1).contains(&p.y)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many segments [`nearest_shown`] has looked for the nearest point of on this thread.
+    static MEASURED_SEGMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The point nearest to `p`, within `tol`, of the parts of segment `c` that `masks` show: (its place
-/// on the segment, its distance from `p`). With no masks, of the whole segment.
+/// on the segment, its distance from `p`). With no masks, of the whole segment. Callers that go through
+/// many segments first pass over those out of reach ([`may_reach`]).
 pub(crate) fn nearest_shown(masks: Option<&AncestorClips>, c: CubicBez, p: Point, tol: f64) -> Option<(f64, f64)> {
     use craft_geom::kurbo::ParamCurveNearest;
+    #[cfg(test)]
+    MEASURED_SEGMENTS.set(MEASURED_SEGMENTS.get() + 1);
     let near = c.nearest(p, 1e-6);
     let whole = Some((near.t, near.distance_sq.sqrt())).filter(|(_, d)| *d <= tol)?;
     let Some(masks) = masks else { return Some(whole) };
