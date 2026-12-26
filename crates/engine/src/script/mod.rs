@@ -3486,6 +3486,8 @@ fn failure_frame(report: &Value) -> (String, String) {
 /// interpreter is the `Err`.
 fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> R) -> std::result::Result<R, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
+    // The run's commands start as top-level ones, which drop what an enclosing batch keeps.
+    let batch = (s.batch_stash.take(), s.batch_input_notes.take());
     job.world.swap(s);
     // The interface's documents are the host's to read during the slice, and the job's again after.
     std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
@@ -3510,6 +3512,7 @@ fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> 
     std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     job.world.swap(s);
     s.depth = depth;
+    (s.batch_stash, s.batch_input_notes) = batch;
     s.sync_front_profiles();
     r
 }
