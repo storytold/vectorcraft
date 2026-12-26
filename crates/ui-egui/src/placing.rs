@@ -13,6 +13,8 @@
 //! ([`available`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::ui::dialog::{DialogId, dialog_id};
@@ -23,6 +25,7 @@ use vectorcraft_engine::cmd::fileio::ImagePolicies;
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
@@ -208,6 +211,8 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
+    /// The read waits for the installed fonts' first scan.
+    fonts: Arc<AtomicBool>,
     /// What stays alive until this entry is removed ([`Placing::keep_next`]).
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
@@ -573,7 +578,10 @@ fn spawn_labeled(
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let token = CancelToken::new();
-    let done = read_on_lane(app, false, scope.clone(), token.clone(), read);
+    // What is placed keeps the type its import makes: it is set in the installed fonts.
+    let fonts = Arc::<AtomicBool>::default();
+    let wait = FontWait::current().waiting().noting(Arc::clone(&fonts));
+    let done = read_on_lane(app, false, scope.clone(), token.clone(), move || wait.run(read));
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
     let select_on_failure = app.placing.select_on_failure.take();
@@ -592,6 +600,7 @@ fn spawn_labeled(
         token,
         hidden: false,
         started,
+        fonts,
         _keep: keep,
         select_on_failure,
     });
@@ -1259,6 +1268,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         token: CancelToken::new(),
         hidden: false,
         started,
+        fonts: Arc::default(),
         _keep: None,
         select_on_failure: None,
     };
@@ -1423,7 +1433,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: if first.embed { tl!("Converting colors…") } else { tl!("Reading the file…") }.to_string(),
+        step: if first.embed { tl!("Converting colors…").to_string() } else { crate::opening::reading_step(first.fonts.load(Ordering::Acquire)) },
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
