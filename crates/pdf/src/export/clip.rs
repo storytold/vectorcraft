@@ -20,6 +20,7 @@ use kurbo::{ParamCurve, PathSeg, Point};
 
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{alpha_mask, ctm, rule, to_path, white};
+use super::long_stroke::may_be_long;
 use super::nodes::opaque_paint;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, Surface, krilla,
@@ -121,6 +122,28 @@ impl Cut {
     }
 }
 
+/// Whether a visible path, compound path or type object of `art`, or the outline of a stroke on it, may
+/// be longer than one part.
+fn holds_long_path(art: &Node, limits: Limits) -> bool {
+    let long = |path: &BezPath| {
+        let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && may_be_long(path, st, limits));
+        limits.may_be_passed_by(path) || art.appearance.items.iter().any(stroke)
+    };
+    art.visible
+        && match &art.kind {
+            NodeKind::Path { path, .. } => long(&path.to_bezpath()),
+            NodeKind::Compound { children, .. } => {
+                let mut outline = BezPath::new();
+                for path in children.iter().filter_map(|c| c.path_data()) {
+                    outline.extend(path.to_bezpath());
+                }
+                long(&outline)
+            }
+            NodeKind::Text(_) => vectorcraft_effects::clip_outline(art).is_some_and(|(outline, _)| long(&outline)),
+            _ => art.children().into_iter().flatten().any(|c| holds_long_path(c, limits)),
+        }
+}
+
 impl Exporter<'_> {
     /// Fills `bp` (`path`) with `fill`, in parts when it is longer than some renderers draw on `page`
     /// ([`Self::written_parts`]). `opaque`: the paint is opaque everywhere. A fill that shows what is
@@ -161,6 +184,12 @@ impl Exporter<'_> {
     pub(super) fn masks_parts(&self, s: &Surface) -> bool {
         let compositing = s.compositing();
         !self.pdf13 && (!self.flattened || compositing.blends) && !compositing.knocks_out
+    }
+
+    /// Whether a path of `art`, or of a group in it, may be too long to write whole on `s`, where art can
+    /// be drawn through a mask of parts.
+    pub(super) fn may_need_parts(&self, s: &Surface, art: &Node) -> bool {
+        self.masks_parts(s) && Limits::on_page(Affine::scale(self.page_unit) * ctm(s)).is_some_and(|limits| holds_long_path(art, limits))
     }
 
     /// Paints `fill` through `mask`, over what `page` shows of `area`.

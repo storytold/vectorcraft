@@ -364,6 +364,24 @@ fn a_filled_and_stroked_type_clip_has_one_paragraph() {
     assert_eq!(paragraphs[0].places, 2);
 }
 
+/// The fill of a type clip that a see-through member knocks out is one element of the knockout group,
+/// and shares its paragraph with the stroke drawn after the group.
+#[test]
+fn a_type_clip_whose_fill_is_knocked_out_has_one_paragraph() {
+    let mut clip = type_at(30.0, "Clip");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    t.runs[0].style.stroke_width = 1.0;
+    let member = Node { opacity: 0.5, ..rect(10.0) };
+    let mut group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    group.knockout = vectorcraft_doc::Knockout::On;
+    let pdf = tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}}));
+    assert!(String::from_utf8_lossy(&pdf).replace(' ', "").contains("/Ktrue"));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Clip")]);
+    assert_eq!(paragraphs[0].places, 2);
+}
+
 #[test]
 fn a_type_clip_whose_passes_both_write_text_is_read_once() {
     let mut clip = type_at(30.0, "Clip");

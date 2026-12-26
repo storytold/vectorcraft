@@ -110,9 +110,30 @@ impl KnockoutShape<'_> {
 /// one of the parts has drawn it.
 pub(super) type SharedMasks = HashMap<MaskId, Option<DrawnMask>>;
 
-/// The strokes that a clipping path paints over the artwork, the opacity masks they share with what
-/// it painted before them, and their optional tagging override.
-type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<Tagging>);
+/// What a clipping path still paints once its clip is open ([`Exporter::open_clip`]).
+struct ClipPaints {
+    /// Whether the clip is open. It is not when the artwork is drawn already.
+    open: bool,
+    /// The fill to draw as the lowest element of the knockout group of the artwork.
+    fill: Option<Arc<Node>>,
+    /// The strokes to draw over the artwork.
+    stroke: Option<Arc<Node>>,
+    /// The opacity masks that the parts share.
+    shared: SharedMasks,
+    /// The tagging override of the strokes.
+    stroke_tagging: Option<Tagging>,
+}
+
+/// The fill of a clipping path while it is drawn, with the artwork it clips or before it.
+struct ClipFill<'a> {
+    node: &'a Node,
+    /// Whether the clipping path is type.
+    text: bool,
+    /// The opacity masks that the parts of the clipping path share.
+    shared: &'a mut SharedMasks,
+    /// How the strokes of the clipping path are tagged, once its fill is drawn.
+    stroke_tagging: Option<Tagging>,
+}
 
 /// The drawing of an opacity mask.
 pub(super) struct DrawnMask {
@@ -263,7 +284,7 @@ impl Exporter<'_> {
     /// walk: a level of plain groups then takes no room for knockout groups, masks and images.
     fn measured_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, measured: &[Measured], isolated: bool) {
         if self.knockout {
-            self.knockout_children(s, children, page, isolated);
+            self.knockout_children(s, children, page, isolated, None);
             return;
         }
         if isolated {
@@ -278,22 +299,34 @@ impl Exporter<'_> {
         }
     }
 
-    /// The children of a knockout group ([`Self::measured_children`]).
+    /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the
+    /// clipping path they are in, as its lowest element.
     #[inline(never)]
-    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool) {
-        let elements: Vec<(&Node, Measured)> = Node::knockout_elements(children)
-            .into_iter()
-            .map(|c| (&**c, self.measure(c)))
-            .filter(|(_, m)| m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)))
-            .collect();
+    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+        let on_page = |m: &Measured| m.bounds.is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page));
+        let mut elements: Vec<(&Node, Measured)> =
+            Node::knockout_elements(children).into_iter().map(|c| (&**c, self.measure(c))).filter(|(_, m)| on_page(m)).collect();
+        let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
+        let mut fill = fill.filter(|f| f.node.visible);
+        if !pieces {
+            let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m));
+            match lowest {
+                Some(element) => elements.insert(0, element),
+                None => fill = None,
+            }
+        }
         if elements.is_empty() {
             return;
         }
-        if elements.iter().all(|(c, _)| c.knockout_outline().is_some()) {
+        if pieces {
             if isolated {
                 s.push_isolated();
             }
-            if self.translucent_pieces(&elements) {
+            let translucent = self.translucent_pieces(&elements);
+            if let Some(fill) = fill {
+                self.fill_under_pieces(s, fill, &elements, translucent, page);
+            }
+            if translucent {
                 self.warp_pieces(s, &elements, page);
             } else {
                 for (c, m) in &elements {
@@ -311,33 +344,30 @@ impl Exporter<'_> {
         // paints translucently), the elements below one that does not paint as its knockout shape
         // are each drawn through one soft mask of the elements above them that overlap them, while
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
-        if several
-            && !elements.iter().skip(1).all(|(c, _)| shape_is_coverage(c))
-            && let Some(ElementMasks { masks, tiled }) = self.element_masks(s, &elements, page)
-        {
-            if isolated {
-                s.push_isolated();
-            }
-            for (i, ((c, m), mask)) in elements.iter().zip(masks).enumerate() {
-                let masked = mask.is_some();
-                if let Some(mask) = mask {
-                    s.push_mask(mask);
+        if several && self.needs_element_masks(s, &elements, fill.is_some()) {
+            let warned = self.warnings.len();
+            if let Some(masks) = self.element_masks(s, &elements, page) {
+                if isolated {
+                    s.push_isolated();
                 }
-                // Each element leaves the ones still to be drawn room for the tiles that the masks
-                // below them were cut to, and for those of the masks inside them.
-                let [art, inner] = self.tiles_needed(tiled.get(i + 1..).unwrap_or_default());
-                let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
-                self.measured_node(s, c, page, false, Some(m));
-                self.tile_work.give_back(self.tile_work.left() + art);
-                self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
-                if masked {
+                self.draw_masked(s, &elements, masks, page, fill);
+                if isolated {
                     s.pop();
                 }
+                return;
             }
-            if isolated {
-                s.pop();
+            // A PDF knockout group would hide the fill below all that the elements paint. The fill is
+            // drawn below the group instead, and shows through its elements. In a mask, the objects
+            // counted so far stay counted, so a group that ran out of them makes no masks again.
+            if let Some(fill) = fill {
+                // Art that is written once warns only the first time, so those warnings stay.
+                let made = self.warnings.split_off(warned);
+                self.warnings.extend(made.into_iter().filter(|w| w != KNOCKOUT_BRUSHES && w != KNOCKOUT_SHAPES));
+                self.warn(KNOCKOUT_FILL);
+                self.clip_fill(s, fill, page, None);
+                self.knockout_children(s, children, page, isolated, None);
+                return;
             }
-            return;
         }
         let group = several || isolated;
         if group {
@@ -353,7 +383,7 @@ impl Exporter<'_> {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
             }
-            self.measured_node(s, c, page, false, Some(m));
+            self.knockout_element(s, (c, m), page, fill.as_deref_mut());
             if unit {
                 s.pop();
             }
@@ -361,6 +391,88 @@ impl Exporter<'_> {
         if group {
             s.pop();
         }
+    }
+
+    /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:
+    /// one above another knocks out by less than the area it paints, or, when the lowest is the fill of
+    /// a clipping path (`over_fill`), a path in them may be written in parts, which a PDF knockout group
+    /// has no masks for ([`Self::masks_parts`]).
+    #[inline(never)]
+    fn needs_element_masks(&self, s: &Surface, elements: &[(&Node, Measured)], over_fill: bool) -> bool {
+        let brushed = |st: &StrokeLayer| over_fill && self.brush_paints_opaque(st);
+        !elements.iter().skip(1).all(|(c, _)| shape_is_coverage(c, &brushed))
+            || (over_fill && elements.iter().any(|(c, _)| self.may_need_parts(s, c)))
+    }
+
+    /// Whether the brush of `st` paints opaquely where it paints, when the paint of `st` is opaque. A
+    /// stroke whose brush the export does not have is drawn plain.
+    fn brush_paints_opaque(&self, st: &StrokeLayer) -> bool {
+        self.brushes.stroke(self.doc, st).is_none_or(|b| {
+            // The bristles are translucent, and the art of a brush draws without its own brushed strokes.
+            !matches!(b.kind, vectorcraft_brush::BrushKind::Bristle(_)) && b.art().into_iter().all(|art| wholly_opaque(art, &|_| true))
+        })
+    }
+
+    /// Draw the elements of a knockout group (with their boxes) through `masks`, the lowest one as
+    /// `fill` when it is that one.
+    #[inline(never)]
+    fn draw_masked(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], masks: ElementMasks, page: Rect, mut fill: Option<&mut ClipFill>) {
+        let ElementMasks { masks, tiled } = masks;
+        for (i, ((c, m), mask)) in elements.iter().zip(masks).enumerate() {
+            let masked = mask.is_some();
+            if let Some(mask) = mask {
+                s.push_mask(mask);
+            }
+            // Each element leaves the ones still to be drawn room for the tiles that the masks
+            // below them were cut to, and for those of the masks inside them.
+            let [art, inner] = self.tiles_needed(tiled.get(i + 1..).unwrap_or_default());
+            let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
+            self.knockout_element(s, (c, m), page, fill.as_deref_mut());
+            self.tile_work.give_back(self.tile_work.left() + art);
+            self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
+            if masked {
+                s.pop();
+            }
+        }
+    }
+
+    /// Draw element `c` of a knockout group, with its box: `fill` when it is that one.
+    fn knockout_element(&mut self, s: &mut Surface, (c, measured): (&Node, &Measured), page: Rect, fill: Option<&mut ClipFill>) {
+        match fill.filter(|f| std::ptr::eq(f.node, c)) {
+            Some(fill) => self.clip_fill(s, fill, page, Some(measured)),
+            None => self.measured_node(s, c, page, false, Some(measured)),
+        }
+    }
+
+    /// Draw the fill of a clipping path under the pieces of a mesh-warped image (`elements`), which
+    /// knock out their whole triangles when the image is `translucent`.
+    #[inline(never)]
+    fn fill_under_pieces(&mut self, s: &mut Surface, fill: &mut ClipFill, elements: &[(&Node, Measured)], translucent: bool, page: Rect) {
+        let silhouettes: Vec<Node> = if translucent {
+            elements.iter().filter_map(|(c, _)| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE)).collect()
+        } else {
+            vec![]
+        };
+        let shapes: Vec<(&Node, Option<&Measured>)> = silhouettes.iter().map(|n| (n, None)).collect();
+        if !shapes.is_empty() {
+            let mask = self.shapes_mask(s, &shapes, page);
+            s.push_mask(mask);
+        }
+        self.clip_fill(s, fill, page, None);
+        if !shapes.is_empty() {
+            s.pop();
+        }
+    }
+
+    /// Whether elements of the knockout group of `art` leave less of a fill below them than they do
+    /// drawn over it: one is less opaque than its knockout shape, or it blends with or overprints what
+    /// is below it. Always false in a file or on a page without transparency.
+    #[inline(never)]
+    fn knocks_out_fill(&self, art: &[Arc<Node>]) -> bool {
+        if self.pdf13 || self.flattened {
+            return false;
+        }
+        Node::knockout_elements(art).into_iter().any(|c| !paints_as_shape(c) || (!self.draws_over(c, false) && self.mixes_below(c)))
     }
 
     /// Whether the pieces of a mesh-warped image (`elements`) are drawn by [`Self::warp_pieces`].
@@ -398,7 +510,7 @@ impl Exporter<'_> {
             held[j].get_or_insert_with(|| {
                 let whole = KnockoutShape { node, measured, level: 0, mask: None };
                 let shown = if mixes[j] { None } else { whole.shown(&mut search) };
-                hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node);
+                hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
                 let shape = shown.unwrap_or(whole);
                 mask_art[j] = shape.mask.map_or(0, |m| m.art.count_with_masks());
                 shape
@@ -717,9 +829,16 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
-        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
+        let Some(ClipPaints { open, fill, stroke, mut shared, mut stroke_tagging }) = self.open_clip(s, clip, rest, page) else { return };
         if open {
-            self.children(s, rest, page);
+            if let Some(fill) = &fill {
+                let text = matches!(clip.kind, NodeKind::Text(_));
+                let mut fill = ClipFill { node: fill, text, shared: &mut shared, stroke_tagging: None };
+                self.knockout_children(s, rest, page, false, Some(&mut fill));
+                stroke_tagging = fill.stroke_tagging;
+            } else {
+                self.children(s, rest, page);
+            }
             s.pop();
         }
         if let Some(stroke) = stroke {
@@ -740,12 +859,29 @@ impl Exporter<'_> {
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
+    /// Draw `fill`, whose box is `measured` when the caller has it.
+    fn clip_fill(&mut self, s: &mut Surface, fill: &mut ClipFill, page: Rect, measured: Option<&Measured>) {
+        let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
+        let before = (self.tags.len(), nested(&self.tagging));
+        std::mem::swap(&mut self.shared_masks, fill.shared);
+        self.measured_node(s, fill.node, page, false, measured);
+        std::mem::swap(&mut self.shared_masks, fill.shared);
+        if fill.text {
+            if nested(&self.tagging) > before.1 {
+                fill.stroke_tagging = Some(Tagging::Off);
+            } else if self.tags.len() > before.0 {
+                fill.stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
+            }
+        }
+    }
+
     /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns whether that clip is open, and the strokes to paint over the artwork. The clip is
-    /// not open when the artwork `rest` was drawn here, in the parts of a long clipping path
+    /// it. Returns what is left to paint. In a knockout group whose elements knock out more of the
+    /// fill than they cover ([`Self::knocks_out_fill`]), that includes the fill. The clip is not open
+    /// when the artwork `rest` was drawn here, in the parts of a long clipping path
     /// ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the object has no outline.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<(bool, ClipStrokes)> {
+    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<ClipPaints> {
         let paint = clip.clip_paint();
         let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
         let parts = [&background, &fill, &stroke].into_iter().flatten();
@@ -756,23 +892,20 @@ impl Exporter<'_> {
         let outline = vectorcraft_effects::clip_outline(clip)?;
         let p = to_path(s, &outline.0)?;
         if fill.is_none() && self.clipped_in_parts(s, &outline, rest, page) {
-            return Some((false, (stroke, shared, None)));
+            return Some(ClipPaints { open: false, fill: None, stroke, shared, stroke_tagging: None });
         }
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
+        if fill.is_some() && self.knockout && self.knocks_out_fill(rest) {
+            return Some(ClipPaints { open: true, fill, stroke, shared, stroke_tagging: None });
+        }
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
-            let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
-            let before = (self.tags.len(), nested(&self.tagging));
-            self.clip_part(s, fill, page, &mut shared);
-            if matches!(clip.kind, NodeKind::Text(_)) {
-                if nested(&self.tagging) > before.1 {
-                    stroke_tagging = Some(Tagging::Off);
-                } else if self.tags.len() > before.0 {
-                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
-                }
-            }
+            let text = matches!(clip.kind, NodeKind::Text(_));
+            let mut fill = ClipFill { node: fill, text, shared: &mut shared, stroke_tagging: None };
+            self.clip_fill(s, &mut fill, page, None);
+            stroke_tagging = fill.stroke_tagging;
         }
-        Some((true, (stroke, shared, stroke_tagging)))
+        Some(ClipPaints { open: true, fill: None, stroke, shared, stroke_tagging })
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
@@ -2108,6 +2241,11 @@ pub(crate) const MAX_MASKED_ELEMENTS: usize = 2048;
 pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes over other translucent elements are written as PDF knockout groups: \
      their translucent elements knock out what they cover fully";
 
+/// The warning for a knockout group in a filled clipping path whose elements would need soft masks that
+/// can't be made ([`KNOCKOUT_BRUSHES`], [`KNOCKOUT_SHAPES`]): the fill is written below the group.
+pub(crate) const KNOCKOUT_FILL: &str = "fills of clipping paths whose knockout groups need soft masks with brushed strokes or too many objects are \
+     written below the groups: they show through translucent elements";
+
 /// The warning for a knockout group with a partly transparent element whose mask over the elements
 /// below it hides all that its knockout shape covers ([`KnockoutShape::level`]).
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
@@ -2571,10 +2709,10 @@ fn paints_as_shape(c: &Node) -> bool {
 
 /// Whether element `c` of a knockout group knocks out all of the area it paints, as an element of
 /// a PDF knockout group does: its opacity and opacity mask are full or don't define its knockout
-/// shape, and every part of it paints opaquely.
-fn shape_is_coverage(c: &Node) -> bool {
+/// shape, and every part of it paints opaquely ([`paints_opaque`]).
+fn shape_is_coverage(c: &Node, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
     let own = !c.knockout_shape || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled));
-    own && paints_opaque(c)
+    own && paints_opaque(c, brushed)
 }
 
 /// Whether `p` is a solid color, a gradient with opaque stops (opaque points, for a freeform one that
@@ -2587,16 +2725,21 @@ pub(super) fn opaque_paint(p: &Paint) -> bool {
     }
 }
 
+/// Whether `n` is at full opacity, without an opacity mask, and [`paints_opaque`].
+fn wholly_opaque(n: &Node, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
+    n.opacity >= 1.0 && n.extras().mask.as_deref().is_none_or(|m| m.disabled) && paints_opaque(n, brushed)
+}
+
 /// Whether what `n` paints is opaque wherever it paints, at its own opacity and mask: its visible
-/// fills and strokes are solid colors or gradients with opaque stops, without effects or brushes,
-/// and so are the members of a group or compound path, at full opacity without an opacity mask.
-fn paints_opaque(n: &Node) -> bool {
+/// fills and strokes are solid colors or gradients with opaque stops, without effects, and so are
+/// the members of a group or compound path, at full opacity without an opacity mask. `brushed` says
+/// whether the brush of a stroke with one paints opaquely.
+fn paints_opaque(n: &Node, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
     let items = n.appearance.items.iter().all(|i| {
-        let brush = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let brush = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !brushed(s));
         !i.visible() || (i.opacity() >= 1.0 && i.effects().is_empty() && !brush && opaque_paint(i.paint()))
     });
-    let member =
-        |c: &std::sync::Arc<Node>| !c.visible || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled) && paints_opaque(c));
+    let member = |c: &std::sync::Arc<Node>| !c.visible || wholly_opaque(c, brushed);
     n.appearance.effects.is_empty()
         && items
         && match &n.kind {

@@ -8408,7 +8408,10 @@ more than 2,048 elements, is written as a PDF knockout group or a plain SVG grou
 warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
 one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
-a group's masks draw count toward that group's 65,536 objects.
+a group's masks draw count toward that group's 65,536 objects. In a knockout clip group, PDF writes the fill of the
+clipping path as the lowest element when an element knocks out more of it than it covers. When the masks can't be written
+then, because of their limits or a brushed stroke in them, opaque or translucent, the fill is written below the group and
+shows through its translucent elements, and the export reports a warning.
 
 SVG export marks a knockout group that import can restore, and SVG import reads a marked group back as a knockout group
 without its masks. The group can hold paths, compound paths, placed raster images, and groups of them, without effects
