@@ -185,7 +185,7 @@ pub(super) fn without_rolled_back(style: &str, counts: impl Fn(&str, &str) -> bo
     let goes = |(k, v, _): &(String, String, bool)| reverts_layer(v) || rolled.contains(k.as_str());
     let unsplit = decls.iter().any(|d| d.1.starts_with(UNSPLIT_FONT) && !goes(d));
     let mut kept: Vec<String> = vec![];
-    let text = strip_comments(style);
+    let text = strip_comments_in_declarations(style);
     for decl in split_decls(&text).into_iter().filter(|d| !d.trim().is_empty()) {
         let own = parse_decls(decl);
         if !own.is_empty() && own.iter().all(goes) {
