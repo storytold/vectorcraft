@@ -4,7 +4,6 @@ use serde_json::Value;
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::doc::CanvasKind;
-use vectorcraft_tools::drawn::shown_selection;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -486,10 +485,7 @@ impl VectorcraftApp {
         {
             return b;
         }
-        let anchors = (!st.selection.anchors.is_empty())
-            .then(|| vectorcraft_effects::preview::anchor_bounds_with(&st.selection, &shown_selection(&st.doc, &st.selection), measure))
-            .flatten();
-        let b = match anchors {
+        let b = match vectorcraft_effects::preview::drawn_anchor_bounds_with(&st.selection, &st.doc, measure) {
             Some(r) => Some(vectorcraft_doc::OrientedBox::aligned(r)),
             None => self.session.shown_box(&st.selection.objects),
         };
