@@ -2982,7 +2982,8 @@ Each reason an `<image>` is left out gives one of the `warnings`: a damaged data
 TIFF with more pixels than may be decoded, an SVG image that can't be read or has no size, and a file linked from an
 embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP (a BMP, say), and an image its
 orientation turns is converted, and left out when its pixels can't be read (a linked one becomes a placeholder). Any
-other raster image whose pixels can't be read is kept, with a warning. One
+other raster image whose pixels can't be read is kept, with a warning, but for one with more pixels than may be
+decoded, which is kept without one and does not count toward the limit below. One
 with `visibility="hidden"` gives that warning too and is not imported. Import checks a limited amount of pixels of these
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
