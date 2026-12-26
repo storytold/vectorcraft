@@ -461,7 +461,7 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
                 _ => 0,
             };
             // Only the sheets of character runs have others under them.
-            let under = if sheets.under.is_empty() { vec![] } else { under_run(run, &sheets.under, &mut paragraphs) };
+            let under = if sheets.under.is_empty() { HashSet::new() } else { under_run(run, &sheets.under, &mut paragraphs) };
             if let Some(V::Dict(features)) = run.at(&[0, 0, key]) {
                 let over_style = |(k, v): &(u32, V)| sheets.sets(at, *k) && unset.iter().any(|(u, d)| u == k && same(d, v));
                 let needed = |entry: &(u32, V)| !under.contains(&entry.0) && !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
@@ -488,11 +488,11 @@ fn paragraph_places(story: &mut V) -> Vec<(usize, usize)> {
     runs.iter_mut().rev().map(|run| (count_at(run, &[1]), count_at(run, &[0, 0, 6]))).collect()
 }
 
-/// The keys that the paragraphs of the written character run `run` give type, `under` those of each
-/// paragraph style's sheet by its place. The run's characters are taken off the end of `paragraphs`
-/// ([`paragraph_places`]).
-fn under_run(run: &mut V, under: &[Vec<u32>], paragraphs: &mut Vec<(usize, usize)>) -> Vec<u32> {
-    let mut keys = vec![];
+/// The keys that the paragraphs of the written character run `run` give type, each once, `under` those
+/// of each paragraph style's sheet by its place. The run's characters are taken off the end of
+/// `paragraphs` ([`paragraph_places`]).
+fn under_run(run: &mut V, under: &[Vec<u32>], paragraphs: &mut Vec<(usize, usize)>) -> HashSet<u32> {
+    let mut keys = HashSet::new();
     let mut chars = count_at(run, &[1]);
     while chars > 0
         && let Some((left, place)) = paragraphs.last_mut()

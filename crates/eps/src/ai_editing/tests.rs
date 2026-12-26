@@ -11115,7 +11115,8 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
         ("Unused", json!({"leading": 30.0})),
         ("Plain", json!({})),
     ];
-    let normal = CharStyle { tracking: 10.0, ..CharStyle::default() };
+    // The sheet of the Normal character style gives type a gray black.
+    let normal = CharStyle { tracking: 10.0, fill: solid(Color::gray(1.0)), ..CharStyle::default() };
     let body = CharStyle { size: 18.5, fill: red, font_style: "Bold".into(), ..normal.clone() };
     let looks = [body.clone(), CharStyle { size: 12.0, tracking: 0.0, ..body }, normal.clone(), normal, CharStyle::default()];
     let paras = [Some("Body"), Some("Body"), None, Some("Plain"), None];
@@ -11141,7 +11142,8 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
     let held = |s: &CharStyle| (s.style_name.clone(), [s.size, s.tracking].map(r3), s.font_style.clone(), paint(&s.fill));
     let read = first_type(&back);
     assert_eq!(read.runs.iter().map(|r| held(&r.style)).collect::<Vec<_>>(), looks.iter().map(held).collect::<Vec<_>>());
-    // What the styles read give a character is what the type in them has, so it has no overrides.
+    // Type at its styles' values has the size, tracking, font style and fill that the styles read give
+    // it, so it has no overrides of them.
     let given = vectorcraft_doc::text::TypeStyles::of(&back);
     for i in [0, 2, 3] {
         assert_eq!(held(&given.base(paras[i])), held(&read.runs[i].style), "line {i}");
