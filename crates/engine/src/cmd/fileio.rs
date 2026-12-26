@@ -108,7 +108,7 @@ pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
-pub(crate) use load::{InkColors, images_read, kept_bytes, lost_images, with_ink_colors};
+pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
     KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with,

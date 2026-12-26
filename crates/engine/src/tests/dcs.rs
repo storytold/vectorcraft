@@ -10,6 +10,42 @@ use crate::*;
 
 include!("support/dcs.rs");
 
+/// A DCS file whose main file has the same bytes at another place, beside plates of the same size and time
+/// with other content, isn't a copy of the one that is gone.
+#[test]
+fn a_dcs_substitute_with_different_external_plates_loses_the_first_read() {
+    use std::fs::{File, FileTimes};
+
+    use crate::cmd::links::{LinkBase, resolve, resolve_with_first_read};
+
+    let primary = temp_dir("dcs-first-read");
+    let backup = temp_dir("dcs-second-read");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let source = write(&primary, "pic.eps", main);
+    let alternate = write(&backup, "pic.eps", main);
+    let original_plate = write(&primary, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let alternate_plate = write(&backup, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    for path in [original_plate, alternate_plate] {
+        File::options().write(true).open(path).unwrap().set_times(FileTimes::new().set_modified(stamp)).unwrap();
+    }
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": source})).unwrap();
+    let first = s.doc().unwrap().doc.as_ref();
+    std::fs::remove_file(&source).unwrap();
+    let base = LinkBase::file(Some(&alternate));
+
+    let mut second = first.clone();
+    let links = resolve_with_first_read(&mut second, base, true, false, Some(first));
+    assert_eq!(links.missing.len(), 1);
+    assert!(links.updated.is_empty());
+
+    let links = resolve(&mut second, base, true, false);
+    assert_eq!(links.updated.len(), 1);
+    assert!(crate::cmd::fileio::lost_images(first, &second));
+}
+
 #[test]
 fn printing_recovers_shared_dcs_plates_after_their_timestamps_change() {
     use std::fs::{File, FileTimes};

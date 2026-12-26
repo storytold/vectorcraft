@@ -1875,6 +1875,57 @@ fn a_kept_updated_image_keeps_the_note_about_its_profile() {
     assert_eq!(notes, 1, "{r}");
 }
 
+/// A policy reread keeps the first read and its profile warning when a different file is found beside the document.
+#[test]
+fn a_policy_reread_reports_only_the_first_update_for_a_missing_file() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("policy-substitute-link-note");
+    let assets = dir.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let path = assets.join("magenta.tif");
+    let saved = dir.join("linked.vectorcraft");
+    let saved = saved.to_str().unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let broken = broken_cmyk_icc();
+    std::fs::write(dir.join("magenta.tif"), cmyk_tiff(340, [0, 255, 0, 0], Some(&broken))).unwrap();
+
+    for (update, first_warns) in [(true, false), (true, true), (false, false)] {
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+        let mut s = session();
+        exec(
+            &mut s,
+            "edit.colorSettings",
+            json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK}),
+        );
+        exec(&mut s, "file.place", json!({"path": path, "link": true}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+        exec(&mut s, "file.saveAs", json!({"path": saved}));
+        if update {
+            let updated_icc = if first_warns { &broken[..] } else { &icc[..] };
+            std::fs::write(&path, cmyk_tiff(320, [0, 255, 0, 0], Some(updated_icc))).unwrap();
+        }
+        let bytes = std::fs::read(saved).unwrap();
+        let mut read = read_for_open_asking(saved, &bytes, Some(saved.into()), &json!({}), update, false, true).unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        std::fs::remove_file(&path).unwrap();
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(only_image(&s).1.width(), if update { 320 } else { 300 }, "{r}");
+        assert_eq!(r["missingLinks"], json!([]), "{r}");
+        assert_eq!(r["modifiedLinks"], json!([]), "{r}");
+        assert_eq!(r["updatedLinks"].as_array().unwrap().len(), usize::from(update), "{r}");
+        if update {
+            assert_eq!(r["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+        }
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == KEPT_LINKS).count(), 1, "{r}");
+        let profile = warnings.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("the CMYK profile the image embeds can't be used"));
+        assert_eq!(profile.count(), usize::from(first_warns), "{r}");
+    }
+}
+
 /// A linked document that is gone when the document that shows it is read again under a new color policy
 /// is reported as an image is: not as missing when the first read found it, and as missing when it was
 /// gone from the start.
@@ -6177,6 +6228,78 @@ fn a_link_reread_keeps_a_placed_document_whose_file_is_gone() {
     let r = open_read(&mut s, read).unwrap();
     assert_eq!(r["missingLinks"], json!([]), "{r}");
     assert!(r["warnings"].as_array().unwrap().iter().any(|w| w == OLD_INK_COLORS), "{r}");
+}
+
+/// A link reread keeps an image or placed document over a substitute and accepts identical bytes at a new path.
+#[test]
+fn a_link_reread_keeps_first_content_over_same_name_substitutes() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (placed, same, moved) in [(false, false, true), (true, false, true), (false, true, true), (false, false, false)] {
+        let dir = fresh_dir("link-reread-substitutes");
+        let assets = dir.join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let (part, whole) = (assets.join("part.vectorcraft"), dir.join("whole.vectorcraft"));
+        let image = assets.join("ink.tif");
+        let save_part = |path: &std::path::Path, width| {
+            let mut s = Session::new();
+            exec(&mut s, "file.new", json!({"width": width, "height": 100}));
+            rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+            exec(&mut s, "file.saveAs", json!({"path": path}));
+        };
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+        std::fs::write(&image, see_through_cmyk_tiff(300, 20)).unwrap();
+        exec(&mut s, "file.place", json!({"path": image, "link": true}));
+        if placed {
+            save_part(&part, 100);
+            exec(&mut s, "file.place", json!({"path": part, "link": true}));
+        }
+        exec(&mut s, "file.saveAs", json!({"path": whole}));
+        let bytes = std::fs::read(&whole).unwrap();
+        let mut read = read_for_open_asking("whole.vectorcraft", &bytes, whole.to_str().map(str::to_owned), &json!({}), true, false, false).unwrap();
+        assert!(!read.read_left());
+
+        let target = if placed { &part } else { &image };
+        let fallback = dir.join(target.file_name().unwrap());
+        if same {
+            std::fs::rename(target, &fallback).unwrap();
+        } else if moved {
+            std::fs::remove_file(target).unwrap();
+            if placed {
+                save_part(&fallback, 200);
+            } else {
+                std::fs::write(&fallback, see_through_cmyk_tiff(400, 20)).unwrap();
+            }
+        } else {
+            std::fs::write(target, see_through_cmyk_tiff(400, 20)).unwrap();
+        }
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+        assert!(read.read_left());
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(r["missingLinks"], json!([]), "{r}");
+        assert_eq!(r["updatedLinks"].as_array().unwrap().len(), usize::from(!moved), "{r}");
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == OLD_INK_COLORS).count(), usize::from(moved && !same), "{r}");
+        if placed {
+            let mut shown = Vec::new();
+            s.doc().unwrap().doc.walk(|n| {
+                if let NodeKind::PlacedDocument(placed) = &n.kind {
+                    shown.push(placed.link.path.clone());
+                }
+            });
+            assert_eq!(shown, [part.to_str().unwrap()], "{r}");
+        } else {
+            assert_eq!(only_image(&s).1.width(), if moved { 300 } else { 400 }, "{r}");
+            let nodes = image_nodes(&s);
+            let NodeKind::Image(image) = &nodes[0].kind else { panic!("an image") };
+            let shown = if same { &fallback } else { target };
+            assert_eq!(std::path::Path::new(&image.link.as_ref().unwrap().path), shown.as_path(), "{r}");
+        }
+    }
 }
 
 /// An SVG file decoded again keeps the image it was first read with when that file is gone and another one of

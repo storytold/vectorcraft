@@ -1572,17 +1572,19 @@ fn holds_images(loaded: &Loaded) -> bool {
     }
 }
 
-/// Whether each image object was read ([`fileio::images_read`]). Every shown text picture was read.
-/// Art that is one image gives an empty list because a read without that image is an error.
-fn images_read(art: &Art) -> Vec<bool> {
-    match art {
-        Art::Vector { src, nodes, .. } => {
-            let mut doc = (**src).clone();
-            doc.layers = nodes.iter().cloned().map(Arc::new).collect();
-            fileio::images_read(&doc)
+/// Whether a second read loses artwork, replaces a missing linked file, or changes the number of text pictures.
+fn lost_images(first: &Art, second: &Art) -> bool {
+    match (first, second) {
+        (Art::Vector { src: first, nodes: shown, .. }, Art::Vector { src: second, nodes: reread, .. }) => {
+            let document = |src: &Document, nodes: &[Node]| {
+                let mut doc = src.clone();
+                doc.layers = nodes.iter().cloned().map(Arc::new).collect();
+                doc
+            };
+            fileio::lost_images(&document(first, shown), &document(second, reread))
         }
-        Art::Text(story) => vec![true; story.pictures.shown.len()],
-        _ => Vec::new(),
+        (Art::Text(first), Art::Text(second)) => first.pictures.shown.len() != second.pictures.shown.len(),
+        _ => false,
     }
 }
 
@@ -1605,7 +1607,7 @@ impl PlaceRead {
 
     /// Decode the file again when its inks would become other colors in the color settings of the job's
     /// policies. When it can't be decoded again, such as for lack of memory, or comes without an image it
-    /// had, such as one it links to whose file is gone, its art keeps the colors it has, with a note
+    /// had, or a different file replaces a linked file that is gone, its art keeps the colors it has, with a note
     /// ([`fileio::InkColors::kept`]) → whether it was decoded again. An error when the work is canceled.
     fn decode_again(&mut self) -> Result<bool> {
         let Some(inks) = self.inks.clone() else { return Ok(false) };
@@ -1617,7 +1619,7 @@ impl PlaceRead {
             // them, and neither does art that lost images.
             if let Ok((loaded, slices, inks)) = again
                 && std::mem::discriminant(&loaded.art) == std::mem::discriminant(&self.loaded.art)
-                && !fileio::lost_images(&images_read(&self.loaded.art), &images_read(&loaded.art))
+                && !lost_images(&self.loaded.art, &loaded.art)
             {
                 // The link is the one to the file as it was when its bytes were read.
                 let link = self.loaded.link.take();

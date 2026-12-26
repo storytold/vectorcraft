@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
-use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, LinkInfo, NodeId, NodeKind, TextObject};
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
     png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata, raster_doc,
@@ -1623,8 +1623,6 @@ pub struct ReadFile {
 /// A file whose inks became RGB as it was before [`ReadFile::decode_again`] decoded it again: the fields of
 /// [`ReadFile`] that this replaces.
 struct FirstRead {
-    /// Its [`images_read`].
-    had: Vec<bool>,
     loaded: Loaded,
     links: Resolved,
     policy_changed: bool,
@@ -1638,37 +1636,14 @@ struct FirstRead {
     linked: Option<Box<LinkedInks>>,
 }
 
-impl FirstRead {
-    /// Whether `doc`, the file decoded again, lacks an image that this read had, or shows another file in
-    /// the place of a linked one that is gone.
-    fn lost_images(&self, doc: &Document) -> bool {
-        if lost_images(&self.had, &images_read(doc)) {
-            return true;
-        }
-        let mut paths = Vec::new();
-        doc.visit_images(|_, image| paths.push(image.link.as_ref().map(|link| link.path.as_str())));
-        let mut images = self.had.iter().zip(paths);
-        let mut lost = false;
-        self.loaded.doc.visit_images(|_, image| {
-            if let Some((&true, path)) = images.next()
-                && let Some(link) = &image.link
-                && path != Some(link.path.as_str())
-                && file_stamp(&link.path).is_none()
-            {
-                lost = true;
-            }
-        });
-        lost
-    }
-}
-
 /// The ids of the objects that `rows` of [`Resolved`] list.
 fn link_ids(rows: &[Value]) -> HashSet<u64> {
     rows.iter().filter_map(|row| row["ids"].as_array()).flatten().filter_map(Value::as_u64).collect()
 }
 
 /// A document tagged with a profile as it was, linked files included, when it was put back as it was before
-/// the policies. A linked file that is gone when they are read again keeps what it shows here.
+/// the policies. A linked file that is gone when they are read again keeps what it shows here, even
+/// when another file of the same name is found.
 struct BeforePolicies {
     doc: Document,
     /// What became of its linked files.
@@ -1677,7 +1652,8 @@ struct BeforePolicies {
 
 impl BeforePolicies {
     /// `doc`, the document read again with its linked files (`links`), shows those that are gone, or can't
-    /// be read, as they were read before, and the modified ones it doesn't update. One that was missing
+    /// be read, as they were read before, and the modified ones it doesn't update. A substitute for a
+    /// missing file is reported as missing before it can be installed. One that was missing
     /// before stays missing. Adds the color settings of what it shows so to `inks` → the notes to give:
     /// [`KEPT_LINKS`] when files are gone, and [`OLD_INK_COLORS`] when the inks of an image would become
     /// other colors now.
@@ -1788,16 +1764,39 @@ impl InkFile {
     }
 }
 
-/// Whether each image object shows a decoded image, in visiting order. Placeholders and previews are false.
-pub(crate) fn images_read(doc: &Document) -> Vec<bool> {
-    let mut read = Vec::new();
-    doc.visit_images(|_, image| read.push(!crate::cmd::links::previewing(doc, &image.key)));
-    read
-}
+/// Whether a second read loses decoded artwork or substitutes a different file for a link whose first path is gone.
+pub(crate) fn lost_images(first: &Document, second: &Document) -> bool {
+    use crate::cmd::links::read_blob;
+    use crate::cmd::place::dcs::{PlateComparison, compare_plate_files};
+    use vectorcraft_doc::ImageBlob;
 
-/// Whether the reads differ in length or the second read is missing an image the first read had.
-pub(crate) fn lost_images(first: &[bool], second: &[bool]) -> bool {
-    first.len() != second.len() || first.iter().zip(second).any(|(&first, &second)| first && !second)
+    /// The decoded content and link of each image or placed document.
+    fn read(doc: &Document) -> Vec<(Option<&ImageBlob>, Option<&LinkInfo>)> {
+        let mut art = Vec::new();
+        doc.visit_stored(|node, _| match &node.kind {
+            NodeKind::Image(image) => art.push((read_blob(doc, &image.key, false), image.link.as_ref())),
+            NodeKind::PlacedDocument(placed) => art.push((read_blob(doc, &placed.key, true), Some(&placed.link))),
+            _ => {}
+        });
+        art
+    }
+    let first = crate::cmd::links::with_brush_art(first);
+    let second = crate::cmd::links::with_brush_art(second);
+    let (first, second) = (read(&first), read(&second));
+    first.len() != second.len()
+        || first.into_iter().zip(second).any(|((read, first), (reread, second))| {
+            read.is_some_and(|blob| {
+                reread.is_none()
+                    || first.is_some_and(|first| {
+                        let path = second.map_or("", |link| link.path.as_str());
+                        crate::cmd::links::replaced_missing_file(first, path, || {
+                            first.hash.is_none()
+                                || first.hash.as_ref() != second.and_then(|link| link.hash.as_ref())
+                                || compare_plate_files(&blob.plate_files(), path, true) != PlateComparison::Unchanged
+                        })
+                    })
+            })
+        })
 }
 
 /// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
@@ -1937,14 +1936,21 @@ impl TakenImages {
 }
 
 /// Reads the linked files of `doc` with the color settings the document opens with
-/// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
-/// of a file became RGB, in its pixels or its preview, as it was read.
-fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
+/// ([`crate::cmd::links::resolve_with_first_read`]) → what became of them, and the settings noted when inks
+/// of a file became RGB, in its pixels or its preview, as it was read. If `first` is given, substitutes
+/// for its linked files are reported as missing.
+fn resolve_links(
+    doc: &mut Document,
+    base: crate::cmd::links::LinkBase,
+    update: bool,
+    low_res_proxy_eps: bool,
+    first: Option<&Document>,
+) -> (Resolved, Option<InkSource>) {
     #[cfg(test)]
     LINK_READS.with(|n| n.set(n.get() + 1));
     // A linked file's type is measured where it is placed, once: in the installed fonts.
     let _wait = FontWait::current().waiting().enter();
-    watch_inks_and_previews(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
+    watch_inks_and_previews(|| crate::cmd::links::resolve_with_first_read(doc, base, update, low_res_proxy_eps, first))
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
@@ -2442,7 +2448,6 @@ impl ReadFile {
         };
         let inks = loaded.inks.clone();
         let before = FirstRead {
-            had: images_read(&self.loaded.doc),
             loaded: std::mem::replace(&mut self.loaded, loaded),
             links: std::mem::take(&mut self.links),
             policy_changed: std::mem::take(&mut self.policy_changed),
@@ -2488,10 +2493,10 @@ impl ReadFile {
     }
 
     /// Once the linked files of a file that was decoded again are read: put it back as it was first read when
-    /// it lost an image ([`FirstRead::lost_images`]), with a note ([`OLD_INK_COLORS`]) → whether it did. What
+    /// it lost an image ([`lost_images`]), with a note ([`OLD_INK_COLORS`]) → whether it did. What
     /// was left to do then is left to do again.
     fn keep_first_read(&mut self) -> bool {
-        let Some(first) = self.first.take().filter(|first| first.lost_images(&self.loaded.doc)) else { return false };
+        let Some(first) = self.first.take().filter(|first| lost_images(&first.loaded.doc, &self.loaded.doc)) else { return false };
         self.put_back(*first);
         // Its linked files aren't read again, so the images they gave stay.
         self.linked = None;
@@ -2501,22 +2506,19 @@ impl ReadFile {
 
     /// Read the linked files of a document again, from the document as it was before they were read, when
     /// the color settings that turned inks of theirs into RGB changed since. When a linked file is
-    /// newly missing, the document stays as it was, with a note ([`OLD_INK_COLORS`]). A cancel, an
-    /// error, leaves it as it was and the files to read again.
+    /// newly missing or replaced by a different file at another path, the document stays as it was, with a
+    /// note ([`OLD_INK_COLORS`]). A cancel, an error, leaves it as it was and the files to read again.
     fn read_links_again(&mut self) -> Result<()> {
         let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) else { return Ok(()) };
         let LinkedInks { inks, doc, warnings, svg_placeholders, left } = *linked;
-        let had = images_read(&self.loaded.doc);
-        let was = (self.replace_document(doc, warnings, svg_placeholders), std::mem::take(&mut self.links), self.type_left);
+        let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);
+        let links = std::mem::take(&mut self.links);
+        let type_left = self.type_left;
         self.left = Some(left);
         let read = self.finish_left();
-        if read.is_ok()
-            && !lost_images(&had, &images_read(&self.loaded.doc))
-            && link_ids(&self.links.missing).is_subset(&link_ids(&was.1.missing))
-        {
+        if read.is_ok() && !lost_images(&doc, &self.loaded.doc) && link_ids(&self.links.missing).is_subset(&link_ids(&links.missing)) {
             return Ok(());
         }
-        let ((doc, warnings, svg_placeholders), links, type_left) = was;
         let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);
         (self.links, self.type_left) = (links, type_left);
         match read {
@@ -2603,7 +2605,9 @@ impl ReadFile {
                 return Err(e);
             }
         };
-        let (mut links, mut inks) = vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, left.update_links, left.low_res_proxy_eps));
+        let first = self.before.as_deref().map(|before| &before.doc);
+        let (mut links, mut inks) =
+            vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, left.update_links, left.low_res_proxy_eps, first));
         if let Err(e) = vectorcraft_doc::cancel::check() {
             self.left = Some(left);
             return Err(e.into());
@@ -2899,7 +2903,7 @@ pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<
     loaded.doc.title = title.to_string();
     loaded.doc.metadata.title = None;
     let base = crate::cmd::links::LinkBase::file(None);
-    let (links, _) = resolve_links(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    let (links, _) = resolve_links(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps, None);
     vectorcraft_doc::cancel::check()?;
     loaded.clear_resolved_link_warnings();
     finish_type(&mut loaded, None, false, dimension::conform)?;
