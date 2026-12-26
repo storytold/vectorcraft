@@ -20917,8 +20917,9 @@ documents every field:
   colors. A freeform or contour gradient set to overprint knocks out the process inks
   below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
   The art of placed VectorCraft files prints as the document's own art does, also that of files placed in them: on the
-  plates of its own inks in separations, in CMYK on an In-RIP page, and with `overprintBlack` and
-  `settings.advanced.overprints` applied. The files do not change, and an opacity mask that places one keeps its
+  plates of its own inks in separations, and with `overprintBlack` and `settings.advanced.overprints` applied. On an
+  In-RIP page its process colors print in CMYK, and its spot colors keep their spot inks unless `spotsToProcess` or the
+  ink's `convertToProcess` converts them. The files do not change, and an opacity mask that places one keeps its
   colors on a plate. With `simulate` for `settings.advanced.overprints`, opacity masks draw without overprints: the
   symbols, patterns and placed files in them keep their blending modes, also where the other art uses the same ones.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,

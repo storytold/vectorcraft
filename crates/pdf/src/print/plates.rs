@@ -2487,6 +2487,23 @@ mod mask_tests {
     }
 
     #[test]
+    fn composite_overprints_reach_a_file_drawn_by_a_brush() {
+        let key = "composite-overprint-in-brush-file";
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let doc = file_in_drawn_brush(key, Document::new(100.0, 100.0), yellow);
+        for (how, overprint, blend) in
+            [("preserve", true, BlendMode::Normal), ("simulate", false, BlendMode::Darken), ("discard", false, BlendMode::Normal)]
+        {
+            let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": how}})).unwrap();
+            let printed = super::super::printed_document(&doc, &settings);
+            assert!(printed.used_placed_art().is_empty(), "{how}: only the brush shows the file");
+            let art = printed.placed_art_of(key).unwrap();
+            let fill = art.children().unwrap()[0].appearance.fill().unwrap();
+            assert_eq!((fill.overprint, fill.blend), (overprint, blend), "{how}");
+        }
+    }
+
+    #[test]
     fn overprint_black_reaches_a_repainted_symbol_in_a_file_drawn_by_a_brush() {
         let key = "overprint-black-symbol-in-brush-file";
         let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);

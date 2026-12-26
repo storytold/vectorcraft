@@ -1969,9 +1969,18 @@ impl Document {
         }
     }
 
-    /// Apply `f` to the art of files that the layers show ([`Self::used_placed_art`]) and store the result.
-    pub fn change_placed_art(&mut self, mut f: impl FnMut(&Self, &mut Arc<Node>)) {
-        for (key, mut art) in self.used_placed_art() {
+    /// Whether [`Self::replaced_placed_art`] gives the same files the same art in `other`, by identity.
+    pub(crate) fn same_replaced_placed_art(&self, other: &Self) -> bool {
+        fn replaced(d: &Document) -> impl Iterator<Item = (&String, *const Node)> {
+            d.placed_reads.files.iter().filter_map(|(key, read)| Some((key, Arc::as_ptr(read.as_ref()?.replaced_art()?))))
+        }
+        Arc::ptr_eq(&self.placed_reads.files, &other.placed_reads.files) || replaced(self).eq(replaced(other))
+    }
+
+    /// Apply `f` to the art of `files`, as [`Self::used_placed_art`] or
+    /// [`Self::used_placed_art_with_brushes`] gives it, and store the result, also when it is the same.
+    pub fn change_placed_art(&mut self, files: Vec<(String, Arc<Node>)>, mut f: impl FnMut(&Self, &mut Arc<Node>)) {
+        for (key, mut art) in files {
             f(self, &mut art);
             self.set_placed_art(&key, art);
         }
@@ -2305,7 +2314,10 @@ mod tests {
         assert_eq!(keys(before.placed_art()), ["replaced-art", "unused-art"]);
         assert_eq!(keys(before.used_placed_art()), ["replaced-art"]);
         let mut d = before.clone();
-        d.change_placed_art(|_, art| Arc::make_mut(art).opacity = 0.5);
+        assert!(before.same_outside_layers(&d));
+        d.change_placed_art(d.used_placed_art(), |_, art| Arc::make_mut(art).opacity = 0.5);
+        assert!(!before.same_outside_layers(&d) && !d.same_outside_layers(&before), "the replaced art is a change");
+        assert!(d.same_outside_layers(&d.clone()), "a copy shares the replaced art");
         let shown = |d: &Document, p: &PlacedDocument| {
             let (art, ..) = p.mounted_art(d).unwrap();
             let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[0].kind else { panic!("the instance") };

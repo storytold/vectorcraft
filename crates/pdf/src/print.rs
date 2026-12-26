@@ -287,11 +287,11 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
-    for (key, mut art) in plates::used_placed_art_with_brushes(doc) {
-        // Stored also when only its symbols and patterns changed, so that it draws with them.
-        op.apply_deep(&mut art, &spots);
-        doc.set_placed_art(&key, art);
-    }
+    // Stored also when only its symbols and patterns changed, so that it draws with them.
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |_, art| {
+        op.apply_deep(art, &spots);
+    });
     losses
 }
 
@@ -796,7 +796,8 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     for n in nodes {
         apply(n, &doc.images);
     }
-    doc.change_placed_art(|doc, n| apply(n, &doc.images));
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |doc, n| apply(n, &doc.images));
     if let Some(source) = source {
         plates::keep_mask_definitions(&source, doc);
     }

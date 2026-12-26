@@ -471,7 +471,7 @@ fn separations_preview_uses_the_placed_documents_separated_art() {
     let linked = doc_with("separations-black-plate", b"black-plate");
     // A document prepared for output holds the art of its placed files itself.
     let mut prepared = linked.with_placed_art().into_owned();
-    prepared.change_placed_art(|_, _| {});
+    prepared.change_placed_art(prepared.used_placed_art(), |_, _| {});
     assert_eq!(prepared.replaced_placed_art().len(), 1);
     for (d, how) in [(linked, "linked"), (prepared, "prepared")] {
         let mut renderer = Renderer::new();
@@ -495,11 +495,15 @@ fn replaced_art_of_a_nested_file_draws_in_the_file_around_it() {
     // The nested file's own art reaches 40 pt down, and this 45 pt: 100 pt down the document.
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 45.0)), red);
+    let before = prepared.clone();
     prepared.set_placed_art(&nested, Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])));
 
     let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
-    let drawn = Renderer::new().render(&prepared, 100, 100, Affine::IDENTITY, &opts);
+    let mut renderer = Renderer::new();
+    let drawn = renderer.render(&prepared, 100, 100, Affine::IDENTITY, &opts);
     assert_eq!(drawn.pixel(80, 80), [255, 0, 0, 255], "the art given");
+    assert_eq!(renderer.changed(&before, &prepared, &opts), Changed::Everything);
+    assert_eq!(renderer.changed(&prepared, &prepared.clone(), &opts), Changed::Nothing);
     let top = &prepared.layers[0].children().unwrap()[0];
     let symbols = prepared.symbol_boxes();
     for budget in [0, 3] {
