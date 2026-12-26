@@ -389,6 +389,8 @@ impl Exporter<'_> {
     /// A PDF knockout group (`/K`) lets a piece mix with the art below the group along its antialiased
     /// edge (ISO 32000-1, 11.4.6). It requires a mixing piece above the lowest, clips or plain triangle
     /// masks, and full outline coverage for pieces whose alpha defines their knockout shape.
+    /// A piece above the lowest must paint within its outline, unless `knockout_shape` includes its
+    /// strokes in the knockout.
     /// When `unread_warp_pieces` reports translucency, a mixing piece must overlap a lower piece over
     /// opaque pixels. Soft masks handle overlaps that show through ([`Self::warp_pieces`]).
     #[inline(never)]
@@ -400,7 +402,9 @@ impl Exporter<'_> {
         let mix = mixes.iter().skip(1).any(|m| *m);
         let by_outline = pieces.iter().enumerate().all(|(i, c)| !c.knockout_shape || unread.as_ref().is_some_and(|unread| !unread[i]));
         let cut = |c: &Node| c.extras().mask.as_deref().is_none_or(|m| m.disabled) || vectorcraft_effects::clipped_warp_piece(c).is_some();
-        let can_knock_out = mix && by_outline && pieces.iter().all(|c| cut(c));
+        let can_knock_out = mix
+            && by_outline
+            && pieces.iter().enumerate().all(|(i, c)| cut(c) && (i == 0 || c.knockout_shape || paints_within_knockout_outline(c)));
         let can_show = vectorcraft_effects::warp_pieces_show_through(&pieces, unread.as_deref());
         let overlaps = (can_show || mix && !can_knock_out).then(|| WarpPieceOverlaps {
             outlines: PieceBoxes::new(pieces.iter().map(|c| vectorcraft_effects::knockout_outline_box(c)), 1.0),
@@ -2655,6 +2659,21 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
+}
+
+/// Whether the appearance and the clipping path of `piece` paint nothing outside its knockout outline.
+fn paints_within_knockout_outline(piece: &Node) -> bool {
+    let appearance = &piece.appearance;
+    if appearance.effects.iter().any(|e| e.visible)
+        || appearance.items.iter().any(|i| i.visible() && (!i.paint().is_none() || i.effects().iter().any(|e| e.visible)))
+    {
+        return false;
+    }
+    let NodeKind::Group { children, clip: true } = &piece.kind else { return true };
+    children.first().is_none_or(|clip| {
+        let paint = clip.clip_paint();
+        paint.stroke.is_none() && paint.background.is_none()
+    })
 }
 
 /// Whether piece `c` of a mesh-warped image is drawn with one painting operation: a clipping path that

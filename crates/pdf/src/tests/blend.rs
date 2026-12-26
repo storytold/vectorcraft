@@ -1242,6 +1242,36 @@ fn an_opaque_blending_warp_overlap_uses_a_pdf_knockout_group_beside_a_translucen
     }
 }
 
+/// A clipping stroke on a blending warp piece leaves the lower piece visible outside the upper triangle.
+#[test]
+fn a_blending_warp_piece_with_a_clipping_stroke_uses_soft_masks() {
+    for stroked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 255, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], false, true);
+        upper.blend = BlendMode::Multiply;
+        if stroked {
+            let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 40.0);
+            clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        }
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let bytes = export(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).replace(' ', "").contains("/Ktrue"), !stroked);
+        if stroked {
+            // The matching blue stroke preserves the lower piece's color outside the outline, where
+            // a PDF knockout group would lighten it.
+            let (x, y) = (35, 75);
+            let canvas = vectorcraft_testkit::raster::render_artboard(&d);
+            let reopened = vectorcraft_testkit::raster::render_artboard(&import(&bytes).unwrap());
+            vectorcraft_testkit::raster::assert_rgb(&canvas, x, y, [0, 0, 255], 4);
+            vectorcraft_testkit::raster::assert_rgb(&reopened, x, y, [0, 0, 255], 4);
+        }
+    }
+}
+
 /// When too many pieces of warped images overlap, those past the limit are drawn without soft masks and
 /// the export says so.
 #[test]
