@@ -26697,8 +26697,9 @@ Perspective grid view options (View → Perspective Grid; view state saved with 
 `{on?: bool}`, no param toggles, → `{on}`): `perspective.grid.lock` (Lock Grid: the grid's widgets can't be dragged),
 `perspective.grid.lockStation` (Lock Station Point: dragging one vanishing point turns the view around the station
 point, so the other one moves), `perspective.grid.snap` (Snap to Grid, on by default: `perspective.draw` lands the
-drawn corners, or with `at` that point, and `perspective.move` the nearer edge, on gridlines within a quarter cell;
-both take `snap: false`)
+drawn corners, and `perspective.move` the nearer edge, on gridlines within a quarter cell; both take `snap: false`.
+Small shapes, lines and arcs have rules of their own, given with the drawing tools below. With `at`, snapping can move
+the shape, but does not always put that point on a gridline)
 and `perspective.grid.rulers` (Show Rulers: a ruler up the line where the planes meet, in the grid's units at its
 scale). Gridlines draw in the Define Grid colours at its opacity.
 
