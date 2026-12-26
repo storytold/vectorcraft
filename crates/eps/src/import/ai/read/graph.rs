@@ -10,7 +10,8 @@
 //! plot instead), and each series' group is tagged, is one of the graph's own groups and paints its paths
 //! with one fill and one stroke, which the graph keeps as the series' paint, with the stroke's weight,
 //! caps, joins, miter limit and dashes and the overprint of both. A line or scatter graph's series may
-//! instead have the line the graph draws by default beside marks without a stroke.
+//! instead have the line the graph draws by default beside marks without a stroke. A series drawn as the
+//! graph draws it by default has the paint the customizations give it, when they do ([`paints`]).
 //!
 //! The customizations the model holds, each applied by `Gx` and `GX`, are:
 //! - Column and mark designs set for a series or for all of them (`Gl`, `GD`, `Ge`). A design is named
@@ -18,13 +19,16 @@
 //!   document; a series drawn with one has a group for each copy of it.
 //! - The graph style of a series or of all of them (`Gy`): a type that combines with the graph's, and the
 //!   axis the series is measured against ([`Records::series_styles`]).
-//! - The paint style (`1 Gp`) of a series, its marks or its legend's, which the drawn art has, and that of
-//!   axis lines and tick marks, when the art draws all of them with one stroke ([`axis_stroke`]). The
-//!   paint and type operators that give it go on `%_` lines too.
+//! - The paint style (`1 Gp`) of a series, its marks or its legend's, which the drawn art has or, for a
+//!   series drawn by default, the customization of all of it or of its marks gives, and that of axis lines
+//!   and tick marks, when the art draws all of them with one stroke ([`axis_stroke`]). The paint and type
+//!   operators that give it go on `%_` lines too.
 //! - The paint style and the character style (`10 Gp`) of value labels, category labels and legends, when
 //!   the art draws all labels of the kind in one style ([`drawn_styles`]).
 //!
 //! Any other graph stays plain art, with a note.
+
+mod paints;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -36,14 +40,15 @@ use vectorcraft_doc::{
     MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PatternDef, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
 };
 
+use self::paints::{PaintStyle, SeriesStyles};
 use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    CATEGORIES, Edges, LEGEND, Line, NEAR_DEFAULT, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, cmyk_default,
-    columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat,
-    framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
+    CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline,
+    cmyk_default, columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn,
+    edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -91,9 +96,6 @@ const STYLE_OPS: &[&str] = &[
     "g", "G", "k", "K", "x", "X", "Xa", "XA", "Xx", "XX", "Xk", "XK", "Xs", "XS", "p", "P", "O", "R", "d", "D", "i", "j", "J", "M", "w", "Tr", "Tf",
     "Ts", "Tz", "Tt", "TA", "TC", "TW", "Ti", "Ta", "Tq", "Tl", "TV", "Tv", "Ty", "TY", "TG", "Tg", "Xu",
 ];
-
-/// Most customizations one graph applies.
-const MAX_CUSTOMIZATIONS: usize = 4096;
 
 /// `Go`'s target for one series, including its legend.
 const SERIES: i64 = 2;
@@ -176,6 +178,8 @@ struct Records {
     /// The series the customizations paint, and whether they paint the axis lines.
     painted: PerSeries<()>,
     axes_painted: bool,
+    /// The paint styles the customizations give whole series and their marks.
+    paints: SeriesStyles,
     /// The labels the customizations style.
     labels: StyledLabels,
     /// The column design and the mark design the customizations set for each series.
@@ -322,6 +326,8 @@ struct Custom {
     adds: bool,
     /// `Gi`: the axis.
     axis: i64,
+    /// `Gf` and the paint operators.
+    paint: PaintStyle,
     /// A parameter was given since the last `GX`.
     open: bool,
     /// How many `GX` there were.
@@ -459,8 +465,9 @@ impl Style {
 
 impl Custom {
     /// Set the parameter `w` gives with its operands `vals`. One the model doesn't use is passed over
-    /// when its operands are numbers, and so are the paint and type operators ([`STYLE_OPS`]), whose paint
-    /// and type the drawn art has, and `0 A`, which locks nothing. `None` for other operators and operands.
+    /// when its operands are numbers, and so are the type operators ([`STYLE_OPS`]), whose type the drawn art
+    /// has, and `0 A`, which locks nothing. The paint operators and `Gf` set the paint style
+    /// ([`PaintStyle::set`]). `None` for other operators and operands.
     fn set(&mut self, w: &str, vals: &[V]) -> Option<()> {
         match (w, vals) {
             ("Gx", [target, customization]) => (self.target, self.customization) = (count(target, 25)?, count(customization, 3)?),
@@ -486,6 +493,7 @@ impl Custom {
             _ if STYLE_OPS.contains(&w) => {}
             _ => return None,
         }
+        self.paint.set(w, vals);
         self.open = true;
         Some(())
     }
@@ -657,7 +665,8 @@ impl Records {
     /// design (3) set for every series or for one, or a paint style (0 with `1 Gp`) that isn't added to
     /// another, of one or all series, of a series' marks or its legend's, or of axis lines and tick marks.
     /// The paint is the drawn art's, which has to be the same in the whole series, or on all axis lines, for
-    /// the graph to keep it. So is the paint style or character style (`10 Gp`) of labels
+    /// the graph to keep it. A paint style of whole series, or of all their marks, is also kept for a series
+    /// the art shows as the graph draws it by default ([`SeriesStyles::keep`]). So is the paint style or character style (`10 Gp`) of labels
     /// ([`StyledLabels::take`]), one of all labels of a kind. `None` for another customization or target,
     /// such as a design for one column or for a series without its legend, and for a design turned in the
     /// legend: the model holds none of them.
@@ -690,10 +699,19 @@ impl Records {
                 13..=16 | 20 | 21 => self.labels.take(c.target, c.axis, one.is_some(), painted)?,
                 _ if !painted => return None,
                 // All series, or all their marks.
-                1 | 5 => self.painted.set(None, ()),
+                1 | 5 => {
+                    self.painted.set(None, ());
+                    self.paints.set(series, 0..series, c.target == 5, &c.paint);
+                }
                 // One series, with or without its legend, one of its columns or lines, its marks with or
                 // without the legend's, one of them, or its legend's.
-                2..=4 | 6..=8 | 19 => self.painted.set(Some(one?), ()),
+                2..=4 | 6..=8 | 19 => {
+                    let one = one?;
+                    self.painted.set(Some(one), ());
+                    if matches!(c.target, 2 | 6) {
+                        self.paints.set(series, one..one + 1, c.target == 6, &c.paint);
+                    }
+                }
                 // The category axis' line; an axis' major tick marks, one of them, a value axis' line, and an
                 // axis' tick marks, the minor ones, or one of these.
                 10 => self.axes_painted = true,
@@ -991,8 +1009,8 @@ struct Drawn {
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
-/// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) has a stroke that isn't as
-/// [`drawn_line_style`] says or copies of a design. `cmyk`: the file says it is a CMYK document's.
+/// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) has copies of a design.
+/// `cmyk`: the file says it is a CMYK document's.
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn, cmyk: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -1012,7 +1030,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         slot.stroke_overprint = series_overprint(members, false)?;
         let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
-            (as_drawn(p) && (!painted || drawn_line_style(p))).then_some(())?;
+            as_drawn(p).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
@@ -1261,6 +1279,9 @@ impl<'a> Reader<'a> {
                 } else if !labels.keep(art, &mut spec, &|n| tags.contains_key(&n.id)) {
                     return false;
                 }
+            }
+            if let Some(r) = &live {
+                r.paints.keep(&mut spec, self.cmyk_header, &mut self.names, &mut self.spots);
             }
             tag_series(art, &tags, &|s| draws_design(&spec, s));
             art.extras_mut().graph = Some(Box::new(spec));

@@ -145,7 +145,7 @@ const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed document
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
-const SERIES_PAINT: &str = "the fill and stroke kept for graph series that are drawn with a graph design are left out";
+const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";

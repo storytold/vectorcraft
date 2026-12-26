@@ -414,12 +414,9 @@ impl<'a> Plot<'a> {
     /// The stroke paint and width series `s`'s filled marks and its legend swatch get when the series keeps no stroke
     /// of its own: a white line between stacked segments, area bands and pie wedges, none on other marks.
     fn mark_stroke(&self, s: usize) -> (Paint, f64) {
-        let white = Paint::solid(default_white(self.b.d.color_mode));
-        match self.kind(s) {
-            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (white, 0.25),
-            GraphKind::Pie => (white, 0.5),
-            _ => (Paint::None, 0.0),
-        }
+        let width = self.kind(s).default_mark_stroke_width();
+        let paint = if width > 0.0 { Paint::solid(default_white(self.b.d.color_mode)) } else { Paint::None };
+        (paint, width)
     }
 
     fn series_label(&self, i: usize) -> String {

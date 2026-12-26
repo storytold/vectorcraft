@@ -546,6 +546,11 @@ impl<'a> Writer<'a> {
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), super::font_line(st))
         });
+        records.paint_series(|p, stroke| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, stroke);
+            std::mem::replace(&mut self.body, body)
+        });
         let Some(made) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;

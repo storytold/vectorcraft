@@ -27692,6 +27692,45 @@ fn graphs_are_written_with_their_records_and_open_live() {
     assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
 }
 
+/// The paint a graph keeps for a series is in its records too: with the art drawn as the graph draws it by default,
+/// the file opens with that paint, for each kind of series, a tint of a spot color included.
+#[test]
+fn a_series_paint_opens_from_a_graphs_records_alone() {
+    use crate::ai_graph::sample;
+    let mut checked = vec![];
+    for (what, doc) in sample::painted_kinds() {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        let graphs = sample::graphs(&read_back(&doc));
+        assert_eq!(graphs.len(), 1, "{what}");
+        let mut want = sample::by_hand();
+        if what == "filled lines" {
+            // The outline of a band is the graph's own, so an empty stroke is none.
+            want[1].stroke = None;
+        }
+        assert_eq!(graphs[0].0.series_paints, want, "{what}");
+        checked.push(what);
+    }
+    assert_eq!(checked, ["column", "stacked column", "area", "pie", "line", "filled lines", "scatter"]);
+
+    let gold = || linked("Gold", GOLD, 0.5);
+    let spot = vectorcraft_doc::SeriesPaint { fill: Some(gold()), stroke: Some(gold()), stroke_width: Some(2.0), ..Default::default() };
+    let mut doc = sample::painted_in_records(sample::spec(vectorcraft_doc::GraphKind::Column), vec![spot]);
+    doc.swatches.push(Swatch { name: "Gold".into(), paint: solid(GOLD), global: true, spot: true });
+    let read = read_back(&doc);
+    let graphs = sample::graphs(&read);
+    assert_eq!(graphs.len(), 1);
+    let slot = &graphs[0].0.series_paints[0];
+    let ink = |p: &Option<Paint>| match p {
+        Some(Paint::Solid { swatch: Some(name), tint, .. }) => Some((name.clone(), (tint * 100.0).round())),
+        _ => None,
+    };
+    let half = Some(("Gold".to_string(), 50.0));
+    assert_eq!((ink(&slot.fill), ink(&slot.stroke), slot.stroke_width), (half.clone(), half, Some(2.0)));
+    let swatch = read.swatches.iter().find(|s| s.name == "Gold").expect("the spot color's swatch");
+    assert!(swatch.spot);
+}
+
 /// A graph stays live when a legend swatch has a fill or stroke with an opacity of its own, or
 /// several opaque fills: a fill alone keeps it on its path, and two fills or a fill and a stroke are
 /// a group of two paths.
