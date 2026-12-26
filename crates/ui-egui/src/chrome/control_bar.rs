@@ -690,13 +690,42 @@ fn object_name(app: &VectorcraftApp, anchors: AnchorControls) -> Option<(&'stati
     }
 }
 
+/// Hover tooltip listing the selection's anchor point, closed path, and open path counts
+/// (omitting any zero count), or `None` when the selection contains no paths (#15449).
+fn selection_counts_tooltip(counts: crate::panels::appearance::PathCounts) -> Option<String> {
+    let mut lines = Vec::with_capacity(3);
+    if counts.anchors > 0 {
+        let count = counts.anchors.to_string();
+        lines.push(crate::i18n::fmt(tl!("Anchor Points: {count}"), &[("count", &count)]));
+    }
+    if counts.closed_paths > 0 {
+        let count = counts.closed_paths.to_string();
+        lines.push(crate::i18n::fmt(tl!("Closed Paths: {count}"), &[("count", &count)]));
+    }
+    if counts.open_paths > 0 {
+        let count = counts.open_paths.to_string();
+        lines.push(crate::i18n::fmt(tl!("Open Paths: {count}"), &[("count", &count)]));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The Control bar's object label, `label`. For one selected image (`image`: Linked File or Embedded) it is a
 /// link, and a click opens the Links panel on the image with its Link Info.
-fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: Label, image: bool) {
+fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: Label, tooltip: Option<String>, image: bool) {
     if !image {
-        Text::new(label).elide(Elide::End).show(ui);
-    } else if crate::panels::option_link(label).show(ui).clicked() {
-        crate::panels::links::show_selected_image(app, ui.ctx());
+        let mut text = Text::new(label).elide(Elide::End);
+        if let Some(tip) = tooltip {
+            text = text.tooltip(tip);
+        }
+        text.show(ui);
+    } else {
+        let mut link = crate::panels::option_link(label);
+        if let Some(tip) = tooltip {
+            link = link.tooltip(tip);
+        }
+        if link.show(ui).clicked() {
+            crate::panels::links::show_selected_image(app, ui.ctx());
+        }
     }
 }
 
@@ -714,10 +743,15 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         snapping_menu(app, ui);
     }
     let anchors = anchor_controls(app);
+    let summary = crate::panels::appearance::summary(app);
+    let tooltip = if show_count && app.session.tool_id() != "artboard" {
+        summary.as_deref().and_then(|s| selection_counts_tooltip(s.path_counts(app)))
+    } else {
+        None
+    };
     let (label, image): (Label, bool) = match object_name(app, anchors) {
         Some((name, image)) => (name.into(), image),
         None => {
-            let summary = crate::panels::appearance::summary(app);
             let name = tl!(summary.as_deref().map_or("No Selection", |s| s.label));
             let selected = summary.as_deref().map_or(0, |s| s.count);
             if show_count && selected > 1 {
@@ -728,7 +762,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     };
-    object_label(app, ui, label, image);
+    object_label(app, ui, label, tooltip, image);
     // With the Artboard tool in use, the bar shows the active artboard's controls in place
     // of the object controls.
     let (artboard_options, transform) = (group_on(app, "artboardOptions"), group_on(app, "transform"));
@@ -851,6 +885,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
 
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
     let Some(st) = app.session.active() else {
         return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
     };
@@ -893,7 +928,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         "control-slot",
         (
             (st.uid, st.revision, st.reverts),
-            (placement, groups.clone(), ctx.input(|input| input.modifiers)),
+            (placement, groups.clone(), show_count, ctx.input(|input| input.modifiers)),
             (tool, inputs::tool_options(app, ctx), session.select_similar),
             inputs::editing(app, ctx),
             inputs::alignment(app),
