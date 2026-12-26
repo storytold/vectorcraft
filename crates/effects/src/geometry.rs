@@ -669,6 +669,20 @@ impl Part {
         Some(Self { path: PathData { subpaths }, at: Some(at), reclosed: reclosed || !open_fills::keeps_ends(id) })
     }
 
+    /// The part that the effect `id` made of the geometry `part` alone, `made`, as it made `next` of
+    /// `whole`. A Transform effect can make fewer copies of the whole path, which is larger: the part
+    /// then has no more of them.
+    fn remade(id: &str, (part, mut made): (&PathData, PathData), (whole, next): (&PathData, &PathData)) -> Self {
+        let drawn = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+        if id == "distort.transform"
+            && let Some(copies) = drawn(next).checked_div(drawn(whole))
+        {
+            distort::drop_empty_subpaths(&mut made);
+            made.subpaths.truncate(copies * drawn(part));
+        }
+        Self { path: made, at: None, reclosed: true }
+    }
+
     /// Keep this part on `item`, a fill whose first effect gives a part of its path: the path holds
     /// effects of the object, so that its subpaths do not tell the part.
     fn keep(self, item: &mut AppearanceItem) {
@@ -776,7 +790,12 @@ pub(crate) fn advanced_parts(
         let part = match Part::followed(id, (part.at.as_deref(), part.reclosed), whole, next) {
             Some(part) => part,
             None if part.path.is_empty() => Part::default(),
-            None => Part { path: apply_one(id, p, &part.path, b, ctx, left, false)?, at: None, reclosed: true },
+            None => {
+                // The whole path was charged for the copies the effect makes.
+                let again = || apply_one(id, p, &part.path, b, ctx, left, false);
+                let made = vectorcraft_doc::live::without_second_charge(vectorcraft_doc::live::generation_refusals(), again)?;
+                Part::remade(id, (&part.path, made), (whole, next))
+            }
         };
         let cost = Budget::of(&part.path);
         if !left.fits(cost) {
@@ -915,7 +934,7 @@ impl Link<'_> {
             Some(part) => part,
             // The whole path was charged for the copies the effect makes.
             None => match vectorcraft_doc::live::without_second_charge(refusals, || self.apply(&part.path, (true, true), showing))? {
-                Some(path) => Part { path, at: None, reclosed: true },
+                Some(made) => Part::remade(&self.e.id, (&part.path, made), (whole, &next)),
                 None => return Some(None),
             },
         };

@@ -330,6 +330,28 @@ fn the_copies_of_the_closed_subpaths_are_charged_once() {
     assert_eq!(spent(&parted), whole);
 }
 
+/// Where the budget stops the copies of the whole path, the fill of its closed subpaths has no more of
+/// them, also after an effect that can join subpaths.
+#[test]
+fn the_closed_subpaths_have_no_more_copies_than_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let effects = [fx("path.offsetPath", json!({"offset": 5})), fx("distort.transform", json!({"moveH": 300, "copies": 5}))];
+    let made = |parted: bool, anchors: usize| {
+        let part = parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null));
+        let effects: Vec<_> = part.into_iter().chain(effects.iter().cloned()).collect();
+        let budget = Budget { anchors, lines: 1_000_000 };
+        crate::geometry::apply_geometry_within(&effects, &path, path.bounds().unwrap(), &GeomContext::default(), budget)
+    };
+    let one = apply_geometry(&effects[..1], &path, path.bounds().unwrap());
+    // Room for the path and two copies of it.
+    let whole = made(false, one.anchor_count() * 3);
+    assert_eq!(whole.subpaths.len(), one.subpaths.len() * 3);
+    let closed = apply_geometry(&effects[..1], &square(), path.bounds().unwrap()).subpaths.len();
+    assert!(closed > 0);
+    assert_eq!(made(true, one.anchor_count() * 3).subpaths.len(), closed * 3);
+}
+
 /// The path that a moved Rasterize image is made of has the effects before the image still to be
 /// applied, so its fill does not hold the closed subpaths as they were before those.
 #[test]
