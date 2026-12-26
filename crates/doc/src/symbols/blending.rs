@@ -137,6 +137,15 @@ impl SymbolBoxes<'_> {
         self
     }
 
+    /// Makes these boxes count overprinting brushed strokes as blending when `on`, for a document that
+    /// is drawn on the print plate of another one, such as a file placed there. The boxes of the plate's
+    /// own document count them already.
+    pub fn with_brush_plate(mut self, on: bool) -> Self {
+        self.brush_plate = on;
+        self.blending.get_mut().clear();
+        self
+    }
+
     /// Uses `is_brush` to check which stored entries count when resolving brush names for blending.
     pub fn with_brush_check(mut self, is_brush: fn(&Value) -> bool) -> Self {
         self.is_brush = Some(is_brush);

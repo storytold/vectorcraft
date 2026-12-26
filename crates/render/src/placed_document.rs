@@ -1059,7 +1059,13 @@ impl Renderer {
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+        // Brushed strokes in the file are drawn with this frame's plate, which the file does not name.
+        let symbols = doc
+            .symbol_boxes()
+            .quick()
+            .with_darkened_files(separates)
+            .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
+            .with_brush_check(vectorcraft_brush::is_brush);
         let visible = m.inverse().transform_rect_bbox(f.visible);
         let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
         let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));

@@ -432,6 +432,49 @@ fn brushed_line(d: &mut Document) -> Node {
     Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), look)
 }
 
+/// An overprinting brushed stroke in a half-opaque group keeps the stronger ink of each channel on a
+/// print plate, also when the group is in a placed file or in the tile of a pattern in that file.
+#[test]
+fn an_overprinting_brushed_stroke_in_a_file_blends_on_the_plate_it_is_drawn_on() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{BrushPlate, pattern::PatternDef};
+    let art = |d: &mut Document| {
+        let mark = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+        let kind = BrushKind::Scatter(Scatter { art: mark, spacing: (150.0, 150.0), ..Default::default() });
+        store(d, &[Brush { name: "Brush".into(), kind }]);
+        let mut line = brushed_line(d);
+        line.appearance.stroke_mut().unwrap().overprint = true;
+        let half = group(d, vec![line], 0.5, Blend::Normal, false);
+        let below = rect(d, Rect::new(0.0, 0.0, 100.0, 100.0), B);
+        group(d, vec![below, half], 1.0, Blend::Normal, false)
+    };
+    let drawn = |how: &str| {
+        let mut d = doc(|d| {
+            if how == "document" {
+                return art(d);
+            }
+            let mut file = Document::new(100.0, 100.0);
+            let mut n = art(&mut file);
+            if how == "pattern in a file" {
+                let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+                file.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(n)]) });
+                n = rect(&mut file, tile, B);
+                n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+            }
+            placed_as(d, &format!("isolation-brush-plate {how}"), file, n)
+        });
+        d.brush_plate = Some(BrushPlate::new(|_| {}, None));
+        render(&d)
+    };
+    for how in ["document", "file", "pattern in a file"] {
+        let r = drawn(how);
+        // The mark has less red than the art below and more blue: Darken takes its red alone.
+        let count = |shows: fn(&[u8]) -> bool| r.pixels.chunks(4).filter(|p| shows(p)).count();
+        assert!(count(|p| p[0] < 175) > 100, "{how}: the mark darkens the red below");
+        assert_eq!(count(|p| p[2] > 55), 0, "{how}: the mark leaves the blue below as it is");
+    }
+}
+
 /// A group around a stroke with a Scatter, Art or Pattern brush blends with the art below as the
 /// group around the pieces of the brush does.
 #[test]
