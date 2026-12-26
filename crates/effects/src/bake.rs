@@ -1585,6 +1585,16 @@ fn adjusts_its_steps(n: &Node) -> bool {
         && !n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id))
 }
 
+/// `m`, object `n` with its color adjustments applied, baked. The pieces of a symbol instance get ids
+/// of their own.
+fn bake_recolored(d: &mut Document, n: &Node, m: Node) -> Node {
+    let mut baked = bake_node(d, &m).unwrap_or(m);
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        own_piece_ids(d, &mut baked);
+    }
+    baked
+}
+
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
@@ -1658,13 +1668,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         // The recolored object takes the place of `n`.
         let _around = AtPlace::at(place.0);
-        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
         // Objects of the symbol keep their own 3D effects past the effects around the instance.
-        FACES.set(faces && (!instance || own_three_d));
-        let mut baked = bake_node(d, &m).unwrap_or(m);
-        if instance {
-            own_piece_ids(d, &mut baked);
-        }
+        FACES.set(faces && (own_three_d || !matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        let baked = bake_recolored(d, n, m);
         return Some(baked);
     }
     // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
