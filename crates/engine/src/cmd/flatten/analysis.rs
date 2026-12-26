@@ -2336,10 +2336,12 @@ fn may_draw(n: &Node, parent_knockout: bool) -> bool {
 }
 
 /// Whether effect `e` can paint where the art it applies to draws nothing, as a white Rasterize background
-/// and an SVG filter can ([`effects::raster_effects_draw`]).
+/// and an SVG filter can ([`effects::raster_effects_draw`]). An SVG filter that was deleted from the document
+/// paints nothing.
 fn paints_without_art(e: &Effect) -> bool {
-    let white = || effects::raster_effects(std::slice::from_ref(e)).iter().any(|fx| matches!(fx, effects::RasterFx::Rasterize(r) if r.white));
-    e.visible && (e.id == effects::SVG_FILTER || (e.id == effects::RASTERIZE && white()))
+    use effects::{PixelFx, RasterFx, Rasterize};
+    let paints = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_)));
+    effects::raster_effects(std::slice::from_ref(e)).iter().any(paints)
 }
 
 /// Clear the effects of `n`, of its fills and strokes, of the frame of type, and of the art in it and in
@@ -2399,8 +2401,8 @@ pub(super) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     fn visit(n: &mut Node, clear: ClearShape, drawn: bool, measured: bool) {
         // The knockout shape of an object is what its rows paint.
         if !clear.in_shapes() {
-            for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0) {
-                row.effects_mut().retain(paints_without_art);
+            for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0 && !row.effects().iter().any(paints_without_art)) {
+                row.effects_mut().clear();
             }
         }
         if n.extras().mask.is_some()
@@ -3272,6 +3274,28 @@ mod tests {
             assert_eq!(n.visual_bounds(), bounds, "live: {live}");
             let hidden = &n.children().unwrap()[1];
             assert!(!hidden.visible && hidden.appearance.effects.is_empty() && !vectorcraft_doc::live::subtree_has_live(hidden), "live: {live}");
+        }
+    }
+
+    /// A fill at 0% opacity keeps all of its effects when one of them paints without art, so a Transform
+    /// after it still moves what it paints. A deleted SVG filter paints nothing.
+    #[test]
+    fn a_clear_fill_keeps_its_effects_when_one_paints_without_art() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let flood = r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##;
+        for (paints, kept) in [
+            (effect(effects::RASTERIZE, serde_json::json!({"background": "white"})), 2),
+            (effect(effects::RASTERIZE, serde_json::json!({})), 0),
+            (effect(effects::SVG_FILTER, serde_json::json!({"xml": flood})), 2),
+            (effect(effects::SVG_FILTER, serde_json::json!({"xml": ""})), 0),
+        ] {
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let name = format!("{} {}", paints.id, paints.params);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = 0.0;
+            fill.effects = vec![paints, effect("distort.transform", serde_json::json!({"moveH": 20}))];
+            drop_hidden_art(&mut n, ClearShape::default());
+            assert_eq!(n.appearance.fill().unwrap().effects.len(), kept, "{name}");
         }
     }
 
