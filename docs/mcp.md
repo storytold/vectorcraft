@@ -4074,7 +4074,13 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   again when the working CMYK space or the black point compensation those inks went through changed, or
   opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
   bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
-  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. The policies also apply
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. It does not
+  cover a CMYK image with transparency in an SVG or Word file (one that the SVG file links to included), or one that a
+  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
+  links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
+  Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
+  links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
+  that takes them in. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -17054,7 +17060,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
-  inside the area elsewhere hits nothing.
+  inside the area elsewhere hits nothing. A gradient mesh that its own effects draw elsewhere is hit on its outline
+  there, and not on the edges between its colored pieces.
 - `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
   default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
   in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
@@ -27499,7 +27506,9 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 `object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
 edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
-adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
+adds a row and a column where it clicks inside. When a geometry effect of its own, such as Transform, draws an envelope
+or a gradient mesh away from its mesh, a Mesh tool click on the drawn art off the mesh selects the object (Shift adds it to
+the selection), and once it is selected the tool adds lines where the mesh shows. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
 point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
