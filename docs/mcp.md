@@ -28827,8 +28827,9 @@ Commands:
   circles), when `circle` is past the last one, when `ids` names an object twice, when the shapes lie at one point or
   are too small for the radius, above 2,000 segments in all, and when the search for other shapes goes past its
   limits. → `{ids, found}` (`found`: how many circles touch the shapes). Tangent Circle… opens a dialog
-  (`ui.menuDialog {command}`, key `addon.pathtools.tangentCircle`) with the radius (used with two shapes selected; 36 pt to start), a
+  (`ui.menuDialog {command}`, key `addon.pathtools.tangentCircle`) with a Diameter field (72 pt to start) for two selected shapes, a
   Circle menu (All, or one circle by number, as many as the last preview found) and Preview, which starts on.
+  Preview and OK pass half the diameter as `radius`. With three shapes the field is disabled and the command omits `radius`.
 - `addon.pathtools.cornerSet {ids?, anchors?, items?, radius, kind?, every?, minAngle?, maxAngle?}` cuts live corners, the ones Direct Selection's
   corner widgets and the Corners dialog edit, as one undo step. `ids` (default: the selection) are the paths and
   `anchors` the anchor indices of each path's outline with no corners cut; without `anchors`, a path's direct-selected
