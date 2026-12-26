@@ -7019,7 +7019,7 @@ fn a_compound_shape_past_its_symbol_art_places_no_more_of_it() {
     let nodes = SymbolNodes::default();
     nodes.restart_with(0);
     let area = compound_shape_area_in(None, &shape, Some(&hook), &nodes);
-    assert!(area.is_none() && nodes.spent());
+    assert!(area.is_err() && nodes.spent());
     assert_eq!(calls.get(), 1, "only the first instance is placed, which spends the room");
 }
 
