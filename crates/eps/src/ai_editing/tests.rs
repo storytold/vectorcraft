@@ -12676,8 +12676,22 @@ fn type_that_is_a_symbols_whole_art_keeps_its_appearance() {
     }
 }
 
-/// Type on a large canvas, written at 1/10, comes back with the weights and dashes of its strokes and
-/// the sizes of its effects in the document's points, with its opacity mask, and without a warning.
+/// The numbers that place and size type `t`: its matrix, its area's gutter, the points of its frame or
+/// path, and the size of each run.
+fn type_measures(t: &vectorcraft_doc::TextObject) -> Vec<f64> {
+    use vectorcraft_doc::TextKind;
+    let mut out = t.xf.as_coeffs().to_vec();
+    out.push(t.area.gutter);
+    if let TextKind::Area { frame: path } | TextKind::OnPath { path, .. } = &t.kind {
+        out.extend(path.subpaths.iter().flat_map(|sp| &sp.anchors).flat_map(|a| [a.p.x, a.p.y]));
+    }
+    out.extend(t.runs.iter().map(|r| r.style.size));
+    out
+}
+
+/// Type on a large canvas, written at 1/10, comes back in its place, at its size, with the weights and
+/// dashes of its strokes and the sizes of its effects in the document's points, with its opacity mask,
+/// and without a warning.
 #[test]
 fn type_on_a_large_canvas_keeps_its_appearance_at_its_size() {
     let mut doc = on_large_canvas(type_with_appearances());
@@ -12702,6 +12716,10 @@ fn type_on_a_large_canvas_keeps_its_appearance_at_its_size() {
     for (got, want) in got.iter().zip(want) {
         let (NodeKind::Text(g), NodeKind::Text(w)) = (&got.kind, &want.kind) else { panic!("{:?}: {:?}", want.name, got.kind) };
         assert_eq!(g.plain_text(), w.plain_text());
+        // The type is where it was, at its size, to within what the canvas's units leave of them.
+        let (at, want_at) = (type_measures(g), type_measures(w));
+        assert_eq!(at.len(), want_at.len(), "{:?}", want.name);
+        assert!(at.iter().zip(&want_at).all(|(a, b)| (a - b).abs() < 1e-2), "{:?}:\n{at:?}\n{want_at:?}", want.name);
         assert!(writer::same_appearance(&got.appearance, &want.appearance), "{:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
         let mask_box = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| [b.x0, b.y0, b.x1, b.y1]);
         let (g, w) = (mask_box(got), mask_box(want));
