@@ -3737,7 +3737,8 @@ fn a_layer_keeps_its_opacity_mask() {
 /// blending mode, isolated, and a clipping layer.
 #[test]
 fn a_masked_layer_keeps_its_own_state() {
-    let states: [(&str, fn(&mut Node)); 5] = [
+    type State = (&'static str, fn(&mut Node));
+    let states: [State; 5] = [
         ("plain", |_| {}),
         ("hidden", |l| l.visible = false),
         ("locked", |l| l.locked = true),
