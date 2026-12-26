@@ -11617,7 +11617,11 @@ black ink alone, and `preserve` recognizes the CMYK colors that RGB black and gr
 with the relative colorimetric intent too. Black ink alone inverts as a gray does (K 30 becomes K 70), and
 `edit.colors.saturate` leaves it as it is. A CMYK color whose largest amount of cyan, magenta or yellow is 0.5% or less counts
 as black ink alone and keeps those inks (C 0.2 K 30 inverts to C 0.2 K 70). Above 0.5% and below 5%, a color changes
-partly that way and partly through the profile; from 5% up, it changes through the profile only.
+partly that way and partly through the profile; from 5% up, it changes through the profile only. A profile that can't
+separate with the relative colorimetric intent separates with the rendering intent of the color settings, and a numeric
+formula gives the inks when it can't separate with that one either. When `edit.colors.invert` or `edit.colors.saturate`
+recolors the pixels of a CMYK image shown with its embedded profile, the command separates the pixels through that
+profile instead of the document's.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
 it does in place of the original.
