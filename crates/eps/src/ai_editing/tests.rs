@@ -4880,7 +4880,9 @@ fn a_mesh_of_lab_points_mixes_the_display_colors_past_the_box_of_an_rgb_document
     let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 40.0 && (p.p.y - 296.0).abs() < 0.01).collect();
     assert!(!past.is_empty(), "the mesh has a point past the box between the gradient's points");
     for p in past {
-        assert!(p.color.to_rgb().iter().all(|v| (v - 0.5).abs() < 0.01), "{p:?}");
+        for v in p.color.to_rgb() {
+            assert!((v - 0.5).abs() < 0.01, "{v} in {p:?}");
+        }
     }
 }
 
