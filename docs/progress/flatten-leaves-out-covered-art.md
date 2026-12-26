@@ -4,4 +4,4 @@ Flatten Transparency, and the exports and prints that flatten, leave out an obje
 
 An object that only several fills together cover, or that lies under a pattern, an image or an overprinting fill, still divides the art over it. So does one that the work limit for the group leaves unchecked.
 
-Tests: `art_wholly_under_an_opaque_fill_has_no_outline` in `crates/engine/src/cmd/flatten/compose.rs` and `covered_art_does_not_divide_what_covers_it` in `crates/engine/src/tests/flatten.rs`.
+Tests: `art_wholly_under_an_opaque_fill_has_no_outline` in `crates/engine/src/cmd/flatten/compose.rs` and `covered_art_does_not_divide_what_covers_it` in `crates/engine-tests-files/src/tests/flatten.rs`.

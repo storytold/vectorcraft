@@ -3,7 +3,7 @@
 
 use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{BlendPairMatches, BlendSpec, ClipPaintBounds, Effect, RepeatSpec};
+use vectorcraft_doc::{BlendPairMatches, BlendSpec, ClipPaintBounds, Effect, GraphDesign, PatternDef, PatternEdit, RepeatSpec};
 
 use super::super::read_symbols::{Tree, join};
 use super::*;
@@ -345,4 +345,94 @@ fn a_copy_that_draws_otherwise_than_its_symbol_stays() {
     let mut names: Vec<String> = shown(&apart.layers[0]).into_iter().map(|(symbol, _)| symbol).collect();
     names.sort();
     assert_eq!(names, ["Holder", "Holder read", "Other", "Other"]);
+}
+
+/// A copy that shows a copy that stays goes when its symbol shows that one in the same places: in an
+/// opacity mask and as the source of a repeat that an effect reads. The symbol still shows it.
+#[test]
+fn a_copy_that_shows_the_same_copy_as_its_symbol_goes() {
+    let mut doc = with_symbol();
+    let masking = read_instance(&mut doc, "S");
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(masking, true)));
+    let mut repeat = repeat_of(&mut doc, "S");
+    repeat.appearance.effects = vec![transform()];
+    let holder = Node::group(doc.alloc_id(), vec![Arc::new(masked), Arc::new(repeat)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(holder) });
+    for symbol in ["S", "Holder"] {
+        let placing = repeat_of(&mut doc, symbol);
+        put(&mut doc, placing);
+    }
+    let reading = read_instance(&mut doc, "Holder");
+    put(&mut doc, reading);
+
+    let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+    let nested = [("S read".to_owned(), None), ("S read".to_owned(), Some("S".to_owned()))];
+    assert_eq!(symbol_names(&apart), ["S", "Holder", "S read", "Holder read"]);
+    assert_eq!(shown(&apart.symbols[1].art), nested, "the symbol");
+    assert_eq!(shown(&apart.symbols[3].art), nested, "its copy");
+    Arc::make_mut(&mut apart.symbols[2].art).children_mut().unwrap().remove(0);
+
+    let left_out = join(&mut apart, &doc, &copies, std::iter::empty());
+    assert_eq!(left_out, HashSet::from(["Holder read".to_owned()]));
+    assert_eq!(symbol_names(&apart), ["S", "Holder", "S read"]);
+    assert_eq!(shown(&apart.symbols[1].art), nested);
+    assert_eq!(shown(&apart.layers[0]), shown(&doc.layers[0]));
+}
+
+/// A copy stays when its symbol, and not the copy, shows another copy that stays.
+#[test]
+fn a_copy_whose_symbol_shows_a_copy_that_stays_in_its_place_stays() {
+    let mut doc = with_symbol();
+    let nested = instance(&mut doc, "S", Affine::IDENTITY);
+    let holder = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(holder) });
+    let placing = repeat_of(&mut doc, "Holder");
+    put(&mut doc, placing);
+    let reading = read_instance(&mut doc, "Holder");
+    put(&mut doc, reading);
+
+    let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+    assert_eq!(symbol_names(&apart), ["S", "Holder", "S read", "Holder read"]);
+    let (own, copy) = (apart.symbols[1].art.clone(), apart.symbols[3].art.clone());
+    (apart.symbols[1].art, apart.symbols[3].art) = (copy, own);
+    assert_eq!(shown(&apart.symbols[1].art), [("S read".to_owned(), None)]);
+    Arc::make_mut(&mut apart.symbols[2].art).children_mut().unwrap().remove(0);
+
+    let left_out = join(&mut apart, &doc, &copies, std::iter::empty());
+    assert_eq!(left_out, HashSet::new());
+    assert_eq!(shown(&apart.symbols[1].art), [("S read".to_owned(), None)]);
+    assert_eq!(shown(&apart.symbols[3].art), [("S".to_owned(), None)]);
+}
+
+/// A copy that draws otherwise than its symbol goes when only art that the editing data does not hold
+/// shows it: a graph design, a pattern being edited as it was, and mounted art. That art shows the symbol
+/// again. The copy stays for the tile of a pattern.
+#[test]
+fn a_copy_that_only_art_left_out_of_the_file_shows_goes() {
+    for (holder, stays) in [("design", false), ("edited pattern", false), ("mounted art", false), ("pattern", true)] {
+        let mut doc = with_symbol();
+        let placing = repeat_of(&mut doc, "S");
+        put(&mut doc, placing);
+        let art = Arc::new(read_instance(&mut doc, "S"));
+        match holder {
+            "design" => doc.graph_designs.push(GraphDesign { name: "Bars".into(), art }),
+            "edited pattern" => {
+                let original = Some(PatternDef::new("Tile", vec![art]));
+                doc.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer: doc.layers[0].id, original });
+            }
+            "mounted art" => doc.mounted_art.push((art, serde_json::Value::Null)),
+            _ => doc.patterns.push(PatternDef::new("Tile", vec![art])),
+        }
+
+        let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+        assert_eq!(shown(apart.art_roots().last().unwrap()), [("S read".to_owned(), None)], "{holder}");
+        Arc::make_mut(&mut apart.symbols[1].art).children_mut().unwrap().remove(0);
+
+        let left_out = join(&mut apart, &doc, &copies, std::iter::empty());
+        let (names, shows): (&[&str], _) = if stays { (&["S", "S read"], "S read") } else { (&["S"], "S") };
+        assert_eq!(left_out.is_empty(), stays, "{holder}");
+        assert_eq!(symbol_names(&apart), names, "{holder}");
+        assert_eq!(shown(apart.art_roots().last().unwrap()), [(shows.to_owned(), None)], "{holder}");
+    }
 }

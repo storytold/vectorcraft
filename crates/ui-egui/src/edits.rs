@@ -1,5 +1,6 @@
 //! Applying the edits a framework component reports to the document, one undo step per gesture.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
@@ -472,30 +473,31 @@ fn take_back_scope(app: &mut VectorcraftApp, open: OpenScope) -> Option<OpenScop
 
 /// Compare the writes, rather than just command names: every field changed by either run must
 /// end with the same value. Fields neither run changed may differ because the gesture is absent.
-/// Container shape changes are compared as a whole, conservatively keeping the combined step.
+/// A field left out of the file format at its default (an opacity of 100%) is compared as absent.
+/// Arrays whose length changes are compared as a whole, conservatively keeping the combined step.
 fn same_effect(original_before: &Document, original_after: &Document, before: &Document, after: &Document) -> bool {
-    fn writes(a: &serde_json::Value, b: &serde_json::Value, c: &serde_json::Value, d: &serde_json::Value) -> bool {
-        use serde_json::Value;
+    use serde_json::Value;
+    fn writes(a: Option<&Value>, b: Option<&Value>, c: Option<&Value>, d: Option<&Value>) -> bool {
         if (a == b && c == d) || b == d {
             return true;
         }
         match (a, b, c, d) {
-            (Value::Object(a), Value::Object(b), Value::Object(c), Value::Object(d))
-                if a.keys().eq(b.keys()) && a.keys().eq(c.keys()) && a.keys().eq(d.keys()) =>
-            {
-                a.iter().all(|(k, a)| writes(a, &b[k], &c[k], &d[k]))
+            (Some(Value::Object(a)), Some(Value::Object(b)), Some(Value::Object(c)), Some(Value::Object(d))) => {
+                // Each field once: a repeat would multiply at every level of the document.
+                let fields: BTreeSet<&String> = [a, b, c, d].into_iter().flat_map(|object| object.keys()).collect();
+                fields.into_iter().all(|k| writes(a.get(k), b.get(k), c.get(k), d.get(k)))
             }
-            (Value::Array(a), Value::Array(b), Value::Array(c), Value::Array(d))
+            (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c)), Some(Value::Array(d)))
                 if a.len() == b.len() && a.len() == c.len() && a.len() == d.len() =>
             {
-                a.iter().zip(b).zip(c).zip(d).all(|(((a, b), c), d)| writes(a, b, c, d))
+                a.iter().zip(b).zip(c).zip(d).all(|(((a, b), c), d)| writes(Some(a), Some(b), Some(c), Some(d)))
             }
             _ => false,
         }
     }
     let values = [original_before, original_after, before, after].map(serde_json::to_value);
     match values {
-        [Ok(a), Ok(b), Ok(c), Ok(d)] => writes(&a, &b, &c, &d),
+        [Ok(a), Ok(b), Ok(c), Ok(d)] => writes(Some(&a), Some(&b), Some(&c), Some(&d)),
         _ => false,
     }
 }
