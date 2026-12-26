@@ -39,7 +39,7 @@ pub struct TextShape {
     pub height: f64,
 }
 
-/// Why a shape was left out, or the shape and its art size. Runs of one character style share it.
+/// Why a shape was left out, or the shape and its art size. Runs that name the same holder share it.
 pub(super) type Made = Result<(Arc<TextShape>, usize), &'static str>;
 
 impl Builder<'_> {
@@ -73,24 +73,36 @@ impl Builder<'_> {
         if let Some(made) = self.shapes.get(&style) {
             return Ok(made.clone());
         }
-        let made = self.build_shape(style)?;
+        let holder = match self.raw.get(style) {
+            Some(Rec::Props(props)) => prop_ref(props, SHAPE),
+            _ => None,
+        };
+        let made = match holder {
+            Some(holder) => self.holder_shape(holder)?,
+            None => Err(UNREADABLE),
+        };
         self.shapes.insert(style, made.clone());
         Ok(made)
     }
 
-    fn build_shape(&mut self, style: u32) -> Result<Made, Error> {
+    fn holder_shape(&mut self, holder: u32) -> Result<Made, Error> {
+        if let Some(made) = self.shape_holders.get(&holder) {
+            return Ok(made.clone());
+        }
+        let made = self.build_shape(holder)?;
+        self.shape_holders.insert(holder, made.clone());
+        Ok(made)
+    }
+
+    fn build_shape(&mut self, holder: u32) -> Result<Made, Error> {
         let raw = self.raw;
-        let shape_of = |id: u32| match raw.get(id) {
-            Some(Rec::Props(props)) => prop_ref(props, SHAPE).map(|shape| (props, shape)),
-            _ => None,
-        };
-        let Some((holder, group)) = shape_of(style).and_then(|(_, holder)| shape_of(holder)) else { return Ok(Err(UNREADABLE)) };
+        let Some(Rec::Props(holder)) = raw.get(holder) else { return Ok(Err(UNREADABLE)) };
+        let Some(group) = prop_ref(holder, SHAPE) else { return Ok(Err(UNREADABLE)) };
         let side = |id| prop_num(holder, id).filter(|v| v.is_finite() && *v > 0.0);
         let (Some(width), Some(height), Some(Rec::Group { .. })) = (side(WIDTH), side(HEIGHT), raw.get(group)) else {
             return Ok(Err(UNREADABLE));
         };
-        // Every text in this style shares the shape, so it does not depend on where the first one
-        // stands: how deep it is, or whether it is part of a mask.
+        // Build the shared shape independently of the text's depth and mask context.
         let stack = std::mem::take(&mut self.stack);
         let mask_only = std::mem::replace(&mut self.mask_only, false);
         (self.in_shape, self.shape_text) = (true, false);
@@ -202,6 +214,19 @@ mod tests {
         assert_eq!((first.width, first.height), (11.0, 13.0));
         let sizes: Vec<_> = runs.iter().map(|run| run.size).collect();
         assert_eq!(sizes, [26.0; 4]);
+    }
+
+    #[test]
+    fn runs_of_two_styles_that_name_one_holder_share_the_shape() {
+        let mut file = story();
+        file.recs.push(Rec::Props(vec![Prop { kind: 2, id: SHAPE, num: 4 }]));
+        file.recs.push(Rec::Paragraph(ParaRec { block: 6, runs: vec![(0, 14)] }));
+        file.recs[8] = Rec::Story { paras: vec![7, 15] };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let runs = builder.runs(9, 0).unwrap();
+        let shapes: Vec<_> = runs.iter().filter_map(|run| run.shape.as_ref()).collect();
+        let [first, second] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert!(Arc::ptr_eq(first, second));
     }
 
     #[test]

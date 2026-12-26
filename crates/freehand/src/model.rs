@@ -274,6 +274,8 @@ struct Builder<'a> {
     files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
     /// Shapes in lines of text by the id of the character style that names them.
     shapes: HashMap<u32, inline::Made>,
+    /// Shapes in lines of text by the id of their holder, or why they were left out.
+    shape_holders: HashMap<u32, inline::Made>,
     /// Whether the art of such a shape is being built.
     in_shape: bool,
     /// Whether that art holds text, which is not read.
@@ -326,6 +328,7 @@ impl<'a> Builder<'a> {
             images: HashMap::new(),
             files: HashMap::new(),
             shapes: HashMap::new(),
+            shape_holders: HashMap::new(),
             in_shape: false,
             shape_text: false,
             stack: Vec::new(),

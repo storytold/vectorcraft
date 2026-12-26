@@ -27,6 +27,9 @@ use crate::cmd::links::{kept_unread, readable_and_kept};
 /// many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
 
+/// Maximum width and horizontal offset of inline art, in multiples of the type size.
+const INLINE_MAX_HORIZONTAL_SCALE: f64 = 1000.0;
+
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
     let mut b = Builder::new(Document::new(612.0, 792.0));
@@ -46,8 +49,8 @@ struct Builder {
     images: HashMap<usize, (Arc<Vec<u8>>, StoreResult)>,
     /// What is left of [`IMAGE_BYTES`].
     image_bytes: u64,
-    /// Placed images left out so far.
-    images_lost: usize,
+    /// Placed images and shapes in text left out so far.
+    art_lost: usize,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
     arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
@@ -106,7 +109,7 @@ impl Builder {
             layer: 0,
             images: HashMap::new(),
             image_bytes: IMAGE_BYTES,
-            images_lost: 0,
+            art_lost: 0,
             arrows: HashMap::new(),
             shapes: HashMap::new(),
             shape_prints: HashMap::new(),
@@ -180,12 +183,12 @@ impl Builder {
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
             }
             Item::ClipGroup { clip, children } => {
-                let lost = self.images_lost;
+                let lost = self.art_lost;
                 let mut nodes = Vec::new();
                 nodes.push(self.path_node(clip, true, false));
                 nodes.extend(children.iter().filter_map(|k| self.item(k)));
-                if self.images_lost > lost && nodes.iter().all(|n| draws_nothing(n)) {
-                    // The shape shows its own paint in place of the image it lost.
+                if self.art_lost > lost && nodes.iter().all(|n| draws_nothing(n)) {
+                    // The clip path shows its own paint when lost art leaves nothing to draw.
                     return Some(self.path_node(clip, false, true));
                 }
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
@@ -210,7 +213,7 @@ impl Builder {
     fn image(&mut self, image: &fh::Image) -> Option<Arc<Node>> {
         let node = self.image_node(image);
         node.map_err(|why| {
-            self.images_lost += 1;
+            self.art_lost += 1;
             self.warn(why);
         })
         .ok()
@@ -416,6 +419,7 @@ impl Builder {
     fn shape_run(&mut self, run: &fh::TextRun, shape: &Arc<fh::TextShape>) -> Option<TextRun> {
         let mut style = style_of(run);
         let Some((art, bounds)) = self.shape_symbol(shape, &style) else {
+            self.art_lost += 1;
             self.warn("shapes in a line of text that could not be drawn were left out");
             return None;
         };
@@ -471,7 +475,7 @@ impl Builder {
         made
     }
 
-    /// Build the symbol art if it draws something and fits the scale limit.
+    /// Build the symbol art if it draws something and fits the scale limits.
     fn draw_shape(&mut self, shape: &fh::TextShape) -> Option<ShapeArt> {
         let mut nodes: Vec<_> = shape.items.iter().filter_map(|item| self.item(item)).collect();
         if unblend_deep(&mut nodes, 1) {
@@ -487,7 +491,13 @@ impl Builder {
         if draws_nothing(&art) {
             return None;
         }
-        let bounds = art.visual_bounds().filter(|b| b.is_finite() && b.height() > 1e-9 && b.height() / shape.height <= INLINE_MAX_SCALE)?;
+        let bounds = art.visual_bounds().filter(|b| {
+            b.is_finite()
+                && b.height() > 1e-9
+                && b.height() / shape.height <= INLINE_MAX_SCALE
+                && b.width() / shape.height <= INLINE_MAX_HORIZONTAL_SCALE
+                && b.x0.abs() / shape.height <= INLINE_MAX_HORIZONTAL_SCALE
+        })?;
         Some(ShapeArt { node: art, bounds, symbol: OnceCell::new() })
     }
 }
@@ -803,6 +813,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_too_wide_or_too_far_from_its_place_is_left_out() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        for (x, width, fits) in [(0.0, 21_000.0, false), (-21_000.0, 10.0, false), (21_000.0, 10.0, false), (0.0, 10.0, true)] {
+            let cubics = [[x + width, -10.0], [x + width, 0.0], [x, 0.0]].map(|p| [p; 3]).to_vec();
+            let path = FhPath { subpaths: vec![fh::Subpath { start: [x, -10.0], cubics, closed: true }], ..inline_square(0.0) };
+            let shape = fh::TextShape { items: vec![Item::Path(path)], width, height: 20.0 };
+            assert_eq!(builder.draw_shape(&shape).is_some(), fits, "{x}, {width}");
+        }
+    }
+
+    #[test]
     fn a_shape_past_the_baseline_shift_limit_leaves_no_symbol() {
         let mut builder = Builder::new(Document::new(100.0, 80.0));
         let shape = Arc::new(fh::TextShape { items: vec![Item::Path(inline_square(-99_995.0))], width: 10.0, height: 20.0 });
@@ -929,6 +950,20 @@ mod tests {
         let [shape, _] = children.as_slice() else { panic!("{children:?}") };
         assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
         assert_eq!(builder.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_clip_path_keeps_its_fill_when_its_only_child_loses_its_text_shape() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let shape = Arc::new(fh::TextShape { items: vec![Item::Path(inline_square(0.0))], width: 10.0, height: 0.05 });
+        let run = fh::TextRun { text: "\u{FFFC}".into(), font: String::new(), size: 20.0, color: red, shape: Some(shape) };
+        let text = fh::Text { x: 0.0, y: 0.0, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs: vec![run], path: None };
+        let item = Item::ClipGroup { clip: square(red), children: vec![Item::Text(text)] };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&item).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { clipping: false, .. }), "{:?}", node.kind);
+        let [AppearanceItem::Fill(fill)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(red)));
     }
 
     #[test]

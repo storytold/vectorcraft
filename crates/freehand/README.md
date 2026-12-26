@@ -70,11 +70,12 @@ plain path, or names a path with no length, the text is placed at the frame the 
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
 top left of the first page. Both cases give a warning.
 A shape in a line of text is left out, with a warning, when its record is missing or is not a group,
-when it has no width, height or art, when it holds text of its own, and when it would be drawn more
-than 100 times as large as the type. Its `F005` character never opens as a letter. A shape whose art
-starts left of its place, or more than one em to its right, is moved, with a warning when it moves by
-more than a hundredth of the type size. Room past the tracking limits is changed with a warning. A
-shape stands on the baseline in the font the text opens in; like other graphics in a line, it moves by
+when it has no width, height or art, when it holds text of its own, or when it would be drawn more
+than 100 times the type size in height or more than 1000 times the type size in width or horizontal
+offset. Its `F005` character never opens as a letter. A shape whose art starts left of its place,
+or more than one em to its right, is moved, with a warning when it moves by more than a hundredth
+of the type size. Room past the tracking limits is changed with a warning. A shape stands on the
+baseline in the font the text opens in; like other graphics in a line, it moves by
 half the difference of the cap heights when the font is changed or loaded later. The
 kerning a text stores is not applied.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
@@ -269,7 +270,7 @@ Each step counts its objects, the subpaths, segments, gradient stops, dash lengt
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
-already read. A shape in a line of text is built once for each character style and spends the same
+already read. A shape in a line of text is built once for each holder and spends the same
 budgets as other art. Each place it stands in spends text budget and counts its art against an
 allowance as large as the segment limit. Shapes past that allowance are left out with a warning.
 The files of placed images share 256 MiB when they are joined from their pieces, or the
