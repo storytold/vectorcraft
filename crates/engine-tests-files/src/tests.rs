@@ -81,6 +81,7 @@ mod recovery;
 mod registration;
 mod save;
 mod saveoptions;
+mod shadow_attributes;
 mod slices;
 mod spelling;
 mod textcombos;
