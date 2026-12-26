@@ -776,6 +776,10 @@ pub(crate) struct Profile {
     /// moves them: that of type ([`mesh_paint::type_box`]), and of the shape a clipping path cut the
     /// outline from ([`vectorcraft_doc::NodeExtras::gradient_box`]).
     pub(crate) fit: Option<Rect>,
+    /// The type path that [`Self::fit`] is the box of, for type whose painted path gives the solid its
+    /// paint ([`mesh_paint::type_frame`]). The geometry effects reshape it on its own, apart from the
+    /// letters in the outline, and the box follows it until one of them gives the gradients a place.
+    pub(crate) frame: Option<PathData>,
     /// For a piece that a clipping path left of a shape, the whole art whose outline the gradient of
     /// the piece follows ([`vectorcraft_doc::NodeExtras::gradient_art`]).
     pub(crate) whole: Option<Arc<Node>>,
@@ -790,14 +794,14 @@ impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
         let (adrift, one_color) = (Adrift::default(), Adrift::default());
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, whole: None, share: 1, is_copy: false }
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, frame: None, whole: None, share: 1, is_copy: false }
     }
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
-    /// once an effect reshaped that: a gradient without a place then fits the new outline, and a
-    /// freeform one is [`carried::Adrift`].
+    /// once an effect reshaped that, or of the type path that gives the paint ([`Self::frame`]): a
+    /// gradient without a place then fits the new outline, and a freeform one is [`carried::Adrift`].
     pub(crate) fn gradient_box(&self) -> Option<Rect> {
-        self.fit.filter(|_| !self.adrift.freeform()).or_else(|| self.path.bounds())
+        self.fit.filter(|_| self.frame.is_some() || !self.adrift.freeform()).or_else(|| self.path.bounds())
     }
 }
 
