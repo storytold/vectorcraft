@@ -398,6 +398,167 @@ fn an_export_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// The exports that write bytes made already ask about a file that only their writer finds, with no error
+/// beside the question. Cancel keeps that file, and OK replaces it.
+#[test]
+fn an_export_of_made_bytes_asks_about_a_file_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for name in ["Late.pdf", "Late.css", "Late.vclibrary", "Late.txt"] {
+        for proceed in [false, true] {
+            let (mut app, picker, dir) = on_disk("writer-made");
+            let path = in_dir(&dir, name);
+            let late = path.clone();
+            app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+                arrives(p, &late);
+                fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+            }));
+            let run = |a: &mut VectorcraftApp| match name {
+                "Late.pdf" => io::export_pdf(a, json!({})),
+                "Late.css" => io::write_named(a, None, name, b"the new notes".to_vec(), |_, path| Ok(json!({"path": path}))),
+                "Late.vclibrary" => {
+                    let id = a.run("library.create", json!({"name": "Brand"}))?["id"].as_str().unwrap_or_default().to_string();
+                    io::save_command_output_named(a, "library.export", name, json!({"library": id}), |_, _| Ok(Value::Null))
+                }
+                _ => io::save_command_output(a, "document.export", "txt", json!({"format": "txt"}), |_, _| Ok(Value::Null)),
+            };
+            save_via(&mut app, &picker, run, (&path, None));
+            assert_eq!(replace_asked(&app).as_deref(), Some(name), "{}", app.ui.status);
+            assert_eq!(open_dialogs(&app).len(), 1, "{name}: only the question is open");
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{name}: nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(!app.any_dialog_open(), "{name}: the answer asks nothing more");
+            assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{name}");
+            fileio::settle_new(&path);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// OK checks the selection in the original drawing before replacing a late file.
+#[test]
+fn a_late_selection_export_checks_the_selection_in_its_drawing() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for changes_selection in [true, false] {
+        let (mut app, picker, dir) = on_disk("writer-selection");
+        let path = in_dir(&dir, "Late.png");
+        let late = path.clone();
+        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+            arrives(p, &late);
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+        }));
+        let opening = app.session.active_index();
+        app.run("select.all", json!({})).unwrap();
+        save_with(&mut app, &picker, "document.exportSelection", json!({"ppi": 72}), (&path, None));
+        assert_eq!(replace_asked(&app).as_deref(), Some("Late.png"), "{}", app.ui.status);
+        if changes_selection {
+            app.session.execute("select.none", &json!({})).unwrap();
+        } else {
+            let other = app.session.add_document(vectorcraft_doc::Document::new(100., 100.), None);
+            assert_eq!(app.session.active_index(), Some(other));
+        }
+        answer_replace(&mut app, true);
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(app.session.active_index(), opening);
+        if changes_selection {
+            assert_eq!(contents, b"another program's file");
+            assert_eq!(app.ui.status, "The selection changed. Run Export Selection again.");
+        } else {
+            assert!(contents.starts_with(b"\x89PNG"), "{}", app.ui.status);
+        }
+    }
+}
+
+/// If the drawing closes while PDF export asks about replacing a file, OK keeps that file and reports why.
+#[test]
+fn a_pdf_export_keeps_a_late_file_when_its_drawing_closes() {
+    use vectorcraft_engine::cmd::fileio;
+
+    let (mut app, picker, dir) = on_disk("writer-closed-pdf");
+    let path = in_dir(&dir, "Late.pdf");
+    let late = path.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        arrives(p, &late);
+        fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+    }));
+    save_via(&mut app, &picker, |app| io::export_pdf(app, json!({})), (&path, None));
+    assert_eq!(replace_asked(&app).as_deref(), Some("Late.pdf"));
+    assert!(app.session.close_document(0));
+    answer_replace(&mut app, true);
+    let kept = std::fs::read(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(kept, b"another program's file");
+    assert_eq!(app.ui.status, crate::file_asks::closed());
+}
+
+/// A PDF export keeps its lossy source when the picked path links to it before the late replace question or before its OK.
+#[cfg(unix)]
+#[test]
+fn a_pdf_export_refuses_a_late_link_to_the_lossy_source_before_asking_and_on_ok() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for link_before_question in [true, false] {
+        let (mut app, picker, dir) = on_disk("writer-lossy-link");
+        let source = in_dir(&dir, "Original.pdf");
+        let path = in_dir(&dir, "Late.pdf");
+        std::fs::write(&source, b"original drawing").unwrap();
+        let st = app.session.active_mut().unwrap();
+        st.imported_from = Some(source.clone());
+        st.import_losses = vec!["hidden layers".into()];
+        let original = source.clone();
+        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+            if !Path::new(p).exists() {
+                if link_before_question {
+                    std::os::unix::fs::symlink(&original, p).unwrap();
+                } else {
+                    std::fs::write(p, b"another program's file").unwrap();
+                }
+            }
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+        }));
+        save_via(&mut app, &picker, |app| io::export_pdf(app, json!({})), (&path, None));
+        if !link_before_question {
+            assert_eq!(replace_asked(&app).as_deref(), Some("Late.pdf"), "{}", app.ui.status);
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file");
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&source, &path).unwrap();
+            app.session.add_document(vectorcraft_doc::Document::new(100., 100.), None);
+            answer_replace(&mut app, true);
+        }
+        assert_eq!(replace_asked(&app), None);
+        assert!(app.ui.status.contains("writing over it would lose them for good"), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original drawing");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Export Text of the shortcut set in use asks about a file that only its writer finds. Cancel keeps that
+/// file, and OK replaces it.
+#[test]
+fn a_shortcut_text_export_asks_about_a_file_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for proceed in [false, true] {
+        let (mut app, picker, dir) = on_disk("writer-shortcuts");
+        let path = in_dir(&dir, "Late.txt");
+        let late = path.clone();
+        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+            arrives(p, &late);
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+        }));
+        save_with(&mut app, &picker, "shortcuts.exportText", json!({"format": "text"}), (&path, None));
+        assert_eq!(replace_asked(&app).as_deref(), Some("Late.txt"), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "nothing replaces it while it asks");
+        answer_replace(&mut app, proceed);
+        assert!(!app.any_dialog_open(), "the answer asks nothing more");
+        assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed);
+        fileio::settle_new(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A save that streams into the picked file asks when only its writer finds a file there, with either
 /// writer a streamed save can have. Cancel keeps that file, and OK replaces it.
 #[test]

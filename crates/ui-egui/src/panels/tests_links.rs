@@ -805,6 +805,33 @@ fn links_panel_leaves_dcs_images_out_of_embed() {
     assert!(!h.menu_item_enabled("Embed Image"), "one DCS image");
 }
 
+/// A file that only the writer finds at the name picked for Unembed… is kept until the replace question's
+/// OK, and the image stays embedded until then.
+#[test]
+fn unembed_asks_about_a_file_that_only_its_writer_finds() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+
+    let dir = Folder::new("unembed-writer");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The file is not there yet when the save panel's answer is checked.
+    app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+    let path = dir.file("late.png", b"another program's file");
+    for proceed in [false, true] {
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        let status = app.ui.status.clone();
+        picker.answer_saved(&path, None);
+        poll(&mut app, &ctx);
+        assert_eq!(replace_asked(&app).as_deref(), Some("late.png"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, status);
+        assert!(is_embedded(&mut app, embedded));
+        answer_replace(&mut app, proceed);
+        assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{}", app.ui.status);
+        assert_eq!(is_embedded(&mut app, embedded), !proceed);
+    }
+}
+
 /// Unembed… acts on several selected embedded images: it asks for one folder, writes a file for
 /// each image there and links each one to its file. Cancellation and picker failure leave both
 /// images embedded, and picker failure appears in the status bar.

@@ -178,7 +178,7 @@ mod export_names;
 mod formats;
 mod new_names;
 
-pub use new_names::{asking_if_taken, expect_new, expects_new, settle_new};
+pub use new_names::{asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;

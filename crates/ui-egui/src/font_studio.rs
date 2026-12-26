@@ -775,11 +775,15 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, export_name("fea"), error)),
                 move |app, path| {
-                    if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
-                        return Err("The font project changed. Export the feature file again.".into());
-                    }
-                    params["path"] = path.into();
-                    app.run(COMMAND, params)
+                    let source = app.session.active().map(|st| (st.uid, st.reverts));
+                    let write = move |app: &mut VectorcraftApp, path: &str| {
+                        if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            return Err("The font project changed. Export the feature file again.".into());
+                        }
+                        params["path"] = path.into();
+                        app.run(COMMAND, params.clone())
+                    };
+                    crate::io::save::write_asking(app, path, telling(write, source, COMMAND, export_name("fea")), |_, _, result| Ok(result))
                 },
             );
         }
@@ -1272,22 +1276,27 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, label, error)),
                 move |app, path| {
-                    if app.session.tool_editing() {
-                        return Err("Finish the current tool edit before working with the font.".into());
-                    }
-                    if app.session.active().map(|st| (st.uid, st.revision)) != document {
-                        return Err("The document changed. Export the font again.".into());
-                    }
-                    params["path"] = path.into();
-                    let result = app.run(command, params)?;
-                    if command == SPECIMEN_COMMAND
-                        && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
-                    {
-                        record_specimen_sizes(app, uid, specimen_export, sizes);
-                    }
-                    let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
-                    Ok(result)
+                    let source = app.session.active().map(|st| (st.uid, st.reverts));
+                    let write = move |app: &mut VectorcraftApp, path: &str| {
+                        if app.session.tool_editing() {
+                            return Err("Finish the current tool edit before working with the font.".into());
+                        }
+                        if app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            return Err("The document changed. Export the font again.".into());
+                        }
+                        params["path"] = path.into();
+                        app.run(command, params.clone())
+                    };
+                    crate::io::save::write_asking(app, path, telling(write, source, command, label), move |app, _, result| {
+                        if command == SPECIMEN_COMMAND
+                            && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
+                        {
+                            record_specimen_sizes(app, uid, specimen_export, sizes);
+                        }
+                        let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                        show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
+                        Ok(result)
+                    })
                 },
             );
         }
@@ -1403,6 +1412,30 @@ fn export_name(ext: &str) -> &'static str {
 /// Shows the error of the save named `export` in the open Create Font panel.
 fn show_in_panel(app: &mut VectorcraftApp, command: &str, export: &'static str, error: &str) {
     show_panel_error(app, command, Some(export), error);
+}
+
+/// Returns to the original drawing and runs `write`. The open Create Font panel shows failures with the name of the
+/// `export`, unless a question asks about the file the writer finds ([`crate::io::save::write_asking`]).
+fn telling(
+    mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String>,
+    source: Option<(u64, u64)>,
+    command: &'static str,
+    export: &'static str,
+) -> impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String> {
+    move |app, path| {
+        if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
+            // The panel gets the English text and translates it where it draws it.
+            show_in_panel(app, command, export, &why);
+            return Err(tl!(&why).into());
+        }
+        let written = write(app, path);
+        if let Err(error) = &written
+            && !vectorcraft_engine::cmd::fileio::asks_about_taken()
+        {
+            show_in_panel(app, command, export, error);
+        }
+        written
+    }
 }
 
 /// Shows an import error, which names no export, in the open Create Font panel.
@@ -3031,6 +3064,50 @@ mod tests {
                 picker.cancel();
                 file_asks::poll(&mut app);
                 assert!(app.ui.font_import_error.is_none(), "browser={browser}: canceling {action} stays silent");
+            }
+        }
+        Ok(())
+    }
+
+    /// A file that only the writer finds at the name picked for a feature file or a font is kept until the
+    /// replace question's OK. OK returns to the original drawing, and the panel reports a change that prevents export.
+    #[test]
+    fn an_export_asks_about_a_file_that_only_its_writer_finds() -> Result<(), String> {
+        use crate::tests::picks::{answer_replace, replace_asked, scripted};
+
+        for (action, name) in [("fea-export", "rules.fea"), ("ttf", "Poster.ttf")] {
+            for (proceed, changed, switch) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+                let dir = vectorcraft_testkit::TempDir::new("font-export-writer");
+                let path = dir.join(name);
+                std::fs::write(&path, b"another program's file").unwrap();
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                let mut studio = family_drawing(&mut app, "regular")?;
+                studio.pairs = "AA -20".into();
+                let picker = scripted(&mut app);
+                // The file is not there yet when the save panel's answer is checked.
+                app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+                app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+                studio.perform_action(&mut app, action);
+                assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+                picker.answer_saved(&path.to_string_lossy(), None);
+                file_asks::poll(&mut app);
+                assert_eq!(replace_asked(&app).as_deref(), Some(name), "{}", app.ui.status);
+                assert!(app.ui.font_import_error.is_none(), "{action}: the question is not an error");
+                if changed {
+                    app.session.active_mut().unwrap().revision += 1;
+                }
+                let original = app.session.active_index();
+                if switch {
+                    app.session.add_document(Document::new(100., 100.), None);
+                    assert_ne!(app.session.active_index(), original);
+                }
+                answer_replace(&mut app, proceed);
+                if switch {
+                    assert_eq!(app.session.active_index(), original);
+                }
+                let kept = std::fs::read(&path).unwrap() == b"another program's file";
+                assert_eq!(kept, !proceed || changed, "{action}: {}", app.ui.status);
+                assert_eq!(app.ui.font_import_error.is_some(), changed, "{action}");
             }
         }
         Ok(())

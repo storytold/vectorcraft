@@ -866,7 +866,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
             "file.print",
             if postscript { "ps" } else { "pdf" },
             q,
-            path.map(str::to_owned),
+            io::export::OutputPath::plain(path.map(str::to_owned)),
             preview,
             move |app, path, mut v| {
                 let mut status = io::save::saved_status(&path, &v);

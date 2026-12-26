@@ -375,7 +375,8 @@ pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> 
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        // Nobody was asked about a file at a name that was free when it was picked.
+        let approved = picked && !fileio::expects_new(&path) && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
         write(app, p, path, approved)
     })
 }

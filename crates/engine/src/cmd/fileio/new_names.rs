@@ -54,7 +54,13 @@ pub fn asking_if_taken<T>(write: impl FnOnce() -> T) -> (T, bool) {
     }
     let _outer = Outer(TAKEN.replace(Some(false)));
     let written = write();
-    (written, TAKEN.get() == Some(true))
+    (written, asks_about_taken())
+}
+
+/// Whether the write that [`asking_if_taken`] runs on this thread has found its noted name taken: its
+/// caller asks about the file there, so that refusal is not told as a failed write.
+pub fn asks_about_taken() -> bool {
+    TAKEN.get() == Some(true)
 }
 
 /// Note that a writer kept the file at `path`, a name noted as free. Under [`asking_if_taken`] the
