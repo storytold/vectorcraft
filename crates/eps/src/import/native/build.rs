@@ -8,6 +8,7 @@ use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
+use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
     without_instance_type,
@@ -137,7 +138,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) = build_weighing(
+    let (mut doc, mut notes) = build_weighing(
         structure,
         data,
         None,
@@ -153,7 +154,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     )?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
-        scale_read_document(&mut doc, k, styles, own_size);
+        note_unwrapped(scale_read_document(&mut doc, k, styles, own_size), &mut notes);
     }
     clear_compact_masks(&mut doc);
     Ok((doc, notes))
@@ -184,10 +185,10 @@ pub(super) fn build_without_page(
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
-        |(mut doc, notes)| {
+        |(mut doc, mut notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
-                scale_read_document(&mut doc, scale, styles, own_size);
+                note_unwrapped(scale_read_document(&mut doc, scale, styles, own_size), &mut notes);
             }
             clear_compact_masks(&mut doc);
             (doc, notes)
@@ -495,6 +496,15 @@ fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f6
     if visible.is_none() || small.is_some() { unit } else { 1.0 }
 }
 
+/// Puts the wrap offsets in the opacity masks of `nodes`, which VectorCraft writes at their own size,
+/// into the units of the document read, `to_units` times as large. The document is scaled once it is
+/// read, and these offsets with it.
+fn wrap_offsets_to_units<'a>(nodes: impl Iterator<Item = &'a mut Node>, to_units: f64) {
+    if to_units != 1.0 {
+        nodes.for_each(|n| scale_mask_wrap_offsets(n, to_units, true, true));
+    }
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -577,6 +587,10 @@ pub(super) fn build_weighing(
         v
     });
     let visible = small.as_deref().or(visible);
+    if symbols_own_size {
+        let nodes = doc.layers.iter_mut().map(Arc::make_mut).chain(envelopes_drawn.iter_mut().map(|(_, n)| n));
+        wrap_offsets_to_units(nodes, 1.0 / unlinked_scale(visible, small.as_deref(), unit));
+    }
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The outlines of lines in the page's text objects, which hold their strokes until the objects
     // are matched with the slots.
@@ -819,7 +833,7 @@ pub(super) fn build_weighing(
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
     let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
-    resolve_text_wrap(&mut doc)?;
+    note_unwrapped(resolve_text_wrap(&mut doc)?, &mut notes);
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
@@ -955,9 +969,9 @@ pub(super) fn build_weighing(
         }
     }
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
-    if small.is_some() {
-        scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
-    }
+    // Without a scale, once more for the note: art the page chose instead may take more of the limit.
+    let unwrapped = if small.is_some() { scale_read_document(&mut doc, unit, styles_read, symbols_own_size) } else { relayout_stored(&mut doc) };
+    note_unwrapped(unwrapped, &mut notes);
     if let Some(texts) = texts {
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
@@ -1462,7 +1476,7 @@ fn settle_warped_type(
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
     }
     if replaced > 0 || !dashed.live.is_empty() {
-        resolve_text_wrap(doc)?;
+        note_unwrapped(resolve_text_wrap(doc)?, notes);
     }
     Ok(typed)
 }
@@ -1480,13 +1494,32 @@ fn only_text(filled: &Filled) -> Option<NodeId> {
 pub(crate) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// [`relayout_wrapped`], or an error when the wrap shapes would hold more than [`MAX_WRAP_WORK`]
-/// anchors.
-fn resolve_text_wrap(doc: &mut Document) -> Result<(), String> {
+/// anchors. Then [`relayout_stored`], and whether that left some type as it was.
+fn resolve_text_wrap(doc: &mut Document) -> Result<bool, String> {
     if has_wraps(doc) && vectorcraft_doc::text::wrap_work(doc) > MAX_WRAP_WORK {
         return Err("it has too many text objects".into());
     }
     relayout_wrapped(doc);
-    Ok(())
+    Ok(relayout_stored(doc))
+}
+
+/// Lay out the area type in the art of `doc`'s opacity masks, symbols, graph designs and patterns
+/// around the wrap objects in the same art, with the work that its layers leave of [`MAX_WRAP_WORK`]
+/// ([`wrap_stored_art`]). Whether some of it is left without wrap because it takes more.
+fn relayout_stored(doc: &mut Document) -> bool {
+    if !any_wraps(doc) {
+        return false;
+    }
+    // The layers of a file past the limit aren't read ([`resolve_text_wrap`]).
+    let left = MAX_WRAP_WORK.checked_sub(vectorcraft_doc::text::wrap_work(doc));
+    left.is_some_and(|left| wrap_stored_art(doc, left))
+}
+
+/// Adds the note on type left without wrap ([`relayout_stored`]) to `notes`, once.
+fn note_unwrapped(left_out: bool, notes: &mut Vec<String>) {
+    if left_out && !notes.iter().any(|n| n == TOO_MUCH_WRAPPED) {
+        notes.push(TOO_MUCH_WRAPPED.into());
+    }
 }
 
 /// Does an object of `doc` have text wrap options, or a text object wrap shapes?
@@ -1506,8 +1539,7 @@ fn relayout_wrapped(doc: &mut Document) {
     }
     for id in vectorcraft_doc::text::resolve_wrap(None, doc) {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.cached_bounds = None;
-            t.cached_baselines.clear();
+            lay_out_again(t);
         }
     }
 }
@@ -2544,6 +2576,8 @@ fn with_drawn_art<'a>(
     let inside = inside_of(&put_back, there.iter().map(|(id, ..)| *id));
     let outermost = there.iter().filter(|(id, ..)| !inside.contains(id)).map(|(id, art, _)| (*id, art.clone())).collect();
     put_back.insert_beside(outermost, true).ok()?;
+    // The type in the masks of the art put back is laid out like the rest.
+    relayout_stored(&mut put_back);
     let more = prune_unseen(frame, view, &mut put_back, reflow);
     let note = compare(frame, view, &put_back, reflow).ok()?;
     let says = there.into_iter().map(|(.., say)| *say).collect();
@@ -2718,6 +2752,7 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
     // The type put back is still marked as made from the text document, which the rest no longer
     // is once the page has weighed it ([`prune_unseen`]).
     unmark(&mut doc.layers, true, true, false, &mut vec![]);
+    relayout_stored(doc);
     true
 }
 
@@ -2731,6 +2766,7 @@ fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document
     let mut doc = moved_elsewhere(doc, placed)?;
     // Area type wrapped around a moved image flows around it where it now is.
     relayout_wrapped(&mut doc);
+    relayout_stored(&mut doc);
     Some(doc)
 }
 
@@ -2789,7 +2825,7 @@ fn drawn_elsewhere<'a>(drawn: &[(NodeId, Vec<Node>, &'a str)], placed: &[(NodeId
 
 /// The deepest level [`PlacedMoves`] looks at, a layer being the first and the art of an opacity mask one
 /// below the object it masks: past what the reader of the editing data nests.
-const MAX_PLACED_DEPTH: usize = 320;
+pub(super) const MAX_PLACED_DEPTH: usize = 320;
 
 #[cfg(test)]
 thread_local! {
@@ -2799,7 +2835,7 @@ thread_local! {
 
 /// The moves of the placed files' images to their other placement, all made in one walk of the document,
 /// however many they are: on the layers and in the art of opacity masks.
-struct PlacedMoves {
+pub(super) struct PlacedMoves {
     /// By the image's id, as [`placed_image`] looks them up.
     shifts: std::collections::HashMap<NodeId, Affine>,
     /// Clear the images' marks too ([`settle_placed`]).
@@ -2844,7 +2880,7 @@ impl PlacedMoves {
     /// replaced by `mask`, and its children by `children` (each with its index). On its own, so that
     /// [`Self::made_in`] keeps no object on the stack at each level.
     #[inline(never)]
-    fn copy_with(n: &Node, shift: Option<Affine>, forget: bool, mask: Option<Arc<Node>>, children: Vec<(usize, Arc<Node>)>) -> Arc<Node> {
+    pub(super) fn copy_with(n: &Node, shift: Option<Affine>, forget: bool, mask: Option<Arc<Node>>, children: Vec<(usize, Arc<Node>)>) -> Arc<Node> {
         let mut moved = n.clone();
         if forget {
             moved.extras_mut().placed_image = None;
@@ -3206,13 +3242,18 @@ fn document_scaling() -> Scaling {
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
 /// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
-/// document takes ([`Node::keep_strokes_in_range`]).
-fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
+/// document takes ([`Node::keep_strokes_in_range`]). Whether some type in symbols and masks was left
+/// without wrap ([`relayout_stored`]).
+fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) -> bool {
     scale_document(doc, k, styles);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
             g.appearance.keep_strokes_in_range();
         }
+    }
+    // Before the marks of the compact masks are taken.
+    for layer in &mut doc.layers {
+        scale_mask_wrap_offsets(Arc::make_mut(layer), k, own_size, true);
     }
     if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
@@ -3226,6 +3267,7 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool)
         scale_symbols(doc, k);
     }
     relayout_wrapped(doc);
+    relayout_stored(doc)
 }
 
 /// Draw the art of `doc`'s symbols `k` times as large ([`scale_symbol_art`]), with every instance
@@ -3258,6 +3300,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
         transform_unlinked_masks(art, a, document_scaling(), false);
         art.keep_strokes_in_range();
         scale_wrap_offsets(art, k);
+        scale_mask_wrap_offsets(art, k, false, true);
         place_instances_by(&mut s.art, back);
     }
 }
@@ -3319,14 +3362,49 @@ fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     }
 }
 
-/// The text wrap offsets of `n` and what it holds, times `k` (within the -1000 to 1000 points
-/// they may be).
+/// [`scale_wrap_offsets`] for the art of the opacity masks on `n` and in it that is scaled with the
+/// document ([`scale_read_document`]): with `own_size`, that of the masks that move with their object,
+/// where `n` is itself scaled (`with`), and of the compact ones. Art whose offsets stay as they are stays
+/// shared.
+fn scale_mask_wrap_offsets(n: &mut Node, k: f64, own_size: bool, with: bool) {
+    if let Some(scaled) = with_scaled_mask_wraps(n, k, own_size, with, false) {
+        *n = Arc::unwrap_or_clone(scaled);
+    }
+}
+
+/// `n` with the offsets [`scale_mask_wrap_offsets`] scales times `k`, or `None` when none of them changes.
+/// `in_mask`: `n` is in a mask's art, where its own offset is one of them.
+fn with_scaled_mask_wraps(n: &Node, k: f64, own_size: bool, with: bool, in_mask: bool) -> Option<Arc<Node>> {
+    let offset = n.extras().wrap.filter(|_| in_mask && with).map(|w| (w.offset, scaled_wrap_offset(w.offset, k)));
+    let offset = offset.filter(|(was, scaled)| was != scaled).map(|(_, scaled)| scaled);
+    let mask = n.extras().mask.as_ref().and_then(|m| {
+        let with = !own_size || if m.linked { with } else { m.art.extras().compact_unlinked_mask };
+        with_scaled_mask_wraps(&m.art, k, own_size, with, true)
+    });
+    let children = made_of(n.children().into_iter().flatten(), |c| with_scaled_mask_wraps(c, k, own_size, with, in_mask));
+    if offset.is_none() && mask.is_none() && children.is_empty() {
+        return None;
+    }
+    let mut copy = PlacedMoves::copy_with(n, None, false, mask, children);
+    if let Some(offset) = offset
+        && let Some(w) = Arc::make_mut(&mut copy).extras_if_any().and_then(|e| e.wrap.as_mut())
+    {
+        w.offset = offset;
+    }
+    Some(copy)
+}
+
+/// The text wrap offset `offset` times `k`, within the -1000 to 1000 points it may be.
+fn scaled_wrap_offset(offset: f64, k: f64) -> f64 {
+    let v = offset * k;
+    if v.is_nan() { offset } else { v.clamp(-1000.0, 1000.0) }
+}
+
+/// The text wrap offsets of `n` and what it holds, without its opacity masks, times `k`
+/// ([`scaled_wrap_offset`]).
 fn scale_wrap_offsets(n: &mut Node, k: f64) {
     if let Some(w) = n.extras_if_any().and_then(|e| e.wrap.as_mut()) {
-        let v = w.offset * k;
-        if !v.is_nan() {
-            w.offset = v.clamp(-1000.0, 1000.0);
-        }
+        w.offset = scaled_wrap_offset(w.offset, k);
     }
     if let Some(children) = n.children_mut() {
         for c in children {
@@ -4292,6 +4370,67 @@ mod candidate_tests {
         let offsets: Vec<_> = ids.iter().map(|id| doc.node(*id).and_then(|n| n.extras().wrap)).collect();
         let wrap = |offset| Some(vectorcraft_doc::TextWrap { offset, invert: true });
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
+    }
+
+    /// The wrap offsets in the opacity masks that are scaled with the document are scaled with them: all
+    /// of them, on the layers and in symbols, or those linked to an object on a layer in data that has the
+    /// others at their own size.
+    #[test]
+    fn scaling_a_read_document_scales_the_wrap_offsets_in_its_masks() {
+        for own_size in [false, true] {
+            for linked in [true, false] {
+                let on_layers = if own_size && !linked { 6.0 } else { 60.0 };
+                let in_symbols = if own_size { 6.0 } else { 60.0 };
+                let mut doc = Document::new(100.0, 100.0);
+                let holder = |doc: &mut Document| {
+                    let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                    let mut art = Node::path(doc.alloc_id(), shape.clone(), Default::default());
+                    art.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: true });
+                    let mut n = Node::path(doc.alloc_id(), shape, Default::default());
+                    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+                    mask.linked = linked;
+                    n.extras_mut().mask = Some(Box::new(mask));
+                    n
+                };
+                let on_layer = holder(&mut doc);
+                let id = doc.insert(Some(doc.layers[0].id), 0, on_layer).unwrap();
+                let art = holder(&mut doc);
+                doc.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+                assert!(!scale_read_document(&mut doc, 10.0, false, own_size));
+                let offset = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.extras().wrap).map(|w| w.offset);
+                assert_eq!(doc.node(id).and_then(offset), Some(on_layers), "layer, own size {own_size}, linked {linked}");
+                assert_eq!(offset(&doc.symbols[0].art), Some(in_symbols), "symbol, own size {own_size}, linked {linked}");
+            }
+        }
+    }
+
+    /// Mask art that two objects share stays shared where no wrap offset in it is scaled: in a mask at its
+    /// own size, in one without wrap options, and beside the object whose offset is.
+    #[test]
+    fn mask_art_whose_wrap_offsets_stay_stays_shared() {
+        let mut ids = (1..).map(NodeId);
+        let mut path = |offset: Option<f64>| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(ids.next().unwrap(), shape, Default::default());
+            n.extras_mut().wrap = offset.map(|offset| vectorcraft_doc::TextWrap { offset, invert: false });
+            n
+        };
+        for (linked, offset, scaled) in [(false, Some(6.0), false), (true, None, false), (true, Some(6.0), true)] {
+            let art = Arc::new(Node::group(NodeId(900), vec![Arc::new(path(None)), Arc::new(path(offset))]));
+            let mut holder = path(None);
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(901), vec![]), true);
+            (mask.art, mask.linked) = (art.clone(), linked);
+            holder.extras_mut().mask = Some(Box::new(mask));
+            let holder = Arc::new(holder);
+            let mut n = Node::group(NodeId(902), vec![holder.clone()]);
+            scale_mask_wrap_offsets(&mut n, 10.0, true, true);
+            let held = &n.children().unwrap()[0];
+            let now = &held.extras().mask.as_ref().unwrap().art;
+            assert_eq!((Arc::ptr_eq(held, &holder), Arc::ptr_eq(now, &art)), (!scaled, !scaled), "linked {linked}, {offset:?}");
+            let (was, now) = (art.children().unwrap(), now.children().unwrap());
+            assert!(Arc::ptr_eq(&was[0], &now[0]), "the object without wrap options");
+            assert_eq!(now[1].extras().wrap.map(|w| w.offset), if scaled { Some(60.0) } else { offset });
+        }
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,

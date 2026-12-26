@@ -2517,6 +2517,45 @@ fn type_in_opacity_masks_comes_in_in_the_masks() {
     assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{notes:?}");
 }
 
+/// Area type below a wrap object in an opacity mask's art, or in the art of a symbol that another symbol
+/// holds an instance of, wraps around it as the same art on a layer does.
+#[test]
+fn area_type_in_masks_and_symbols_wraps_as_on_a_layer() {
+    // In a symbol the frame is in the symbol's space: x and y as they are.
+    let in_symbol = area_frame(10.0 - 8141.5, 8241.5 - 40.0, 50.0 - 8141.5, 8241.5 - 20.0);
+    let frames = [area_frame(10.0, 20.0, 50.0, 40.0), area_frame(10.0, 20.0, 50.0, 40.0), in_symbol];
+    let stories = [0, 1, 2].map(|i| story("Area type\\r", &[i], "/0 0", "/1 4.0"));
+    let dict = "/ArtDictionary :\n3 /Real (AI11TextWrapOffset) ,\n0 /Bool (AI11TextWrapInvert) ,\n;\n";
+    let after: String = dict.lines().map(|l| format!("%_{l}\n")).collect();
+    let over = symbol_square(20.0, 28.0, 30.0, 32.0);
+    let card = symbol_area_object(2, (10.0, 20.0, 50.0, 40.0)) + &over + &after;
+    let outer =
+        symbol_square(-6.0, -1.0, 6.0, 1.0) + "/SymbolInstance :\n(Card) /SymbolRef ,\n1 0 0 -1 -8141.5 8241.5 /RTransformMatrix\n;\n9 () XW\n";
+    let defs = symbol_def("Card", &card, 5) + &symbol_def("Outer", &outer, 5);
+    let body = [
+        text_object(0) + &over + &after,
+        masked_by(&(text_object(1) + &over + dict)),
+        "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n".to_string(),
+    ];
+    let art = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body.concat()));
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&art, &document_of(&frames, &stories)))).unwrap();
+    assert_eq!(symbol_names(&d), ["Card", "Outer"], "{notes:?}");
+    let in_mask = mask_texts(&d);
+    let mut in_symbols = vec![];
+    d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut in_symbols));
+    let on_layer = text_of(&d.layers[0]);
+    assert_eq!([on_layer.len(), in_mask.len(), in_symbols.len()], [1, 1, 1], "{notes:?}");
+    for (what, t) in [("layer", on_layer[0]), ("mask", &in_mask[0]), ("symbol", &in_symbols[0])] {
+        let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("{what}: {:?}", t.kind) };
+        assert_eq!(t.wrap.len(), 1, "{what}: {notes:?}");
+        assert_eq!(t.wrap[0].wrap, vectorcraft_doc::TextWrap { offset: 3.0, invert: false }, "{what}");
+        let [f, b] = [frame, &t.wrap[0].path].map(|p| t.xf.transform_rect_bbox(p.bounds().unwrap()));
+        // The wrap object is in the middle of the frame's height, whichever way y goes.
+        let apart = [b.x0 - f.x0 - 10.0, b.y0 - f.y0 - 8.0, f.x1 - b.x1 - 20.0, f.y1 - b.y1 - 8.0];
+        assert!(apart.iter().fold(0.0f64, |m, d| m.max(d.abs())) < 1e-6, "{what}: {f:?} {b:?}");
+    }
+}
+
 /// With type asked for as outlines, type in the opacity mask of an object that shows leaves the layers
 /// unread, as only the page draws it. In the mask of a hidden object, or in a disabled mask, it doesn't.
 #[test]

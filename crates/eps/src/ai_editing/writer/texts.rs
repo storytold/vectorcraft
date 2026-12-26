@@ -542,9 +542,11 @@ pub(super) fn plain(n: &Node) -> bool {
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
 /// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects that may be written
-/// with an art style, and `has_style` whether one of them is, asked at most once for each. Empty
-/// when the shapes of the document's area type, or those of the type found here as the reader counts
-/// them, would hold more anchors than the reader copies into them ([`crate::import::MAX_WRAP_WORK`]).
+/// with an art style, and `has_style` whether one of them is, asked at most once for each on the
+/// layers. Empty when the shapes of the area type on the layers, or those of the type found there as
+/// the reader counts them, would hold more anchors than the reader copies into them
+/// ([`crate::import::MAX_WRAP_WORK`]). The type in opacity masks and symbols is added by
+/// [`stored_wraps_held`].
 pub(in crate::ai_editing) fn wraps_held(
     doc: &Document,
     styled: &HashMap<NodeId, Arc<Node>>,
@@ -581,7 +583,62 @@ pub(in crate::ai_editing) fn wraps_held(
     if work > crate::import::MAX_WRAP_WORK {
         held.clear();
     }
+    // The reader takes what the layers leave of its limit for the masks' art and the symbols'.
+    let left = crate::import::MAX_WRAP_WORK.saturating_sub(vectorcraft_doc::text::wrap_work(doc).max(work));
+    stored_wraps_held(doc, left, styled, has_style, &mut held);
     held
+}
+
+/// Adds to `held` the area type of [`wraps_held`] in the art of the opacity masks on `doc`'s layers
+/// and in that of its symbols, whose art the reader lays out in the same way
+/// ([`vectorcraft_doc::text::resolve_symbol_wrap`]). The members of a plain group are the stack. A
+/// symbol written at another size than its art's ([`crate::symbol_guides::definition_xf`]) isn't
+/// looked at, nor are the masks in a symbol's art, whose type is written as outlines. Art past `left`,
+/// with twice its work for the groups the writer can add, and all the art after it hold none.
+fn stored_wraps_held(
+    doc: &Document,
+    mut left: usize,
+    styled: &HashMap<NodeId, Arc<Node>>,
+    has_style: &mut dyn FnMut(&Node) -> bool,
+    held: &mut HashSet<NodeId>,
+) {
+    let mut masks: Vec<&Arc<Node>> = vec![];
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| &m.art)));
+    }
+    let none = HashMap::new();
+    let symbols = doc.symbols.iter().map(|s| (&s.art, &none, crate::symbol_guides::definition_xf(doc, &s.name) == Affine::IDENTITY));
+    let arts = masks.into_iter().map(|art| (art, styled, true)).chain(symbols);
+    // Type that the reader wraps otherwise somewhere: copies of a mask or a symbol share the ids in its art.
+    let mut lost = vec![];
+    let mut full = false;
+    for (art, styled, own_size) in arts {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, true).saturating_mul(2);
+        let stack = own_size && matches!(art.kind, NodeKind::Group { clip: false, .. }) && art.extras().wrap.is_none();
+        let rest = left.checked_sub(units);
+        full |= units > 0 && rest.is_none();
+        let Some(rest) = rest.filter(|_| stack && units > 0 && !full) else {
+            art.walk(&mut |n| lost.extend(matches!(&n.kind, NodeKind::Text(t) if !t.wrap.is_empty()).then_some(n.id)));
+            continue;
+        };
+        left = rest;
+        let mut plain_in = HashSet::new();
+        plain_containers(art, false, &mut plain_in);
+        let mut checked: HashMap<NodeId, bool> = HashMap::new();
+        vectorcraft_doc::text::symbol_wrap_sources(art, true, |n, sources, shapes| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            if t.wrap.is_empty() {
+                return;
+            }
+            let mut sure = |s: &Node| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled, has_style));
+            if shapes == t.wrap && plain_in.contains(&n.id) && sources.iter().all(|s| sure(s)) {
+                held.insert(n.id);
+            } else {
+                lost.push(n.id);
+            }
+        });
+    }
+    lost.iter().for_each(|id| _ = held.remove(id));
 }
 
 /// Adds to `out` the objects with text wrap options and the text objects in `n` (a top-level layer
