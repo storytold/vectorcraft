@@ -276,13 +276,14 @@ impl Color {
     }
     /// The RGB inverse expressed in the color's own model: CMYK separated through the active CMYK
     /// profile ([`Color::changed_to`]); the ink of a gray, and of a CMYK color of black ink alone, is
-    /// inverted, so inverting it again gives the color back.
+    /// inverted, so inverting it again gives the color back ([`Color::inked_gray_or`]).
     pub fn invert_keep_model(&self) -> Self {
+        // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
+        let separated = || self.changed_to(self.to_rgb().map(|v| 1.0 - v));
         match *self {
             Color::Gray { k } => Color::Gray { k: 1.0 - k },
-            Color::Cmyk { c, m, y, k } if self.is_inked_gray() => Color::Cmyk { c, m, y, k: 1.0 - k },
-            // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
-            _ => self.changed_to(self.to_rgb().map(|v| 1.0 - v)),
+            Color::Cmyk { c, m, y, k } => self.inked_gray_or(Color::Cmyk { c, m, y, k: 1.0 - k }, separated),
+            _ => separated(),
         }
     }
     /// Complement in the colour's own model: each component becomes (highest + lowest) − itself,
@@ -344,10 +345,27 @@ impl Color {
             _ => None,
         }
     }
-    /// Whether this is a CMYK color of black ink alone, or with no more than about one 8-bit level of
-    /// the other inks: a gray, whatever trace of a hue its black shows.
-    pub fn is_inked_gray(&self) -> bool {
-        matches!(*self, Color::Cmyk { c, m, y, .. } if c.max(m).max(y) <= 0.005)
+    /// The most cyan, magenta and yellow, each about one 8-bit level, of a color that counts as black
+    /// ink alone.
+    const INK_TRACE: f32 = 0.005;
+    /// Whether this is a CMYK color of black ink alone, or with no more than a trace of the other
+    /// inks (0.5%): a gray, whatever trace of a hue its black shows.
+    fn is_inked_gray(&self) -> bool {
+        matches!(*self, Color::Cmyk { c, m, y, .. } if c.max(m).max(y) <= Color::INK_TRACE)
+    }
+    /// What a command makes of this color: `gray` for a CMYK color of black ink alone, `colored` for
+    /// one with 5% or more of another ink and for the other models. In between it is a mix of the two,
+    /// so near grays that differ by a trace of ink, as in a scan, stay close.
+    pub fn inked_gray_or(&self, gray: Color, colored: impl FnOnce() -> Color) -> Color {
+        let Color::Cmyk { c, m, y, .. } = *self else { return colored() };
+        let tinted = (c.max(m).max(y) - Color::INK_TRACE) / (0.05 - Color::INK_TRACE);
+        if tinted <= 0.0 {
+            gray
+        } else if tinted >= 1.0 {
+            colored()
+        } else {
+            gray.lerp_keep_model(&colored(), tinted)
+        }
     }
     /// Two colors of black ink alone ([`Color::black_ink`]) mixed at `t` in that ink: a gray
     /// between two grays, else a CMYK color. `None` when either color has another ink.
@@ -857,7 +875,8 @@ mod tests {
 
     /// Black ink alone inverts as a gray's ink does: light tints stay apart, white paper and full
     /// black trade places, inverting twice gives the ink back, and an 8-bit level of another ink
-    /// beside the black makes no difference. A color with a hue doesn't invert that way.
+    /// beside the black makes no difference. A color with a hue doesn't invert that way, and from
+    /// one to the other the inks change little by little.
     #[test]
     fn black_ink_alone_inverts_as_a_gray() {
         for space in [cms::GENERIC_CMYK, cms::FOGRA51_CMYK, cms::DEVICE_CMYK] {
@@ -872,6 +891,13 @@ mod tests {
                 }
                 let rose = Color::cmyk(0.2, 0.5, 0.3, 0.25);
                 assert_ne!(rose.invert_keep_model(), Color::cmyk(0.2, 0.5, 0.3, 0.75), "{space}: a color with a hue");
+                let inks = |cyan: u8| Color::cmyk(f32::from(cyan) / 255.0, 0.0, 0.0, 0.25).invert_keep_model().to_cmyk();
+                for level in 0..16 {
+                    let (here, next) = (inks(level), inks(level + 1));
+                    for (a, b) in here.into_iter().zip(next) {
+                        assert!((a - b).abs() < 0.1, "{space}: cyan {level} of 255 inverts to {here:?}, the next level to {next:?}");
+                    }
+                }
             });
         }
     }

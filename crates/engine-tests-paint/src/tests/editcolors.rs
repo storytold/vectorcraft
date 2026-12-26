@@ -504,6 +504,11 @@ fn a_cmyk_color_saturates_and_inverts_through_the_document_profile() {
         s.execute("edit.colors.invert", &json!({})).unwrap();
         assert_eq!([paint(&s, plain), paint(&s, spot)], [inverse.clone(), inverse], "Invert Colors");
         assert_eq!(fill_of(&s, black), Color::cmyk(0.0, 0.0, 0.0, 0.25), "black ink alone inverts as a gray's ink does");
+        // A trace of cyan beside full black, as in scanned text, stays about black ink alone.
+        let text = rect(&mut s, json!({"c": 1, "m": 0, "y": 0, "k": 100}));
+        s.execute("edit.colors.saturate", &json!({"intensity": 50})).unwrap();
+        let [c, m, y, k] = fill_of(&s, text).to_cmyk();
+        assert!(c.max(m).max(y) < 0.15 && k > 0.85, "{c} {m} {y} {k}");
     });
 }
 

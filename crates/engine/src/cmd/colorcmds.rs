@@ -1164,11 +1164,11 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
         let [h, sat, v] = c.to_hsb();
         let to = (sat * (1.0 + i)).clamp(0.0, 1.0);
         // A color whose saturation stays the same is returned as it is, so it keeps its swatch link.
-        // Black ink alone is a gray: what saturation it shows is a trace of its profile's black.
-        if sat <= 0.0 || to == sat || c.is_inked_gray() {
+        if sat <= 0.0 || to == sat {
             return c;
         }
-        c.changed_to(hsb_to_rgb([h, to, v]))
+        // Black ink alone is a gray: what saturation it shows is a trace of its profile's black.
+        c.inked_gray_or(c, || c.changed_to(hsb_to_rgb([h, to, v])))
     })
 }
 
