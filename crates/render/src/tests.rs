@@ -49,6 +49,7 @@ mod symbolartstrokes;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
+mod typeitemfx;
 mod viewraster;
 mod widelayer;
 mod widenedcull;

@@ -1417,7 +1417,7 @@ fn drawn_bounds(n: &Node) -> Option<Rect> {
     let geometry = |fx: &[Effect]| -> Vec<Effect> { fx.iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect() };
     let apply = |fx: &[Effect], p: &PathData| crate::apply_geometry(&geometry(fx), p, p.bounds().unwrap());
     let g = apply(&n.appearance.effects, &path);
-    let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i) && !geometry(i.effects()).is_empty()).collect();
+    let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| draws(i) && !geometry(i.effects()).is_empty()).collect();
     if items.is_empty() {
         return g.bounds();
     }
@@ -1470,6 +1470,40 @@ fn a_members_own_offset_runs_before_its_groups_scale() {
 fn a_members_own_scale_runs_before_its_groups_offset() {
     let w = drawn_width(with_effect(square_at_100(), scaled(200.0)), offset_10());
     assert!((w - 220.0).abs() < 1e-6, "{w}");
+}
+
+/// A Transform on a stroke of no weight that draws through a Rasterize on white runs before the
+/// group's Offset Path too, on a path and on a compound path: 220 pt wide (240 pt the other way
+/// round). With a transparent Rasterize the stroke draws nothing, and only the group's Offset Path
+/// reshapes the 100 pt square.
+#[test]
+fn a_members_weightless_stroke_that_draws_takes_its_own_scale_before_its_groups_offset() {
+    let square = || shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    for (background, width) in [("white", 220.0), ("transparent", 120.0)] {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        ap.stroke_mut().unwrap().effects = vec![scaled(200.0), effect("rasterize", serde_json::json!({"background": background}))];
+        let path = Node::path(NodeId(1), square(), ap.clone());
+        let part = Arc::new(Node::path(NodeId(2), square(), Appearance::default()));
+        let mut compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![part], rule: FillRule::NonZero });
+        compound.appearance = ap.into();
+        for (what, member) in [("path", path), ("compound path", compound)] {
+            let w = drawn_width(member, offset_10());
+            assert!((w - width).abs() < 1e-6, "{what}, {background}: {w}");
+        }
+    }
+}
+
+/// A stroke of no weight that draws through a Rasterize on white is art below the fill over it.
+/// With a transparent Rasterize it draws nothing, and no row has art below it.
+#[test]
+fn a_weightless_stroke_that_draws_is_art_below_the_fill_over_it() {
+    for (background, first_over_art) in [("white", 1), ("transparent", 2)] {
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        stroke.stroke_mut().unwrap().effects = vec![effect("rasterize", serde_json::json!({"background": background}))];
+        let mut n = square_at_100();
+        n.appearance.items = vec![stroke.items.pop().unwrap(), AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        assert_eq!(crate::over_art_without_frame(&n), first_over_art, "{background}");
+    }
 }
 
 /// A member inside a plain group inside the group takes its own effects first too.

@@ -509,6 +509,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
             NodeKind::Text(_) => {
+                let _paths = crate::reshape::PathShapes::enter();
                 if let Some(mut outlined) = crate::outline_text(n) {
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
