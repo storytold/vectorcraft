@@ -11547,8 +11547,8 @@ Rotate (Classic) and the other 3D effects take no map.
   its numbering starts at its first side wall, and a solid whose bevel is as deep as the solid has no walls, so its
   bevels follow its caps. A side wall is laid out at its own length, and a bevel at the length of
   the wall below it. Revolve (Classic) numbers one surface for each part of the profile between corner anchors, from the
-  first anchor along the path, contour by contour and shape by shape. A part on the axis is left out. With `angle` below
-  360 and `cap` true, the two cut faces of each shape follow its parts. An object with more than 256 surfaces, and one
+  first anchor along the path, contour by contour and shape by shape. A part on the axis is left out. With `angle` above
+  0 and below 360 and `cap` true, the two cut faces of each shape follow its parts, unless the cut has no area. An object with more than 256 surfaces, and one
   whose maps were saved before the parts were numbered, has one surface: its side, on a group the side of the member with
   the longest profile. The numbering is VectorCraft's own; see [three-d.md](three-d.md#map-art).
 - `symbol` names the symbol mapped onto the surface, and `null` removes the surface's map, also a map kept past the
@@ -11565,7 +11565,7 @@ Rotate (Classic) and the other 3D effects take no map.
   Geometry) draws only the mapped art.
 - `split` (Split into Surfaces) changes a Revolve (Classic) whose maps lie around its whole side to one surface for each
   part of the profile. The map moves to the part that the center of its art lies on, and the art is cut off at the ends
-  of that part. It takes only `index`, `item`, `ids` and `id` with it, and is refused for Extrude & Bevel (Classic), for
+  of that part. A center past an edge of the side stays as far past the place of that edge on the part. It takes only `index`, `item`, `ids` and `id` with it, and is refused for Extrude & Bevel (Classic), for
   an effect without such a map or with maps past surface 1, for an object with more than 256 surfaces or when the moved
   map exceeds the X or Y offset limit.
 

@@ -973,8 +973,9 @@ The order, the seam and the sizes below are VectorCraft's own:
   turn. After Reverse Path Direction, an open path's profile surfaces are listed in reverse order. For a closed path,
   the order runs backward from its new first anchor. The surface numbers stay the same as the object turns.
 - A part of the profile on the axis sweeps no surface and is not listed.
-- With an Angle below 360° and Cap on, the two flat cut faces of each shape are listed after its parts. The round caps
-  at the ends of an open profile are not listed.
+- With an Angle above 0° and below 360° and Cap on, the two flat cut faces of each shape are listed after its parts. A
+  shape whose cut has no area, such as two equal contours that cancel under the even-odd fill rule, has no cut faces. The
+  round caps at the ends of an open profile are not listed.
 - A part is laid out as wide as the sweep at its largest distance from the axis, and as high as the part is long. Its
   left and right edges are where the sweep starts and ends. Where the part comes nearer the axis the art keeps its size,
   so art wider than the sweep there is cut off.
@@ -984,7 +985,8 @@ The order, the seam and the sizes below are VectorCraft's own:
   surface; on a group it is the side of the member with the longest profile. When editing one object with a map on its
   whole side (surface 1), **Split into Surfaces** gives each part its own surface.
   The map moves to the part that the center of its art lies on, and the art is cut off at the ends of that
-  part, so the art can look different after the split. Remove any maps past surface 1 before splitting.
+  part, so the art can look different after the split. A center past an edge of the side stays as far past the place of
+  that edge on the part. Remove any maps past surface 1 before splitting.
 - Invisible Geometry leaves out the faces of every member of a group.
 
 - A map's X and Y place the center of the art from the center of the surface laid out flat, so a map follows the
@@ -997,13 +999,14 @@ The order, the seam and the sizes below are VectorCraft's own:
   art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
   counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
   Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
-- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
+- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way, within the limits below. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
   its mapped art. A Revolve (Classic) object or group also draws without its mapped art when an edited profile
   exceeds the limits for sweeping numbered surfaces and still fits the limits for sweeping the solid.
+  Expand Appearance does not expand the effect in that case: it stays live and keeps its maps.
   The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
   into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
   counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,

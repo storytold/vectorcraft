@@ -304,7 +304,8 @@ pub fn revolve_surfaces(path: &PathData, bounds: Rect, options: Revolve) -> Vec<
 /// Where the point `at` of Revolve's side as one surface ([`crate::SurfaceCell`], from its middle)
 /// lies once the side is split into runs: the run's index among [`revolve_surfaces`], and the point's
 /// offset from the middle of that run. A point past a sweep edge or an open profile end stays as
-/// far past it. On a closed contour the whole side is cut inside a run, so a point past the cut
+/// far past it. The edges of a full turn's side lie inside its runs, and a point past one is as far
+/// from that place on the run. On a closed contour the whole side is cut inside a run, so a point past the cut
 /// continues on the same run.
 /// `None` when the profile sweeps no surface or its holes are too complex to search.
 pub fn revolve_split(path: &PathData, bounds: Rect, options: Revolve, at: Point) -> Option<(usize, Point)> {
@@ -356,11 +357,15 @@ pub fn revolve_split(path: &PathData, bounds: Rect, options: Revolve, at: Point)
     let height = revolve_surfaces(path, bounds, options).get(run.run)?.height;
     let x = if o.angle < 360.0 {
         run.around * (at.x - (middle - sweep / 2.0) * r)
-    } else if r <= ON_AXIS || at.x.abs() > (sweep / 2.0) * r {
+    } else if r <= ON_AXIS {
         run.around * at.x
     } else {
-        let angle = (middle - at.x / r).rem_euclid(sweep);
-        run.at(sweep, angle, r, y).x - run.middle
+        // The run's edges are at another angle of the full turn than the whole side's, so a point past
+        // one of these is measured from where that edge lies on the run.
+        let half = (sweep / 2.0) * r;
+        let near = at.x.clamp(-half, half);
+        let angle = (middle - near / r).rem_euclid(sweep);
+        run.at(sweep, angle, r, y).x - run.middle + run.around * (at.x - near)
     };
     Some((run.run, Point::new(x, y - height / 2.0)))
 }

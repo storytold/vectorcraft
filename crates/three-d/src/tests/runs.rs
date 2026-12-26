@@ -347,23 +347,29 @@ fn a_split_keeps_each_point_where_it_is_on_the_solid() {
     }
 }
 
+/// A point near an edge of the whole side stays as far from it, inside and past it. An edge of a full
+/// turn's side is a quarter turn from the middle of the run.
 #[test]
 fn a_split_keeps_points_as_far_past_each_edge() {
     let (path, bounds) = (profile("M50 0 L50 80"), Rect::new(0.0, 0.0, 100.0, 80.0));
-    let (radius, outside) = (50.0, 7.0);
+    let radius = 50.0;
     for edge in [Edge::Left, Edge::Right] {
-        for angle in [360.0, 250.0] {
+        for (angle, outside) in [(360.0, 7.0), (360.0, -7.0), (250.0, 7.0), (250.0, -7.0)] {
             let o = Revolve { edge, angle, cap_ends: false, ..Revolve::default() };
             let surfaces = listed(&path, bounds, o);
             assert_eq!(surfaces.len(), 1);
             let (half_width, half_height) = (surfaces[0].width / 2.0, surfaces[0].height / 2.0);
             let sweep = o.angle.to_radians();
             let middle = (surface_middle(sweep, edge) - sweep / 2.0) * radius;
-            let side_middle = if angle == 360.0 { 0.0 } else { middle };
             for sign in [-1.0, 1.0] {
                 let x = sign * (half_width + outside);
                 let y = sign * (half_height + outside);
-                for (at, expected) in [(Point::new(side_middle + x, 0.0), Point::new(x, 0.0)), (Point::new(middle, y), Point::new(0.0, y))] {
+                let across = if angle == 360.0 {
+                    (Point::new(x, 0.0), Point::new(middle + sign * outside, 0.0))
+                } else {
+                    (Point::new(middle + x, 0.0), Point::new(x, 0.0))
+                };
+                for (at, expected) in [across, (Point::new(middle, y), Point::new(0.0, y))] {
                     let (run, moved) = revolve_split(&path, bounds, o, at).unwrap();
                     assert_eq!(run, 0);
                     assert!(moved.distance(expected) < 1e-6, "{edge:?} {angle}: {at:?} moved to {moved:?}, expected {expected:?}");
