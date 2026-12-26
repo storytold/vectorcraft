@@ -14,7 +14,10 @@
 //!   by themselves. The file doesn't say where a numbering starts again, so its text in `\pntext`
 //!   decides: when a number isn't the one there, the numbering goes on from that one. So it is for
 //!   the numbers in a table, which go down the columns. A text that isn't a number in the format
-//!   of `\pn` is placed as it is, and so is that of a bullet that `\pn` gives no character.
+//!   of `\pn`, or whose format VectorCraft's lists don't have, is placed as it is and counts as the
+//!   next number. One with other zeros before the number or letters in the other case is placed as it
+//!   is too, and the numbering goes on from it. The text of a bullet that `\pn` gives no character is
+//!   placed as it is.
 //! - Else the text in `\listtext` or `\pntext` is placed as it is, also for a level of the list table
 //!   without a `\leveltext`. It is not cut to [`MAX_MARKER`] bytes. Its hidden characters and
 //!   line-end codes (`\'0a`, `\'0d`) are left out, and a tab in it is a space in a table and in a
@@ -309,6 +312,9 @@ struct PnLevel {
 #[derive(Default)]
 pub(super) struct FileLists {
     lists: docx::Lists,
+    /// Counts the bytes of the `\pn` in covered table cells, so that those of the other paragraphs are
+    /// kept as they are without them. It has no lists.
+    covered: docx::Lists,
     /// The definition of each `\listid`, and the kinds of its levels.
     defined: HashMap<i32, (usize, Kinds)>,
     /// The list instance of each `\ls`, and the kinds of its levels.
@@ -416,7 +422,7 @@ impl FileLists {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Line {
     /// It has a character.
-    begun: bool,
+    pub(super) begun: bool,
     /// The paragraph being read has added one to it.
     added: bool,
     /// Where its first character is: the span and the byte in it.
@@ -480,12 +486,14 @@ impl Reader {
         let part = match self.group.dest {
             Dest::List(part) => Some(part),
             Dest::Body => None,
-            Dest::Fonts | Dest::Colors | Dest::Skip => return false,
+            Dest::Fonts | Dest::Colors | Dest::NestedRow | Dest::Skip => return false,
         };
         let opened = match (part, w) {
             (None, "listtable" | "listoverridetable") => Part::Table,
             (None, "listtext" | "pntext") if !starred => {
-                self.flow.drawn.clear();
+                if !self.covered() {
+                    self.flow.drawn.clear();
+                }
                 if self.left_out() {
                     self.set_dest(Dest::Skip);
                     return true;
@@ -706,7 +714,7 @@ impl Reader {
             self.lists.unit(part, Unit::Char(c));
             return;
         }
-        if self.left_out() || matches!(c, '\n' | '\r') {
+        if self.left_out() || matches!(c, '\n' | '\r') || self.covered() {
             return;
         }
         let chars = self.group.chars;
@@ -788,11 +796,19 @@ impl Reader {
                         *defaults = Some(pn);
                         self.lists.older.level_id = None;
                     }
-                } else if self.lists.lists.keep(size_of::<Pn>() + size_of_val(&**pn.before) + size_of_val(&**pn.after)) {
+                    return;
+                }
+                let covered = self.covered();
+                let bytes = size_of::<Pn>() + size_of_val(&**pn.before) + size_of_val(&**pn.after);
+                // The paragraph after a covered cell can go on with its numbering.
+                let kept = if covered { &mut self.lists.covered } else { &mut self.lists.lists };
+                if kept.keep(bytes) {
                     pn.text = self.pn_text(&pn);
                     (pn.before, pn.after) = Default::default();
                     self.group.para.pn = Some(self.lists.pns.len());
-                    self.flow.last.pn = self.group.para.pn;
+                    if !covered {
+                        self.flow.last.pn = self.group.para.pn;
+                    }
                     self.lists.pns.push(pn);
                 }
             }
@@ -1698,6 +1714,19 @@ mod tests {
     }
 
     #[test]
+    fn older_numbers_go_on_only_from_a_text_that_is_a_number_in_their_format() {
+        let texts = [(r"\pnucltr", "AB", "A", "C"), (r"\pnlcltr", "ab", "a", "c"), (r"\pnucrm", "IC", "I", "III"), (r"\pndec", "+7", "1", "3")];
+        // Zeros before a number and the case of letters make no other number.
+        let numbers = [(r"\pndec", "07", "1", "8"), (r"\pnucltr", "e", "A", "F")];
+        for (format, text, first, third) in texts.into_iter().chain(numbers) {
+            let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
+            let drawn = |number: &str| item(&format!(r"{{\pntext {number}.\tab}}"));
+            let (story, _) = read(&file(&[], "", &[drawn(first), drawn(text), item("")].concat()));
+            assert_eq!(shown(&story), [format!("{first}. x"), format!("- {text}.\tx"), format!("{third}. x")], "{format}");
+        }
+    }
+
+    #[test]
     fn an_older_text_sets_the_count_only_where_it_is_a_number_of_its_format() {
         let texts = [(r"\pnlcrm", "iiii.", "iii. x"), (r"\pnlcltr", "ab.", "c. x"), (r"\pndec", "07.", "8. x"), (r"\pnlcrm", "IV.", "v. x")];
         for (format, odd, third) in texts {
@@ -1706,6 +1735,19 @@ mod tests {
             let lines = shown(&story);
             assert_eq!(lines.get(1..), Some(&[format!("- {odd}\tx"), third.to_string()][..]), "{format} {odd}");
         }
+    }
+
+    #[test]
+    fn older_numberings_in_covered_cells_leave_room_for_the_others() {
+        let numbered = r"{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}";
+        let many = r"{\pn}".repeat((16 << 20) / size_of::<Pn>() + 1);
+        let table = format!(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl a\cell {many}x\cell\row ");
+        let (story, warnings) = read(&file(&[], "", &format!(r"{table}\pard{numbered}b\par ")));
+        assert_eq!(shown(&story), ["- a", "1. b"]);
+        assert_eq!(warnings, Vec::<String>::new());
+        // The cell after a covered one goes on with its numbering, whose first number it has.
+        let next = format!(r"\trowd\clmgf\cellx100\clmrg\cellx200\cellx300\pard\intbl a\cell{numbered}x\cell b\cell\row");
+        assert_eq!(read(&file(&[], "", &next)).0.plain_text(), "a\t1. b");
     }
 
     #[test]

@@ -23,11 +23,12 @@
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
+use vectorcraft_doc::hit::hits_without_own_effects;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::drawn::on_canvas;
-use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of};
+use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of, may_have_grid, moved_grid_at};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -43,6 +44,21 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
     let h = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())?;
     Some((h.top_object(cx.isolation), h.leaf))
+}
+
+/// The object a Mesh tool click at `p` acts on, as [`hit_top`] gives it: a selected mesh or envelope on
+/// whose grid `p` lies counts there when effects of its own draw it elsewhere ([`moved_grid_at`]).
+fn mesh_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
+    let hit = hit_top(cx, p);
+    let moved = moved_grid_at(cx.doc, cx.selection, p, cx.hit_options(), hit.map(|(_, leaf)| leaf), may_have_grid);
+    moved.map(|id| (id, id)).or(hit)
+}
+
+/// Do effects of its own draw mesh or envelope `id` at `p`, off its grid? A click there has no place on
+/// the grid for a line, so the Mesh tool selects the object (with Shift, adds it to the selection),
+/// which shows the grid.
+fn drawn_off_grid(cx: &ToolContext, id: NodeId, p: Point) -> bool {
+    cx.doc.node(id).is_some_and(may_have_grid) && hits_without_own_effects(cx.doc, id, p, cx.hit_options()) == Some(false)
 }
 
 /// The dialog the Blend tool's double-click, Alt-click and toolbar button open.
@@ -508,7 +524,14 @@ impl Tool for MeshTool {
                     return out;
                 }
                 self.edit.unfocus();
-                let Some((top, leaf)) = hit_top(cx, p) else { return vec![] };
+                let Some((top, leaf)) = mesh_top(cx, p) else { return vec![] };
+                if drawn_off_grid(cx, leaf, p) {
+                    if cx.selection.contains(leaf) {
+                        return vec![];
+                    }
+                    let select = if ev.mods.shift { "select.add" } else { "select.set" };
+                    return vec![Action::Exec(select.into(), json!({"ids": [leaf.0]}))];
+                }
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
