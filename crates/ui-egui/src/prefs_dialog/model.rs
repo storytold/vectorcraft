@@ -68,6 +68,36 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
     ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
 ];
 
+/// A setting a tool shows in the Control bar in place of a row of the window. A search that matches it lists a button
+/// that goes there.
+pub(super) struct Elsewhere {
+    /// The key of the button's row.
+    pub(super) row: &'static str,
+    /// The setting's key in the preferences.
+    setting: &'static str,
+    /// The page that lists it, by its id.
+    page: &'static str,
+    /// The tool whose options hold it (`tool.options`).
+    tool: &'static str,
+    /// Where it is, in English.
+    place: &'static str,
+    /// What it needs while the Control bar can't show it, in English.
+    off: &'static str,
+    /// What to do first while the window holds changes to apply, in English.
+    unapplied: &'static str,
+}
+
+/// The settings a search of the window finds in the Control bar.
+pub(super) const ELSEWHERE: &[Elsewhere] = &[Elsewhere {
+    row: "showWidthToolStartArrow",
+    setting: "widthToolStartArrow",
+    page: "Selection & Anchor Display",
+    tool: "width",
+    place: "This switch is in the Control bar while the Width tool is active.",
+    off: "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode.",
+    unapplied: "This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them.",
+}];
+
 /// The options dialog a row's button opened over the window.
 pub(super) struct OptionsAsked {
     pub(super) id: DialogId,
@@ -564,8 +594,30 @@ impl Live<'_> {
         Some(self.row(key, label, english, kind))
     }
 
-    /// The page `placed`: its sections, each a group of its rows, then during a search the preferences of its category
-    /// whose control is elsewhere ([`moved`]).
+    /// The row a search finds for a setting that is elsewhere, in a group without a title: the setting's name and the
+    /// button that goes to it.
+    fn elsewhere_group(&self, elsewhere: &Elsewhere) -> Option<GroupSpec<'_>> {
+        let setting = spec(elsewhere.setting)?;
+        let row = self.row(elsewhere.row, tl!(setting.label), intern(format!("{} {}", setting.label, setting.key)), RowKind::Custom);
+        Some(GroupSpec::new(None, vec![row.help(tl!(self.elsewhere_blocked(elsewhere).unwrap_or(elsewhere.place)))]))
+    }
+
+    /// Why the button that goes to the setting is disabled, in English: the Control bar can't show the setting, or the
+    /// window, which closes on the way there, holds changes to apply.
+    fn elsewhere_blocked(&self, elsewhere: &Elsewhere) -> Option<&'static str> {
+        if crate::toolbar::width_options_off(self.app).is_some() { Some(elsewhere.off) } else { self.differs().then_some(elsewhere.unapplied) }
+    }
+
+    /// Goes to the setting: its tool's options show, and the window closes.
+    fn go_elsewhere(&mut self, elsewhere: &Elsewhere) {
+        match self.app.run("tool.options", json!({ "tool": elsewhere.tool })) {
+            Ok(_) => self.w.leave = true,
+            Err(e) => self.app.status(e),
+        }
+    }
+
+    /// The page `placed`: its sections, each a group of its rows, then the settings a search finds in the Control bar
+    /// ([`ELSEWHERE`]) and, during a search, the preferences of its category whose control is elsewhere ([`moved`]).
     fn page(&self, placed: &'static placement::Page) -> PageSpec<'_> {
         let mut groups: Vec<_> = placed
             .sections
@@ -584,6 +636,7 @@ impl Live<'_> {
                 }
                 GroupSpec::new(title, rows)
             })
+            .chain(ELSEWHERE.iter().filter(|e| self.w.searched && e.page == placed.id).filter_map(|e| self.elsewhere_group(e)))
             .collect();
         if self.w.searching {
             groups.extend(moved::group(self, placed.id));
@@ -807,6 +860,13 @@ impl PreferencesModel for Live<'_> {
         if let Some(moved) = moved::of(key) {
             if moved::button(ui, moved) {
                 self.w.leave_for = Some(moved);
+            }
+            return false;
+        }
+        if let Some(elsewhere) = ELSEWHERE.iter().find(|e| e.row == key) {
+            let on = self.elsewhere_blocked(elsewhere).is_none();
+            if Button::new(tl!("Show in the Control Bar")).enabled(on).show(ui).clicked() {
+                self.go_elsewhere(elsewhere);
             }
             return false;
         }
