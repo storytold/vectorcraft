@@ -720,8 +720,7 @@ fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
         .0
         .iter()
         .zip(after.pixels.as_chunks::<4>().0.iter())
-        // Without its shadow the fill has the same blue on white, so every channel counts.
-        .filter(|(p, q)| through_fill(p) && p.iter().zip(q.iter()).any(|(a, b)| a.abs_diff(*b) > 20))
+        .filter(|(p, q)| through_fill(p) && (0..3).any(|i| p[i].abs_diff(q[i]) > 20))
         .count();
     assert!(diff < 100, "{diff} pixels differ");
 }
