@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use craft_geom::{Point, Rect};
+use craft_geom::Rect;
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, GraphicStyle, MAX_GRAPH_SERIES, Node, NodeId, NodeKind, SeriesPaint};
 
@@ -98,7 +98,19 @@ pub(crate) struct SeriesInks {
 impl SeriesInks {
     /// Those of the paths among `marks`. A file coordinate unit is `file_unit` document units.
     pub(crate) fn of<'a>(marks: impl Iterator<Item = &'a Node> + Clone, file_unit: f64) -> Self {
-        Self { fill: series_gradient(marks.clone(), true, file_unit), stroke: series_gradient(marks, false, file_unit), file_unit }
+        Self { fill: series_gradient(marks.clone(), true, file_unit, 0.0), stroke: series_gradient(marks, false, file_unit, 0.0), file_unit }
+    }
+
+    /// Those of `marks` when the boxes that can lose their area in a file's rounded numbers don't count for the placement.
+    /// `None` when there is no such box.
+    fn without_thin<'a>(marks: impl Iterator<Item = &'a Node> + Clone, file_unit: f64) -> Option<Self> {
+        let least_short_side = PRINTED_STEP * file_unit;
+        let has_thin = marks.clone().flat_map(gradients_on).any(|(_, _, on)| !no_area(on) && on.width().min(on.height()) <= least_short_side);
+        has_thin.then(|| Self {
+            fill: series_gradient(marks.clone(), true, file_unit, least_short_side),
+            stroke: series_gradient(marks, false, file_unit, least_short_side),
+            file_unit,
+        })
     }
 
     /// The fill `paint` of mark `p` as the series keeps it. A mark with no fill area can also take the shared gradient
@@ -127,8 +139,14 @@ impl SeriesInks {
         self.stroke.as_ref().is_some_and(|shared| shared.unit_box)
     }
 
+    /// Whether [`Self::anchoring_changes`] with these inks of `marks`, or with the ones a file gives once the rounding of
+    /// its numbers leaves thin marks flat.
+    pub(super) fn reopen_differently<'a>(&self, slot: &SeriesPaint, marks: impl Iterator<Item = &'a Node> + Clone) -> bool {
+        self.anchoring_changes(slot) || Self::without_thin(marks, self.file_unit).is_some_and(|inks| inks.anchoring_changes(slot))
+    }
+
     /// Whether a shared gradient changes how its placement follows a redrawn mark when the graph reopens.
-    pub(super) fn anchoring_changes(&self, slot: &SeriesPaint) -> bool {
+    fn anchoring_changes(&self, slot: &SeriesPaint) -> bool {
         let changes = |paint: Option<&Paint>, unit_box: bool, inferred: &Option<Shared>| {
             let Some(Paint::Gradient(g)) = paint else { return false };
             let Some(Shared { paint: Paint::Gradient(kept), unit_box: kept_unit_box, uncertain }) = inferred else { return false };
@@ -207,8 +225,12 @@ fn placed(g: &GradientPaint, on: Rect, form: Option<&EditingForm>, file_unit: f6
     let has_radii = length.min(across) >= MIN_RADIAL_RADIUS * file_unit
         && (form.is_none() || geom.aspect == 1.0 || length.max(across) >= MIN_ELLIPSE_MAJOR_RADIUS * file_unit);
     let shape = if form.is_some() { ASPECTS.contains(&geom.aspect) } else { (geom.aspect - 1.0).abs() <= 1e-6 };
-    let focal = |f: Point| geom.unit_frame().is_some_and(|m| (m.inverse() * f).to_vec2().hypot() <= 1.0);
-    has_radii && shape && geom.focal.is_none_or(focal)
+    has_radii && shape && focal_inside(&geom)
+}
+
+/// Whether the radial placement has no focal point or has one within its ellipse.
+fn focal_inside(geom: &GradientGeom) -> bool {
+    geom.focal.is_none_or(|f| geom.unit_frame().is_some_and(|m| (m.inverse() * f).to_vec2().hypot() <= 1.0))
 }
 
 fn no_area(on: Rect) -> bool {
@@ -368,15 +390,20 @@ fn vector_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeo
 /// The one gradient that the fills (`fill`) or the strokes of the paths among `marks` painted with gradients have, as the
 /// graph draws it again on each mark. It is fitted to each mark's box, else in the same place relative to each box, else
 /// in the same place on the page. The placements are compared as a file gives them back ([`as_read`]), so that the marks
-/// of a graph and those read from its file share the same one. Paint boxes with no area count for ramp matching only.
+/// of a graph and those read from its file share the same one. Paint boxes whose shorter side is at most
+/// `least_short_side` count for ramp matching only.
 /// `None` when no placement can be found or the ramps differ.
-fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_unit: f64) -> Option<Shared> {
+fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_unit: f64, least_short_side: f64) -> Option<Shared> {
     let painted = marks.flat_map(gradients_on).filter(|(is_fill, ..)| *is_fill == fill);
     let gradients: Vec<_> = painted.map(|(_, g, on)| (g, on)).collect();
-    let drawn: Vec<_> =
-        gradients.iter().copied().filter(|&(_, on)| !no_area(on)).map(|(g, on)| (g, as_read(g.gradient.kind, g.resolve(on)), on)).collect();
     let long = |b: &Rect| b.width().max(b.height());
     let short = |b: &Rect| b.width().min(b.height());
+    let drawn: Vec<_> = gradients
+        .iter()
+        .copied()
+        .filter(|(_, on)| short(on) > least_short_side)
+        .map(|(g, on)| (g, as_read(g.gradient.kind, g.resolve(on)), on))
+        .collect();
     // The place on the largest box is the most exact.
     let (g, geom, on) = *drawn.iter().max_by(|(.., a), (.., b)| short(a).total_cmp(&short(b)).then(long(a).total_cmp(&long(b))))?;
     let kind = g.gradient.kind;
@@ -448,7 +475,7 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
 
 /// Give the gradients that draw `mark`, a path of a series whose paint is `slot`, the place that the graph gives them when
 /// it draws the mark again. The marks read from a file have the file's rounded numbers, and `slot` a place worked out from
-/// them.
+/// them. A mark whose focal point that place would move out of the ellipse keeps its own gradient.
 pub(crate) fn place_as_kept(mark: &mut Node, slot: &SeriesPaint) {
     let Some(bounds) = mark.geometric_bounds() else { return };
     for item in mark.appearance.items.iter_mut().filter(|item| draws(item)) {
@@ -460,9 +487,12 @@ pub(crate) fn place_as_kept(mark: &mut Node, slot: &SeriesPaint) {
         if let Paint::Gradient(g) = item.paint_mut()
             && g.gradient == kept.gradient
         {
-            g.clone_from(kept);
+            let mut placed = kept.clone();
             if unit_box {
-                g.rebase(GraphicStyle::UNIT_BOX, on);
+                placed.rebase(GraphicStyle::UNIT_BOX, on);
+            }
+            if g.gradient.kind != GradientKind::Radial || focal_inside(&placed.resolve(on)) || !focal_inside(&g.resolve(on)) {
+                *g = placed;
             }
         }
     }
@@ -497,7 +527,7 @@ fn near_within(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, point: (f
         let same_end = at(a.end, b.end, end) || (kind == GradientKind::Radial && (at(a.end, b.start - (b.end - b.start), end) || same_ellipse()));
         // The radius across the vector follows a box, and scales its rounding, as the vector does, so either of the two
         // tolerances can apply to it whatever way the ellipse lies.
-        let same_across =kind != GradientKind::Radial || (a_across - b_across).abs() <= point.0.max(point.1);
+        let same_across = kind != GradientKind::Radial || (a_across - b_across).abs() <= point.0.max(point.1);
         same_end && same_across && (a.aspect - b.aspect).abs() <= SAME_ASPECT
     };
     at(a.start, b.start, point) && ends && at(a.focal.unwrap_or(a.start), b.focal.unwrap_or(b.start), point)
@@ -912,6 +942,21 @@ mod tests {
         SeriesPaint { fill: Some(fill), fill_unit_box: true, ..SeriesPaint::default() }
     }
 
+    /// A column so low that a file's rounded numbers leave it flat can be the only one that shows a circle's vector.
+    #[test]
+    fn losing_a_thin_column_can_change_radial_anchoring() {
+        let unit = at((0.5, 0.5), (0.8, 0.7));
+        let marks = radial_columns(unit, 30.0, &[50.0, 0.00004], false);
+        let slot = radial_slot(unit);
+        let inks = SeriesInks::of(marks.iter(), 1.0);
+        assert!(inks.fill_unit_box());
+        assert!(!inks.anchoring_changes(&slot));
+        assert!(inks.reopen_differently(&slot, marks.iter()));
+
+        let marks = radial_columns(unit, 30.0, &[50.0, 20.0], false);
+        assert!(SeriesInks::without_thin(marks.iter(), 1.0).is_none());
+    }
+
     /// A slanted ellipse that is nearly a circle is found from the rounded numbers of a file, which turn its axes, with the
     /// vector it was drawn with, and without a warning.
     #[test]
@@ -972,6 +1017,31 @@ mod tests {
             place_as_kept(mark, &fitted);
             assert_eq!(Some(mark.appearance.fill_paint()), fitted.fill);
         }
+    }
+
+    /// Highlights near the edge of circles are alike within the tolerance, and still stay inside the circle of each mark.
+    #[test]
+    fn a_mark_keeps_its_gradient_if_the_shared_focal_point_falls_outside() {
+        let mark = |id, x, height, radius, offset| {
+            let on = Rect::new(x, 0.0, x + 100.0, height);
+            let start = on.center();
+            let end = start + kurbo::Vec2::new(radius, 0.0);
+            let focal = Some(start + kurbo::Vec2::new(offset, 0.0));
+            let geom = Some(GradientGeom { start, end, focal, aspect: 1.0 });
+            let fill = Paint::Gradient(Box::new(GradientPaint { geom, ..gradient(GradientKind::Radial) }));
+            Node::path(NodeId(id), shapes::rectangle(on), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let mut marks = [mark(1, 0.0, 50.0, 10.0, 8.005), mark(2, 120.0, 40.0, 8.0, 7.999)];
+        let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no box-relative gradient") };
+        let slot = radial_slot(kept);
+        let second = marks[1].appearance.fill_paint();
+        for mark in &mut marks {
+            place_as_kept(mark, &slot);
+        }
+        let on = marks[0].geometric_bounds().unwrap();
+        let Paint::Gradient(first) = marks[0].appearance.fill_paint() else { panic!("no gradient") };
+        assert_eq!(first.geom, Some(from_unit_box(kept, on)));
+        assert_eq!(marks[1].appearance.fill_paint(), second);
     }
 
     /// A hidden fill keeps its own gradient, as the series' paint comes from the fills that draw.

@@ -1210,7 +1210,7 @@ fn series_groups(
         (default || stroke.is_some()).then_some(())?;
         let stroke = stroke.flatten().map(|(paint, ..)| paint);
         inks.held(paths.iter().map(|p| &**p), fill.as_ref(), stroke.as_ref(), form).then_some(())?;
-        gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.anchoring_changes(slot));
+        gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.reopen_differently(slot, paths.iter().map(|p| &**p)));
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
     seen.iter().all(|s| *s).then_some((tags, left_out, gradient_anchoring_changes))
