@@ -1,0 +1,1 @@
+In a CMYK document, the Appearance panel's object thumbnail, its Fill and Stroke swatches and the Characters row's fill and stroke show the nearest printable CMYK reproduction of an out-of-gamut RGB or Lab paint, as the Color panel's wells do. A gradient shows each stop's reproduction. The stored paints keep their own colors.

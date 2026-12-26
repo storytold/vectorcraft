@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 
+use craft::behavior::NumberCodec;
 use craft::theme::variant::Tone;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
@@ -24,11 +25,11 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
-use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
+use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetRowMenu, PresetState};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::edit::watch_gestures;
-use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
@@ -36,12 +37,13 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, NumberValue, TextField};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_tools::distort::perspective::define::is_builtin;
+use vectorcraft_tools::distort::perspective::define::{first_artboard, is_builtin};
 use vectorcraft_tools::distort::perspective::{GridDefinition, Rgb};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
 use crate::panels::label_or_name;
+use crate::panels::rename_key::fixed_presets;
 
 /// The dialog kind of Define Perspective Grid.
 pub const KIND: &str = "perspectiveGrid";
@@ -65,7 +67,12 @@ const SCALES: [(&str, [f64; 2]); 9] = [
 const TYPES: [&str; 3] = ["One Point Perspective", "Two Point Perspective", "Three Point Perspective"];
 
 /// The least and greatest custom scale part, as `GridDefinition::validate` takes them.
-const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0e6;
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = f64::from_bits(1)..=1.0e6;
+
+/// Add decimal places only where the ordinary precision would hide a small positive part.
+fn scale_decimals(value: f64) -> usize {
+    if value < 0.001 { value.to_string().split_once('.').map_or(3, |(_, fraction)| fraction.len().max(3)) } else { 3 }
+}
 
 /// The translated English string `s` as a label.
 pub(super) fn word(s: &str) -> Label {
@@ -224,14 +231,7 @@ fn grid_fields(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Opens the dialog on `def` as `mode`.
 fn open_on(app: &mut VectorcraftApp, def: GridDefinition, mode: GridMode) -> Result<Value, String> {
-    let dialog = GridDialog::new(
-        def,
-        mode,
-        app.session.active().map(|st| (st.uid, st.reverts)),
-        (general_lengths(app).pixels_per_inch, app.session.prefs.numbers_without_units_are_points),
-        app.session.perspective_presets(),
-        app.session.new_perspective_preset_name(),
-    );
+    let dialog = GridDialog::new(def, mode, app);
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
@@ -272,6 +272,8 @@ pub(super) struct GridDialog {
     presets: Vec<GridDefinition>,
     /// The Preset row's rows, for `presets`.
     rows: Vec<PresetRow<String>>,
+    /// The first artboard, UI language and saved presets that the last list and proposed name came from.
+    preset_inputs: Option<(Option<craft_geom::Rect>, crate::i18n::Lang, Vec<GridDefinition>)>,
     /// The name Save Preset… starts from.
     new_name: String,
     /// The document's pixels per inch, which sizes lengths shown in pixels.
@@ -287,41 +289,40 @@ pub(super) struct GridDialog {
 }
 
 impl GridDialog {
-    fn new(
-        def: GridDefinition,
-        mode: GridMode,
-        source_document: Option<(u64, u64)>,
-        (ppi, bare_points): (f64, bool),
-        presets: Vec<GridDefinition>,
-        new_name: String,
-    ) -> Self {
+    fn new(def: GridDefinition, mode: GridMode, app: &VectorcraftApp) -> Self {
         let mut dialog = GridDialog {
             id: dialog_id(KIND),
             mode,
-            source_document,
+            source_document: app.session.active().map(|st| (st.uid, st.reverts)),
             draft: GridDraft { def, scale_row: ScaleRow::AtOtherRatios, write: 0, writes: [0; 2] },
             presets: Vec::new(),
             rows: Vec::new(),
-            new_name,
-            ppi,
-            bare_points,
+            preset_inputs: None,
+            new_name: String::new(),
+            ppi: general_lengths(app).pixels_per_inch,
+            bare_points: app.session.prefs.numbers_without_units_are_points,
             picker: PresetState::default(),
             scale_fields: ScaleFields::default(),
             held: HeldAnswer::new(),
             refused_at: None,
             open: true,
         };
-        dialog.set_presets(presets, dialog.new_name.clone());
+        dialog.refresh_presets(app);
         dialog
     }
 
     /// The presets and the name a new preset starts from, as the app has them now.
-    fn set_presets(&mut self, presets: Vec<GridDefinition>, new_name: String) {
-        self.new_name = new_name;
-        if self.presets != presets {
-            self.rows = presets.iter().map(|p| PresetRow::item(p.name.clone(), label_or_name(&p.name, is_builtin(&p.name)).to_owned(), 0)).collect();
-            self.presets = presets;
+    fn refresh_presets(&mut self, app: &VectorcraftApp) {
+        let artboard = app.session.active().map(|st| first_artboard(&st.doc));
+        let language = crate::i18n::current();
+        let saved = &app.session.prefs.perspective_presets;
+        if self.preset_inputs.as_ref().is_some_and(|(board, lang, presets)| *board == artboard && *lang == language && presets == saved) {
+            return;
         }
+        self.new_name = app.session.new_perspective_preset_name();
+        self.presets = app.session.perspective_presets();
+        self.rows = self.presets.iter().map(|p| PresetRow::item(p.name.clone(), label_or_name(&p.name, is_builtin(&p.name)).to_owned(), 0)).collect();
+        self.preset_inputs = Some((artboard, language, saved.clone()));
     }
 
     /// Save Preset…: the fields under a new name, back to Define Grid once saved.
@@ -430,8 +431,9 @@ impl Pass<'_> {
         }
         let current = draft.matched(self.presets);
         Row::new().id_salt("preset").show(ui, |ui, _| {
-            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &PresetSource::listed(self.rows), Bind::bound(picker))
+            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &fixed_presets(self.rows), Bind::bound(picker))
                 .placeholder(CUSTOM)
+                .row_menu(PresetRowMenu::Off)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
                 *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, write: draft.write, writes: [0; 2] };
@@ -445,7 +447,7 @@ impl Pass<'_> {
         let kind = draft.kind();
         let types: Vec<Entry<u8>> = (1..=3).zip(TYPES).map(|(k, name)| Entry::new(k, word(name))).collect();
         choose(ui, "Type:", "type", &types, kind, |k| draft.def.kind = k);
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, word(u.label()))).collect();
         choose(ui, "Units:", "units", &units, draft.def.unit(), |u| draft.set_units(u));
 
         let unit = draft.def.unit();
@@ -485,9 +487,10 @@ impl Pass<'_> {
                 draft.scale_row = ScaleRow::AtAnyRatio;
             }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
-                for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
+                for (i, label) in [word("Artboard:"), word(tl_later!("Real World:"))].into_iter().enumerate() {
                     let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
-                    let field = NumberField::named(label, Bind::given(value)).range(SCALE_RANGE);
+                    let codec = NumberCodec::new(Env::of(ui).units().reader(None), scale_decimals(scale[i]));
+                    let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
                     let ctx = ui.ctx().clone();
                     let (shown, proposing) = watch_gestures(&ctx, || field.show(ui));
                     let edit = shown.edit;
@@ -527,8 +530,8 @@ impl Pass<'_> {
         }
         let label = word("Viewing Angle:");
         row(ui, &label, "angle", |ui| {
-            let field = NumberField::new(label.clone(), Bind::given(Some(draft.def.angle))).unit_kind(UnitKind::Degrees);
-            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied().flatten() {
+            let field = NumberField::named(label.clone(), Bind::given(draft.def.angle)).unit_kind(UnitKind::Degrees);
+            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied() {
                 draft.def.angle = v;
             }
         });
@@ -538,8 +541,8 @@ impl Pass<'_> {
         row(ui, &label, "third-vp", |ui| {
             Row::new().id_salt("third-vp-row").show(ui, |ui, _| {
                 for (i, axis) in ["X:", "Y:"].into_iter().enumerate() {
-                    let field = NumberField::length(word(axis), Bind::given(Some(draft.def.third_vp[i])), lengths).enabled(kind == 3);
-                    if let Some(v) = field.show(ui).edit.events.landed().copied().flatten() {
+                    let field = NumberField::named(word(axis), Bind::given(draft.def.third_vp[i])).lengths(lengths).enabled(kind == 3);
+                    if let Some(v) = field.show(ui).edit.events.landed().copied() {
                         draft.def.third_vp[i] = v;
                     }
                 }
@@ -570,11 +573,11 @@ fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, 
     });
 }
 
-/// A length field named `name` (an English label) over `value`, in the dialog's unit.
+/// A required length field named `name` (an English label) over `value`, in the dialog's unit.
 fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: LengthUnits) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(v) = NumberField::length(label.clone(), Bind::given(Some(*value)), lengths).show(ui).edit.events.landed().copied().flatten() {
+        if let Some(v) = NumberField::named(label.clone(), Bind::given(*value)).lengths(lengths).show(ui).edit.events.landed().copied() {
             *value = v;
         }
     });
@@ -583,9 +586,11 @@ fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: L
 /// The three planes' gridline colours, and the opacity.
 fn colors(ui: &mut egui::Ui, draft: &mut GridDraft) {
     let d = &mut draft.def;
-    for (name, salt, rgb) in
-        [("Left Grid:", "left", &mut d.left_color), ("Right Grid:", "right", &mut d.right_color), ("Horizontal Grid:", "ground", &mut d.ground_color)]
-    {
+    for (name, salt, rgb) in [
+        (tl_later!("Left Grid:"), "left", &mut d.left_color),
+        (tl_later!("Right Grid:"), "right", &mut d.right_color),
+        (tl_later!("Horizontal Grid:"), "ground", &mut d.ground_color),
+    ] {
         let label = word(name);
         let shown = Rgba::rgb(rgb.0[0], rgb.0[1], rgb.0[2]);
         row(ui, &label, salt, |ui| {
@@ -742,13 +747,9 @@ fn file(app: &mut VectorcraftApp, mode: &GridMode, source_document: Option<(u64,
 /// and on the status line; the dialog stays.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    if dialogs.with(|host| host.get::<GridDialog>().is_none()) {
-        return;
-    }
-    let (presets, new_name) = (app.session.perspective_presets(), app.session.new_perspective_preset_name());
     let filed = dialogs.with(|host| {
         let dialog = host.get_mut::<GridDialog>()?;
-        dialog.set_presets(presets, new_name);
+        dialog.refresh_presets(app);
         dialog.held.take().map(|def| (dialog.mode.clone(), dialog.source_document, def))
     });
     let Some((mode, source_document, def)) = filed else { return };
@@ -757,10 +758,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.status(why.clone());
     }
     // The new preset is in the list the dialog reads next.
-    let (presets, new_name) = (app.session.perspective_presets(), app.session.new_perspective_preset_name());
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut::<GridDialog>() else { return };
-        dialog.set_presets(presets, new_name);
+        dialog.refresh_presets(app);
         match &next {
             Ok(Next::Define(name)) => dialog.back_to_define(name.clone()),
             Ok(_) => {

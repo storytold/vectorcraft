@@ -16,6 +16,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, Node, Target, layout};
 use craft::ui::menu::HelpEntry;
 use serde_json::{Value, json};
 
+use super::icons::{ICONS, slot_icon};
 use crate::VectorcraftApp;
 use crate::i18n::{Lang, LangExt as _};
 use crate::icons::ToolIcons;
@@ -188,6 +189,37 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
+/// Whether `id` is a button a toolbar held before and holds no more: Select Slices and Highlight
+/// Variable, which without params clear the choice their names say they make, a query whose answer
+/// a click drops ([`shortcut_editor::UI_ANSWERS`]), and the read-only Custom row of the snapping
+/// presets.
+pub(super) fn retired(id: &str) -> bool {
+    ["object.slice.select", "variable.highlight"].contains(&id) || shortcut_editor::UI_ANSWERS.contains(&id) || names_custom_preset(id)
+}
+
+/// Does the saved button `id` name the Custom row of the snapping presets ([`is_custom_preset`])?
+pub(crate) fn names_custom_preset(id: &str) -> bool {
+    CommandRef::parse_key(id).is_some_and(|c| is_custom_preset(&c))
+}
+
+/// Is `command` the Custom row of View › Snapping › Presets, which shows that the switches match no
+/// preset and never runs?
+fn is_custom_preset(command: &CommandRef) -> bool {
+    use menus::snapping_presets::{COMMAND, CUSTOM};
+    command.id == COMMAND && command.params.get("preset").and_then(Value::as_str) == Some(CUSTOM.0)
+}
+
+/// The id of the button saved as `id`: that of the command that asks for the values of a command a
+/// click can't run without them ([`shortcut_editor::stand_in`]), when a toolbar can hold that
+/// command, and [`current_id`] for any other. A Save Swatch Library… button saved as
+/// `swatch.library.save` opens the Save Swatch Library dialog.
+pub(crate) fn saved_id(id: &str) -> String {
+    shortcut_editor::stand_in(id)
+        .map(|c| current_id(&crate::keymap::entry_key(&c)))
+        .filter(|stand_in| can_hold(stand_in))
+        .unwrap_or_else(|| current_id(id))
+}
+
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
 pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     match menu_bar_items().find(id) {
@@ -237,7 +269,8 @@ pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
 }
 
 /// Why a toolbar can't hold the menu bar's `item`; none when it can. Rows that list the user's own
-/// things come and go with them, and the language rows change the whole interface.
+/// things come and go with them, the language rows change the whole interface, and the snapping
+/// presets' Custom row never runs.
 pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
     let (id, params) = (item.command.id.as_str(), &item.command.params);
     match id {
@@ -249,6 +282,7 @@ pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
         "text.setStyle" => Some("a font"),
         // The tree lists no document's filters, so these are the default ones.
         "svgFilter.apply" => None,
+        _ if is_custom_preset(&item.command) => Some("a read-only row for switches that match no preset"),
         _ if menus::lists_plugin(id, params) => Some("an installed plug-in's own item"),
         _ if menus::shows_a_name(id, &item.label) => Some("a row for the user's own file, font, view, selection, library, script or workspace"),
         _ => None,
@@ -284,81 +318,15 @@ pub(crate) fn button_text(id: &str, listed: Option<ButtonText>) -> Option<Button
     }
 }
 
-/// The icons of menu commands that have one of their own in the app's sets, by button id. An icon is
-/// listed only where it stands for what the command does and no other button here shows it.
-pub(crate) const ICONS: &[(&str, &str)] = &[
-    ("file.newDialog", "file-plus"),
-    ("file.open", "folder-open"),
-    ("file.save", "save"),
-    ("file.print", "printer"),
-    ("file.exportForScreens", "share-2"),
-    ("edit.undo", "undo-2"),
-    ("edit.redo", "redo-2"),
-    ("edit.cut", "scissors"),
-    ("edit.copy", "copy"),
-    ("edit.paste", "clipboard-paste"),
-    ("edit.clear", "trash-2"),
-    ("edit.keyboardShortcuts", "keyboard"),
-    ("edit.preferences", "settings"),
-    ("object.transformAgain", "loop"),
-    ("object.move", "move"),
-    ("object.rotate", "dc-rotate"),
-    ("object.reflect", "flip-horizontal-2"),
-    ("object.scale", "dc-scale"),
-    ("object.shear", "dc-shear"),
-    ("object.group", "group"),
-    ("object.ungroup", "ungroup"),
-    ("object.lock", "lock"),
-    ("object.unlockAll", "lock-open"),
-    ("object.hide", "eye-off"),
-    ("object.showAll", "eye"),
-    ("object.mesh.create", "dc-mesh"),
-    ("object.slice.make", "dc-slice"),
-    ("object.path.smooth", "dc-smooth"),
-    ("object.path.addAnchorPoints", "pen-tool-add"),
-    ("object.objectsOnPath.attach", "dc-objects-on-path"),
-    ("object.blend.make", "dc-blend"),
-    ("object.envelope.makeWithWarp", "dc-warp"),
-    ("path.join", "dc-join"),
-    ("path.removeAnchors", "pen-tool-delete"),
-    ("livePaint.make", "dc-live-bucket"),
-    ("ui.cropImage", "crop"),
-    ("artboard.convertToArtboards", "dc-artboard"),
-    ("artboard.rearrange", "dc-rearrange"),
-    ("graph.setType", "dc-graph-column"),
-    ("type.bold", "text_bold"),
-    ("type.italic", "text_italic"),
-    ("type.convertToAreaType", "dc-type-area"),
-    ("type.orientation.horizontal", "dc-type"),
-    ("type.orientation.vertical", "dc-type-vertical"),
-    ("type.applyBullets", "dc-para-bullets"),
-    ("type.applyNumbers", "dc-para-numbers"),
-    ("type.hiddenCharacters", "pilcrow"),
-    ("select.object.slices", "dc-slice-select"),
-    ("view.zoomIn", "zoom_in"),
-    ("view.zoomOut", "zoom_out"),
-    ("view.fitArtboard", "maximize-2"),
-    ("view.rulers", "ruler"),
-    ("view.grid", "grid-3x3"),
-    ("view.guides", "dc-guide-vertical"),
-    ("view.printTiling", "dc-print-tiling"),
-    ("perspective.grid.show", "dc-perspective"),
-    ("window.newWindow", "app_window"),
-    ("help.commandPalette", "search"),
-    ("help.discover", "dc-help"),
-    ("help.checkForUpdates", "refresh"),
-    ("addon.pathtools.cornerTool", "dc-corner-tool"),
-    ("addon.pathtools.sharedEdgeTool", "dc-shared-edge"),
-];
-
-/// The icon of the button for `id`: its entry in [`ICONS`], a panel's own, the tool's that a menu
+/// The icon of the button for `id`: a panel's own, its entry in [`ICONS`], its numbered family's
+/// ([`super::icons::SLOT_ICONS`]), an Object › Align item's, the tool's that a menu
 /// item chooses, or the catalog's ([`crate::panels::command_icon`]). None for a command with no
 /// icon yet, whose button shows its label.
 pub(crate) fn icon(id: &str, tools: ToolIcons) -> Option<&'static str> {
     if let Some(panel) = id.strip_prefix("panel:") {
         return crate::state::rail_panel(panel).map(|(_, _, icon)| icon);
     }
-    if let Some((_, icon)) = ICONS.iter().find(|(command, _)| *command == id) {
+    if let Some(icon) = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id)) {
         return Some(icon);
     }
     align_icon(id).or_else(|| tool_icon(id, tools)).or_else(|| crate::panels::command_icon(id, tools))

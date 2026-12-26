@@ -1,0 +1,1 @@
+When another version of a generator or tool plug-in is installed while its parameters dialog is open, OK keeps the values the new manifest still takes, brought into its ranges. A parameter it no longer declares is left out, and one whose value it no longer takes gets its default ([plug-ins](../plugins.md#tools)) (#2179).

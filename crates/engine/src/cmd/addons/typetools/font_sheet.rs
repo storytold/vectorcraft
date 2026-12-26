@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::super::super::compositefonts::lend_active;
 use super::super::super::create::{new_type_para, new_type_style};
 use super::super::super::fonts::font_unavailable;
 use super::super::super::panelcmds::artboard_at;
@@ -161,6 +162,8 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let all_styles = switch_or(p, "allStyles", false, C)?;
     let labels = switch_or(p, "labels", true, C)?;
     let new_artboards = switch_or(p, "newArtboards", true, C)?;
+    // The fonts listed, checked and laid out are the document's own, and the installed ones.
+    let _fonts = lend_active(s, db);
     let families = families(p, db)?;
 
     // Each entry's font: (family, style); no style for the family's Regular or closest style.
@@ -229,20 +232,16 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         // family's closest style: either is left out. A composite font is left out when a part
         // that sets the sample names a font or style that doesn't load.
         let composite = db.composite_font(&family).is_some();
-        // Layout picks a font for each character as typed, then draws All Caps type, and the
-        // lowercase letters of Small Caps type, in capitals in that font, so coverage is checked on both.
-        let caps = sample_style.all_caps || sample_style.small_caps.is_some();
+        // Glyph coverage is checked on the characters layout draws, in the sample's numeral system
+        // and in capitals for All Caps type and the lowercase letters of Small Caps type.
         let (loads, covers) = if composite {
-            // Glyph coverage is checked on the characters layout draws, in the sample's numeral system.
-            let covers = db.composite_cased_coverage(&family, &[text.as_str()], sample_style.digits, caps).is_none_or(|c| c.lacking.is_empty());
+            let covers = db.composite_cased_coverage(&family, &[text.as_str()], &sample_style).is_none_or(|c| c.lacking.is_empty());
             (db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact), covers)
         } else {
             let wanted = db.canonical(&family, "").0;
             match db.face(&sample_style.font_family, &sample_style.font_style) {
                 Some(face) if face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)) => {
-                    let drawn = |t: &str| vectorcraft_text::drawn_chars(t, sample_style.digits).all(|c| face.covers(c));
-                    let capitals = || text.chars().flat_map(char::to_uppercase).collect::<String>();
-                    (true, drawn(&text) && (!caps || drawn(&capitals())))
+                    (true, vectorcraft_text::cased_chars(&text, &sample_style).all(|c| face.covers(c)))
                 }
                 _ => (false, true),
             }

@@ -25,7 +25,9 @@
 //!   receiver, or the call the receiver is bound to), when nothing changes the source or a local
 //!   the receiver passes as a selector (`r.items(active)`) in between;
 //!   and a call to a function of the file that lists every row of a non-empty constant table
-//!   without filtering it. A change anywhere in the test counts as a change to the hit;
+//!   without filtering it. A change anywhere in the test counts as a change to the hit.
+//!   `assert!(xs.is_subset(&ys))` and `assert!(ys.is_superset(&xs))` pass for an empty `xs` too and
+//!   are reported in the same way ([`subset`]);
 //! * `only-weak`: every assertion is `is_ok()`, `is_some()`, `!is_empty()` or `len() > 0`, and the
 //!   test calls no asserting helper;
 //! * `self-compare`: `assert_eq!(x, x)` or `assert_ne!(x, x)` on the same expression, when that
@@ -96,6 +98,10 @@
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
+//! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
+//!   by that name finds the default one ([`default_swatch`]);
+//! * `default-brush`: a test that takes a brush of the default library by its position, so a change
+//!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -139,6 +145,96 @@
 //!   It also checks closure execution sites, including async polling sites and the closures
 //!   around them. It checks imports that resolve thread runners, the conditional attributes that
 //!   cover those imports and every line of the function that rewrites the file.
+//! - `clock-step`: test code that moves a `SystemTime` by a duration that is not a whole number of
+//!   100 ns steps, which Windows rounds down ([`clock_step`]).
+//! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
+//!   happens to have ([`deep_stack`]).
+//! - `link-time`: a comparison of two whole documents that each link a file the test has just
+//!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
+//! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
+//!   test's temporary folder can hold that word ([`path_word`]).
+//! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
+//!   when one of them removes it ([`shared_process`]).
+//! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
+//!   the process it shares with the crate's other tests ([`shared_process`]).
+//! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
+//!   differ when a second passes between them ([`document_date`]).
+//! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
+//!   date ([`export_date`]).
+//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
+//!   fonts, whose end adds one ([`font_scan`]).
+//! - `shared-state`: a test that changes a setting of the whole process, other than the color
+//!   settings, without a lock or a process of its own ([`shared_state`]).
+//! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
+//!   whole view ([`render_origin`]).
+//! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
+//!   not fit ([`value_skip`]).
+//! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
+//!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
+//!   a mix of two others ([`exact_rounding`]).
+//! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
+//!   ([`cache_key`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
+//!   every command refuses, or to an effect that does not take it ([`command_params`]).
+//!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
+//!   of a command reads and its text does not list ([`command_reads`]).
+//! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
+//!   lending the fonts of each document ([`session_fonts`]).
+//! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
+//!   parameters that the commands need ([`bare_refusal`]).
+//! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
+//!   which passes when an item is there twice ([`set_compare`]).
+//! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
+//!   anything ([`font_skip`]).
+//! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
+//!   whose window does not hold it ([`panel_dialog`]).
+//! - `section-name`: a panel test that asks for a collapsible section by its title alone, which finds
+//!   the region of the section and not its header ([`section_name`]).
+//! - `font-version`: a comparison of two reads of a value that the scan of the system's fonts can
+//!   change between them ([`font_version`]).
+//! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
+//!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
+//!   slow test fails ([`timed_gate`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
+//! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
+//! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
+//!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
+//!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
+//! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
+//!   still pending ([`unheld_answer`]).
+//! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
+//!   to another object ([`written_id`]).
+//! - `last-by-name`: the last control of a name in an accessibility tree, which lists the controls in no
+//!   order ([`last_by_name`]).
+//! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
+//!   value of the maximum passes ([`empty_maximum`]).
+//! - `fill-presence`: a check that some path of a list is filled, whatever its shape
+//!   ([`fill_presence`]).
+//! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
+//!   ([`color_presence`]).
+//! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
+//! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
+//!   nothing ([`unpainted_bounds`]).
+//! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
+//!   that does its work on another thread ([`thread_limit`]).
+//! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
+//!   draws ([`private_guides`]).
+//! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
+//!   merge into a list that does not compile ([`counted_rows`]).
+//!
+//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
+//!   ([`name_scan`]).
+//! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
+//!   result ([`paired_search`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -167,7 +263,63 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_refusal;
+mod cache_key;
+pub mod catalog_rows;
+mod clock_step;
+mod color_presence;
+mod command_params;
+pub mod command_reads;
+mod command_specs;
+mod counted_rows;
+mod deep_stack;
+mod default_brush;
+mod default_swatch;
+mod document_date;
+mod dropped_frame;
+mod dropped_parse;
+mod effect_params;
+mod empty_maximum;
+mod exact_rounding;
+mod export_date;
+mod fill_presence;
+mod fitted_bounds;
+mod fixed_bytes;
+mod flow;
+mod font_scan;
+mod font_skip;
+mod font_version;
+mod held_wait;
+mod last_by_name;
+mod link_time;
+mod loops;
+mod memo;
+mod message_borrow;
+mod name_scan;
+mod name_scopes;
 mod os_paths;
+mod paired_search;
+mod panel_dialog;
+mod parallel;
+mod path_word;
+mod private_guides;
+mod reach;
+mod render_origin;
+mod section_name;
+mod session_fonts;
+mod set_compare;
+mod shared_process;
+mod shared_state;
+mod subset;
+mod tag_count;
+mod thread_limit;
+mod timed_gate;
+mod unbounded_wait;
+mod unheld_answer;
+mod unpainted_bounds;
+mod unpainted_stroke;
+mod value_skip;
+mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -232,14 +384,60 @@ pub enum Rule {
     FixtureOnly,
     NeverRun,
     ExactPixel,
+    DefaultSwatch,
+    DefaultBrush,
     PathText,
     PathFormat,
     VerbatimPath,
     StampRace,
+    ClockStep,
+    DeepStack,
+    LinkTime,
+    PathWord,
+    SharedFolder,
+    SharedColor,
+    DocumentDate,
+    ExportDate,
+    FontScan,
+    SharedState,
+    RenderOrigin,
+    ValueSkip,
+    FittedBounds,
+    ExactRounding,
+    CacheKey,
+    UnlistedParam,
+    SessionFonts,
+    BareRefusal,
+    SetCompare,
+    SilentFontSkip,
+    DialogBeforePanel,
+    SectionName,
+    FontVersion,
+    TagCount,
+    UnboundedWait,
+    TimedGate,
+    FixedBytes,
+    DroppedParse,
+    MessageBorrow,
+    DroppedFrame,
+    HeldWait,
+    UnheldAnswer,
+    WrittenId,
+    LastByName,
+    EmptyMaximum,
+    FillPresence,
+    ColorPresence,
+    UnpaintedStroke,
+    UnpaintedBounds,
+    ThreadLimit,
+    PrivateGuides,
+    CountedRows,
+    NameScanInLoop,
+    PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 21] = [
+    pub const ALL: &[Rule] = &[
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -257,10 +455,56 @@ impl Rule {
         Rule::FixtureOnly,
         Rule::NeverRun,
         Rule::ExactPixel,
+        Rule::DefaultSwatch,
+        Rule::DefaultBrush,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
         Rule::StampRace,
+        Rule::ClockStep,
+        Rule::DeepStack,
+        Rule::LinkTime,
+        Rule::PathWord,
+        Rule::SharedFolder,
+        Rule::SharedColor,
+        Rule::DocumentDate,
+        Rule::ExportDate,
+        Rule::FontScan,
+        Rule::SharedState,
+        Rule::RenderOrigin,
+        Rule::ValueSkip,
+        Rule::FittedBounds,
+        Rule::ExactRounding,
+        Rule::CacheKey,
+        Rule::UnlistedParam,
+        Rule::SessionFonts,
+        Rule::BareRefusal,
+        Rule::SetCompare,
+        Rule::SilentFontSkip,
+        Rule::DialogBeforePanel,
+        Rule::SectionName,
+        Rule::FontVersion,
+        Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::TimedGate,
+        Rule::FixedBytes,
+        Rule::DroppedParse,
+        Rule::MessageBorrow,
+        Rule::DroppedFrame,
+        Rule::HeldWait,
+        Rule::UnheldAnswer,
+        Rule::WrittenId,
+        Rule::LastByName,
+        Rule::EmptyMaximum,
+        Rule::FillPresence,
+        Rule::ColorPresence,
+        Rule::UnpaintedStroke,
+        Rule::UnpaintedBounds,
+        Rule::ThreadLimit,
+        Rule::PrivateGuides,
+        Rule::CountedRows,
+        Rule::NameScanInLoop,
+        Rule::PairedSearch,
     ];
 
     pub fn id(self) -> &'static str {
@@ -282,10 +526,56 @@ impl Rule {
             Rule::FixtureOnly => "fixture-only",
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
+            Rule::DefaultSwatch => "default-swatch",
+            Rule::DefaultBrush => "default-brush",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
             Rule::StampRace => "stamp-race",
+            Rule::ClockStep => "clock-step",
+            Rule::DeepStack => "deep-stack",
+            Rule::LinkTime => "link-time",
+            Rule::PathWord => "path-word",
+            Rule::SharedFolder => "shared-folder",
+            Rule::SharedColor => "shared-color",
+            Rule::DocumentDate => "document-date",
+            Rule::ExportDate => "export-date",
+            Rule::FontScan => "font-scan",
+            Rule::SharedState => "shared-state",
+            Rule::RenderOrigin => "render-origin",
+            Rule::ValueSkip => "value-skip",
+            Rule::FittedBounds => "fitted-bounds",
+            Rule::ExactRounding => "exact-rounding",
+            Rule::CacheKey => "cache-key",
+            Rule::UnlistedParam => "unlisted-param",
+            Rule::SessionFonts => "session-fonts",
+            Rule::BareRefusal => "bare-refusal",
+            Rule::SetCompare => "set-compare",
+            Rule::SilentFontSkip => "silent-font-skip",
+            Rule::DialogBeforePanel => "dialog-before-panel",
+            Rule::SectionName => "section-name",
+            Rule::FontVersion => "font-version",
+            Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::TimedGate => "timed-gate",
+            Rule::FixedBytes => "fixed-bytes",
+            Rule::DroppedParse => "dropped-parse",
+            Rule::MessageBorrow => "message-borrow",
+            Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
+            Rule::UnheldAnswer => "unheld-answer",
+            Rule::WrittenId => "written-id",
+            Rule::LastByName => "last-by-name",
+            Rule::EmptyMaximum => "empty-maximum",
+            Rule::FillPresence => "fill-presence",
+            Rule::ColorPresence => "color-presence",
+            Rule::UnpaintedStroke => "unpainted-stroke",
+            Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::ThreadLimit => "thread-limit",
+            Rule::PrivateGuides => "private-guides",
+            Rule::CountedRows => "counted-rows",
+            Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::PairedSearch => "paired-search",
         }
     }
 
@@ -310,6 +600,12 @@ impl Rule {
             Rule::ExactPixel => {
                 "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
             }
+            Rule::DefaultSwatch => {
+                "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
+            Rule::DefaultBrush => {
+                "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
+            }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
             Rule::VerbatimPath => {
@@ -318,11 +614,133 @@ impl Rule {
             Rule::StampRace => {
                 "give the rewritten file a later modification time (`set_modified` or `set_times`) and assert that its stamp changed: Windows can give a quick rewrite the same times"
             }
+            Rule::ClockStep => {
+                "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
+            }
+            Rule::DeepStack => {
+                "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::LinkTime => {
+                "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
+            }
+            Rule::PathWord => "compare the whole text, or look for a phrase of the message that the folder's path does not hold",
+            Rule::SharedFolder => {
+                "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"
+            }
+            Rule::SharedColor => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`: the color settings are the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::DocumentDate => {
+                "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::ExportDate => {
+                "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
+            }
+            Rule::FontScan => {
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
+            }
+            Rule::SharedState => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+            }
+            Rule::RenderOrigin => {
+                "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
+            }
+            Rule::ValueSkip => {
+                "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
+            }
+            Rule::FittedBounds => {
+                "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::ExactRounding => {
+                "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
+            }
+            Rule::CacheKey => {
+                "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::UnlistedParam => {
+                "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::SessionFonts => {
+                "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
+            }
+            Rule::BareRefusal => {
+                "clone the parameters of the row and change only the one that has to be refused, or assert that the error names it: a missing parameter is refused too"
+            }
+            Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
+            Rule::SilentFontSkip => {
+                "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
+            }
+            Rule::DialogBeforePanel => {
+                "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
+            }
+            Rule::SectionName => {
+                "ask for the header by its role (`rect_role(title, Role::BUTTON)`, `click_role`, `focused_role`, `access_role` with `AccessActionKind::Focus`): an open section's region has the title too"
+            }
+            Rule::FontVersion => {
+                "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
+            }
+            Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
+            Rule::DroppedParse => {
+                "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::MessageBorrow => {
+                "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DroppedFrame => {
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
+            }
+            Rule::UnheldAnswer => {
+                "set `hold_answers = true` before the save or the pick that starts the comparison, make the assertion before the next frame, and then take the answer with `wait_for_checks`: the thread can answer first"
+            }
+            Rule::WrittenId => {
+                "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::LastByName => {
+                "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
+            }
+            Rule::EmptyMaximum => {
+                "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
+            }
+            Rule::FillPresence => {
+                "also check the shape of the filled path: its bounds, its edges, or that its fill covers a point inside the shape and leaves out one outside it"
+            }
+            Rule::ColorPresence => {
+                "look at the pixels where the color belongs, such as `img.get_pixel(20, 30)`: the color can also be drawn in another place"
+            }
+            Rule::UnpaintedStroke => {
+                "edit the entry that has the paint: `items[0]` for the fill, or find it with `items.iter_mut().find(|item| item.is_fill())`; or give the object a stroke"
+            }
+            Rule::UnpaintedBounds => {
+                "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
+            }
+            Rule::ThreadLimit => {
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
+            }
+            Rule::PrivateGuides => {
+                "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
+            }
+            Rule::CountedRows => {
+                "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
+            }
+            Rule::NameScanInLoop => {
+                "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::PairedSearch => {
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
+            }
         }
     }
 
     fn from_id(id: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|r| r.id() == id)
+        Rule::ALL.iter().copied().find(|r| r.id() == id)
     }
 }
 
@@ -368,13 +786,19 @@ impl Hit {
     }
 }
 
-/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, and
-/// the `cfg` predicates each file's module inherits from the `mod` declarations above it.
+/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
+/// titles of the collapsible sections with whether each starts open, the parameters that commands and
+/// effects take with the functions of other files that run a command, and by crate the limits of a
+/// thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    pub sections: HashMap<String, HashMap<String, Option<bool>>>,
+    pub params: command_params::Known,
+    pub threads: thread_limit::Threads,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -399,6 +823,41 @@ fn route_gate_changed(
     gate_changed(gates, changed)
         || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
+/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
+/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
+/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
+/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
+/// and an equal loop elsewhere in the file does not stand in for one.
+fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    if !hits.iter().any(slow) {
+        return Ok(vec![]);
+    }
+    // With the blank lines at its start, which the lines of the diff count.
+    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
+    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+}
+
+/// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
+/// or `None` for a line that the change adds.
+fn base_line(diff: &str, line: usize) -> Option<usize> {
+    let mut old = line;
+    for hunk in diff.lines().filter_map(|l| l.strip_prefix("@@ ")) {
+        let ((old_start, old_count), (start, count)) = (hunk_side(hunk, '-')?, hunk_range(hunk)?);
+        // The first line after the hunk: a side without lines names the line before it.
+        let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
+        if line >= next {
+            old = old_next + (line - next);
+        } else {
+            return (count == 0 || line < start).then_some(old);
+        }
+    }
+    Some(old)
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -429,8 +888,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
-        let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
+        let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
+        let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
+        let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
     }
@@ -438,7 +899,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed = changed_lines(root, &base)?;
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
-    let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
+    let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
+    let helper_files: Vec<String> =
+        files.iter().filter(|p| crates.contains(&crate_of(p)) || (engine_tests && is_engine_test_helper(p))).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
@@ -464,12 +927,18 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     for path in lost.keys() {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
-    let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
+    let beside = read_all(root, &helper_files)?;
+    let sources = read_all(root, &present)?;
+    // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
+    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
+    let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
+    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -487,12 +956,14 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    for (path, src) in read_all(root, &present)? {
+    let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
+    for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
-        for hit in lint_file(&path, &src, &ctx) {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
-                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
-            {
+        let lines = changed.get(&path).and_then(Option::as_ref);
+        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
+        for hit in hits {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -501,7 +972,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
+        let hits = lint_file(path, &src, &ctx);
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -729,7 +1202,7 @@ fn report(hits: &[Hit], files: usize) -> String {
         *by_crate.entry(crate_of(&h.path)).or_default().entry(h.rule).or_default() += 1;
     }
     let mut out = format!("test-lint --all: {} hit(s) in {files} Rust file(s)\n\nby rule:\n", hits.len());
-    for rule in Rule::ALL {
+    for &rule in Rule::ALL {
         out += &format!("  {:<22} {}\n", rule.id(), hits.iter().filter(|h| h.rule == rule).count());
     }
     out += "\nby crate:\n";
@@ -882,11 +1355,10 @@ fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String>
     Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
 }
 
-/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
-/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
-/// of the file.
-fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
-    let diff = git(
+/// The patch from `base` to the work tree of the files that `files`, a Git pathspec, names, without
+/// lines around the changed ones.
+fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
+    git(
         root,
         &[
             "-c",
@@ -905,9 +1377,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "--dst-prefix=b/",
             base,
             "--",
-            "*.rs",
+            files,
         ],
-    )?;
+    )
+}
+
+/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
+/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
+/// of the file.
+fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
+    let diff = line_diff(root, base, "*.rs")?;
     // A base line inside a literal or a test can affect a finding even when it looks inert.
     // A file that cannot be read counts as all such lines.
     let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1024,8 +1503,7 @@ fn parse_diff_in(
 
 /// The first old line of a hunk header's `-a,b +c,d @@`.
 fn hunk_old_start(hunk: &str) -> Option<usize> {
-    let old = hunk.split_whitespace().find(|w| w.starts_with('-'))?.trim_start_matches('-');
-    old.split(',').next()?.parse().ok()
+    hunk_side(hunk, '-').map(|(start, _)| start)
 }
 
 /// Base lines where deleting a blank line or comment can change a test finding.
@@ -1101,10 +1579,16 @@ fn patch_path(label: &str) -> Option<String> {
 /// `(start, count)` of the new side of a hunk header's `-a,b +c,d @@`. A pure deletion has count 0
 /// and sits between lines c and c + 1; c = 0 places it before line 1.
 fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
-    let new = hunk.split_whitespace().find(|w| w.starts_with('+'))?.trim_start_matches('+');
-    match new.split_once(',') {
+    hunk_side(hunk, '+')
+}
+
+/// `(start, count)` of the side of a hunk header that `sign` marks: `-` for the old one, `+` for the
+/// new one.
+fn hunk_side(hunk: &str, sign: char) -> Option<(usize, usize)> {
+    let side = hunk.split_whitespace().find_map(|w| w.strip_prefix(sign))?;
+    match side.split_once(',') {
         Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
-        None => Some((new.parse().ok()?, 1)),
+        None => Some((side.parse().ok()?, 1)),
     }
 }
 
@@ -1860,10 +2344,10 @@ fn after_ident(b: &[u8], out: &mut [u8], start: usize, literals: bool) -> usize 
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
-        return None;
-    }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    let (first, rest) = needle.split_first()?;
+    let end = hay.len().checked_sub(rest.len())?;
+    // Most offsets fail on the first byte, before the call that compares the others.
+    (from..end).find(|&at| hay[at] == *first && hay[at + 1..].starts_with(rest))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -1998,7 +2482,7 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         if ch == b'|'
             && depth == 0
             && angles.is_empty()
-            && matches!(norm_words(&m[start..j]).as_str(), "" | "move" | "async" | "async move")
+            && matches!(norm_words(without_leading_attributes(&m[start..j])).as_str(), "" | "move" | "async" | "async move")
             && let Some(end) = closure_params_end(m, j, to)
         {
             params_end = Some(end);
@@ -2024,6 +2508,18 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         out.push((start, to));
     }
     out
+}
+
+/// `text` (masked) after the `#[…]` attributes at its start.
+fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
+    while let Some(after) = text.trim_ascii_start().strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        if after.first() != Some(&b'[') {
+            break;
+        }
+        let Some(close) = matching(after, 0) else { break };
+        text = &after[close + 1..];
+    }
+    text
 }
 
 /// Whether a `<` after `before` opens generic arguments: a turbofish (`f::<A, B>`) or a qualified
@@ -2317,8 +2813,8 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
     contains(body, b"panic!") || rejects(body) || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
 }
 
-/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder, and
-/// `crates/testkit`.
+/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
+/// `crates/testkit`, and the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
@@ -2327,6 +2823,7 @@ fn is_test_file(path: &str) -> bool {
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
         || path.starts_with("crates/testkit/")
+        || path.starts_with(ENGINE_TEST_CRATES)
 }
 
 /// Whether a `cfg` predicate holds only in test builds: `test`, or an `all(…)` with such a
@@ -2398,12 +2895,31 @@ type Def = (String, bool, Vec<String>);
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
+/// An engine test crate also reaches the helpers of the files it includes, and those of
+/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own.
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
+    let sources: HashMap<&str, &str> = files.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     // Each file's path, its definitions, and the names its own definitions decide.
-    let mut by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = vec![];
-    for (path, src) in files {
-        let m = mask(src);
+    let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
+        let mut m = mask(src);
+        if path.starts_with(ENGINE_TEST_CRATES) {
+            // Scan included helpers at the same brace depth as the include.
+            let mut expanded = String::new();
+            let mut copied = 0;
+            for (start, end, included) in included_files(path, src, &m) {
+                if let Some(text) = sources.get(included.as_str()) {
+                    expanded.push_str(&src[copied..start]);
+                    expanded.push_str(text);
+                    expanded.push('\n');
+                    copied = end;
+                }
+            }
+            if copied != 0 {
+                expanded.push_str(&src[copied..]);
+                m = mask(&expanded);
+            }
+        }
         let regions = test_regions(path, &m, &tests_in(&m));
         let depths = brace_depths(&m);
         let mut nested = HashSet::new();
@@ -2422,14 +2938,27 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         // A call with a path (`other::near(…)`) may reach another module's function, and calls
         // keep only the last name, so a name the file also calls with a path keeps the crate's
         // verdict. A definition below the file's top level also keeps the crate's verdict.
-        let names = own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !called_with_path(&m, n)).collect();
+        let with_path = names_with_path(&m);
+        let names =
+            own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !with_path.contains(n.trim_end_matches('!').as_bytes())).collect();
+        (path.as_str(), own, names)
+    });
+    for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
-        by_file.push((path, own, names));
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
+    let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
-        .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
+        .map(|(krate, own)| {
+            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let engine = if krate.starts_with(ENGINE_TEST_CRATES) { &engine[..] } else { &[][..] };
+            let names: HashSet<&str> = own.iter().map(|d| d.0.as_str()).collect();
+            let shared = engine.iter().filter(|d| !names.contains(d.0.as_str()));
+            (krate.clone(), checking(HashSet::new(), own.iter().chain(testkit).chain(shared)))
+        })
         .collect();
     for (path, own, names) in by_file {
         if names.is_empty() {
@@ -2441,23 +2970,34 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     out
 }
 
-/// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
-/// other than in a `use` declaration that renames it (`use other::near as comparison;`). An import
-/// that keeps the name can bring another module's `name` into scope.
-fn called_with_path(m: &[u8], name: &str) -> bool {
-    let name = name.trim_end_matches('!');
-    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|at| {
-        let after = skip_ws(m, at + name.len());
+/// The names in the masked file that follow a `::` path, other than in a `use` declaration that
+/// renames them (`use other::near as comparison;`). An import that keeps the name can bring another
+/// module's function of that name into scope.
+fn names_with_path(m: &[u8]) -> HashSet<&[u8]> {
+    let mut out = HashSet::new();
+    let mut from = 0;
+    while let Some(colons) = find(m, b"::", from) {
+        from = colons + 1;
+        let at = colons + 2 + m[colons + 2..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let (start, end) = name_at(m, at);
+        if start != at || end == at {
+            continue;
+        }
+        let name = &m[at..end];
+        let after = skip_ws(m, end);
         let renamed = m[after..].starts_with(b"as") && !m.get(after + 2).copied().is_some_and(is_ident) && {
             let mut alias = skip_ws(m, after + 2);
             if m[alias..].starts_with(b"r#") {
                 alias += 2;
             }
             let alias_end = alias + m[alias..].iter().take_while(|&&c| is_ident(c)).count();
-            &m[alias..alias_end] != name.as_bytes()
+            &m[alias..alias_end] != name
         };
-        m[..at].trim_ascii_end().ends_with(b"::") && !(renamed && in_use(m, at))
-    })
+        if !(renamed && in_use(m, at)) {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 /// Whether the masked text at `at` is inside a `use` declaration, its groups (`use a::{b, c}`)
@@ -2511,6 +3051,48 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
 
 /// The crate whose test helpers every crate can call.
 const TESTKIT: &str = "crates/testkit";
+
+/// The start of the paths of the crates that hold only the engine's tests
+/// (`crates/engine-tests-*`) and of the crate with the helpers they share
+/// (`crates/engine-test-support`).
+const ENGINE_TEST_CRATES: &str = "crates/engine-test";
+
+/// The crate whose helpers every engine test crate can call.
+const ENGINE_TEST_SUPPORT: &str = "crates/engine-test-support";
+
+/// Whether an engine test crate can use helpers of the file at `path`: it is in
+/// [`ENGINE_TEST_SUPPORT`], or in the folder of the files that the engine and those crates both
+/// `include!`.
+fn is_engine_test_helper(path: &str) -> bool {
+    crate_of(path) == ENGINE_TEST_SUPPORT || path.starts_with("crates/engine/src/tests/support/")
+}
+
+/// The line ranges and target paths of standalone `include!` calls.
+fn included_files(path: &str, src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut offset = 0;
+    src.split_inclusive('\n')
+        .filter_map(|line| {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim_start();
+            let at = start + line.len() - trimmed.len();
+            let file = trimmed.trim_end().strip_prefix("include!(\"")?.strip_suffix("\");")?;
+            if !m[at..].starts_with(b"include!(") {
+                return None;
+            }
+            let mut parts: Vec<&str> = folder.split('/').collect();
+            for part in file.split('/') {
+                if part == ".." {
+                    parts.pop();
+                } else {
+                    parts.push(part);
+                }
+            }
+            Some((start, offset, parts.join("/")))
+        })
+        .collect()
+}
 
 /// `known` and the names among `defs` that check something, directly or through another of
 /// `defs` or a name of `known`. Calls do not say which of several functions with one name they
@@ -2592,7 +3174,17 @@ struct File<'a> {
     cfgs: Vec<CfgSpan>,
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    fn new(path: &'a str, src: &'a str) -> File<'a> {
+        let m = mask(src);
+        let depths = brace_depths(&m);
+        let tests = tests_in(&m);
+        let regions = test_regions(path, &m, &tests);
+        let exec = executed(&m, &tests);
+        let cfgs = cfg_spans(&m, src.as_bytes());
+        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+    }
+
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
         Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
@@ -2624,13 +3216,7 @@ impl File<'_> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let m = mask(src);
-    let depths = brace_depths(&m);
-    let tests = tests_in(&m);
-    let regions = test_regions(path, &m, &tests);
-    let exec = executed(&m, &tests);
-    let cfgs = cfg_spans(&m, src.as_bytes());
-    let file = File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs };
+    let file = File::new(path, src);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -2639,6 +3225,51 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let inherited_cfgs = ctx.module_cfgs.get(path).map(Vec::as_slice).unwrap_or_default();
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
+    hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(deep_stack::hits(&file));
+    hits.extend(link_time::hits(&file));
+    hits.extend(path_word::hits(&file));
+    hits.extend(default_swatch::hits(&file));
+    hits.extend(default_brush::hits(&file));
+    hits.extend(shared_process::hits(&file, inherited_cfgs));
+    hits.extend(document_date::hits(&file));
+    hits.extend(export_date::hits(&file));
+    hits.extend(font_scan::hits(&file));
+    hits.extend(shared_state::hits(&file));
+    hits.extend(render_origin::hits(&file));
+    hits.extend(value_skip::hits(&file));
+    hits.extend(fitted_bounds::hits(&file));
+    hits.extend(exact_rounding::hits(&file));
+    hits.extend(cache_key::hits(&file));
+    hits.extend(command_params::hits(&file, &ctx.params));
+    hits.extend(session_fonts::hits(&file));
+    hits.extend(bare_refusal::hits(&file));
+    hits.extend(set_compare::hits(&file));
+    hits.extend(font_skip::hits(&file));
+    hits.extend(panel_dialog::hits(&file));
+    hits.extend(section_name::hits(&file, &ctx.sections));
+    hits.extend(font_version::hits(&file));
+    hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(timed_gate::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
+    hits.extend(dropped_parse::hits(&file));
+    hits.extend(message_borrow::hits(&file));
+    hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
+    hits.extend(unheld_answer::hits(&file));
+    hits.extend(written_id::hits(&file));
+    hits.extend(last_by_name::hits(&file));
+    hits.extend(empty_maximum::hits(&file));
+    hits.extend(fill_presence::hits(&file));
+    hits.extend(color_presence::hits(&file));
+    hits.extend(unpainted_stroke::hits(&file));
+    hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(thread_limit::hits(&file, &ctx.threads));
+    hits.extend(private_guides::hits(&file));
+    hits.extend(counted_rows::hits(&file, inherited_cfgs));
+    hits.extend(name_scan::hits(&file, inherited_cfgs));
+    hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -2660,62 +3291,67 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
-        // judged last first, and mentions are looked up in the code kept so far, so a call made
-        // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
-        let statements: Vec<usize> = words(m, b"let", t.open, t.close)
-            .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
-            .collect();
-        for at in statements.into_iter().rev() {
-            // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
-            let (name, name_end) = name_at(m, at + 3);
-            let name_end = name_end.min(t.close);
-            let eq = skip_ws(m, name_end);
-            if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
-                continue;
-            }
-            let wild = &m[name..name_end] == b"_";
-            let mut value = skip_ws(m, eq + 1);
-            let end = statement_end(m, at);
-            // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
-            let mut limit = end;
-            // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
-            // unwrapped.
-            while m.get(value) == Some(&b'(') {
-                match matching(m, value) {
-                    Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
-                        limit = close;
-                        value = skip_ws(m, value + 1);
-                    }
-                    _ => break,
-                }
-            }
-            let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-            if is_async {
-                value = skip_ws(m, value + 5);
-            }
-            if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + 4);
-            }
-            // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
-            // block is dropped when it is the whole value; `async { … }.await` runs it.
-            let closure = m.get(value) == Some(&b'|');
-            let unrun =
-                closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
-            // A value bound to `_` is dropped; one bound to a name the rest of the test never
-            // mentions is never called or awaited.
-            // Calling an async closure only makes a future, so one whose futures are all dropped
-            // never runs either.
-            let dropped = wild
-                || words(&out, &m[name..name_end], end, t.close).is_empty()
-                || (is_async && closure && futures_dropped(&out, &m[name..name_end], end, t.close));
-            if unrun && dropped && end < t.close {
-                blank(&mut out, at, end + 1);
-            }
-        }
+        blank_unrun(m, &mut out, (t.open, t.close));
     }
     out
+}
+
+/// Replaces the statements of the function body `m[open..close]` that bind a closure or an async
+/// block nothing runs by spaces in `out`, a copy of `m` in which more can be blank already.
+fn blank_unrun(m: &[u8], out: &mut [u8], (open, body_close): (usize, usize)) {
+    // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
+    // judged last first, and mentions are looked up in the code kept so far, so a call made
+    // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
+    let statements: Vec<usize> = words(m, b"let", open, body_close)
+        .into_iter()
+        .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
+        .collect();
+    for at in statements.into_iter().rev() {
+        // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
+        let (name, name_end) = name_at(m, at + 3);
+        let name_end = name_end.min(body_close);
+        let eq = skip_ws(m, name_end);
+        if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let wild = &m[name..name_end] == b"_";
+        let mut value = skip_ws(m, eq + 1);
+        let end = statement_end(m, at);
+        // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
+        let mut limit = end;
+        // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
+        // unwrapped.
+        while m.get(value) == Some(&b'(') {
+            match matching(m, value) {
+                Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
+                    limit = close;
+                    value = skip_ws(m, value + 1);
+                }
+                _ => break,
+            }
+        }
+        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+        if is_async {
+            value = skip_ws(m, value + 5);
+        }
+        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+            value = skip_ws(m, value + 4);
+        }
+        // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
+        // block is dropped when it is the whole value; `async { … }.await` runs it.
+        let closure = m.get(value) == Some(&b'|');
+        let unrun = closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
+        // A value bound to `_` is dropped; one bound to a name the rest of the body never
+        // mentions is never called or awaited.
+        // Calling an async closure only makes a future, so one whose futures are all dropped
+        // never runs either.
+        let dropped = wild
+            || words(out, &m[name..name_end], end, body_close).is_empty()
+            || (is_async && closure && futures_dropped(out, &m[name..name_end], end, body_close));
+        if unrun && dropped && end < body_close {
+            blank(out, at, end + 1);
+        }
+    }
 }
 
 /// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
@@ -2806,7 +3442,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let should_panic = should_panic_attr(m, t.attr, t.fn_at);
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
     let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic };
-    let mut hits = all_unguarded(&v);
+    let mut hits = all_unguarded(&v, ctx);
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
@@ -2850,20 +3486,7 @@ fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
 
 /// The last active `let` that binds `name` in this build.
 fn let_binding_for(body: &[u8], name: &[u8], pos: usize, active: &dyn Fn(usize) -> bool) -> Option<usize> {
-    words(body, b"let", 0, pos).into_iter().rev().filter(|&at| active(at)).find(|&at| {
-        let start = at + 3;
-        let end = let_pattern_end(body, start);
-        if !pattern_binds(body, name, start, end) {
-            return false;
-        }
-        let head = body[..at].trim_ascii_end();
-        let conditional =
-            [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if conditional {
-            return let_body(body, start).is_some_and(|(_, open, close)| open < pos && pos < close);
-        }
-        statement_end(body, at) < pos && pos < block_close(body, at)
-    })
+    name_scopes::binders(body).let_at(name, pos, active)
 }
 
 /// The end of the `let` pattern that starts at `end`: its `=`, its `;` or its `else`.
@@ -2882,14 +3505,21 @@ fn let_pattern_end(body: &[u8], mut end: usize) -> usize {
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
 /// (`let cb: body = …`) or as a field label (`let Row { near: _ } = …`).
 fn pattern_binds(body: &[u8], name: &[u8], start: usize, end: usize) -> bool {
+    !pattern_places(body, name, start, end).is_empty()
+}
+
+/// Where the `let` pattern in `body[start..end]` binds `name`, as [`pattern_binds`] tells it.
+fn pattern_places(body: &[u8], name: &[u8], start: usize, end: usize) -> Vec<usize> {
     let annotation = annotation_start(body, start, end);
-    words(body, name, start, annotation).into_iter().any(|at| {
+    let mut places = words(body, name, start, annotation);
+    places.retain(|&at| {
         let after = skip_ws(body, at + name.len());
         let label = after != annotation && body.get(after) == Some(&b':') && body.get(after + 1) != Some(&b':');
         // A path segment (`let model::near = …`) names a constant or unit struct.
         let path = body[..at].trim_ascii_end().ends_with(b"::") || body[after..].starts_with(b"::");
         !label && !path
-    })
+    });
+    places
 }
 
 /// The offset of a `let` pattern's type annotation in `body[start..end]`: its `:` outside the
@@ -3106,7 +3736,7 @@ const SIZE_CHECKS: &[&str] = &[".len()", ".is_empty()", ".count()", ".first()", 
 /// the count it is compared with ([`compared_count`]).
 type SizeCheck = (String, usize, usize, Option<(String, bool)>);
 
-fn all_unguarded(v: &View) -> Vec<Hit> {
+fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
     let mut body = v.body_without_messages();
     strip_all_predicates(&mut body);
     let locals = bindings(&body);
@@ -3174,19 +3804,19 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             other
         })
     });
-    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
+    let mut gates: Vec<String> = cfgs_at(&v.file.cfgs, v.t.open).into_iter().map(|(pred, ..)| norm(&mask(&pred))).collect();
+    gates.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().map(|pred| norm(&mask(pred))));
+    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, gates, cond: RefCell::default() };
     if checked {
         return vec![];
     }
+    let members = subset::members(v);
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
-        .filter(|a| {
+        .filter_map(|a| {
             let at = a.at - v.t.open;
             let (any_item, item_roots) = first_item_guard(&body, &sizes, at);
-            if any_item {
-                return false;
-            }
             let end = a.args.last().map_or(at, |&(_, to)| to - v.t.open);
             let cond = v.first_arg(a);
             // The body offset of each byte of `cond`, which has no whitespace.
@@ -3245,22 +3875,49 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     root.is_none_or(|r| r == name) && least >= need && unchanged
                 })
             };
-            if alls.is_empty() {
-                return item_roots.is_empty() && !guards(None, 1, at);
-            }
-            !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
-        })
-        .filter(|a| {
-            let cond = v.first_arg(a);
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
-            unguarded_all(&cond, &v.file.m[v.t.open..a.at], &sizes)
-        })
-        .map(|a| {
-            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!(…all(…)) with no length or emptiness check in the test", a.name));
+            let test_body = &v.file.m[v.t.open..a.at];
+            let all = !any_item
+                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
+                && unguarded_all(&cond, test_body, &sizes);
+            // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
+            // and nothing between the two assertions may remove it.
+            let has_member = |source: &str| {
+                members.iter().any(|(name, from, to)| {
+                    name == source
+                        && subset::same_local(&body, name, *from, at)
+                        && if *to < at {
+                            subset::always_runs(&body[..at], *from, name) && !may_shrink(&body[..at], name.as_bytes(), *to)
+                        } else {
+                            // A `return` before a later assertion can end the test without it.
+                            *from <= at
+                                || (subset::always_runs(&body, *from, name)
+                                    && words(&body, b"return", end, *from).is_empty()
+                                    && !may_change(&body[..*from], name.as_bytes(), end, false))
+                        }
+                })
+            };
+            // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
+            // guards `.all(…)` only.
+            let shown = |set: &str, call: usize| {
+                !may_be_empty(set, 1, test_body, &sizes)
+                    || panicking_first_binding(&body)
+                    || subset::sources(set, test_body).iter().any(|source| {
+                        subset::has_item(source, test_body, &sizes) || has_member(source) || (plain_local(source) && guards(Some(source), 1, call))
+                    })
+            };
+            let what = if all {
+                "…all(…)"
+            } else if subset::sites(&cond).into_iter().any(|(i, set)| !shown(set, offsets.get(i).copied().unwrap_or(at))) {
+                "a subset check"
+            } else {
+                return None;
+            };
+            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!({what}) with no length or emptiness check in the test", a.name));
             h.first = v.file.lines.of(v.t.attr);
             h.last = v.file.lines.of(v.t.close);
-            h
+            Some(h)
         })
         .collect()
 }
@@ -3863,12 +4520,19 @@ fn callee_path(head: &[u8]) -> Option<CalleePath<'_>> {
 /// Whether the source of the `for … in <source>` head `head` yields at least one item, for an
 /// integer range with literal bounds (`0..3` and `0..=0` do, `0..0` and `5..=4` do not) or an array
 /// literal (`[a, b]` and `[x; 2]` do, `[]` and `[x; 0]` do not). `None` for any other source.
+/// Also `None` for an array whose elements can all be left out by a `cfg`.
 fn literal_source_yields(head: &[u8]) -> Option<bool> {
-    literal_source_count(head).map(|count| count > 0)
+    match literal_source_counts(head)? {
+        (1.., _) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
 }
 
-/// Exact literal iteration count, saturated at the addressable size.
-fn literal_source_count(head: &[u8]) -> Option<usize> {
+/// The fewest and the most iterations over a literal source, saturated at the addressable size. They differ
+/// for an array with elements that a `cfg` leaves out of some builds ([`list_lens`]).
+fn literal_source_counts(head: &[u8]) -> Option<(usize, usize)> {
+    let exact = |count: usize| (count, count);
     let &kw = words(head, b"in", 3, head.len()).first()?;
     // Keep keyword boundaries inside arrays, including `async move` closures.
     let mut source = norm_words(&head[kw + 2..]);
@@ -3885,17 +4549,17 @@ fn literal_source_count(head: &[u8]) -> Option<usize> {
     if source.starts_with('[') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
         let items = &source[1..source.len() - 1];
         return match top_level_at(items, ";").first() {
-            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
-            None => Some(split_args(items.as_bytes(), 0, items.len()).len()),
+            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| exact(usize::try_from(n.max(0)).unwrap_or(usize::MAX))),
+            None => Some(list_lens(items.as_bytes(), &[])),
         };
     }
     if let Some((low, high)) = source.split_once("..=") {
         return integer_literal(low)
             .zip(integer_literal(high))
-            .map(|(low, high)| usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX));
+            .map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX)));
     }
     let (low, high) = source.split_once("..")?;
-    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX))
+    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX)))
 }
 
 /// Where the name of a call whose `(` is at `open` ends: right before the `(`, or before the
@@ -3953,6 +4617,9 @@ fn in_stringify(b: &[u8], from: usize, to: usize, at: usize) -> bool {
 
 /// The brackets around the arguments of each `stringify!` in `b[from..to]`.
 fn stringify_args(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !contains(&b[from..to], b"stringify") {
+        return vec![];
+    }
     calls_at(b, from, to).into_iter().filter(|(_, name, _)| name == "stringify!").filter_map(|(p, _, _)| macro_args(b, p)).collect()
 }
 
@@ -5869,13 +6536,14 @@ fn top_level_contains(s: &str, pat: &str) -> bool {
     !top_level_at(s, pat).is_empty()
 }
 
-/// The byte offsets where `pat` starts in `s` outside every bracket.
+/// The byte offsets where `pat` starts in `s` outside every bracket, without overlaps (`a &&&b` holds
+/// one `&&`).
 fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
     let (s, pat) = (s.as_bytes(), pat.as_bytes());
     let mut depth = 0i32;
-    let mut found = vec![];
+    let mut found: Vec<usize> = vec![];
     for (i, c) in s.iter().enumerate() {
-        if depth == 0 && s[i..].starts_with(pat) {
+        if depth == 0 && s[i..].starts_with(pat) && found.last().is_none_or(|last| last + pat.len() <= i) {
             found.push(i);
         }
         depth += match c {
@@ -6130,24 +6798,28 @@ fn panicking_first_binding(body: &[u8]) -> bool {
 /// negations or `!=` comparisons joined only by `&&`), and a collection the test shows cannot be
 /// empty ([`least_items`]).
 fn unguarded_all(cond: &str, body: &[u8], sizes: &Sizes) -> bool {
-    all_with_polarity(cond, true, body, sizes)
+    let mut operands = vec![];
+    boolean_operands(cond, true, 0, &mut operands);
+    operands.into_iter().any(|(positive, _, op)| positive && positive_all(op, body, sizes))
 }
 
-/// Tracks negation through boolean operands and comparisons with `false`.
-fn all_with_polarity(cond: &str, positive: bool, body: &[u8], sizes: &Sizes) -> bool {
+/// The operands that `&&` and `||` join in `cond`, which starts at `at` of the whole condition, each
+/// with whether it has to hold (tracking negation and comparisons with `false`) and where it starts.
+fn boolean_operands<'a>(cond: &'a str, positive: bool, at: usize, out: &mut Vec<(bool, usize, &'a str)>) {
     if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
-        return all_with_polarity(&cond[1..cond.len() - 1], positive, body, sizes);
+        boolean_operands(&cond[1..cond.len() - 1], positive, at + 1, out);
+    } else if let Some(split) = boolean_split(cond) {
+        boolean_operands(&cond[..split], positive, at, out);
+        boolean_operands(&cond[split + 2..], positive, at + split + 2, out);
+    } else if let Some(expr) = cond.strip_suffix("==false") {
+        boolean_operands(expr, !positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("false==") {
+        boolean_operands(expr, !positive, at + "false==".len(), out);
+    } else if let Some(expr) = cond.strip_prefix('!') {
+        boolean_operands(expr, !positive, at + 1, out);
+    } else {
+        out.push((positive, at, cond));
     }
-    if let Some(at) = boolean_split(cond) {
-        return all_with_polarity(&cond[..at], positive, body, sizes) || all_with_polarity(&cond[at + 2..], positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_suffix("==false").or_else(|| cond.strip_prefix("false==")) {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_prefix('!') {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    positive && positive_all(cond, body, sizes)
 }
 
 /// Finds a boolean operator outside parentheses, brackets and braces.
@@ -6170,11 +6842,17 @@ fn positive_all(cond: &str, test_body: &[u8], sizes: &Sizes) -> bool {
         let body = arg.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(arg, |(_, body)| body);
         let none_match = not_equal_conjunction(body);
         let (receiver, need) = receiver_need(&cond[..i], sizes);
-        // A parenthesized range of literals or constants: `(0..3).all(…)`.
-        let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
-        let known = least_items(receiver, test_body, sizes).max(range);
-        !none_match && known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
+        !none_match && may_be_empty(receiver, need, test_body, sizes)
     })
+}
+
+/// Whether the test does not show that `receiver`, a collection without its iterator method, has the
+/// `need` items that a check of every item needs to read one.
+fn may_be_empty(receiver: &str, need: usize, test_body: &[u8], sizes: &Sizes) -> bool {
+    // A parenthesized range of literals or constants: `(0..3).all(…)`.
+    let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
+    let known = least_items(receiver, test_body, sizes).max(range);
+    known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
 }
 
 /// Whether an earlier equality assertion compares what `receiver` is made from with a non-empty
@@ -6759,8 +7437,9 @@ fn derived_locals(receiver: &str, body: &[u8]) -> Vec<(String, usize)> {
 }
 
 /// The length a `const` or `static` item of the file declares for a plain name
-/// (`const NAME: [T; N]`), taking the smallest length across all declarations of that name,
-/// or 0 when any declaration has an unknown or non-array type.
+/// (`const NAME: [T; N]`), or the length of the literal of `const NAME: &[T] = &[…]`, taking the
+/// smallest length across all declarations of that name, or 0 when any declaration has an unknown
+/// length or another type.
 fn item_len(receiver: &str, sizes: &Sizes) -> usize {
     let name = array_receiver(receiver);
     if !plain_local(name) {
@@ -6777,11 +7456,20 @@ fn item_len(receiver: &str, sizes: &Sizes) -> usize {
         }
         let colon = skip_ws(file, at + name.len());
         let ty = skip_ws(file, colon + 1);
-        if file.get(colon) != Some(&b':') || file.get(ty) != Some(&b'[') {
+        if file.get(colon) != Some(&b':') {
             return 0;
         }
-        let Some(close) = matching(file, ty) else { return 0 };
-        let count = repeat_count(&file[ty + 1..close], sizes).unwrap_or(0);
+        let count = match file.get(ty) {
+            Some(b'[') => {
+                let Some(close) = matching(file, ty) else { return 0 };
+                repeat_count(&file[ty + 1..close], sizes).unwrap_or(0)
+            }
+            Some(b'&') => {
+                let item = norm(&file[ty..statement_end(file, ty)]);
+                item.split_once("=&").map_or(0, |(_, value)| expr_len(value, sizes, ""))
+            }
+            _ => return 0,
+        };
         len = Some(len.map_or(count, |n: usize| n.min(count)));
     }
     len.unwrap_or(0)
@@ -6877,8 +7565,21 @@ fn collection_operand(operand: &str) -> &str {
     operand.strip_suffix(".as_slice()").or_else(|| operand.strip_suffix("[..]")).unwrap_or(operand)
 }
 
-/// The length of an operand that is wholly an array literal or `vec![…]`, else 0.
+/// Where the argument list of a collection's `from` or `from_iter` opens in the expression `e`, which
+/// starts with that call: `BTreeSet::from([1, 2])`.
+fn built_from(e: &str) -> Option<usize> {
+    let at = e.find("::from")?;
+    let after = &e[at + "::from".len()..];
+    let open = e.len() - after.strip_prefix("_iter").unwrap_or(after).len();
+    (e.as_bytes().get(open) == Some(&b'(') && known_collection(&e[..at].replace("::<", "<"))).then_some(open)
+}
+
+/// The length of an operand that is wholly an array literal or `vec![…]`, one for a collection built
+/// from such a literal ([`built_from`]), else 0.
 fn literal_len(operand: &str, sizes: &Sizes) -> usize {
+    if built_from(operand).is_some() {
+        return expr_len(operand, sizes, "");
+    }
     let b = operand.strip_prefix("vec!").unwrap_or(operand).as_bytes();
     if b.first() == Some(&b'[') && matching(b, 0) == Some(b.len() - 1) { array_len(&b[1..b.len() - 1], sizes) } else { 0 }
 }
@@ -6963,8 +7664,8 @@ fn open_at_end(body: &[u8], at: usize) -> bool {
 }
 
 /// For a `let` at `at` that binds `name` (allowing `mut`): the fewest items its array type
-/// annotation gives (which decides when there is one), else its initializer gives ([`expr_len`]),
-/// and where the statement ends. `None` for a binding of another name.
+/// annotation gives (which decides when there is one, unless its length is `_`), else its
+/// initializer gives ([`expr_len`]), and where the statement ends. `None` for a binding of another name.
 fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(usize, usize)> {
     let mut at = skip_ws(body, at + 3);
     if body[at..].starts_with(b"mut") && body.get(at + 3).is_some_and(u8::is_ascii_whitespace) {
@@ -6989,6 +7690,8 @@ fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(
     if let Some(ty) = annotation.strip_prefix(':')
         && ty.starts_with('[')
         && matching(ty.as_bytes(), 0) == Some(ty.len() - 1)
+        // The compiler takes the length `_` from the initializer.
+        && !ty.ends_with(";_]")
     {
         return Some((repeat_count(&ty.as_bytes()[1..ty.len() - 1], sizes).unwrap_or(0), stop));
     }
@@ -7016,12 +7719,17 @@ fn statement_end(body: &[u8], from: usize) -> usize {
 /// a literal range, either followed only by methods that keep at least one item of a non-empty
 /// input (`map`, `iter`, `into_iter`, `cloned`, `copied`, `enumerate`, `rev`, `chain`, `to_vec`,
 /// `to_owned`, `clone`, and `collect` into a known collection or `step_by`, after which at least
-/// one is known). Only a final `collect` without a turbofish can use the binding's type. 0 for
-/// anything else.
+/// one is known). Only a final `collect` without a turbofish, or a final `into`, can use the
+/// binding's type. A collection built from such an expression ([`built_from`]) has one known item,
+/// since a set keeps equal items once. 0 for anything else.
 fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
     let e = e.strip_prefix("vec!").unwrap_or(e);
     let b = e.as_bytes();
     let (mut n, mut rest) = match b.first() {
+        _ if let Some(open) = built_from(e) => {
+            let Some(close) = matching(b, open) else { return 0 };
+            (expr_len(&e[open + 1..close], sizes, "").min(1), &e[close + 1..])
+        }
         Some(b'[') => {
             let Some(close) = matching(b, 0) else { return 0 };
             (array_len(&b[1..close], sizes), &e[close + 1..])
@@ -7057,7 +7765,7 @@ fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
         let Some(close) = matching(tail.as_bytes(), open) else { return 0 };
         match method {
             "map" | "iter" | "into_iter" | "cloned" | "copied" | "enumerate" | "rev" | "chain" | "to_vec" | "to_owned" | "clone" => {}
-            "collect" => {
+            "collect" | "into" => {
                 let target = if open > end {
                     &tail[end + 3..open - 1]
                 } else if close + 1 == tail.len() {
@@ -7097,8 +7805,8 @@ fn range_len(e: &str, sizes: &Sizes) -> usize {
     usize::try_from(len).unwrap_or(0)
 }
 
-/// The number of items in an array literal's masked contents: the count of a repetition, or the
-/// elements of a list.
+/// The fewest items an array literal has, from its masked contents: the count of a repetition, or the
+/// elements of a list that every build has ([`list_lens`]).
 fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if let Some(count) = repeat_count(contents, sizes) {
         return count;
@@ -7106,7 +7814,51 @@ fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if has_top_level(contents, b';') {
         return 0;
     }
-    split_args(contents, 0, contents.len()).len()
+    list_lens(contents, &sizes.gates).0
+}
+
+/// The fewest elements a list has in a test build, and a number it never has more than, from its masked
+/// contents. An element under a `cfg` that needs more than `test` is not in every build, unless the predicate
+/// is one of `held`, the predicates of the test. Of an element under `cfg(unix)` and one under
+/// `cfg(not(unix))`, each build has one.
+fn list_lens(contents: &[u8], held: &[String]) -> (usize, usize) {
+    let elements = split_args(contents, 0, contents.len());
+    let gates: Vec<String> = elements.iter().filter_map(|&(from, to)| element_cfg(&contents[from..to])).filter(|gate| !held.contains(gate)).collect();
+    let count = |pred: &str| gates.iter().filter(|gate| *gate == pred).count();
+    let distinct: BTreeSet<&String> = gates.iter().collect();
+    // Masked text has no string contents, so `target_os = "…"` does not say which system it names. A pair
+    // starts at the predicate without `not`, so no element is in two pairs.
+    let first = |pred: &&String| !pred.contains('"') && !pred.starts_with("not(");
+    let paired: usize = distinct.into_iter().filter(first).map(|pred| count(pred).min(count(&format!("not({pred})")))).sum();
+    // Both elements of a pair are never there together.
+    (elements.len() - gates.len() + paired, elements.len() - paired)
+}
+
+/// The predicate of the `cfg` that can leave the list element `element` out of a test build, without
+/// whitespace, or an empty text for several of them or a `cfg` in a `cfg_attr`.
+fn element_cfg(element: &[u8]) -> Option<String> {
+    let mut rest = element.trim_ascii();
+    let mut found: Option<String> = None;
+    let in_test = |pred: &str| cfg_expr_value(pred, &|atom| (atom == "test").then_some(true));
+    while let Some(after) = rest.strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        let Some(close) = matching(after, 0) else { break };
+        let attribute = after[1..close].trim_ascii();
+        let name = attribute.iter().take_while(|&&c| is_ident(c)).count();
+        let pred = match &attribute[..name] {
+            b"cfg" => Some(norm(&attribute[name..]).strip_prefix('(').and_then(|pred| pred.strip_suffix(')')).unwrap_or_default().to_owned()),
+            b"cfg_attr" if !words(attribute, b"cfg", name, attribute.len()).is_empty() => {
+                let args = attribute[name..].trim_ascii().strip_prefix(b"(").and_then(|args| args.strip_suffix(b")")).unwrap_or_default();
+                let inactive = split_args(args, 0, args.len()).first().is_some_and(|&(from, to)| in_test(&norm(&args[from..to])) == Some(false));
+                (!inactive).then(String::new)
+            }
+            _ => None,
+        };
+        if let Some(pred) = pred.filter(|pred| in_test(pred) != Some(true)) {
+            found = Some(if found.is_some() { String::new() } else { pred });
+        }
+        rest = after[close + 1..].trim_ascii_start();
+    }
+    found
 }
 
 /// The count of a repetition `[x; N]` (a literal or a `const` of the file), from its masked
@@ -7262,6 +8014,12 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         "join",
         "keys",
         "values",
+        "is_subset",
+        "is_superset",
+        "is_disjoint",
+        "difference",
+        "intersection",
+        "union",
     ];
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let local = std::str::from_utf8(name).is_ok_and(plain_local);
@@ -7302,7 +8060,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             }
             target
         };
+        // A second `let` with a type (`let xs: Vec<_> = …`) replaces the local as `let xs = …` does.
+        let binding = prefix.strip_suffix(b"mut").map_or(prefix, <[u8]>::trim_ascii_end);
+        let rebound = after.starts_with(b":") && binding.strip_suffix(b"let").is_some_and(|head| !head.last().copied().is_some_and(is_ident));
         let assigned = plain_assign(method_call)
+            || rebound
             || destructured
             || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| method_call.starts_with(op.as_bytes()));
         let called = if method_call.first() == Some(&b'.') {
@@ -7399,6 +8161,9 @@ struct Sizes<'a> {
     /// The file's source, and the offset in it of the test body that offsets are relative to.
     src: &'a [u8],
     open: usize,
+    /// The masked `cfg` predicates of the test.
+    /// Masking string values can make an element gated for another OS count as present and suppress the lint.
+    gates: Vec<String>,
     /// The condition being checked: where its masked, whitespace-free text starts in memory, that
     /// text, and its string literals' contents in order.
     cond: RefCell<(usize, String, Vec<Vec<u8>>)>,
@@ -7767,10 +8532,8 @@ const SKIP_GUARDS_ANY_CASE: &[&str] = &[
     "joiner_test_faces",
     "mark_text(",
     "arabic_style",
-    "has_family",
     "variable_font",
     "fontdb",
-    ".face(",
     "covers(",
     "thai",
     "cjk",
@@ -7853,23 +8616,44 @@ fn opens_closure_or_fn(m: &[u8], open: usize, brace: usize) -> bool {
 /// why it returns; or its guard skips for a resource, a platform or a child process.
 fn skip_guard(file: &File, open: usize, at: usize, end: usize) -> bool {
     let m = &file.m;
-    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
-    let stmt = m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let line_end = find(m, b"\n", end).unwrap_or(m.len());
+    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
+    commented || uncommented_skip(file, file.src, open, at, end)
+}
+
+/// Where the statement whose block ends with the return at `at` starts.
+fn guard_statement(m: &[u8], open: usize, at: usize) -> usize {
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open)
+}
+
+/// [`skip_guard`] without its comments: the block asserts or prints first, or the guard skips for a
+/// resource, a platform or a child process. The names of those are read in `src`: the source, or the
+/// source without its comments.
+fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize) -> bool {
+    let m = &file.m;
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let asserted = macro_calls(m, block, at).iter().any(|c| is_assert_macro(&c.name));
     let printed = macro_calls(m, stmt, at).iter().any(|c| c.name.ends_with("print") || c.name.ends_with("println"));
-    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
-    if asserted || printed || commented {
-        return true;
-    }
-    let guard = norm(&file.src[stmt..end]);
+    let wide = &src[stmt.saturating_sub(250).max(open)..end];
+    asserted
+        || printed
+        || names_resource(&src[stmt..end])
+        || font_skip::asks_for_font(m, open, (stmt, end))
+        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
+        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
+}
+
+/// Whether the code asks for a resource that can be missing, the platform or a child process. For the
+/// fonts that it asks a font database for, see [`font_skip::asks_for_font`].
+fn names_resource(code: &[u8]) -> bool {
+    let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
-    let wide = &file.src[stmt.saturating_sub(250).max(open)..end];
     SKIP_GUARDS.iter().any(|g| guard.contains(g))
         || SKIP_GUARDS_ANY_CASE.iter().any(|g| lower.contains(g))
         || (lower.contains("fs::write(") && lower.contains(".is_err()"))
-        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
-        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
 fn env_gates(v: &View, ctx: &Ctx) -> Vec<Hit> {
@@ -12199,11 +12983,10 @@ fn arm_end(m: &[u8], from: usize) -> usize {
 /// Sibling arms exclude definite overwrites even when a loop could execute both arms.
 /// Possible-execution checks may instead follow that loop across iterations.
 fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
-    (from..at.saturating_sub(1)).filter(|&arrow| &m[arrow..arrow + 2] == b"=>").any(|arrow| {
-        let first = skip_ws(m, arrow + 2);
-        let Some(owner) = enclosing_open(m, arrow).filter(|&open| m[open] == b'{') else { return false };
-        let close = matching(m, owner).unwrap_or(m.len());
-        let last = block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(close));
+    name_scopes::binders(m).arms().iter().filter(|arm| from <= arm.arrow && arm.arrow + 1 < at).any(|arm| {
+        let first = skip_ws(m, arm.arrow + 2);
+        let Some((owner, close)) = arm.owner.filter(|&(open, _)| m[open] == b'{') else { return false };
+        let last = arm.end;
         first <= at && at < last && owner < to && to < close && !(first <= to && to < last) && !(may_repeat && in_shared_loop(m, from, owner, to))
     })
 }
@@ -12297,7 +13080,7 @@ fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, 
                     _ => block_after(b, kw + word.len()),
                 };
                 body.and_then(|(open, close)| {
-                    let count = if word == b"for" { literal_source_count(&b[kw..open]) } else { None };
+                    let count = if word == b"for" { literal_source_counts(&b[kw..open]).map(|(_, most)| most) } else { None };
                     (open < branch
                         && branch < close
                         && open < to
@@ -12378,7 +13161,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
+        block_like_close(b, other).is_some_and(|close| other <= to && to <= close) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -14089,127 +14872,19 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
 /// The function returns the offset of the innermost `for` whose pattern binds `name` at `before`,
 /// including the pattern itself.
 fn for_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    words(body, b"for", 0, before).into_iter().rev().find(|&at| {
-        // `in` is found as a word outside the pattern's brackets, so a line break around it still
-        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
-        let Some(kw) = words(body, b"in", at + 3, body.len()).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
-        let iter = skip_ws(body, kw + 2);
-        loop_body(body, iter)
-            .is_some_and(|(open, close)| (before < kw || open < before) && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw))
-    })
+    name_scopes::binders(body).for_at(name.as_bytes(), before)
 }
 
 /// This function returns the parameter-list offset of the innermost closure that binds `name` at
 /// `before`, including parameter declarations. `for_each(|n| assert_eq!(n, 1))` binds `n`.
 fn closure_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0;
-    while i < before.min(body.len()) {
-        if body[i] != b'|' {
-            i += 1;
-            continue;
-        }
-        // A closure's `|` follows an opening bracket, a separator, `=` or `move`; `a | b` and
-        // `a || b` follow an operand.
-        let lead = body[..i].trim_ascii_end();
-        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';')) || lead.ends_with(b"move");
-        let Some(close) = body[i + 1..].iter().position(|&c| c == b'|').map(|p| p + i + 1) else { break };
-        if !opens || close == i + 1 {
-            i = if opens { close + 1 } else { i + 1 };
-            continue;
-        }
-        let from = skip_ws(body, close + 1);
-        let end = match body.get(from) {
-            Some(b'{') => matching(body, from),
-            _ => {
-                // The expression body ends at the first `,`, `;` or closing bracket outside its own
-                // brackets; a turbofish (`forward::<u8, u16>(body)`) is skipped whole.
-                let (mut depth, mut k, mut end) = (0usize, from, None);
-                while k < body.len() {
-                    let next = skip_turbofish(body, k);
-                    if next != k {
-                        k = next;
-                        continue;
-                    }
-                    match body[k] {
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        b')' | b']' | b'}' => depth -= 1,
-                        b',' | b';' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                end
-            }
-        };
-        // A parameter's type (`|_: helper|`) binds nothing.
-        let binds = split_args(body, i + 1, close).into_iter().any(|(f, t)| pattern_binds(body, name.as_bytes(), f, t));
-        if binds && i < before && end.is_some_and(|end| before < end) {
-            found = Some(i);
-        }
-        i = close + 1;
-    }
-    found
+    name_scopes::binders(body).closure_at(name.as_bytes(), before)
 }
 
 /// This function returns the pattern, guard, or `=>` offset of the innermost match arm that binds
 /// `name` at `before`. `Some(n) => assert_eq!(n, 1)` binds `n`. `None => …` does not bind `n`.
 fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    for arrow in (0..body.len().saturating_sub(1)).filter(|&i| &body[i..i + 2] == b"=>") {
-        // The pattern runs back to the `{` or `,` that opens the arm, or to the `}` that ends the
-        // block body of the arm before it, which needs no comma.
-        let owner = enclosing_open(body, arrow);
-        let previous = (0..arrow.saturating_sub(1)).rev().find(|&at| &body[at..at + 2] == b"=>" && enclosing_open(body, at) == owner);
-        let floor = previous.and_then(|at| block_arm_end(body, skip_ws(body, at + 2))).unwrap_or(0);
-        let mut depth = 0usize;
-        let mut start = arrow;
-        while start > floor {
-            match body[start - 1] {
-                b'}' if depth == 0
-                    && enclosing_open(body, start - 1)
-                        .is_some_and(|open| matching(body, open) == Some(start - 1) && body[..open].trim_ascii_end().ends_with(b"=>")) =>
-                {
-                    break;
-                }
-                b')' | b']' | b'}' => depth += 1,
-                b'(' | b'[' | b'{' if depth == 0 => break,
-                b'(' | b'[' | b'{' => depth -= 1,
-                b',' if depth == 0 => break,
-                _ => {}
-            }
-            start -= 1;
-        }
-        // A guard (`Some(x) if x == n`) reads names; it does not bind them.
-        let guard = words(body, b"if", start, arrow).first().copied().unwrap_or(arrow);
-        if guard >= before {
-            if start <= before && pattern_binds(body, name.as_bytes(), start, guard) {
-                found = Some(start);
-            }
-            continue;
-        }
-        if !pattern_binds(body, name.as_bytes(), start, guard) {
-            continue;
-        }
-        // The arm's body: a block, or an expression up to the `,` or brace that ends the arm.
-        let from = skip_ws(body, arrow + 2);
-        let end = block_arm_end(body, from).or_else(|| {
-            let bound = owner.and_then(|open| matching(body, open)).unwrap_or(body.len());
-            Some(arm_end(body, from).min(bound))
-        });
-        if end.is_some_and(|end| before < end) {
-            // The binding starts at the guard, so a `let` inside the guard or the body is later.
-            found = Some(guard);
-        }
-    }
-    found
+    name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
@@ -15025,6 +15700,15 @@ struct Loaded<'a> {
     chain: &'a [String],
 }
 
+/// What [`declared_cfgs`] reads out of a file whatever module it looks for.
+struct Parent {
+    src: String,
+    m: Vec<u8>,
+    lines: Lines,
+    /// The file's `cfg` attributes, read on the first declaration that loads a module.
+    spans: OnceCell<Vec<CfgSpan>>,
+}
+
 /// The `cfg` predicates under which `src`, the file `parent`, loads `want`: those on the
 /// `mod <name>;` declarations that load it (by name, or through a `#[path]` override) and on the
 /// items, inline modules and file around them, with the 1-based lines of those declarations and
@@ -15033,8 +15717,13 @@ struct Loaded<'a> {
 /// declares its modules in its own directory, as a `mod.rs` or a crate root does. `via` keeps only
 /// the declarations that load `want` by name (`Named`) or through `#[path]` (`Path`).
 fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Via) -> Option<(Vec<String>, Vec<usize>)> {
-    let m = mask(src);
-    let lines = Lines::new(src);
+    // Every module a file declares is looked up in that file.
+    thread_local! {
+        static PARENTS: memo::Recent<Parent> = const { memo::Recent::new() };
+    }
+    let new = || Parent { src: src.to_owned(), m: mask(src), lines: Lines::new(src), spans: OnceCell::new() };
+    let read = PARENTS.with(|parents| parents.get(|known| known.src == src, new));
+    let (m, lines) = (read.m.as_slice(), &read.lines);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
     let mod_rs = owns_dir || owns_its_dir(parent);
     let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
@@ -15042,28 +15731,30 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
         default_dir = join_path(&default_dir, seg);
     }
     let (mut each, mut at_lines) = (vec![], vec![]);
-    // The file's `cfg` attributes, read on the first declaration that loads `want`.
-    let mut spans: Option<Vec<CfgSpan>> = None;
-    for at in words(&m, b"mod", 0, m.len()) {
-        let start = skip_ws(&m, at + 3);
+    for at in words(m, b"mod", 0, m.len()) {
+        let start = skip_ws(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
+        if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
+            continue;
+        }
+        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        // A declaration of another name loads `want` only through a path attribute.
+        if &m[start..end] != want.name.as_bytes() && !contains(&m[item..at], b"path") {
             continue;
         }
         // The conditions under which the inline modules around the declaration resolve to `want.chain`.
         let mut via_chain: Vec<Vec<String>> =
-            inline_routes(&m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
+            inline_routes(m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
         let inline_cond = match via_chain.len() {
             0 => continue,
             1 => via_chain.pop().filter(|k| !k.is_empty()).map(|k| format!("all({})", k.join(","))),
             _ => Some(format!("any({})", via_chain.iter().map(|k| format!("all({})", k.join(","))).collect::<Vec<_>>().join(","))),
         };
-        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         // A `cfg_attr` override loads its path where its condition holds, and the default (or a
         // plain `#[path]`) elsewhere.
-        let conditional = cfg_attr_paths(&m, src.as_bytes(), item, at);
+        let conditional = cfg_attr_paths(m, src.as_bytes(), item, at);
         let overrides_here = |rel: &str| override_path(dir, file, mod_rs, want.chain, rel) == want.path;
-        let fallback = match path_attr(&m, src.as_bytes(), item, at) {
+        let fallback = match path_attr(m, src.as_bytes(), item, at) {
             Some(rel) => via != Via::Named && overrides_here(&rel),
             None => {
                 via != Via::Path
@@ -15083,17 +15774,17 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
             (false, false, _) => Some(format!("any({})", selected.join(","))),
         };
         // Inner attributes cover the file, and [`cfgs_at`] reads them.
-        let attrs: Vec<CfgAttr> = cfg_attrs(&m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
+        let attrs: Vec<CfgAttr> = cfg_attrs(m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
         at_lines.push(lines.of(at));
         // Every line of a multiline attribute counts: an edit inside its predicate changes it.
         at_lines.extend(attrs.iter().flat_map(|a| lines.of(a.at)..=lines.of(a.end)));
         let mut preds: Vec<String> = attrs.iter().map(|a| a.pred.clone()).collect();
         if let Some(route) = route {
             preds.push(route);
-            at_lines.extend(lines.of(skip_ws(&m, item))..=lines.of(at));
+            at_lines.extend(lines.of(skip_ws(m, item))..=lines.of(at));
         }
         preds.extend(inline_cond);
-        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at)
+        for (p, a, e) in cfgs_at(read.spans.get_or_init(|| cfg_spans(m, src.as_bytes())), at)
             .into_iter()
             .filter(|(_, a, _)| !attrs.iter().any(|attr| attr.at == *a))
         {
@@ -15301,7 +15992,18 @@ fn join_path(base: &str, rel: &str) -> String {
 /// at most [`MAX_INLINE_ROUTES`] are kept.
 fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<String>)> {
     let mut routes: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
-    for open in (0..at).filter(|&open| m[open] == b'{' && matching(m, open).is_some_and(|close| close > at)) {
+    // The braces still open at `at`, outermost first.
+    let mut opens = vec![];
+    for (i, &c) in m.iter().enumerate().take(at) {
+        match c {
+            b'{' => opens.push(i),
+            b'}' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    for open in opens.into_iter().filter(|&open| matching(m, open).is_some()) {
         let head = m[..open].trim_ascii_end();
         let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
         let before = head[..head.len() - name].trim_ascii_end();
@@ -16436,14 +17138,62 @@ mod tests {
             "const NAMES: [&str; 2] = [\"a\", \"b\"];\n",
             "static NAMES: [u8; N] = [0; N];\nconst N: usize = 4;\n",
             "pub(crate) static mut NAMES: [u8; 1] = [0];\n",
+            "const NAMES: &[&str] = &[\"a\"];\n",
+            "static NAMES: &'static [(&str, [u8; 2])] = &[\n    (\"a\", [0; 2]),\n];\n",
         ] {
             let src = format!("{decl}{test}");
             assert_eq!(hits(&src), [], "{decl}");
         }
-        for decl in ["const NAMES: [&str; 0] = [];\n", "const NAMES: &[&str] = &[\"a\"];\n", "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n", ""] {
+        for decl in [
+            "const NAMES: [&str; 0] = [];\n",
+            "const NAMES: &[&str] = &[];\n",
+            "const NAMES: &[&str] = names();\n",
+            "const NAMES: &[&str] = &OTHER;\n",
+            "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n",
+            "",
+        ] {
             let src = format!("{decl}{test}");
             let line = src.lines().position(|l| l.contains("assert!")).map_or(0, |p| p + 1);
             assert_eq!(hits(&src), [(line, "all-unguarded")], "{decl}");
+        }
+        for (value, found) in [("[\"a\", \"b\"]", false), ("[]", true), ("names()", true)] {
+            let src = format!("#[test]\nfn t() {{\n    let names: [&str; _] = {value};\n    assert!(names.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!(hits(&src), want, "{value}");
+        }
+        // Elements that a `cfg` leaves out are not in every build.
+        for (value, found) in [
+            ("[#[cfg(windows)] \"a\"]", true),
+            ("[# [cfg(windows)] #[rustfmt::skip] \"a\", #[cfg(target_os = \"macos\")] \"b\"]", true),
+            ("[#[rustfmt::skip] #[cfg(windows)] \"a\"]", true),
+            ("[#[cfg_attr(not(test), cfg(unix))] \"a\"]", false),
+            ("[#[cfg_attr(test, cfg(unix))] \"a\"]", true),
+            ("[#[cfg_attr(unix, cfg(feature = \"x\"))] \"a\"]", true),
+            ("[#[cfg(target_os = \"linux\")] \"a\", #[cfg(not(target_os = \"macos\"))] \"b\"]", true),
+            ("[#[cfg(unix)] #[cfg(windows)] \"a\", #[cfg(not(unix))] \"b\"]", true),
+            ("[#[cfg(windows)] \"a\", \"b\"]", false),
+            ("[#[cfg(not(test))] \"a\"]", true),
+            ("[#[cfg(all(test, unix))] \"a\"]", true),
+            ("[#[cfg(test)] \"a\"]", false),
+            ("[#[cfg(any(test, unix))] \"a\"]", false),
+            ("[#[rustfmt::skip] \"a\"]", false),
+            ("[#[cfg_attr(unix, rustfmt::skip)] \"a\"]", false),
+            ("[#[cfg(unix)] \"a\", #[cfg(not(unix))] \"b\"]", false),
+        ] {
+            let table = format!("const NAMES: &[&str] = &{value};\n{test}");
+            let local = format!("#[test]\nfn t() {{\n    let NAMES: [&str; _] = {value};\n    assert!(NAMES.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!((hits(&table).as_slice(), hits(&local).as_slice()), (want, want), "{value}");
+        }
+        for (element, gate, count) in [("unix", "unix", 0), ("unix", "windows", 1), ("target_os = \"linux\"", "target_os = \"linux\"", 0)] {
+            let src = format!("const NAMES: &[&str] = &[#[cfg({element})] \"a\"];\n#[cfg({gate})]\n{test}");
+            assert_eq!(hits(&src).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a test for {gate} only");
+        }
+        let path = "crates/x/src/tests.rs";
+        let src = format!("const NAMES: &[&str] = &[#[cfg(unix)] \"a\"];\n{test}");
+        for (gate, count) in [("unix", 0), ("windows", 1)] {
+            let ctx = Ctx { module_cfgs: [(path.to_owned(), vec![gate.to_owned()])].into_iter().collect(), ..Ctx::default() };
+            assert_eq!(hits_in(path, &src, &ctx).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a module for {gate} only");
         }
         let shadowed = "const NAMES: [&str; 2] = [\"a\", \"b\"];\n#[test]\nfn t() {\n    let NAMES = items();\n    assert!(NAMES.iter().all(|n| valid(n)));\n}\n";
         assert_eq!(hits(shadowed), [(5, "all-unguarded")], "a local of the same name");
@@ -16920,7 +17670,36 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
+    }
+
+    #[test]
+    fn the_engines_test_crates_reach_the_helpers_they_share() {
+        let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
+        let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
+        let path = "crates/engine-tests-draw/src/cmd/align.rs";
+        let of = |shared: &str, src: &str| {
+            let files = [(shared, helper), (path, src), ("crates/y/src/tests.rs", test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+            Ctx { helpers: asserting_helpers(&files), ..Ctx::default() }
+        };
+        let including = format!("{test}include!(\"../../../engine/src/tests/support/cmd/align.rs\");\n");
+        let included = "crates/engine/src/tests/support/cmd/align.rs";
+        for (shared, src) in [("crates/engine-test-support/src/history.rs", test), (included, including.as_str())] {
+            let ctx = of(shared, src);
+            assert_eq!(hits_in(path, src, &ctx), [], "{shared}");
+            assert_eq!(hits_in("crates/y/src/tests.rs", test, &ctx), [(2, "no-assertion")], "{shared} is not a helper of another crate");
+        }
+        assert_eq!(hits_in(path, test, &of(included, test)), [(2, "no-assertion")], "a file that the crate does not include");
+        let files =
+            [(included, helper), (path, including.as_str()), ("crates/engine-tests-draw/src/cmd/sibling.rs", "pub fn same(a: u8, b: u8) {}\n")]
+                .map(|(p, s)| (p.to_owned(), s.to_owned()));
+        let ctx = Ctx { helpers: asserting_helpers(&files), ..Ctx::default() };
+        assert_eq!(hits_in(path, &including, &ctx), [], "the included `same` wins in its own module");
+        let own = format!("{test}fn same(a: u8, b: u8) {{\n    f(a, b);\n}}\n");
+        assert_eq!(hits_in(path, &own, &of("crates/engine-test-support/src/history.rs", &own)), [(2, "no-assertion")], "the crate's own `same` wins");
     }
 
     #[test]
@@ -17088,6 +17867,8 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/engine-tests-draw/src/cmd/live/mesh.rs",
+            "crates/engine-test-support/src/history.rs",
         ] {
             assert_eq!(hits_in(test_file, shipped, &ctx()), [(2, "sleep")], "{test_file}");
         }
@@ -20255,6 +21036,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_followed_to_the_base_through_the_hunks_before_it() {
+        // Two lines added after line 3, line 10 replaced, two lines deleted from line 20 on.
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        let lines = [(3, Some(3)), (4, None), (5, None), (6, Some(4)), (11, Some(9)), (12, None), (13, Some(11)), (21, Some(19)), (22, Some(22))];
+        for (line, base) in lines {
+            assert_eq!(base_line(diff, line), base, "line {line}");
+        }
+        assert_eq!(base_line("@@ -1,2 +0,0 @@\n-a\n-b\n", 1), Some(3), "the first lines are deleted");
+        assert_eq!(base_line("", 7), Some(7), "a file without a change");
+    }
+
+    #[test]
     fn deleting_the_first_attribute_changes_the_remaining_test() {
         let path = "crates/x/src/tests.rs";
         for (prefix, anchor) in [("", 0), ("fn before() {}\n", 1)] {
@@ -20737,7 +21530,9 @@ mod tests {
             "fn wait(q: &Q) {\n    while 3 > { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
         ];
         for src in polls {
-            assert_eq!(hits(src), [], "{src}");
+            // Some of these loops never give up, which `unbounded-wait` reports.
+            let found: Vec<_> = hits(src).into_iter().filter(|h| h.1 != "unbounded-wait").collect();
+            assert_eq!(found, [], "{src}");
         }
         let timed = [
             "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",
@@ -21219,6 +22014,72 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
+        let child = "crates/x/src/child.rs";
+        let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let cfgs = |lib: &str| {
+            let read = |p: &str| (p == "crates/x/src/lib.rs").then(|| lib.to_owned());
+            module_cfgs(&[child.to_owned()], &read, &Overrides::new())
+        };
+        let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+        assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
+        let repo = TempRepo::new("slow-loop");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let counted = |src: &str, lib: &str, base: Option<&str>| {
+            // The file has another name at the base when it is new.
+            let before = repo.join(if base.is_some() { child } else { "crates/x/src/other.rs" });
+            let _ = std::fs::remove_file(repo.join(child));
+            std::fs::write(before, base.unwrap_or_default()).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(child), src).unwrap();
+            let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            slow.iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        for (lib, base, lines, case) in [
+            ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
+            ("mod child;\n", Some(src), vec![], "it shipped at the base"),
+            ("#[cfg(unix)]\nmod child;\n", Some(src), vec![], "it shipped on some systems at the base"),
+            ("mod child;\n", None, vec![], "a new file, whose own lines count"),
+        ] {
+            assert_eq!(counted(src, lib, base), lines, "{case}");
+        }
+        // Blank lines at the start of the file count in both sources.
+        let blank = format!("\n\n{src}");
+        assert_eq!(counted(&format!("{blank}fn next() {{}}\n"), "mod child;\n", Some(&blank)), Vec::<usize>::new());
+        // An inline module of the file, which has the lines of the loop at the base too.
+        let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
+        for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
+            assert_eq!(counted(&inline(""), "mod child;\n", Some(&inline(attr))), lines, "{attr}");
+        }
+        // The same loop also ships in another module at the base, and only the one in `old` is new.
+        let twice = |attr: &str| format!("{}mod new {{\n{src}}}\n", inline(attr));
+        assert_eq!(counted(&twice(""), "mod child;\n", Some(&twice("#[cfg(test)]\n"))), [3]);
+        // The change also takes the loop that shipped away, which has the same line.
+        let gone = |attr: &str, end: &str| format!("{}{}", inline(attr), src.replace("s.find('b') {", end));
+        assert_eq!(counted(&gone("", "9 {"), "mod child;\n", Some(&gone("#[cfg(test)]\n", "s.find('b') {"))), [3]);
+        // A module with another name has the loop it had.
+        let renamed = inline("").replace("mod old", "mod new");
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&inline(""))), Vec::<usize>::new());
+        // So does one that takes the name of a module that the change removes.
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("{}mod new {{}}\n", inline("")))), Vec::<usize>::new());
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("mod new {{}}\n{}", inline("")))), Vec::<usize>::new());
+        // The module that shipped the loop goes, and the one that only test builds had ships it under
+        // another name. In the other order, the test code goes and the loop that shipped stays.
+        let module = |attr: &str, name: &str, before: &str| format!("{attr}mod {name} {{\n{before}{src}}}\n");
+        let (tested, note) = ("#[cfg(test)]\n", "fn note() {}\n");
+        let promoted = module("", "a", "") + &module(tested, "t", note);
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&promoted)), [4]);
+        let kept = module("", "a", note) + &module(tested, "t", "");
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&kept)), Vec::<usize>::new());
+        let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
+        assert_ne!(src, allowed);
+        assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
     }
 
     #[test]
@@ -24964,6 +25825,26 @@ set_modified(r#"a"b"#, later);"##;
             [],
             "a stored closure with a trailing comma never runs"
         );
+    }
+
+    #[test]
+    fn a_loop_over_elements_under_a_cfg_may_not_run() {
+        let counts = |source: &str| {
+            let head = format!("for x in {source} ");
+            (literal_source_yields(head.as_bytes()), literal_source_counts(head.as_bytes()))
+        };
+        assert_eq!(counts("[a, b]"), (Some(true), Some((2, 2))));
+        assert_eq!(counts("[]"), (Some(false), Some((0, 0))));
+        assert_eq!(counts("[a; 3]"), (Some(true), Some((3, 3))));
+        assert_eq!(counts("[#[cfg(unix)] a]"), (None, Some((0, 1))));
+        assert_eq!(counts("[#[cfg(unix)] |a: u8, b: u8| a == b]"), (None, Some((0, 1))));
+        assert_eq!(counts("[# [cfg(unix)] #[rustfmt::skip] move |a: u8, b: u8| a == b, other]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] 1 | 2, 3 | 4]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] a, b]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("&[#[cfg(unix)] a, #[cfg(not(unix))] b]"), (Some(true), Some((1, 1))));
+        assert_eq!(counts("[#[cfg(test)] a, b]"), (Some(true), Some((2, 2))));
+        let twice = "[#[cfg(unix)] a, #[cfg(not(unix))] b, #[cfg(not(not(unix)))] c, #[cfg(not(windows))] d]";
+        assert_eq!(counts(twice), (Some(true), Some((1, 3))), "one element is in one pair");
     }
 
     #[test]

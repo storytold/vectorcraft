@@ -61,7 +61,7 @@ enum Action {
 }
 
 /// The presets as list rows, keyed by position.
-struct Labels<'a>(&'a [String]);
+struct Labels<'a>(&'a [Preset]);
 
 impl DisplayOrder<usize> for Labels<'_> {
     fn len(&self) -> usize {
@@ -73,7 +73,7 @@ impl DisplayOrder<usize> for Labels<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|name| Cow::Borrowed(name.as_str()))
+        self.0.get(at).map(list_label)
     }
 }
 
@@ -122,7 +122,7 @@ impl StackDialog for Manager {
         let at = shown(&list.presets, &self.selected);
         let Some(preset) = list.presets.get(at) else { return Some(DialogResult::Cancel) };
         let (builtin, any_saved) = (preset.3, list.presets.iter().any(|p| !p.3));
-        let labels: Vec<String> = list.presets.iter().map(list_label).collect();
+        let labels = Labels(&list.presets);
         let (data, action) = (&self.data, &mut self.action);
         let dialog = Dialog::new(tl!("Tracing Presets")).buttons([FooterButton::new(tl!("Close"), DialogRole::Cancel)]);
         let shown = dialog.show(ui, |ui, _| {
@@ -134,7 +134,7 @@ impl StackDialog for Manager {
                         .select(SelectMode::Single)
                         .max_rows(LIST_ROWS)
                         .selection(Bind::given(Selection::single(at)))
-                        .show_items(ui, &Labels(&labels), &mut |&k, _| ListRow::new(labels[k].clone()));
+                        .show_items(ui, &labels, &mut |&k, _| ListRow::new(list_label(&list.presets[k]).into_owned()));
                     for event in out.events {
                         if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                             && let Some(p) = keys.last().and_then(|&k| list.presets.get(k))
@@ -158,7 +158,7 @@ impl StackDialog for Manager {
                     });
                 });
                 Stack::new().id_salt("presets-details").show(ui, |ui, _| {
-                    Text::new(list_label(preset)).role(TypeRole::BodyStrong).show(ui);
+                    Text::new(list_label(preset).into_owned()).role(TypeRole::BodyStrong).show(ui);
                     // The selected preset's settings, as the editor shows them, to read only: edits land in a copy.
                     let mut params = preset.1.clone();
                     // PLAN: the rows components take no `enabled` prop; the scope's `Ui` is disabled for them.
@@ -218,16 +218,16 @@ fn shown(all: &[Preset], selected: &str) -> usize {
 
 /// A preset's name as the list shows it: a built-in one translated and in brackets, a saved one as
 /// the user named it.
-fn list_label(p: &Preset) -> String {
-    if p.3 { format!("[{}]", image_trace::preset_label(&p.0)) } else { p.0.clone() }
+fn list_label(p: &Preset) -> Cow<'_, str> {
+    if p.3 { Cow::Owned(format!("[{}]", image_trace::preset_label(&p.0))) } else { Cow::Borrowed(&p.0) }
 }
 
 /// Once per frame: does what a manager button asked for, keeps the manager's list current, and
 /// acts on the answer of the Replace question.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     answer_replace(app);
-    let Some((action, current)) = with_manager(app, |m| (m.action.take(), m.current())) else { return };
-    if let Some(action) = action {
+    let Some(work) = with_manager(app, |m| m.action.take().map(|action| (action, m.current()))) else { return };
+    if let Some((action, current)) = work {
         if let Err(e) = run(app, action, &current) {
             app.status(e);
         }

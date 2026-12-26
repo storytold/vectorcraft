@@ -3,6 +3,8 @@
 The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers **Linear**,
 **Angular**, **Radial** and **Tool Options…** (double-clicking the tool opens Tool Options too).
 The floating strip's placement area excludes the scroll bar strips in modes that show them.
+Switching between Linear, Angular and Radial keeps the strip's width stable. On narrow canvases the
+hint wraps and Tool Options moves onto a separate row when necessary (#12002, #12107).
 
 - **Linear:** hover a path segment and drag outwards: releasing places the dimension. Or click two
   points (anchors snap, Shift constrains to 45°), then click to place. A click within 8 pixels of
@@ -145,7 +147,8 @@ pixels, centimetres, metres, feet, yards), precision (0–6 decimals), scale, th
 extension lines (weight, type, colour, arrows), and the text (font, size, colour, position and
 alignment). **Position** is **Away from the Line** (the label on the far side of the dimension line
 from the object) or **Between Line and Object**; **Alignment** is **Left**, **Center** or
-**Right** along the line. **Save** keeps them for new dimensions; existing ones don't change.
+**Right** along the line. **Save** keeps them for new dimensions; existing ones don't change. Confirming a control applies its
+choice. Escape dismisses the control and retains its opening value (#9742).
 
 **Arrow Style** lists **Filled**, **Open**, **Tick** and **None**, then every other built-in
 arrowhead of the Stroke panel, each with a drawn preview before its name. Custom arrowheads are not
@@ -157,8 +160,15 @@ Scale means **drawing : real size**, independent of zoom. At **1:10** a 1 in lin
 labelled 10 in; at **10:1**, 0.1 in. It scales lengths, not angles or the size of text and arrows.
 
 **Properties** shows a selected dimension's units, precision, line, arrows, text size, colour,
-position and alignment; changing one changes that dimension. **Apply to All** gives every
+position and alignment; changing one changes that dimension. Extension-line weight and color have independent controls (#8292).
+**Apply to All** gives every
 dimension in the document its style; **Set as Default** makes it the style of new dimensions.
+
+In a CMYK document, a dimension's line, extension-line and label colors retain their stored ink
+values when the option colors stay the same, even if the document's color settings change. Changing
+an option color converts it through the active settings, except that a new exact black uses 100% K
+only. Explicit profile conversions convert the saved inks along with the art. Existing dimensions
+saved without ink values acquire them when redrawn (#13204).
 
 Measurements follow the art they measure through moves, scaling and anchor and handle edits,
 undo and redo included. When the art is reflected, the line of a linked linear dimension goes to
@@ -215,7 +225,8 @@ another document.
   `preview` measures such a dimension between the points themselves. `offset` is the distance of
   the dimension line from the first point: along the left normal of a → b for an aligned
   dimension, downward for a horizontal one and leftward for a vertical one. A negative offset goes
-  the other way.
+  the other way. An angular dimension sourced from a linked vertex anchor can use the vertex's
+  resolved position without supplying a duplicate top-level coordinate (#9031).
 - `dimension.update`: restyle or move existing dimensions, or change the orientation of linear
   ones. A new orientation keeps the line on the side of the points it was on. For a dimension of
   a whole path, a new orientation that would put the line more than 1,000,000 pt from its first
@@ -234,3 +245,11 @@ Recipes live on ordinary groups (the node's `dimension` field); rendering and ex
 generated children. Commands check options and bounds before changing anything. Linked
 dimensions refresh inside `Session::edit`, sharing the source edit's undo step; documents without
 any (`Document::dimensions` unset) skip that refresh.
+
+## Pending changes (2026-12-22 UTC)
+
+The command contract describes main. Contributor PR #10314 proposes inside, outside and automatic
+arrowhead positions for short linear dimensions. PR #13100 proposes an opt-in setting for
+per-document units, precision and scale. PR #13172 proposes CMYK-accurate display colors for
+Dimension swatches. PR #13306 proposes clearing idle hover guidance when the pointer leaves the
+canvas or moves under the interface. These remain open at this date.

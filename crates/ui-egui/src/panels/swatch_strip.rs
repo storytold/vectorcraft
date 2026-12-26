@@ -9,6 +9,10 @@
 //! sets the stroke (`paint.setStroke`).
 //! Neither changes which of the Fill and Stroke proxies is active.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
 use craft::theme::Srgba;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::overlay::offer_context_menu;
@@ -17,7 +21,9 @@ use craft::ui::layout_components::{Row, Stack};
 use egui::{Event, PointerButton, Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::Document;
 
+use super::color::indicator_color;
 use super::srgba;
 use crate::VectorcraftApp;
 
@@ -32,14 +38,18 @@ struct Chip {
 }
 
 /// The None chip, then each color swatch of the active document in the Swatches panel's order (the swatches outside
-/// any color group, then each group's), shown in the color its art shows. Gradient and pattern swatches are left out.
+/// any color group, then each group's), shown in the color its art shows: in a CMYK document, an out-of-gamut color as
+/// its nearest CMYK reproduction. Gradient and pattern swatches are left out.
 fn chips(app: &VectorcraftApp) -> Vec<Chip> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let d = &st.doc;
     let index = super::swatches::index_of(app);
     let none = Chip { name: tl!("None").to_owned(), color: None, params: json!({"none": true}) };
     let swatches = d.swatches_iter().filter_map(|s| match super::swatches::shown(d, &index, s).0 {
-        Paint::Solid { color, .. } => Some(Chip { name: s.name.clone(), color: Some(srgba(&color)), params: json!({"swatch": s.name}) }),
+        Paint::Solid { color, .. } => {
+            let color = srgba(&indicator_color(app, color));
+            Some(Chip { name: s.name.clone(), color: Some(color), params: json!({"swatch": s.name}) })
+        }
         _ => None,
     });
     std::iter::once(none).chain(swatches).collect()
@@ -52,18 +62,24 @@ fn apply(app: &mut VectorcraftApp, chip: &Chip, stroke: bool) {
     app.run(if stroke { "paint.setStroke" } else { "paint.setFill" }, params).ok();
 }
 
-/// The panel's body.
-pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.active().is_none() {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
-        return;
-    }
+/// Chip presentation and the stable control keys can be reused while their inputs stay the same.
+struct StripDisplay {
+    chips: Vec<Chip>,
+    keys: Vec<String>,
+}
+
+struct HeldDisplay {
+    document: Weak<Document>,
+    stamp: (u64, u64, u64, crate::i18n::Lang),
+    display: Rc<StripDisplay>,
+}
+
+fn build_display(app: &VectorcraftApp, uid: u64) -> StripDisplay {
     let chips = chips(app);
     // Each chip is keyed by its document and the paint it sends, so a swatch that moves in the list between a press
     // and its release keeps its control, and a release in another document reaches none of this one's chips. Chips
     // that send the same paint (two swatches with one name, which an opened file can hold) are numbered in list order,
     // so each keeps a control of its own.
-    let uid = app.session.active().map_or(0, |st| st.uid);
     let mut seen = std::collections::HashMap::<String, usize>::new();
     let keys: Vec<String> = chips
         .iter()
@@ -75,6 +91,42 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             key
         })
         .collect();
+    StripDisplay { chips, keys }
+}
+
+fn display(app: &VectorcraftApp) -> Option<Rc<StripDisplay>> {
+    thread_local! {
+        static HELD: RefCell<Option<HeldDisplay>> = const { RefCell::new(None) };
+    }
+    let Some(st) = app.session.active() else {
+        HELD.with(|held| *held.borrow_mut() = None);
+        return None;
+    };
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return Some(Rc::new(build_display(app, st.uid)));
+    }
+    let stamp = (st.uid, st.revision, super::color_key(), crate::i18n::current());
+    Some(HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(&st.doc)
+            && cached.stamp == stamp
+        {
+            return Rc::clone(&cached.display);
+        }
+        let display = Rc::new(build_display(app, st.uid));
+        *held = Some(HeldDisplay { document: Arc::downgrade(&st.doc), stamp, display: Rc::clone(&display) });
+        display
+    }))
+}
+
+/// The panel's body.
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(display) = display(app) else {
+        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        return;
+    };
+    let StripDisplay { chips, keys } = display.as_ref();
     let mut picked = None;
     // A secondary-button release in this frame: the chips' context requests then come from the pointer, which the
     // press tracking below handles, rather than from Shift+F10, the Menu key or a screen reader.
@@ -85,7 +137,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut hits: Vec<Option<Rect>> = vec![None; chips.len()];
     Stack::new().id_salt(ID).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         Row::new().fill_width().wrap(true).show(ui, |ui, _| {
-            for (at, (chip, key)) in chips.iter().zip(&keys).enumerate() {
+            for (at, (chip, key)) in chips.iter().zip(keys).enumerate() {
                 let swatch = match chip.color {
                     Some(color) => Swatch::new(chip.name.clone(), color),
                     None => Swatch::optional(chip.name.clone(), None::<Srgba>),
@@ -107,23 +159,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A right-click sets the stroke when its press and its release both land on the same chip. The swatch's context
     // request counts any secondary release over it, wherever the press began, so the strip tracks the press itself.
     let press_id = ui.scope_id().with((ID, "secondary-press"));
-    let laid_out: Vec<(Rect, String)> = hits.iter().zip(&keys).filter_map(|(r, k)| r.map(|r| (r, k.clone()))).collect();
     // A container's measuring run shows the strip in an invisible sizing pass with the same id and input before the
     // frame's real run; it leaves the remembered press alone, so the real run's release still finds it.
     if !ui.is_sizing_pass() {
         let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<String>>(press_id)).flatten();
-        for event in ui.input(|i| i.events.clone()) {
-            if let Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } = event {
-                // A chip under another layer (a popup, a floating panel) does not take the event.
-                let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
-                let key = if on_layer { laid_out.iter().find(|(r, _)| r.contains(pos)).map(|(_, k)| k.clone()) } else { None };
-                if pressed {
-                    pressed_on = key;
-                } else if let Some(k) = pressed_on.take()
-                    && key.as_ref() == Some(&k)
-                {
-                    picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
-                }
+        let secondary_events: Vec<_> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } => Some((*pos, *pressed)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (pos, pressed) in secondary_events {
+            // A chip under another layer (a popup, a floating panel) does not take the event.
+            let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+            let key = if on_layer { hits.iter().zip(keys).find_map(|(rect, key)| rect.filter(|r| r.contains(pos)).map(|_| key)) } else { None };
+            if pressed {
+                pressed_on = key.cloned();
+            } else if let Some(k) = pressed_on.take()
+                && key == Some(&k)
+            {
+                picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
             }
         }
         ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
@@ -476,6 +534,27 @@ mod tests {
             Node::Split { first, second, .. } => above(first, upper, lower) || above(second, upper, lower),
             _ => false,
         }
+    }
+
+    /// In a CMYK document a chip shows an out-of-gamut swatch as its nearest CMYK reproduction; a click sets the
+    /// swatch's own color. An RGB document's chip shows the swatch's color.
+    #[test]
+    fn a_cmyk_documents_chips_show_printable_colors() {
+        use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+        use vectorcraft_color::Color;
+
+        let blue = Color::rgb8(0, 0, 255);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert_shown_printable(&mut panel, blue, 1);
+        panel.click("Vivid Blue");
+        assert_eq!(paints(&panel).0.color(), Some(blue), "the click sets the stored color");
+
+        panel.app().run("file.documentColorMode", json!({"mode": "rgb", "convert": false})).unwrap();
+        panel.frame();
+        assert_eq!(previews_of(&mut panel, blue), 1, "an RGB document shows the blue itself");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+Drawing Spacing Guides adds an opt-in VectorCraft drawing aid under Preferences › Smart Guides. While drawing a page-aligned rectangle or ellipse from a corner, the dragged edge can match nearby gaps without moving the press corner. Smart Guides and Spacing Guides must both be on. Shift and Alt keep their usual sizing behavior, and Space moves the shape at its current size.

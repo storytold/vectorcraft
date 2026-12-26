@@ -1,12 +1,12 @@
 //! The Parametric Shape panel (Path Precision Tools): the selected parametric shape's numbers as
-//! fields (kind, count, size, rotation, the kind's own values, corner radius), edited with
+//! fields (kind, count, size, rotation, the kind's own values, corner radius, slice angles), edited with
 //! `addon.pathtools.shape.set`; with no shape selected, the same fields set the Parametric Shape
 //! Tool's next shape (`tool.setOption`). Convert turns selected plain shapes into parametric ones.
 //! Canceling a field edit or a Shape choice restores its opening value: on a selected shape the
 //! edit is one undo step that the cancel takes back, and the tool's next shape keeps its option.
 //! For the tool's next shape, a highlighted Shape entry applies only once it is chosen.
 
-use craft::behavior::EditEvents;
+use craft::behavior::{EditEvent, EditEvents, GestureId};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::{Divider, Text};
@@ -20,6 +20,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::parametric_shape::{self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read};
 
 use super::{row, run};
+use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event};
 use crate::panels::empty_state;
@@ -93,15 +94,37 @@ fn number(events: EditEvents<Option<f64>>, to: impl Fn(f64) -> Value) -> EditEve
     events.map(|v| v.map(&to))
 }
 
-/// Runs `addon.pathtools.shape.set` with `p` on the selected shape `id`.
-fn set(app: &mut VectorcraftApp, id: NodeId, p: &Value) {
+/// The W or H gesture in progress and the point its values keep in place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Resize {
+    gesture: GestureId,
+    /// The `reference` of `addon.pathtools.shape.set`; none keeps the shape's center.
+    reference: Option<usize>,
+}
+
+/// The `reference` a W or H value of `gesture` sends. The Transform panel and the Control bar share
+/// one reference point locator, and W and H keep the point of the shape's bounding box chosen there
+/// in place. With anchors direct-selected the locator shows their box, so the shape keeps its center
+/// instead (none). Each value of a gesture keeps the point its first one kept: that one clears the
+/// direct-selected anchors.
+fn resize_reference(app: &mut VectorcraftApp, gesture: Option<GestureId>) -> Option<usize> {
+    if let Some(resize) = app.ui.parametric_shape_resize.filter(|resize| Some(resize.gesture) == gesture) {
+        return resize.reference;
+    }
+    let reference = (!anchors_selected(app)).then_some(app.ui.transform_panel.reference_point);
+    app.ui.parametric_shape_resize = gesture.map(|gesture| Resize { gesture, reference });
+    reference
+}
+
+/// Runs `addon.pathtools.shape.set` with `p`, a value of `gesture` or a step of its own (none), on
+/// the selected shape `id`.
+fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Value) {
     let mut p = p.clone();
     p["id"] = json!(id.0);
-    // The Transform panel and the Control bar share one reference point locator. W and H
-    // keep the point of the shape's bounding box chosen there in place. With anchors
-    // direct-selected the locator shows their box, so the shape keeps its center instead.
-    if p.get("width").or_else(|| p.get("height")).is_some() && !anchors_selected(app) {
-        p["reference"] = json!(app.ui.transform_panel.reference_point);
+    if p.get("width").or_else(|| p.get("height")).is_some()
+        && let Some(reference) = resize_reference(app, gesture)
+    {
+        p["reference"] = json!(reference);
     }
     run(app, "addon.pathtools.shape.set", p);
 }
@@ -126,7 +149,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Entry::new(k, tl!(label))
         })
         .collect();
-    let kind = |ui: &mut Ui| Some(Select::new(tl!("Shape"), Bind::given(s.kind), &entries).show(ui).events.map(|k| Some(json!({ "kind": k.id() }))));
+    let focus = options_focus::take(app, ui, tool::ID);
+    let kind = |ui: &mut Ui| {
+        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries);
+        let select = match focus {
+            Some(focus) => select.request_focus(focus),
+            None => select,
+        };
+        Some(select.show(ui).events.map(|k| Some(json!({ "kind": k.id() }))))
+    };
     let shape = row(ui, "Shape", "parametric-shape-kind", kind).unwrap_or_default();
     if s.kind.counted() {
         let count = |ui: &mut Ui| {
@@ -147,6 +178,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(number(field.fixed_decimals(1).show(ui).edit.events, |v| json!({ "rotation": v })))
     };
     edits.extend(row(ui, "Rotation", "parametric-shape-rotation", rotation));
+    if s.kind.slices() {
+        for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
+            let angle = |ui: &mut Ui| {
+                let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
+                Some(number(field.fixed_decimals(1).show(ui).edit.events, |angle| json!({ key: angle })))
+            };
+            edits.extend(row(ui, label, key, angle));
+        }
+    }
     // The kind's own values, as percentages of their fraction.
     for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
         let Some(r) = range else { continue };
@@ -165,15 +205,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     let convert = clicked(&Button::new(tl!("Convert to Parametric Shape")).sizing(Sizing::FillWidth).enabled(plain).show(ui));
+    let sliced = app.session.active().is_some_and(|st| {
+        st.selection.objects.iter().any(|id| st.doc.is_editable(*id) && st.doc.node(*id).and_then(read).is_some_and(|shape| shape.sliced()))
+    });
+    let reverse = clicked(&Button::new(tl!("Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
+    let duplicate = clicked(&Button::new(tl!("Duplicate and Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
     match id {
         // One undo step per gesture; a cancel reverts it.
         Some(id) => {
             for event in shape.iter().chain(edits.iter().flatten()) {
                 apply_event(app, event, &EditPath::Scope, &mut |app, p: &Option<Value>, _| {
                     if let Some(p) = p {
-                        set(app, id, p);
+                        set(app, id, event.id(), p);
                     }
                 });
+                if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+                    app.ui.parametric_shape_resize.take_if(|resize| Some(resize.gesture) == event.id());
+                }
             }
         }
         // The value each field holds after its events: a cancel's is the opening value. A Shape entry
@@ -186,6 +234,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if convert {
         run(app, "addon.pathtools.shape.convert", json!({}));
+    } else if reverse {
+        run(app, "addon.pathtools.shape.reverseSlice", json!({}));
+    } else if duplicate {
+        run(app, "addon.pathtools.shape.duplicateReverseSlice", json!({}));
     }
 }
 
@@ -199,7 +251,7 @@ mod tests {
 
     /// The text fields with what each test types: the tool kind that shows the field, its label, its option key and
     /// the text typed.
-    const TYPED: [(&str, &str, &str, &str); 7] = [
+    const TYPED: [(&str, &str, &str, &str); 9] = [
         ("gear", "W", "width", "160"),
         ("gear", "H", "height", "40"),
         ("gear", "Count", "count", "9"),
@@ -207,6 +259,8 @@ mod tests {
         ("gear", "Tooth Height", "a", "50"),
         ("arrow", "Shaft", "b", "70"),
         ("gear", "Corner Radius", "radius", "7"),
+        ("ellipse", "Slice Start", "sliceStart", "30"),
+        ("ring", "Slice End", "sliceEnd", "120"),
     ];
 
     fn app(kind: &str) -> VectorcraftApp {
@@ -246,6 +300,15 @@ mod tests {
         crate::canvas::dispatch(app, &PointerEvent::new(PointerKind::DoubleClick, 150.0, 150.0), view);
         let (_, shape) = selected(app).expect("the double-click places a selected parametric shape");
         shape
+    }
+
+    #[test]
+    fn slice_fields_are_available_for_shapes_that_slice() {
+        for (kind, visible) in [("rectangle", true), ("ellipse", true), ("polygon", true), ("star", true), ("ring", true), ("gear", false)] {
+            let panel = Panel::new(app(kind), show);
+            assert_eq!(panel.shows("Slice Start"), visible, "{kind}");
+            assert_eq!(panel.shows("Slice End"), visible, "{kind}");
+        }
     }
 
     #[test]
@@ -350,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_shape_field_left_empty_ends_its_undo_step() {
+    fn a_selected_shape_field_left_empty_leaves_no_undo_step() {
         let (app, id) = app_with_shape("gear");
         let mut panel = Panel::new(app, show);
         let undo = undo_len(&panel.app());
@@ -367,9 +430,83 @@ mod tests {
         panel.frame();
         let mut app = panel.app();
         assert_eq!(shape_of(&app, id), before, "an emptied field puts back the width from before the typing");
-        assert_eq!(undo_len(&app), undo + 1, "the edit is one undo step");
+        assert_eq!(undo_len(&app), undo, "the shape is as it began, so no undo step is left");
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        assert_eq!(undo_len(&app), undo + 2, "the next edit is a step of its own");
+        assert_eq!(undo_len(&app), undo + 1, "the next edit is a step of its own");
+    }
+
+    /// `app_with_shape("gear")` with one of its anchors direct-selected and the top-left reference point chosen.
+    fn app_with_selected_anchor() -> (VectorcraftApp, NodeId) {
+        let (mut app, id) = app_with_shape("gear");
+        app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        app.ui.transform_panel.reference_point = 0;
+        assert!(anchors_selected(&app));
+        (app, id)
+    }
+
+    /// The first value of a size edit clears the direct-selected anchors, and the later ones still keep the
+    /// shape's center. The next edit keeps the reference point, which the locator then shows on the shape's box.
+    #[test]
+    fn every_value_of_a_size_edit_keeps_the_center_with_anchors_direct_selected() {
+        for label in ["W", "H"] {
+            let (app, id) = app_with_selected_anchor();
+            let mut panel = Panel::new(app, show);
+            let before = shape_of(&panel.app(), id);
+            let size = |shape: &ParametricShape| if label == "W" { shape.width } else { shape.height };
+            let undo = undo_len(&panel.app());
+            panel.click_role(label, Role::SPIN_BUTTON);
+            for value in [160.0, 40.0, 120.0] {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(&value.to_string());
+                panel.frame();
+                let typed = shape_of(&panel.app(), id);
+                assert!((size(&typed) - value).abs() < 1e-6, "{label} changes the shape while typing: {typed:?}");
+                assert!(typed.center.distance(before.center) < 1e-6, "{label} {value}: the center moved to {:?}", typed.center);
+            }
+            assert!(!anchors_selected(&panel.app()), "{label}: the edit clears the direct-selected anchors");
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            let was = {
+                let mut app = panel.app();
+                let committed = shape_of(&app, id);
+                assert!(committed.center.distance(before.center) < 1e-6, "{label}: Enter keeps the center: {committed:?}");
+                assert_eq!(undo_len(&app), undo + 1, "{label}: the edit is one undo step");
+                assert!(app.ui.parametric_shape_resize.is_none(), "{label}: Enter ends the resize");
+                app.selection_box().unwrap().reference_point(0)
+            };
+            panel.type_into(label, "60");
+            let mut app = panel.app();
+            let next = shape_of(&app, id);
+            assert!((size(&next) - 60.0).abs() < 1e-6, "{label}: the next edit resizes the shape: {next:?}");
+            let moved = app.selection_box().unwrap().reference_point(0).distance(was);
+            assert!(moved < 1e-6, "{label}: the next edit moved the reference point {moved} pt");
+            assert!(next.center.distance(before.center) > 1.0, "{label}: the next edit moves the center: {next:?}");
+        }
+    }
+
+    #[test]
+    fn an_emptied_or_canceled_size_field_puts_back_the_shape_with_anchors_direct_selected() {
+        for cancel in [false, true] {
+            let (app, id) = app_with_selected_anchor();
+            let mut panel = Panel::new(app, show);
+            let before = shape_of(&panel.app(), id);
+            panel.click_role("W", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("160");
+            panel.frame();
+            assert_ne!(shape_of(&panel.app(), id), before, "W changes the shape while typing");
+            if cancel {
+                panel.key(Key::Escape, Modifiers::NONE);
+            } else {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.key(Key::Backspace, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+            }
+            panel.frame();
+            let app = panel.app();
+            assert_eq!(shape_of(&app, id), before, "the shape is where and as large as it was, canceled: {cancel}");
+            assert!(app.ui.parametric_shape_resize.is_none(), "the resize ends, canceled: {cancel}");
+        }
     }
 
     #[test]

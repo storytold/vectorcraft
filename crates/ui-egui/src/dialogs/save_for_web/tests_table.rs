@@ -299,6 +299,39 @@ fn a_picked_color_becomes_a_shift_and_cancel_shifts_nothing() {
     assert_eq!(app.web_export.table["shifted"], json!({"#0000ff": "#00ff00"}));
 }
 
+/// The Color Picker of a color table cell draws a CMYK document's swatches in their own colors, as the pick becomes a
+/// web color.
+#[test]
+fn a_table_cells_picker_draws_swatches_as_the_web_shows_them() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-swatch-view");
+    let (mut app, _) = app(&dir, false);
+    let vivid = vectorcraft_color::Color::rgb8(3, 7, 250);
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid", "color": vivid.to_hex(), "keepModel": true})).unwrap();
+    app.run("shape.rectangle", json!({"x": 40, "y": 0, "width": 20, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    for (k, v) in [("format", json!("gif")), ("antiAlias", json!("none")), ("dither", json!("none"))] {
+        set(&mut app, k, v);
+    }
+    let ctx = app.ui_ctx.clone().expect("the app has a window");
+    crate::dialogs::host::pump(&mut app, &ctx);
+    let printable = crate::panels::color::indicator_color(&app, vivid);
+    assert_ne!(printable.to_hex(), vivid.to_hex(), "the color is outside the CMYK gamut");
+
+    let picker = open_cell(&mut app, &ctx, "#ffffff");
+    host(&app).with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+    app_frame(&mut app, &ctx, vec![]);
+    let raw = egui::RawInput { time: Some(ctx.input(|i| i.time) + 0.05), focused: true, ..Default::default() };
+    let shapes = crate::testing::app_frame(&mut app, &ctx, raw).shapes;
+    let fills = |color: vectorcraft_color::Color| {
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        let fill = egui::Color32::from_rgb(r, g, b);
+        shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(rect) if rect.fill == fill)).count()
+    };
+    assert_eq!((fills(vivid), fills(printable)), (1, 0), "the swatch's own color and its printable one");
+}
+
 /// Done right after the Color Picker's OK, before the dialog draws again, remembers the picked shift.
 #[test]
 fn done_right_after_the_color_picker_remembers_the_shift() {

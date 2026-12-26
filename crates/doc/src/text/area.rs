@@ -62,8 +62,34 @@ impl Default for TextWrap {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WrapShape {
     pub path: PathData,
+    /// Subpath boundaries between independent group members. A compound path keeps its
+    /// contours together, so holes use even-odd filling within that member.
+    #[serde(default, rename = "memberEnds", skip_serializing_if = "Vec::is_empty")]
+    pub member_ends: Vec<usize>,
     #[serde(flatten)]
     pub wrap: TextWrap,
+}
+
+impl WrapShape {
+    /// The members of a group, if the saved boundaries describe a valid partition.
+    pub fn group_members(&self) -> Option<impl Iterator<Item = &[craft_geom::SubPath]> + Clone + '_> {
+        let end = self.path.subpaths.len();
+        if self.member_ends.first().is_none_or(|&first| first == 0)
+            || self.member_ends.last().is_some_and(|&last| last >= end)
+            || self.member_ends.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        let starts = std::iter::once(0).chain(self.member_ends.iter().copied());
+        let ends = self.member_ends.iter().copied().chain(std::iter::once(end));
+        Some(starts.zip(ends).map(move |(start, end)| &self.path.subpaths[start..end]))
+    }
+
+    /// A common boundary for the members' filled areas, including their remaining holes.
+    pub fn unite_members(members: &[PathData]) -> Result<PathData, craft_pathops::PathOpsError> {
+        let paths: Vec<_> = members.iter().map(|member| (member, craft_geom::FillRule::EvenOdd)).collect();
+        craft_pathops::try_unite_all(&paths)
+    }
 }
 
 /// Type on a Path effect: how each glyph is oriented on the path (Type → Type on a Path).
@@ -206,6 +232,22 @@ impl AreaOptions {
     pub const DEFAULT_WORD_GAP: f64 = 100.0;
     /// Block's line gap range in points.
     pub const LINE_GAP: (f64, f64) = (-1296.0, 1296.0);
+    /// Multiplies the lengths of the options by the scale of their type: the gutter between columns,
+    /// which are apart along the lines, by `along`, and the one between rows and the first
+    /// baseline's minimum by `between`. A frame of one cell keeps its unused gutters.
+    ///
+    /// The inset, one value for all four sides, takes `between`: an uneven scale has none for it.
+    /// [`Self::line_gap`] is in document points already.
+    pub(super) fn scale_lengths(&mut self, along: f64, between: f64) {
+        let near = super::round_drawn_length;
+        if self.rows > 1 || self.columns > 1 {
+            let rows = near(self.row_gutter.unwrap_or(self.gutter) * between);
+            self.gutter = near(self.gutter * along);
+            self.row_gutter = (rows != self.gutter).then_some(rows);
+        }
+        self.inset = near(self.inset * between);
+        self.first_baseline_min = near(self.first_baseline_min * between);
+    }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP
     }

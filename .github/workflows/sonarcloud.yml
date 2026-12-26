@@ -2,14 +2,13 @@ name: SonarCloud
 
 # Main is analyzed once a day, at the commit the nightly builds: Stage 2 admits a nightly only on
 # that commit's own analysis, and nightly-dispatch.yml waits for it before dispatching the signer.
+# Pull requests are not analyzed.
 on:
   workflow_dispatch:
   workflow_run:
     workflows: [VectorCraft unsigned nightly]
     types: [requested]
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -29,7 +28,7 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Require main's head to be the nightly's commit

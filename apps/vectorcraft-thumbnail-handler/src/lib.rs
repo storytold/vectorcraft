@@ -16,6 +16,10 @@
 //! an isolated handler gets), so a linked image found only relative to the document's folder
 //! shows the preview saved with it.
 //!
+//! While Preferences › File Handling › Show App Icon Instead of Artwork in File Explorer is on, the
+//! registry value in [`setting`] makes the handler give an error for every file without reading it,
+//! so Explorer shows the file's icon.
+//!
 //! `regsvr32 vectorcraft_thumbnail_handler.dll` registers the handler for the current user, and
 //! `regsvr32 /u` removes it ([`registry_values`]). The COM parts build on Windows only; the parts
 //! in this file build everywhere and their tests run on every system.
@@ -29,6 +33,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod com;
+pub mod setting;
 
 #[cfg(test)]
 mod tests;
@@ -141,6 +146,25 @@ impl<R: Read> Document<R> {
         }
         self.bytes.as_deref().ok_or_else(|| io::Error::other("the document's stream could not be read"))
     }
+}
+
+/// The picture of `document`, at most `cx` pixels on its longer side. An error, without reading the
+/// document, when `app_icon`, the number [`setting::VALUE`] holds, asks for the file's icon.
+/// `places` gives the `vectorcraft-cli` to run and the folder for its files.
+pub fn thumbnail<R: Read>(
+    app_icon: Option<u32>,
+    document: &mut Document<R>,
+    cx: u32,
+    places: impl FnOnce() -> Result<(PathBuf, PathBuf), String>,
+) -> Result<Picture, String> {
+    if setting::app_icon(app_icon) {
+        return Err("the preferences show the app icon instead of the artwork".into());
+    }
+    let size = request_size(cx).ok_or("a thumbnail of 0 pixels")?;
+    let bytes = document.bytes(MAX_FILE).map_err(|e| e.to_string())?;
+    let (cli, dir) = places()?;
+    let png = render(&cli, bytes, size, &dir, DEADLINE)?;
+    picture(&png, size)
 }
 
 /// The `--size` for Explorer's request of a picture `cx` pixels on its longer side: `cx`, at most

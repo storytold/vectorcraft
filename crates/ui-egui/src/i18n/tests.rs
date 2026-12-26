@@ -3,8 +3,20 @@ use super::*;
 const ZH: fn() -> Lang = || lang("zh-hant");
 
 /// The language with `code`.
-fn lang(code: &str) -> Lang {
+pub(crate) fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
+}
+
+/// The outer language is back after a nested call and after one that panics.
+#[test]
+fn in_language_puts_the_outer_language_back() {
+    in_language(lang("fr"), || {
+        assert_eq!(in_language(lang("de"), current), lang("de"));
+        assert_eq!(current(), lang("fr"));
+        let unwound = std::panic::catch_unwind(|| in_language(lang("de"), || panic!("the rows failed")));
+        assert!(unwound.is_err());
+        assert_eq!(current(), lang("fr"));
+    });
 }
 
 #[test]
@@ -18,6 +30,39 @@ fn compensation_warning_translates_alone_and_in_an_open_summary() {
     assert_eq!(message_in(&catalog, de, warning), translated);
     assert_eq!(message_in(&catalog, de, &format!("Opened with 1 note: {warning}")), format!("Opened: {translated}"));
     assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
+}
+
+/// A paste's message shows the feature it dropped by the label's exact message row, else its plain
+/// row, or by the unknown feature's message row, and keeps an unknown feature's own name. The same
+/// word in another message's `{first}` is not a label.
+#[test]
+fn a_paste_message_translates_the_feature_it_dropped() {
+    let pasted = crate::sysclip::PASTED_WITH_LOSSES.join("|");
+    let rows = format!(
+        "\tOpacity\tDeckkraft\n\tType\tText\n@msg\tType\tSchrift\n@msgplural\t{pasted}\tOhne {{n}} Merkmal: {{first}}|Ohne {{n}} Merkmale: {{first}}\n\
+         @msg\t{}\tUnbekannt: {{name}}\n@msg\tOpened with 1 note: {{first}}\tOffen: {{first}}",
+        crate::sysclip::UNKNOWN_FEATURE
+    );
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows)], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(catalog.check_all().is_empty());
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    let shown = |n: usize, label: &str| message_in(&catalog, de, &crate::sysclip::pasted_with_losses(n, label));
+    assert_eq!(shown(1, "Opacity"), "Ohne 1 Merkmal: Deckkraft");
+    assert_eq!(shown(2, "Opacity"), "Ohne 2 Merkmale: Deckkraft");
+    assert_eq!(shown(1, "Type"), "Ohne 1 Merkmal: Schrift", "a message row comes before the plain row");
+    assert_eq!(shown(1, "Unknown feature: Type"), "Ohne 1 Merkmal: Unbekannt: Type");
+    assert_eq!(shown(1, "Tables"), "Ohne 1 Merkmal: Tables", "a label with no row stays in English");
+    assert_eq!(message_in(&catalog, de, "Opened with 1 note: Opacity"), "Offen: Opacity");
+}
+
+/// The report lists a label translated only where it is drawn, and the paste message around it.
+#[test]
+fn untranslated_report_checks_the_features_a_paste_drops() {
+    assert!(tl_literals().contains("Merged cells"));
+    let reported = reported_messages();
+    assert!(reported.contains("Pasted without {n} feature: {first}|Pasted without {n} features: {first}"));
+    assert!(reported.contains("Unknown feature: {name}"));
 }
 
 #[test]
@@ -208,6 +253,14 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
             "Load…",
         ],
     ),
+    (
+        "print color management notes",
+        &[
+            "Composite colors are converted to it; separations separate with it when it is a CMYK profile.",
+            "How colors outside the press's gamut are separated.",
+            "CMYK colors print with their own values; off, they go through the color settings too.",
+        ],
+    ),
     ("nature icons library", &["Nature Icons", "Leaf", "Flower", "Tree", "Mountain", "Wave"]),
     ("objects on path", &["Detach", "Detach Object from Path"]),
     (
@@ -232,6 +285,7 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("rearrange selected artboards", &["Rearrange…", "Selected Artboards: {n}"]),
+    ("fonts panel", &["Allow font downloads?", "Install {family}", "Make available to all apps", "Category", "Install", "Source"]),
 ];
 
 #[test]
@@ -314,7 +368,8 @@ fn a_missing_glyph_warning_uses_the_catalogs_count_only_plural_forms() {
 
 /// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
 /// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
-/// `Kore` count for their parts). Every other build offers every language.
+/// `Kore` count for their parts). Chinese needs a Chinese face: Simplified a `Hans` one, Traditional
+/// a `Hant` or `Hans` one. Every other build offers every language.
 #[test]
 fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     let codes = |web, faces: &[&[&str]]| {
@@ -333,8 +388,19 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     let gujarati = codes(true, &[&["Gujr"]]);
     assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
     let japanese = codes(true, &[&["Jpan", "Latn"]]);
-    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
-    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    assert!(has(&japanese, "ja") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    let korean = codes(true, &[&["Hang", "Kore"]]);
+    assert!(has(&korean, "ko"));
+    for code in ["zh-hans", "zh-hant"] {
+        assert!(!has(&japanese, code), "{code}: a Japanese face lacks Chinese characters: {japanese:?}");
+        assert!(!has(&korean, code), "{code}: so does a Korean one: {korean:?}");
+    }
+    let simplified = codes(true, &[&["Hans", "Latn"]]);
+    assert!(has(&simplified, "zh-hans") && has(&simplified, "zh-hant") && !has(&simplified, "ja"), "Japanese needs kana too: {simplified:?}");
+    for tag in ["Hant", "Hant-HK"] {
+        let traditional = codes(true, &[&[tag]]);
+        assert!(has(&traditional, "zh-hant") && !has(&traditional, "zh-hans"), "{tag}: {traditional:?}");
+    }
     let native = codes(false, &[]);
     for code in ["gu", "hi", "ja"] {
         assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
@@ -346,8 +412,8 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
 
 /// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
 /// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
-/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
-/// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
+/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao, Hebrew and Chinese where
+/// the checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
 fn web_serves_a_face_for_every_offered_language() {
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
@@ -357,7 +423,7 @@ fn web_serves_a_face_for_every_offered_language() {
     }
     let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
-    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr"), ("zh-hans", "Hans"), ("zh-hant", "Hans")] {
         if has(script) {
             assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
         }
@@ -383,6 +449,49 @@ fn persian_is_offered_and_a_saved_preference_restores_it() {
     for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
         assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
     }
+}
+
+/// Lao is offered in the picker by its own name, on the web only with a Lao face to draw it, a saved
+/// `lo` preference restores it, and the system locale of Laos selects it.
+#[test]
+fn lao_is_offered_and_a_saved_preference_restores_it() {
+    let lo = lang("lo");
+    assert_eq!(lo.name(), "ພາສາລາວ");
+    assert!(Lang::for_picker().contains(&lo));
+    assert!(offered_codes(false, &[]).contains(&"lo"));
+    assert!(offered_codes(true, &[&["Laoo"]]).contains(&"lo") && !offered_codes(true, &[&["Thai"]]).contains(&"lo"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "lo" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), lo);
+    assert_eq!(tr(lo, "All Tools"), "ເຄື່ອງມືທັງໝົດ");
+    for tag in ["lo", "LO", "lo-LA", "lo_LA.UTF-8"] {
+        assert_eq!(shared().match_tag(tag), Some(lo), "{tag}");
+    }
+}
+
+/// Lao has one plural form: a message with a count shows the same text for one file and for several.
+#[test]
+fn lao_messages_with_a_count_use_one_form() {
+    let lo = lang("lo");
+    for n in [1, 3] {
+        let message = msg_n(n, "{n} linked file not found", "{n} linked files not found", &[]);
+        assert_eq!(shared().message(lo, &message), format!("ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌"));
+    }
+}
+
+/// Lao labels that named another thing: Knife read as Scissors, Release Selection as Deselect, an
+/// artboard as a workspace, and the Help menu by a name the menu bar does not show.
+#[test]
+fn lao_labels_name_what_they_open() {
+    let lo = lang("lo");
+    assert_ne!(tr(lo, "Release Selection"), tr(lo, "Deselect"));
+    assert!(!tr(lo, "Scissors Tool").ends_with(tr(lo, "Knife")));
+    assert!(tr(lo, "Use Artboards").ends_with(tr(lo, "Artboard")));
+    assert!(tr(lo, "Layer Options").ends_with(tr(lo, "Layer")));
+    assert_eq!(tr(lo, "Help › Search Commands…"), format!("{} › {}", tr(lo, "Help"), tr(lo, "Search Commands…")));
+    let place = format!("{} › {}", tr(lo, "File"), tr(lo, "Place…"));
+    assert!(tr(lo, "File › Place… brings in an image, linked or embedded.").starts_with(&place));
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -443,6 +552,63 @@ fn web_stops_offering_a_language_whose_face_failed_to_load() {
     assert!(!drawable(ar, true, &faces), "another failed face stays unavailable");
     assert_eq!(pref_language("gu", |l| drawable(l, true, &faces)), gu);
     note_served_face(ARAB, true);
+}
+
+/// When the Chinese face fails to load on the web, a saved Chinese preference opens in English
+/// rather than with the Japanese face's part of the characters, and Japanese stays available.
+#[test]
+fn web_chinese_waits_for_the_chinese_face_beside_a_japanese_one() {
+    let (hans, hant, ja) = (lang("zh-hans"), lang("zh-hant"), lang("ja"));
+    const HANS: &str = "test://served/chinese-face";
+    const JPAN: &str = "test://served/japanese-face";
+    let served: [(&str, &[&str]); 2] = [(JPAN, &["Jpan", "Latn"]), (HANS, &["Hans", "Latn"])];
+    let resolved = |pref: &str| {
+        let faces = loaded_served(served);
+        pref_language(pref, |l| drawable(l, true, &faces))
+    };
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant"), resolved("ja")], [hans, hant, ja]);
+    note_served_face(HANS, false);
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant"), resolved("ja")], [Lang::EN, Lang::EN, ja]);
+    note_served_face(HANS, true);
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant")], [hans, hant]);
+}
+
+/// A failed face is retried through a text of each language that needs it: a failed Korean face
+/// does not ask for the Chinese one, nor the other way round. While the Korean face fails, Korean
+/// counts as drawn once the Chinese face, which has Hangul, has loaded in this context.
+#[test]
+fn a_failed_korean_or_chinese_face_is_retried_alone() {
+    use craft::ui::fonts::ServedFace;
+    const KORE: &str = "test://retried/korean-face";
+    const HANS: &str = "test://retried/chinese-face";
+    // U+4E00 to U+9FFF and U+AC00 to U+D7A3, and the latter alone: each range as the gap before it
+    // and its length less one, in unsigned LEB128.
+    const HAN_AND_HANGUL: &[u8] = &[0x80, 0x9C, 0x01, 0xFF, 0xA3, 0x01, 0x80, 0x18, 0xA3, 0x57];
+    const HANGUL: &[u8] = &[0x80, 0xD8, 0x02, 0xA3, 0x57];
+    let face = |url, scripts, coverage| ServedFace { family: "Test", style: "Regular", scripts, index: 0, url, size: 0, integrity: "", coverage };
+    let served = [face(KORE, &["Hang", "Kore"], HANGUL), face(HANS, &["Hans", "Latn"], HAN_AND_HANGUL)];
+    let (ko, hans, hant) = (lang("ko"), lang("zh-hans"), lang("zh-hant"));
+    assert!(!loaded_face_draws(ko, &served), "nothing has loaded yet");
+
+    note_served_face(KORE, false);
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(ko)) && !texts.contains(&retry_text(hans)), "{texts:?}");
+    assert!(!loaded_face_draws(ko, &served), "the Chinese face has not been fetched");
+
+    note_served_face(HANS, true);
+    assert!(loaded_face_draws(ko, &served) && !loaded_face_draws(lang("gu"), &served));
+    let context = face_context();
+    new_face_context();
+    assert_ne!(face_context(), context);
+    assert!(!loaded_face_draws(ko, &served), "a new context has no files yet");
+    assert!(retry_language_texts(&served).contains(&retry_text(ko)), "the failure stays known");
+
+    note_served_face(KORE, true);
+    note_served_face(HANS, false);
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(hans)) && texts.contains(&retry_text(hant)) && !texts.contains(&retry_text(ko)), "{texts:?}");
+    note_served_face(HANS, true);
+    assert!(retry_language_texts(&served).is_empty());
 }
 
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
@@ -535,9 +701,12 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
     assert_eq!(t("Layers"), "Layers");
 }
 
-/// Every bundled catalog is well-formed, and every command id a row names is a command.
+/// Every bundled catalog is well-formed, and every id a row names is a command, an effect or a word of the Fonts
+/// panel or the font pickers.
 #[test]
 fn bundled_catalogs_are_consistent() {
+    use craft::font_manager::{FontsBrowseWords, FontsPanelWords, picker::FontPickerWords};
+    use craft::i18n::WordSet as _;
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
     for (code, _, app) in unpacked() {
@@ -549,8 +718,11 @@ fn bundled_catalogs_are_consistent() {
             let known = id == "language.name"
                 || crate::menus::UI_COMMANDS.iter().any(|c| c.0 == id)
                 || vectorcraft_engine::cmd::command_specs().iter().any(|c| c.id == id)
-                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id);
-            assert!(known, "{code}: unknown command id {id:?}");
+                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id)
+                || FontsBrowseWords::word(id).is_some()
+                || FontsPanelWords::word(id).is_some()
+                || FontPickerWords::word(id).is_some();
+            assert!(known, "{code}: unknown id {id:?}");
         }
     }
 }
@@ -668,7 +840,8 @@ fn language_command_sets_the_preference() {
     }
 }
 
-/// Every `tl!("…")` literal in this crate's sources (test modules aside).
+/// Every `tl!("…")` and `tl_later!("…")` literal in this crate's sources, each file read up to its
+/// first inline test module.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut literals = std::collections::BTreeSet::new();
@@ -683,26 +856,20 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
                 }
             } else if name.ends_with(".rs") && name != "lib.rs" && !name.starts_with("tests") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                // Code up to the first test item; test-only imports (`#[cfg(test)] use …;`) don't end it.
-                let code = text
-                    .match_indices("#[cfg(test)]")
-                    .find(|&(at, m)| {
-                        let item = text[at + m.len()..].trim_start();
-                        let item = ["pub(crate) ", "pub(super) ", "pub "].iter().find_map(|p| item.strip_prefix(p)).unwrap_or(item);
-                        !item.starts_with("use ")
-                    })
-                    .map_or(text.as_str(), |(at, _)| &text[..at]);
-                let mut rest = code;
-                while let Some(at) = rest.find("tl!(\"") {
-                    rest = &rest[at + 5..];
-                    let mut end = 0;
-                    let bytes = rest.as_bytes();
-                    while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
-                        end += 1;
-                    }
-                    let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
-                    if rest.get(end + 1..end + 2) == Some(")") {
-                        literals.insert(lit);
+                let code = without_test_module(&text);
+                for marker in ["tl!(\"", "tl_later!(\""] {
+                    let mut rest = code;
+                    while let Some(at) = rest.find(marker) {
+                        rest = &rest[at + marker.len()..];
+                        let mut end = 0;
+                        let bytes = rest.as_bytes();
+                        while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
+                            end += 1;
+                        }
+                        let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
+                        if rest.get(end + 1..end + 2) == Some(")") {
+                            literals.insert(lit);
+                        }
                     }
                 }
             }
@@ -1159,18 +1326,44 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
 #[test]
 #[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
         all.extend(tl_literals());
         all.extend(undo_labels());
         all.extend(undo_scan().templates);
+        all.extend(crate::panels::history::SUBJECT_TEMPLATES.map(String::from));
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        all.extend([one.to_string(), other.to_string()]);
+        all.extend(runtime_choice_names().into_iter().map(str::to_string));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
+        assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
+        let names = runtime_choice_names();
+        let missing: Vec<&str> = names.iter().copied().filter(|n| !text.lines().any(|l| l == *n)).collect();
+        assert!(missing.is_empty(), "the dump lacks run-time choice names: {missing:?}");
         std::fs::write(path, text).expect("write dump");
     }
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
         let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
         std::fs::write(path, text).expect("write dump");
     }
+}
+
+/// Names the menus and captions look up at run time: document units, DXF drawing units, grid sizes,
+/// grid color choices and built-in flattener presets.
+fn runtime_choice_names() -> std::collections::BTreeSet<&'static str> {
+    use vectorcraft_engine::cmd::FlattenOptions;
+
+    vectorcraft_doc::Unit::ALL
+        .iter()
+        .map(|u| u.label())
+        .chain(vectorcraft_cad::import::UNITS_NAMES)
+        .chain(vectorcraft_doc::GridSize::ALL.iter().map(|g| g.label()))
+        .chain(vectorcraft_doc::setup::GRID_COLOR_PRESETS.iter().map(|(name, _)| *name))
+        .chain(["Custom"])
+        .chain(FlattenOptions::PRESETS.into_iter().filter_map(FlattenOptions::preset_label))
+        .collect()
 }
 
 /// Languages whose catalogs leave [`MENU_KEEP_AS_IS`] in English.
@@ -1390,10 +1583,10 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 }
 
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
-/// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
-/// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings, default swatch names and the words of the
-/// Missing Profile and Embedded Profile Mismatch questions. The interface
+/// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals (both under
+/// "tl! strings"), undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
+/// status and error messages, PostScript error meanings, default swatch names, run-time choice names
+/// and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1414,7 +1607,7 @@ fn untranslated_report() {
     let strings = crate::menus::menu_strings();
     assert!(strings.len() > 500, "menu scan found only {} strings", strings.len());
     let literals = tl_literals();
-    assert!(literals.len() > 300, "scan found only {} tl! literals", literals.len());
+    assert!(literals.len() > 300, "scan found only {} tl! and tl_later! literals", literals.len());
     // Undo step names: the recorded names and the Liquify tools' step names (`{} Tool`). A name's
     // row is its plain row or the row of the same name with an ellipsis
     // (`panels::history::step_name`); a template made with `Session::edit_named` needs a plain
@@ -1439,6 +1632,7 @@ fn untranslated_report() {
         .chain([vectorcraft_color::swatch::REGISTRATION.to_string()])
         .filter(|n| !n.starts_with("K="))
         .collect();
+    let choice_names = runtime_choice_names();
 
     for lang in Lang::all().filter(|l| l.complete_menus()) {
         let code = lang.code();
@@ -1453,11 +1647,18 @@ fn untranslated_report() {
             effect_ids.iter().filter(|id| !crate::i18n::has_effect_name(lang, id)).map(|id| id.to_string()).collect::<BTreeSet<_>>(),
         );
         add(code, "undo label templates", scan.templates.iter().filter(|t| !has(lang, t)).cloned().collect::<BTreeSet<_>>());
+        // History's step names that name the objects a step acted on (`panels::history::entry_name`).
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        let plural = format!("{one}|{other}");
+        let subjects = crate::panels::history::SUBJECT_TEMPLATES.into_iter().filter(|t| !has(lang, t)).map(String::from);
+        let subjects = subjects.chain(catalog.get(lang, "@plural", &plural).is_none().then(|| format!("@plural: {plural}")));
+        add(code, "undo step subject templates", subjects.collect::<BTreeSet<_>>());
         let render_site =
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
         add(code, "profile question words", framework_word_gaps(&catalog, lang));
+        add(code, "run-time choice names", choice_names.iter().filter(|n| !has(lang, n)).map(|n| n.to_string()).collect());
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
@@ -1533,13 +1734,16 @@ fn untranslated_report() {
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), and the compensation
-/// warning that arrives in command replies.
+/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
+/// that arrives in command replies, and the templates of a paste that dropped features: its message
+/// and the line for an unknown feature.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages.extend(path_op_messages());
     messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
+    messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
+    messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
     messages
 }
 
@@ -1578,6 +1782,30 @@ fn untranslated_report_checks_the_profile_question_words() {
     let cs = lang("cs");
     assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
     assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
+    let gaps = framework_word_gaps(&catalog, cs);
+    for word in [
+        "The document \u{201c}{name}\u{201d} has an embedded color profile that does not match the current {mode} working space.",
+        "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile.",
+        "Working: {working}",
+        "Use the embedded profile ({profile})",
+        "Convert to the working space ({profile})",
+        "Discard the embedded profile (don't color manage)",
+        "Leave as is (don't color manage)",
+        "Assign working space",
+        "Assign profile:",
+    ] {
+        assert!(!gaps.contains(word), "Czech opening profile prompt leaves {word:?} untranslated");
+    }
+}
+
+/// The untranslated report lists the titles of the windows of a file being opened and a drawing
+/// being converted.
+#[test]
+fn untranslated_report_checks_the_names_of_background_jobs() {
+    let reported = reported_messages();
+    for title in ["Opening {name}", "Converting {name}"] {
+        assert!(reported.contains(title), "the report skips {title:?}");
+    }
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
@@ -2448,7 +2676,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu", "fa", "ar", "he",
+    "nl", "da", "id", "bg", "gu", "fa", "ar", "he", "ta",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
@@ -2457,7 +2685,7 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d",
+    "three-d", "freehand",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.
@@ -2476,7 +2704,8 @@ const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Oth
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar). A helper that starts with `.` is a method of any receiver; any other
+/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, the name of a job
+/// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
 const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "bad(", 1),
@@ -2500,6 +2729,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject_bool(", 2),
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
+    ("ui-egui", "let label = format!(", 0),
 ];
 
 /// Error variants whose first argument is a name, not a message: a command id
@@ -2511,9 +2741,10 @@ const NAME_VARIANTS: &[&str] = &["UnknownCommand", "Ps"];
 const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 
 /// Messages that are signals, not text for people, the name of a plug-in export that an error
-/// message holds (`vc_manifest points outside memory`), and the steps of the path to a script
-/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`).
-const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}"];
+/// message holds (`vc_manifest points outside memory`), the steps of the path to a script
+/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`),
+/// and labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`).
+const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}", "{name}: {family}", "{file}{folder}"];
 
 /// Every status and error message literal in [`MESSAGE_CRATES`] and every tool's status
 /// ([`tool_statuses`]), test modules aside, as catalog templates: `{}` becomes `{_1}`, `{_2}` …
@@ -2711,9 +2942,9 @@ fn marked_source_messages(
                 let owner = code[..at].strip_suffix("::").map(|p| p.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or(""));
                 !owner.is_some_and(|o| o.starts_with(|c: char| c.is_ascii_uppercase()))
             })
-            // `format!(` given as a helper, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
+            // A helper that ends in `format!(`, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
             .filter_map(move |(at, _)| {
-                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call == "format!(" || code[..at].ends_with("#[")))
+                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call.ends_with("format!(") || code[..at].ends_with("#[")))
             })
     });
     let mut out = vec![];
@@ -3342,6 +3573,105 @@ fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
     assert!(shown.contains(queue), "{shown}");
 }
 
+/// A print job's name, in progress or failed, is shown in Chinese with the document's title as it is, also a
+/// title that reads like a message. The other statuses that start with "Printing" keep their own translation:
+/// the job's template does not take their text for a title.
+#[test]
+fn chinese_print_statuses_keep_the_title_and_leave_no_english() {
+    let title = "not found";
+    for code in ["zh-hans", "zh-hant"] {
+        let zh = lang(code);
+        assert_ne!(message(zh, title), title, "{code}: the title reads like a translated message");
+        for status in [
+            format!("Printing {title}"),
+            format!("Printing {title}…"),
+            format!("Printing {title} failed: the background worker stopped"),
+            format!("Printing “{title}”: pick the printer in the browser's print dialog"),
+        ] {
+            let shown = message(zh, &status);
+            let around = shown.replacen(title, "", 1);
+            assert!(shown.contains(title) && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        for status in [
+            "Printing from a script",
+            "Printing from a script…",
+            "Printing from a script failed: the background worker stopped",
+            "Printing from a script failed: the background worker stopped (1 of 3 print jobs were sent)",
+            "Printing from a script failed: Choose a printer before applying driver options.",
+            "Printing from scripts is not available here: the script's print jobs were not sent",
+        ] {
+            let shown = message(zh, status);
+            assert!(!shown.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        let no_printer = message(zh, "Printing to a printer is not available here: set jobOptions.file to print to a file");
+        let around = no_printer.replacen("jobOptions.file", "", 1);
+        assert!(no_printer.contains("jobOptions.file") && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {no_printer}");
+    }
+}
+
+/// The failure of a save, an export or a package shows the job's name and the error each in the interface
+/// language and keeps the file's name, also for an error that says "failed" itself or starts with a path.
+#[test]
+fn a_failed_job_translates_its_name_and_its_error() {
+    let file = "Cannot select my artwork.png";
+    for code in ["de", "zh-hans"] {
+        let lang = lang(code);
+        for job in ["Saving".to_string(), format!("Saving {file}"), format!("Exporting {file}"), format!("Packaging {file}")] {
+            for error in ["the background worker stopped", "PNG encoding failed: the palette image is malformed", "/art/logo.png: not a file"] {
+                let (name, reason) = (message(lang, &job), message(lang, error));
+                assert!(name != job && reason != error, "{code}: {job:?} and {error:?} have rows");
+                let shown = message(lang, &format!("{job} failed: {error}"));
+                assert!(shown.contains(&name) && shown.contains(&reason) && !shown.contains(" failed"), "{code}: {shown}");
+            }
+        }
+    }
+}
+
+/// A catalog without the row for a job's failure uses its row for any failure, or else the English one, and still
+/// translates the job's name and the error.
+#[test]
+fn a_failed_job_without_its_own_row_translates_its_parts() {
+    let rows = "@msg\tSaving {_1}\tSichern von {_1}\n@msg\tnot a file\tkeine Datei";
+    let any = "\n@msg\t{_1} failed: {e}\t{_1} ging schief: {e}";
+    for (more, want) in [("", "Sichern von a.png failed: keine Datei"), (any, "Sichern von a.png ging schief: keine Datei")] {
+        let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), format!("{rows}{more}"))], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let de = catalog.from_code("de").expect("German offered in the fixture");
+        assert_eq!(message_in(&catalog, de, "Saving a.png failed: not a file"), want);
+    }
+}
+
+/// A job in progress on a file whose own name holds " failed: " is not shown as failed, and the name stays whole.
+#[test]
+fn a_job_in_progress_keeps_a_name_that_reads_like_a_failure() {
+    let file = "Scan failed: not found";
+    for code in ["de", "zh-hans"] {
+        for job in [format!("Saving {file}"), format!("Exporting {file}"), format!("Printing {file}")] {
+            let name = in_language(lang(code), || msg_job(&job));
+            let line = message(lang(code), &format!("{job}…"));
+            for shown in [name, line] {
+                assert!(shown.contains(file), "{code}: {shown}");
+            }
+        }
+    }
+    // The browser's line for a print it was handed quotes the title.
+    let status = format!("Printing “{file}”: pick the printer in the browser's print dialog");
+    let shown = message(lang("zh-hans"), &status);
+    assert!(shown.contains(file) && !shown.contains("pick the printer"), "{shown}");
+}
+
+/// Private-use characters in the file name of a job in progress stay in it, with and without " failed: " beside them.
+#[test]
+fn a_job_in_progress_keeps_the_private_use_characters_of_a_name() {
+    for file in ["proof\u{F0000}.png", "proof\u{F0000} failed: \u{F0001}.png"] {
+        for code in ["en", "de", "zh-hans"] {
+            let job = format!("Exporting {file}");
+            let name = in_language(lang(code), || msg_job(&job));
+            assert!(name.contains(file) && name.contains("Exporting") == (code == "en"), "{code}: {name:?}");
+        }
+    }
+}
+
 #[test]
 fn swedish_script_ui_errors_keep_control_names() {
     let swedish = lang("sv");
@@ -3354,4 +3684,20 @@ fn swedish_script_ui_errors_keep_control_names() {
     }
     assert_eq!(message(swedish, "step"), "step");
     assert_ne!(tr(swedish, "step"), "step");
+}
+
+#[test]
+fn preserved_eps_layers_warning_translates_its_reason() {
+    let fr = lang("fr");
+    let warning = "the file's layers weren't read (its editing data is for a 600 × 400 pt page, not the file's 100 × 100 pt page): it comes in as its page, on a layer above its layers, which come in empty";
+    let shown = message(fr, warning);
+    assert!(
+        shown.contains("les calques du fichier n’ont pas été lus")
+            && shown.contains("ses données de modification")
+            && shown.contains("600 × 400")
+            && shown.contains("100 × 100")
+            && shown.contains("qui restent vides"),
+        "{shown}"
+    );
+    assert_eq!(message(Lang::EN, warning), warning);
 }

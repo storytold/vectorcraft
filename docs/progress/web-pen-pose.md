@@ -1,0 +1,1 @@
+The web build now passes pen tilt and barrel rotation through to the brush and eraser tools when the browser reports those angles. Each coalesced move keeps its own pose. Bearing comes from the tilt axes. Pens and browsers that report only default zero values retain the existing neutral behavior.

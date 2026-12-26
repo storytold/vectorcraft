@@ -106,9 +106,7 @@ impl Facts {
             _ => (None, None),
         };
         let place = flat.and_then(|i| super::model::place(list, i)).filter(|&(s, _)| current == Some(s));
-        let step = step.filter(|&s| {
-            flat.and_then(|i| list.action(i)).is_some_and(|a| panel.expanded.contains(&a.name)) && flat.is_some_and(|i| s < list.step_count(i))
-        });
+        let step = step.filter(|&s| flat.is_some_and(|i| panel.is_expanded(list, i) && s < list.step_count(i)));
         Facts {
             buttons,
             recording,

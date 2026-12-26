@@ -1,11 +1,17 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
+use vectorcraft_engine::cmd::MeshExport;
+use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
+use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
-    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named_for,
-    write_reporting,
+    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, made_file_path,
+    notes_of, remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
+    with_path, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::background::Waits;
 use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
@@ -45,6 +51,7 @@ pub fn cancel_exports(app: &mut VectorcraftApp) -> Value {
     let n = app.background.cancel_exports();
     if n > 0 {
         app.status(EXPORT_CANCELLED);
+        app.background.export_cancel_line = Some(app.ui.status_sets);
     }
     json!({ "cancelled": n })
 }
@@ -74,7 +81,7 @@ fn export_with_crop(
     format: Option<&str>,
     path: Option<String>,
     params: &Value,
-    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, bool) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
 ) -> Result<Value, String> {
     let retry = app.saves.export_retry.take();
     // Options given as anything but an object are none: the path and format still reach the
@@ -101,8 +108,9 @@ fn export_with_crop(
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let trim_inner_lobes = trims_inner_lobes();
     let (doc, crop_lobe_fallback) = if selection {
-        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id == "txt")));
-        (std::sync::Arc::new(crop.map_err(|e| e.to_string())?.0), fallback)
+        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
+        let doc = crop.map_err(|e| e.to_string())?.0;
+        (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
     } else {
         let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
             std::borrow::Cow::Borrowed(_) => st.doc.clone(),
@@ -116,13 +124,14 @@ fn export_with_crop(
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
+    let document_fonts = st.document_fonts();
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let expanded = match checked {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at };
-    export_path(app, path, f, move |app, path| write_export(app, export, path))
+    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
+    export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }
 
 /// Runs the export command again with the snapshot from before the confirmation.
@@ -130,14 +139,19 @@ fn retry_export(app: &mut VectorcraftApp, command: &str, params: Value, made_at:
     let previous = app.saves.export_retry.replace(made_at);
     let result = app.run(command, params);
     app.saves.export_retry = previous;
+    // An export that asked something else first has not used the files its OK allowed to replace.
+    app.saves.replace_files_ok.clear();
     result
 }
 
 /// Asks before overwriting a file that opened with losses and keeps the export's snapshot through OK.
 fn ask_export_before_losing(app: &mut VectorcraftApp, path: &str, command: &'static str, params: &Value, made_at: WriteSnapshot) -> Option<Value> {
+    let scope = app.export_as_scope;
     ask_before_losing_with(app, path, params, |app, message, detail, params| {
         let params = with_path(&params, path);
-        let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, command, params, made_at));
+        let then = Box::new(move |app: &mut VectorcraftApp| {
+            crate::dialogs::export_as::scoped(app, scope, |app| retry_export(app, command, params, made_at))
+        });
         crate::dialogs::confirm::ask_in_document_then(app, message, detail, then);
     })
 }
@@ -148,7 +162,8 @@ struct Export {
     selection: bool,
     params: Value,
     expanded: Option<Value>,
-    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    doc: Arc<vectorcraft_doc::Document>,
+    document_fonts: Option<Arc<vectorcraft_engine::cmd::documentfonts::DocumentFonts>>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
     /// Whether measuring the selection crop used an outline that kept its inner lobes.
@@ -162,7 +177,7 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at, document_fonts } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -171,7 +186,10 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.insert(EXPORT_SELECTION.into(), json!(true));
         }
     }
-    if let Some(r) = ask_export_before_losing(app, &path, "file.exportAs", &again, made_at) {
+    // The OK of a question about replacing files that named this loss is its answer.
+    if !loss_allowed(app, &path)
+        && let Some(r) = ask_export_before_losing(app, &path, "file.exportAs", &again, made_at)
+    {
         return Ok(r);
     }
     // An SVG given a .svgz name is written compressed.
@@ -184,10 +202,15 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let cmd = if selection { "document.exportSelection" } else { "document.export" };
     let unused = if app.automation_asked() { fileio::unused_option_notes(cmd, f, params) } else { Vec::new() };
     let noted = unused.clone();
+    let svg_defaults = app.export_as_scope.and_then(|_| params.get("svg")).and_then(Value::as_object).cloned().map(|mut options| {
+        options.remove("range");
+        Value::Object(options)
+    });
     let params = expanded.as_ref().unwrap_or(params);
     // Background Export: encoded and written from this snapshot while editing goes on. The
     // encoder is told the file it writes (an exporter plug-in gets its name and extension).
     let label = format!("Exporting {}", fileio::file_name(&path));
+    let started = format!("{label}…");
     // A PDF's View PDF after saving: the first file written opens in the system viewer, unless
     // automation asked for the export, also through a save panel it opened (checked now: a
     // background export ends after the request).
@@ -206,7 +229,18 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let progress = Progress::new();
     let (reporting, asked) = (progress.clone(), progress.clone());
     let (exists, allowed) = checks_replaced(app);
+    // The question about a file per artboard says what is lost when one is the file the document
+    // was read from.
+    let source = app.session.document_mut(uid).and_then(|st| fileio::lossy_source(st, &again));
+    let losing = Losing::new(app, source, &again);
+    let asks = losing.clone();
     let allowed_before = allowed.clone();
+    // An export stopped at a file that came to lead to that source keeps its files here: the OK of
+    // the question about it writes the ones that are left.
+    let staged = Arc::new(Mutex::new(None::<OutputBatch>));
+    let stage = staged.clone();
+    let doc_at = app.session.document_mut(uid).map(|st| (st.uid, st.reverts));
+    let asking = ReplaceAsk::with(app, doc_at, &path, exists.clone(), allowed.clone(), losing.clone());
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
@@ -218,7 +252,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         None
     };
     let sidecars = encoded.as_ref().is_some_and(|enc| enc.files.len() > 1 || !enc.linked.is_empty() || !enc.maps.is_empty());
+    let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
+        let _document_fonts = document_fonts;
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
             let enc = match encoded {
@@ -229,20 +265,43 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let named = enc.named(&doc, &path);
             // The document portal keeps only the answered file: refused before the replace question.
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
-            let replaced = replaced_files(exists.as_ref(), &path, &allowed, named.iter().map(|(p, _)| p.as_str()));
+            let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
-            let files = write_encoded(write, &doc, &path, &enc)?;
+            let mut late = None;
+            let ((), written) = crate::dialogs::export_as::record_write(export_as_scope, || {
+                for (at, (p, bytes)) in named.iter().enumerate() {
+                    cancel::check().map_err(|e| e.to_string())?;
+                    // Checked again right before it is written: it may have come to lead to the file
+                    // the document was read from while the ones before it were written.
+                    if asks.loses(p) {
+                        late = Some((at, p));
+                        break;
+                    }
+                    write(p, bytes)?;
+                }
+                Ok::<(), String>(())
+            })?;
+            // The export's own files, without the linked images.
+            let files: Vec<&String> = named.iter().take(enc.files.len()).map(|(p, _)| p).collect();
             let mut warnings = enc.notes();
             for note in crop_lobe_fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(noted) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }
             }
-            let mut out = json!({ "path": files.first().unwrap_or(&path), "warnings": warnings });
+            let mut out = json!({ "path": files.first().copied().unwrap_or(&path), "warnings": warnings, "exportAsWrite": written });
             if files.len() > 1 {
                 out["files"] = json!(files);
+            }
+            if let Some((at, p)) = late {
+                let mut batch = OutputBatch { written: at, ..OutputBatch::default() };
+                for (p, bytes) in &named {
+                    batch.push(p, bytes)?;
+                }
+                *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+                out["replaces"] = json!([p]);
             }
             Ok(out)
         })
@@ -251,6 +310,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // before the edits that follow it, from the document it wrote.
     let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
     let failed = target.clone();
+    forget_stopped_notes(app);
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
     // The step an action records once the files are written: the engine command with the options
     // the export ran with, the format it wrote (an SVG given a .svgz name is compressed) and its
     // file. A download on the web writes no file that a played step could write again.
@@ -272,44 +334,81 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         }
     };
     let mut r = background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
-        // A file written before the Cancel arrived is reported as written.
-        if r.is_err() && asked.cancelled() {
-            app.status(EXPORT_CANCELLED);
+        let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
+        // An export whose files were all written before the Cancel arrived is reported as written.
+        if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
         let r = r.inspect_err(|e| report_write_error(app, true, &failed, e))?;
+        let staged = staged.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // It does not go on until the question is answered.
+        if !replaces.is_empty() && app.ui.status == started {
+            app.status("");
+        }
         // Nothing written: asked first.
-        if let Some(files) = r.get("replaces").and_then(Value::as_array) {
-            let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        if staged.is_none() && !replaces.is_empty() {
+            super::save::replacement_window(app)?;
             let (scope, automated) = asked_access;
             scope.run(|| {
                 crate::file_asks::as_automated(app, automated, |app| {
-                    let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, "file.exportAs", rerun, made_at));
-                    crate::dialogs::confirm::ask_replace_files_then(app, uid, &files, &allowed_before, then);
+                    let then = Box::new(move |app: &mut VectorcraftApp| {
+                        crate::dialogs::export_as::scoped(app, export_as_scope, |app| retry_export(app, "file.exportAs", rerun, made_at))
+                    });
+                    let (note, then) = losing.asking(&replaces, then);
+                    crate::dialogs::confirm::ask_replace_files_noting(app, uid, &replaces, &allowed_before, &note, then);
                 });
             });
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
         }
-        let what = match r["files"].as_array() {
-            Some(files) => format!("{} files", files.len()),
-            None => r["path"].as_str().unwrap_or_default().to_string(),
+        // Once every file is written.
+        let finish = move |app: &mut VectorcraftApp, mut r: Value| {
+            let written = r.as_object_mut().and_then(|out| out.remove("exportAsWrite")).and_then(|value| value.as_u64());
+            if let Some(written) = written {
+                crate::dialogs::export_as::remember(app, export_as_scope, f.id, written);
+                if let Some(options) = svg_defaults
+                    && export_as_scope.is_some_and(|scope| scope.svg_generation == app.ui.svg_options_generation)
+                    && written > app.ui.svg_options_written
+                {
+                    app.ui.svg_options = options;
+                    app.ui.svg_options_written = written;
+                }
+            }
+            let what = match r["files"].as_array() {
+                Some(files) => format!("{} files", files.len()),
+                None => r["path"].as_str().unwrap_or_default().to_string(),
+            };
+            let warnings = notes_of(&r);
+            let status = match warnings.first() {
+                Some(first) => exported_with_notes(&what, warnings.len(), first),
+                None => format!("Exported {what}"),
+            };
+            if view && let Some(path) = r["path"].as_str() {
+                view_file(app, path);
+            }
+            show_with_notes(app, status, warnings);
+            // After the status: a recording whose steps no longer fit names its limit there.
+            if let Some(step) = recorded {
+                step.journal(app);
+            } else if sidecars && made_at.is_recording(app) {
+                app.status(SIDECARS_NOT_RECORDED);
+            }
+            Ok(r)
         };
-        let warnings = notes_of(&r);
-        let status = match warnings.first() {
-            Some(first) => exported_with_notes(&what, warnings.len(), first),
-            None => format!("Exported {what}"),
+        let Some(batch) = staged else { return finish(app, r) };
+        let then = move |app: &mut VectorcraftApp| {
+            let mut r = r;
+            if let Some(out) = r.as_object_mut() {
+                out.remove("replaces");
+            }
+            finish(app, r)
         };
-        if view && let Some(path) = r["path"].as_str() {
-            view_file(app, path);
-        }
-        show_with_notes(app, status, warnings);
-        // After the status: a recording whose steps no longer fit names its limit there.
-        if let Some(step) = recorded {
-            step.journal(app);
-        } else if sidecars && made_at.is_recording(app) {
-            app.status(SIDECARS_NOT_RECORDED);
-        }
-        Ok(r)
+        let note = committed_note(batch.written());
+        let resume = move |app: &mut VectorcraftApp| {
+            let asking = ReplaceAsk::new(app, "");
+            batch.write(app, asking, Box::new(then)).inspect_err(|e| report_write_error(app, true, &failed, e))
+        };
+        asking.ask_noting(app, &replaces, note, Box::new(resume))
     })?;
     if r.get("path").is_none() {
         r["path"] = json!(target);
@@ -356,7 +455,7 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+    save_command_output_named_for(app, WriteContext { owner: Owner::MadeFile, over: None }, id, name, params, then)
 }
 
 /// [`save_command_output_named`] with an explicit picker lifetime and error parent.
@@ -503,8 +602,8 @@ pub(crate) fn write_output(
     } else {
         params
     };
-    // The document the bytes are made from: the save panel can answer after another one is active.
-    let uid = app.session.active().map(|st| st.uid);
+    // Of the document the bytes are made from: the replace question can answer after that one has closed.
+    let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
     let mut v = match preview {
         Some(preview) => app.session.execute_print_preview(&params, preview),
@@ -525,10 +624,16 @@ pub(crate) fn write_output(
     {
         *params = fileio::expand_export_presets(&app.session, id, f, params).map_err(|e| e.to_string())?.into_owned();
     }
+    let export_as_scope = app.export_as_scope;
+    let written_format = format.unwrap_or(ext).to_string();
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
-        write_reporting(app, &path, &bytes)?;
+        let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
+        if let Some(written) = written {
+            crate::dialogs::export_as::remember(app, export_as_scope, &written_format, written);
+        }
         let r = then(app, path, v);
         // After the status `then` sets: a recording whose steps no longer fit names its limit there.
         if let Some(step) = step {
@@ -540,9 +645,8 @@ pub(crate) fn write_output(
         Some(p) => write(app, p),
         // A picked file that is the one the document was read from, when reading it left things
         // out, is refused as a given path is: writing over it would lose them for good.
-        None => target_path(app, None, ext, move |app, picked| {
-            let source = app.session.documents().iter().find(|st| Some(st.uid) == uid);
-            if let Some(losses) = source.and_then(|st| fileio::overwrite_losses(st, &picked, &params)) {
+        None => made_file_path(app, ext, move |app, picked| {
+            if let Some(losses) = source.as_ref().and_then(|source| fileio::source_overwrite_losses(source, &picked)) {
                 let what = fileio::losses_summary(losses);
                 return Err(format!(
                     "{picked} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
@@ -581,9 +685,14 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
     let made_at = recorded.as_ref().map_or_else(|| WriteSnapshot::capture(app), |(_, _, snapshot)| *snapshot);
     let bytes = take_output(&mut v)?;
+    let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
-        write_reporting(app, &path, &bytes)?;
+        let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
+        if let Some(written) = written {
+            crate::dialogs::export_as::remember(app, export_as_scope, "pdf", written);
+        }
         if view {
             view_file(app, &path);
         }
@@ -597,7 +706,9 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     match given {
         Some(p) => finish(app, p),
         None => target_path(app, None, "pdf", move |app, picked| {
-            if let Some(r) = ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at) {
+            if let Some(r) = crate::dialogs::export_as::scoped(app, export_as_scope, |app| {
+                ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at)
+            }) {
                 return Ok(r);
             }
             finish(app, picked)
@@ -667,54 +778,390 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
     export_files(app, "document.exportForScreens", params)
 }
 
+/// The command that writes 3D assets as mesh files.
+const EXPORT_3D: &str = "assets.export3D";
+
+/// Whether an export into a folder is written on the background thread: with Background Export on,
+/// on the desktop, while no action records.
+pub(crate) fn exports_in_background(app: &VectorcraftApp) -> bool {
+    app.session.prefs.background_export && app.ui.recording.is_none() && app.services.write_shared.is_some() && !is_web(app)
+}
+
 /// [`export_for_screens`] through command `id` (`document.exportForScreens` or `assets.export`; or
-/// `assets.export3D`, whose reply takes the same form and which always runs at once).
+/// `assets.export3D`, whose reply takes the same form).
 /// On the desktop with Background Export on and no action recording, an export into a folder (the `folder` param, else the
-/// one its `exportPreset` keeps) is checked, journaled and prepared from the document as it is now,
+/// one its `exportPreset` keeps) is checked and prepared from the document as it is now,
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
-/// reports the files once they are written.
+/// reports the files once they are written and journals the completed export when its snapshot
+/// still matches. The files of an export that runs at once, prepared the same way, are queued behind
+/// earlier jobs still in progress, except for a control client, which waits ([`background::queues`]).
+/// Before any file is written, it asks whether to replace those that are there, as a save asks
+/// ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`, or comes once the export gets its turn.
+/// 3D assets are made before that question, since their files' names come from the meshes, and are
+/// written together: a Cancel seen by the last check, just before the first file is put in place,
+/// leaves none of their files, and a later one stops nothing.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    export_files_then(app, id, params, None, None)
+}
+
+/// Runs `then` after a successful write. A synchronous replacement answer resumes `retry` when supplied,
+/// so a joint export can validate both requests again before either writes.
+pub(crate) fn export_files_then(
+    app: &mut VectorcraftApp,
+    id: &str,
+    mut params: Value,
+    then: Option<crate::dialogs::confirm::Then>,
+    retry: Option<crate::dialogs::confirm::Then>,
+) -> Result<Value, String> {
+    forget_stopped_notes(app);
+    let asking = ReplaceAsk::for_params(app, "", &params);
+    let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
+    let meshes = id == EXPORT_3D;
+    // `assets.export3D` takes no `openLocation`.
+    if meshes && let Some(o) = params.as_object_mut() {
+        o.remove("openLocation");
+    }
     // The folder written into, and its name when the reply leaves it out.
-    let (folder, hidden) = if id == "assets.export3D" {
+    let (folder, hidden) = if meshes {
         (params.get("folder").and_then(Value::as_str).unwrap_or_default().to_string(), None)
     } else {
         app.session.screen_export_folder(id, &params).unwrap_or_default()
     };
     // Without a folder the files come back in the reply, which the caller waits for.
-    let in_background = app.session.prefs.background_export
-        && app.ui.recording.is_none()
-        && app.services.write_shared.is_some()
-        && !is_web(app)
-        && !folder.is_empty()
-        && id != "assets.export3D";
-    if !in_background {
-        // Made at once, after the exports and saves started before it.
-        background::wait_all(app);
-        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { app.run(id, params) }?;
-        return report_exported(app, r, &folder, hidden.as_deref(), open_location);
+    let in_background = exports_in_background(app) && !folder.is_empty();
+    if !in_background && (folder.is_empty() || meshes && is_web(app)) {
+        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
+        let mut replaces = ReplaceAsk::replaces(&r);
+        if hidden.is_some() {
+            replaces = replaces.into_iter().map(|p| format!("{folder}/{p}")).collect();
+        }
+        if !replaces.is_empty() {
+            let retry = retry.unwrap_or_else(|| Box::new(move |app| export_files_then(app, &again, p, then, None)));
+            return asking.ask(app, &replaces, retry);
+        }
+        let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
+        return then.map_or(Ok(r), |then| then(app));
     }
-    let export = app.session.prepare_screen_export(id, &params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
-    let label = format!("Exporting {}", fileio::file_name(&folder));
+    let at = app.session.journal.len();
+    let mut export = if meshes {
+        app.session.prepare_mesh_export(&params).map(Prepared::Meshes)
+    } else {
+        asking.checking(app, |app| app.session.prepare_screen_export(id, &params)).map(|export| Prepared::Screens(Box::new(export)))
+    }
+    .map_err(|e| e.to_string())
+    .inspect_err(|e| app.ui.status = e.clone())?;
+    // Take the provisional entry back before other commands can run. Cancellation or a worker
+    // collision leaves no export in the journal and cannot remove an unrelated command.
+    let recorded = take_back_step(app, at, id, None);
+    let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
+    let settings = export.take_settings();
+    let label = export_label(&folder);
+    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0, whole: meshes }));
+    let to = ExportTo { folder, hidden, open_location, enabled: in_background };
+    if in_background {
+        return write_prepared(app, work, to, asking, step, then, settings);
+    }
+    let doc = app.session.active().map(|st| st.doc.clone());
+    write_in_turn(app, label, move |app| {
+        let step = step.map(|step| step.after_waiting(app, doc.as_ref()));
+        write_prepared(app, work, to, asking, step, then, settings)
+    })
+}
+
+/// What the status bar shows for an export into `folder`.
+fn export_label(folder: &str) -> String {
+    format!("Exporting {}", fileio::file_name(folder))
+}
+
+/// Runs `write`, the writing of an export made at once and prepared from the document as it is now, after
+/// the exports and saves started before it.
+fn write_in_turn(
+    app: &mut VectorcraftApp,
+    label: String,
+    write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    if background::queues(app, Waits::All) {
+        return background::queue(app, Waits::All, background::Kind::Export, label, write);
+    }
+    write(app)
+}
+
+/// An export taken from the session, whose files are not made yet.
+enum Prepared {
+    Screens(Box<ScreenExport>),
+    Meshes(MeshExport),
+}
+
+impl Prepared {
+    /// The settings to remember once the files are written; an export of 3D assets has none.
+    fn take_settings(&mut self) -> Option<fileio::ScreenExportSettings> {
+        match self {
+            Self::Screens(export) => export.take_settings(),
+            Self::Meshes(_) => None,
+        }
+    }
+
+    /// The files there that `check` asks about, as far as they are known before the files are made:
+    /// the names of a 3D asset's files come from its meshes.
+    fn replaced(&self, check: Option<&fileio::ReplaceCheck>) -> Vec<String> {
+        match self {
+            Self::Screens(export) => export.replaced(check),
+            Self::Meshes(_) => vec![],
+        }
+    }
+
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    fn document_fonts(&self) -> Option<Arc<DocumentFonts>> {
+        match self {
+            Self::Screens(export) => export.document_fonts(),
+            Self::Meshes(export) => export.document_fonts(),
+        }
+    }
+
+    /// Makes the files and keeps them in `files` → the export's reply.
+    fn stage(self, files: &mut StagedFiles) -> Result<Value, String> {
+        let keep = &mut |path: &str, bytes: &[u8]| files.push(path, bytes).map_err(EngineError::Other);
+        match self {
+            Self::Screens(mut export) => {
+                export.keep_for_caller();
+                export.write(keep)
+            }
+            Self::Meshes(export) => export.write(keep),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Makes the folder that staged mesh files go into.
+fn create_export_folder(folder: &str) -> Result<(), String> {
+    vectorcraft_engine::file_access::check_write(folder)?;
+    std::fs::create_dir_all(folder).map_err(|e| export_write_error(folder, e.to_string()))
+}
+
+/// Runs `commit`, the write of one staged file, unless the export has been canceled. The file
+/// writers stop at a cancel themselves until the file is put in place. For a file written `together`
+/// with others, once the first of them is there (`begun`), a cancel does not stop it.
+fn commit_file<R>(together: bool, begun: bool, commit: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    if together && begun {
+        return cancel::scope(&cancel::CancelToken::new(), None, commit);
+    }
+    cancel::check().map_err(|e| e.to_string())?;
+    commit()
+}
+
+/// Where a prepared export goes.
+struct ExportTo {
+    folder: String,
+    /// The folder's name when the reply leaves it out.
+    hidden: Option<String>,
+    open_location: bool,
+    enabled: bool,
+}
+
+/// Desktop batches keep encoded bytes in one private temporary file. Only the output currently
+/// being committed is read back into memory; dropping the batch closes and removes the spool.
+/// Browser downloads retain their bytes in memory.
+#[derive(Default)]
+struct StagedFiles {
+    #[cfg(not(target_arch = "wasm32"))]
+    spool: Option<std::fs::File>,
+    #[cfg(target_arch = "wasm32")]
+    downloads: Vec<Vec<u8>>,
+    entries: Vec<(String, u64, usize)>,
+}
+
+impl StagedFiles {
+    fn push(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.entries.push((path.to_string(), 0, bytes.len()));
+            self.downloads.push(bytes.to_vec());
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            if self.spool.is_none() {
+                self.spool = Some(tempfile::tempfile().map_err(|e| e.to_string())?);
+            }
+            let file = self.spool.as_mut().ok_or("no export staging file")?;
+            let offset = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| export_write_error(path, e.to_string()))?;
+            self.entries.push((path.to_string(), offset, bytes.len()));
+            Ok(())
+        }
+    }
+
+    fn read(&mut self, index: usize) -> Result<Vec<u8>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(self.downloads[index].clone())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let (path, offset, len) = &self.entries[index];
+            let file = self.spool.as_mut().ok_or("no export staging file")?;
+            file.seek(SeekFrom::Start(*offset)).map_err(|e| e.to_string())?;
+            let mut bytes = vec![0; *len];
+            file.read_exact(&mut bytes).map_err(|e| export_write_error(path, e.to_string()))?;
+            Ok(bytes)
+        }
+    }
+}
+
+/// Encoded output retained through a late collision so approval writes the original snapshot.
+struct ScreenWork {
+    export: Option<Prepared>,
+    files: StagedFiles,
+    reply: Option<Value>,
+    written: usize,
+    /// The files belong together (a mesh and its materials and pictures): Cancel stops before the
+    /// first one is written, never between them.
+    whole: bool,
+}
+
+/// Encode and write the prepared export, using the background thread when enabled.
+/// Existing destinations are checked before writing; a late collision resumes only unwritten files.
+fn write_prepared(
+    app: &mut VectorcraftApp,
+    export: Arc<Mutex<ScreenWork>>,
+    to: ExportTo,
+    asking: ReplaceAsk,
+    step: Option<WrittenStep>,
+    then: Option<crate::dialogs::confirm::Then>,
+    settings: Option<fileio::ScreenExportSettings>,
+) -> Result<Value, String> {
+    let enabled = to.enabled;
+    let label = format!("Exporting {}", fileio::file_name(&to.folder));
+    let started = format!("{label}…");
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
     let (reporting, asked) = (progress.clone(), progress.clone());
+    let (prepared, rules) = (export.clone(), asking.rules());
+    let (new_file, engine_writer) = export_writers(app, true);
+    let replaces =
+        export.lock().unwrap_or_else(PoisonError::into_inner).export.as_ref().map(|export| export.replaced(asking.check())).unwrap_or_default();
+    if !replaces.is_empty() {
+        return asking.ask(
+            app,
+            &replaces,
+            Box::new(move |app| {
+                let asking = ReplaceAsk::new(app, "");
+                write_prepared(app, export, to, asking, step, then, settings)
+            }),
+        );
+    }
+    let folder = to.folder.clone();
+    let hidden_error = to.hidden.as_ref().map(|_| to.folder.clone());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
-            let mut write = |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")));
-            export.write(&mut write).map_err(|e| e.to_string())
+            // Drop the font holder after releasing the staging lock.
+            let _document_fonts;
+            let mut prepared = prepared.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced = prepared.export.as_ref().map(|export| export.replaced(rules.check())).unwrap_or_default();
+            if !replaced.is_empty() {
+                return Ok(json!({ "replaces": replaced }));
+            }
+            if let Some(export) = prepared.export.take() {
+                _document_fonts = export.document_fonts();
+                prepared.reply = Some(export.stage(&mut prepared.files)?);
+            }
+            // Encoding can create parents or outlive a change to directory aliases.
+            let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
+            validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+            // Check all encoded outputs before committing the first one.
+            let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
+            if !replaced.is_empty() {
+                return Ok(json!({ "replaces": replaced }));
+            }
+            if prepared.whole && prepared.written == 0 {
+                cancel::check().map_err(|e| e.to_string())?;
+                create_export_folder(&folder)?;
+            }
+            while prepared.written < prepared.files.entries.len() {
+                let index = prepared.written;
+                let bytes = prepared.files.read(index)?;
+                let path = &prepared.files.entries[index].0;
+                vectorcraft_engine::file_access::check_write(path)?;
+                let commit = || -> Result<bool, String> {
+                    if rules.creates(path) {
+                        // Hosts without exclusive creation cannot safely commit an unapproved file.
+                        let new_file = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
+                        return new_file(path, &bytes).map_err(|e| export_write_error(path, e));
+                    }
+                    if rules.asks(path) {
+                        return Ok(false);
+                    }
+                    if engine_writer {
+                        fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, &bytes)).map_err(|error| error.to_string())?;
+                    } else {
+                        write(path, &bytes).map_err(|e| export_write_error(path, e))?;
+                    }
+                    Ok(true)
+                };
+                if !commit_file(prepared.whole, index > 0, commit)? {
+                    return Ok(json!({ "replaces": [path] }));
+                }
+                prepared.written += 1;
+            }
+            prepared.reply.take().ok_or_else(|| "nothing to export".to_string())
+        })
+        .map_err(|e| match hidden_error {
+            Some(folder) => fileio::name_export_error(vectorcraft_engine::EngineError::Other(e), &folder).to_string(),
+            None => e,
         })
     };
-    background::run_with_progress(app, true, label, None, Some(progress), work, move |app, r| {
-        // Files written before the Cancel arrived stay in the folder.
-        if r.is_err() && asked.cancelled() {
-            app.status(EXPORT_CANCELLED);
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
+    background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
+        let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
+        // Files written before the Cancel arrived stay in the folder. An export whose files belong
+        // together goes on once it has written one, so it still asks and reports what failed.
+        let goes_on = {
+            let work = export.lock().unwrap_or_else(PoisonError::into_inner);
+            work.whole && work.written > 0
+        };
+        if (r.is_err() || !replaces.is_empty()) && asked.cancelled() && !goes_on {
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
-        let r = r.inspect_err(|e| report_write_error(app, true, &folder, e))?;
-        report_exported(app, r, &folder, hidden.as_deref(), open_location)
+        if !replaces.is_empty() {
+            // It does not go on until the question is answered.
+            if app.ui.status == started {
+                app.status("");
+            }
+            let written = export.lock().unwrap_or_else(PoisonError::into_inner).written;
+            let again = move |app: &mut VectorcraftApp| {
+                let asking = ReplaceAsk::new(app, "");
+                write_prepared(app, export, to, asking, step, then, settings)
+            };
+            return asking.ask_noting(app, &replaces, committed_note(written), Box::new(again));
+        }
+        let r = r.inspect_err(|e| report_write_error(app, true, &to.folder, e))?;
+        if let Some(settings) = settings {
+            settings.remember(&mut app.session);
+        }
+        let r = report_exported(app, r, &to.folder, to.hidden.as_deref(), to.open_location)?;
+        if let Some(step) = step {
+            step.journal(app);
+        }
+        then.map_or(Ok(r), |then| then(app))
     })
+}
+
+/// Runs the engine's export command `id`; its reply names the files it would replace when
+/// `asking` asks about any ([`ReplaceAsk::replaces`]). It wrote nothing then, and its journal
+/// entry is taken back: the export is journaled when it runs again.
+pub(crate) fn run_asking(app: &mut VectorcraftApp, asking: &ReplaceAsk, id: &str, params: Value) -> Result<Value, String> {
+    let at = app.session.journal.len();
+    let r = asking.checking(app, |app| app.run(id, params))?;
+    if !ReplaceAsk::replaces(&r).is_empty() {
+        app.session.take_back_journaled(at, id);
+    }
+    Ok(r)
 }
 
 /// Report the files `r` (the reply of `document.exportForScreens`) in the status bar: the count
@@ -773,10 +1220,555 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
     Ok(r)
 }
 
+/// Puts `notes` before the warnings of the reply `r`.
+fn prepend_notes(r: &mut Value, mut notes: Vec<String>) {
+    if !notes.is_empty() {
+        notes.extend(notes_of(r));
+        r["warnings"] = json!(notes);
+    }
+}
+
+/// Shows the warnings `notes` of the meshes downloaded before the pictures of the reply `r`, and
+/// the pictures' own after them, in the status bar.
+pub(crate) fn report_after_meshes(app: &mut VectorcraftApp, mut r: Value, notes: Vec<String>) {
+    if notes.is_empty() {
+        return;
+    }
+    prepend_notes(&mut r, notes);
+    let name = r["name"].as_str().or_else(|| r["files"][0]["name"].as_str()).unwrap_or("Export.zip");
+    report_saved(app, name.rsplit('/').next().unwrap_or(name), &r);
+}
+
+/// Shows `status`, that the rest of an export failed or was cancelled, in the status bar. The
+/// warnings `notes` of the meshes written before that are listed after it in the bar's hover.
+pub(crate) fn stop_after_meshes(app: &mut VectorcraftApp, status: String, mut notes: Vec<String>) {
+    if notes.is_empty() {
+        return app.status(status);
+    }
+    notes.insert(0, status.clone());
+    show_with_notes(app, status, notes);
+}
+
+/// Shows that an export was cancelled, as [`stop_after_meshes`] does with `notes`, while the bar has
+/// the Cancel's own line, the line of another export it reached, or this export's `started` line, set
+/// after the count was `sets`. A line set since by something else stays, with its notes.
+fn show_cancelled(app: &mut VectorcraftApp, sets: u64, started: &str, notes: Vec<String>) {
+    if app.background.export_cancel_line == Some(app.ui.status_sets) || background::status_unchanged(app, sets, started) {
+        stop_after_meshes(app, EXPORT_CANCELLED.into(), notes);
+    }
+}
+
+/// Drops the hover notes that [`stop_after_meshes`] kept for an earlier export: the status bar would
+/// show them again with a later message of the same text.
+fn forget_stopped_notes(app: &mut VectorcraftApp) {
+    if app.ui.script_print_failure_notes.is_empty() {
+        app.ui.status_notes.take_if(|(status, notes)| notes.first() == Some(status));
+    }
+}
+
+/// A prepared joint export; its meshes are made and its pictures encoded on the export lane, in
+/// that order, before either half writes.
+pub(crate) struct JointAssets {
+    files: StagedFiles,
+    /// The mesh export, until its files are made.
+    mesh_export: Option<MeshExport>,
+    /// The picture export, until its files are encoded.
+    export: Option<ScreenExport>,
+    meshes: Value,
+    pictures: Value,
+    /// How many of the files are the mesh export's, once they are made. They come first.
+    mesh_files: usize,
+    /// The warnings of the mesh export, reported before those of the pictures, and also when the
+    /// export stops after writing the mesh files.
+    mesh_notes: Vec<String>,
+    reply: Value,
+    folder: String,
+    written: usize,
+    snapshot: WriteSnapshot,
+    /// The document as it was when the export was asked for.
+    doc: Arc<vectorcraft_doc::Document>,
+    /// The assets removed while it waited for its turn in the queue, which are written too.
+    removed: Vec<u64>,
+}
+
+impl JointAssets {
+    /// The mesh export's warnings once all its files, which are written first, are there: a warning
+    /// does not name its asset, so before that it may be about one that is not written.
+    fn written_mesh_notes(&self) -> Vec<String> {
+        if self.written >= self.mesh_files { self.mesh_notes.clone() } else { vec![] }
+    }
+
+    /// Whether some files of the meshes are written and the rest are not. They are written
+    /// together: a cancel does not stop the export here.
+    fn between_meshes(&self) -> bool {
+        self.written > 0 && self.written < self.mesh_files
+    }
+
+    /// An error once the export is canceled, unless it is [`Self::between_meshes`].
+    fn check_cancel(&self) -> Result<(), String> {
+        if self.between_meshes() { Ok(()) } else { cancel::check().map_err(|e| e.to_string()) }
+    }
+
+    /// Refuse two outputs at one path: the files made so far, and the pictures still to encode.
+    fn validate_destinations(&self) -> Result<(), String> {
+        let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
+        let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
+        if let Some(export) = &self.export {
+            paths.extend(export.replaced(all.as_ref()));
+        }
+        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))
+    }
+
+    /// Make, encode and write the files, on the background thread when exports run there. Before the
+    /// pictures are encoded, it asks about the files that were there when the export started, or
+    /// when a question about them was answered, and about the mesh files. After that it asks about
+    /// any file that has appeared since. The mesh files are written together: a cancel leaves none
+    /// of them, or all. An export that runs at once is queued behind earlier jobs still in progress,
+    /// also after a question; a control client waits ([`background::queues`]).
+    pub(crate) fn write(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk) -> Result<(), String> {
+        let enabled = exports_in_background(app);
+        // Before picture encoding, removed assets still invalidate the joint request, but not one
+        // made in the background, where edits go on. An encoded batch owns its remaining output
+        // even if an asset is later removed.
+        if self.export.is_some() && !enabled {
+            app.session.active().ok_or("no document")?;
+            if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
+                return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
+            }
+        }
+        // The files of the exports and saves started before are there by then.
+        if !enabled && !app.background.idle() {
+            if background::queues(app, Waits::All) {
+                let label = export_label(&self.folder);
+                let start = move |app: &mut VectorcraftApp| self.after_waiting(app).write(app, asking).map(|()| Value::Null);
+                return background::queue(app, Waits::All, background::Kind::Export, label, start).map(drop);
+            }
+            // A save that this waited for journals its step first.
+            self.snapshot = self.snapshot.after_waiting(app, Some(&self.doc));
+        }
+        let steps = WrittenStep::together(app, [(EXPORT_3D, self.meshes.clone()), ("assets.export", self.pictures.clone())], self.snapshot)?;
+        let progress = Progress::of_files();
+        let reporting = progress.clone();
+        let asked = progress.clone();
+        let rules = asking.rules();
+        // The pictures' names are known before they are encoded.
+        let asks_first = rules.allows_any() || self.export.as_ref().is_some_and(|export| !export.replaced(rules.check()).is_empty());
+        let new_file = app.services.write_new.clone();
+        let label = format!("Exporting {}", fileio::file_name(&self.folder));
+        // The status bar's count before the export's own "Exporting…" line.
+        let (failing, sets) = (label.clone(), app.ui.status_sets);
+        let state = Arc::new(Mutex::new(Some(self)));
+        let prepared = state.clone();
+        background::run_with_progress(
+            app,
+            enabled,
+            label,
+            None,
+            Some(progress),
+            move |_write| {
+                progress::scope(&reporting, || {
+                    // Drop the font holders after releasing the staging lock.
+                    let _mesh_fonts;
+                    let _document_fonts;
+                    let mut state = prepared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let batch = state.as_mut().ok_or("nothing to export")?;
+                    batch.check_cancel()?;
+                    if let Some(export) = batch.mesh_export.take() {
+                        _mesh_fonts = export.document_fonts();
+                        batch.mesh_notes = notes_of(&Prepared::Meshes(export).stage(&mut batch.files)?);
+                        batch.mesh_files = batch.files.entries.len();
+                    }
+                    if let Some(export) = &batch.export {
+                        batch.validate_destinations()?;
+                        // The initial question comes before encoding, and so does the one after it.
+                        // Keep the unencoded request subject to asset validation until it can proceed.
+                        let mut replaced = fileio::replaced(rules.check(), batch.files.entries.iter().map(|(path, _, _)| path.as_str()));
+                        if asks_first || !replaced.is_empty() {
+                            replaced.extend(export.replaced(rules.check()));
+                        }
+                        if !replaced.is_empty() {
+                            return Ok(json!({ "replaces": replaced }));
+                        }
+                    }
+                    // Encoding makes the folder.
+                    batch.check_cancel()?;
+                    if let Some(export) = batch.export.take() {
+                        _document_fonts = export.document_fonts();
+                        batch.reply = Prepared::Screens(Box::new(export)).stage(&mut batch.files)?;
+                        prepend_notes(&mut batch.reply, batch.mesh_notes.clone());
+                    }
+                    // Encoding and a pending question can outlive directory identities.
+                    batch.validate_destinations()?;
+                    let replaced = fileio::replaced(rules.check(), batch.files.entries[batch.written..].iter().map(|(p, _, _)| p.as_str()));
+                    if !replaced.is_empty() {
+                        return Ok(json!({"replaces": replaced}));
+                    }
+                    while batch.written < batch.files.entries.len() {
+                        let bytes = batch.files.read(batch.written)?;
+                        let path = &batch.files.entries[batch.written].0;
+                        vectorcraft_engine::file_access::check_write(path)?;
+                        let commit = || -> Result<bool, String> {
+                            if rules.creates(path) {
+                                let create = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
+                                return create(path, &bytes).map_err(|e| export_write_error(path, e));
+                            }
+                            if rules.asks(path) {
+                                return Ok(false);
+                            }
+                            fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
+                            Ok(true)
+                        };
+                        if !commit_file(batch.written < batch.mesh_files, batch.written > 0, commit)? {
+                            return Ok(json!({"replaces": [path]}));
+                        }
+                        batch.written += 1;
+                    }
+                    Ok(batch.reply.clone())
+                })
+            },
+            move |app, result| {
+                let batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
+                let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
+                if (result.is_err() || !replaces.is_empty()) && asked.cancelled() && !batch.between_meshes() {
+                    show_cancelled(app, sets, &format!("{failing}…"), batch.written_mesh_notes());
+                    return Ok(json!({"cancelled": true}));
+                }
+                // A line set since by something else stays.
+                let shown = background::status_unchanged(app, sets, &format!("{failing}…"));
+                let at_once = app.ui.status_sets == sets;
+                let notes = batch.written_mesh_notes();
+                let failed = move |app: &mut VectorcraftApp, e: &str, notes: Vec<String>| {
+                    // The text that the background worker, or the caller of an export made at once, reports.
+                    if shown && !notes.is_empty() {
+                        stop_after_meshes(app, if at_once { e.to_string() } else { format!("{failing} failed: {e}") }, notes);
+                    }
+                };
+                let reply = match result {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        if enabled {
+                            // The status bar may show something else by now.
+                            report_write_error(app, true, &batch.folder, &e);
+                        }
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                };
+                if !replaces.is_empty() {
+                    let folder = batch.folder.clone();
+                    if let Err(e) = batch.ask(app, asking, replaces) {
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                    // Cancel leaves the mesh files there, so their warnings are shown with the question.
+                    if shown && !notes.is_empty() {
+                        report_saved(app, &folder, &json!({ "warnings": notes }));
+                    } else if shown && !at_once {
+                        // It does not go on until the question is answered.
+                        app.status("");
+                    }
+                    return Ok(Value::Null);
+                }
+                let open = batch.pictures["openLocation"].as_bool().unwrap_or(false);
+                let reply = report_exported(app, reply, &batch.folder, None, open)?;
+                // Recording warnings must remain visible after reporting the successful write.
+                WrittenStep::journal_together(app, steps);
+                Ok(reply)
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The assets the request names that the document in front no longer has.
+    fn missing(&self, app: &VectorcraftApp) -> Vec<u64> {
+        let gone = |id: &u64| app.session.active().is_none_or(|state| state.doc.asset(*id).is_none());
+        let named = [&self.meshes, &self.pictures].into_iter().flat_map(|request| request["assets"].as_array().into_iter().flatten());
+        named.filter_map(Value::as_u64).filter(gone).collect()
+    }
+
+    /// Its turn in the queue came ([`background::queue`]): what was removed while it waited is still
+    /// written, and it is journaled after the saves it waited for, unless the document was edited.
+    fn after_waiting(mut self, app: &VectorcraftApp) -> Self {
+        self.removed = self.missing(app);
+        self.snapshot = self.snapshot.after_waiting(app, Some(&self.doc));
+        self
+    }
+
+    fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
+        let note = committed_note(self.written);
+        asking.ask_noting(
+            app,
+            &files,
+            note,
+            Box::new(move |app| {
+                let asking = ReplaceAsk::new(app, "");
+                self.write(app, asking).map(|()| Value::Null)
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+/// Take both halves of a joint export from the document as it is now; the export lane makes the
+/// meshes and encodes the pictures.
+pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pictures: Value) -> Result<JointAssets, String> {
+    forget_stopped_notes(app);
+    if let Some(o) = meshes.as_object_mut() {
+        o.remove("openLocation");
+    }
+    let folder = meshes["folder"].as_str().ok_or("no export folder")?.to_string();
+    let at = app.session.journal.len();
+    let mesh_export = app.session.prepare_mesh_export(&meshes);
+    app.session.take_back_journaled(at, EXPORT_3D);
+    let mesh_export = mesh_export.map_err(|e| e.to_string())?;
+    let mut params = pictures.clone();
+    if let Some(o) = params.as_object_mut() {
+        o.remove("openLocation");
+    }
+    let at = app.session.journal.len();
+    let export = app.session.prepare_screen_export("assets.export", &params);
+    app.session.take_back_journaled(at, "assets.export");
+    let export = export.map_err(|e| e.to_string())?;
+    let doc = app.session.active().ok_or("no document")?.doc.clone();
+    Ok(JointAssets {
+        mesh_files: 0,
+        files: StagedFiles::default(),
+        mesh_export: Some(mesh_export),
+        export: Some(export),
+        meshes,
+        pictures,
+        mesh_notes: vec![],
+        reply: Value::Null,
+        folder,
+        written: 0,
+        snapshot: WriteSnapshot::capture(app),
+        doc,
+        removed: Vec::new(),
+    })
+}
+
+/// Prepared bytes and a cursor shared by synchronous exports and background package work.
+#[derive(Default)]
+pub(crate) struct OutputBatch {
+    files: StagedFiles,
+    reply: Value,
+    written: usize,
+    engine_fallback: bool,
+}
+
+impl OutputBatch {
+    /// Engine-backed commands keep working before a host supplies file-service callbacks.
+    pub(crate) fn engine_files() -> Self {
+        Self { engine_fallback: true, ..Self::default() }
+    }
+
+    pub(crate) fn push(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.files.push(path, bytes)
+    }
+
+    pub(crate) fn reply(&mut self, reply: Value) {
+        self.reply = reply;
+    }
+
+    pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
+        let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
+        validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+        let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
+        if !replaces.is_empty() {
+            return Ok(json!({"replaces": replaces}));
+        }
+        while self.written < paths.len() {
+            cancel::check().map_err(|e| e.to_string())?;
+            let path = &paths[self.written];
+            vectorcraft_engine::file_access::check_write(path)?;
+            let bytes = self.files.read(self.written)?;
+            if rules.creates(path) {
+                let create = create.ok_or("the export writer cannot create files without replacing them")?;
+                if !create(path, &bytes).map_err(|e| export_write_error(path, e))? {
+                    return Ok(json!({"replaces": [path]}));
+                }
+            } else if rules.asks(path) {
+                return Ok(json!({"replaces": [path]}));
+            } else {
+                write(path, &bytes).map_err(|e| export_write_error(path, e))?;
+            }
+            self.written += 1;
+        }
+        Ok(self.reply.clone())
+    }
+
+    /// Resume these exact bytes, leaving every completed output alone.
+    pub(crate) fn write(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk, then: crate::dialogs::confirm::Then) -> Result<Value, String> {
+        let (create, engine_writer) = export_writers(app, self.engine_fallback);
+        let result = self.commit(&asking.rules(), create.as_ref(), &mut |path, bytes| {
+            if engine_writer {
+                fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, bytes)).map_err(|error| error.to_string())
+            } else {
+                super::write_to(&mut app.services, path, bytes)
+            }
+        })?;
+        let replaces = ReplaceAsk::replaces(&result);
+        if replaces.is_empty() {
+            return then(app);
+        }
+        self.ask(app, asking, &replaces, then)
+    }
+
+    pub(crate) fn ask(
+        self,
+        app: &mut VectorcraftApp,
+        asking: ReplaceAsk,
+        replaces: &[String],
+        then: crate::dialogs::confirm::Then,
+    ) -> Result<Value, String> {
+        asking.ask_noting(
+            app,
+            replaces,
+            committed_note(self.written),
+            Box::new(move |app| {
+                let asking = ReplaceAsk::new(app, "");
+                self.write(app, asking, then)
+            }),
+        )
+    }
+
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+}
+
+/// A custom host must supply exclusive creation. Engine-backed commands can also run before
+/// host callbacks are installed, using the engine's confined filesystem writer.
+fn export_writers(app: &VectorcraftApp, engine_fallback: bool) -> (Option<crate::services::WriteNewFn>, bool) {
+    let fallback = engine_fallback
+        && cfg!(not(target_arch = "wasm32"))
+        && app.services.write.is_none()
+        && app.services.write_shared.is_none()
+        && app.services.download.is_none();
+    let create = app.services.write_new.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let create = create.or_else(|| {
+        fallback.then(|| {
+            Arc::new(|path: &str, bytes: &[u8]| {
+                use std::io::Write;
+                match fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                }
+            }) as crate::services::WriteNewFn
+        })
+    });
+    (create, fallback)
+}
+
+fn validate_destinations(paths: &[String], message: &str) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        if !seen.insert(fileio::export_destination_key(path)) {
+            return Err(crate::i18n::fmt(message, &[("path", path)]));
+        }
+    }
+    Ok(())
+}
+
+/// A commit-time collision can follow completed files, which Cancel cannot undo.
+fn committed_note(written: usize) -> &'static str {
+    if written == 0 { "" } else { tl!("Some files have already been exported. Cancel skips only the remaining files.") }
+}
+
+/// Keep a failed output identifiable when a host reports only the operating system's reason.
+fn export_write_error(path: &str, error: String) -> String {
+    if error.contains(path) { error } else { format!("{path}: {error}") }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod staging_tests {
+    use super::StagedFiles;
+
+    /// A picked file's replacement approval also applies when staged bytes are committed.
+    #[test]
+    fn staged_commit_replaces_the_approved_picked_file() {
+        use super::*;
+        use serde_json::json;
+
+        let dir = vectorcraft_testkit::TempDir::new("picked-staged-export");
+        let path = dir.join("page.html").to_string_lossy().into_owned();
+        std::fs::write(&path, b"old page").unwrap();
+        let services = crate::Services {
+            exists: Some(Arc::new(|p| std::path::Path::new(p).exists())),
+            write_shared: Some(Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string()))),
+            write_new: Some(Arc::new(|_, _| Err("the approved path must use replacement".into()))),
+            ..crate::Services::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({})).unwrap();
+        let asking = ReplaceAsk::new(&mut app, &path);
+        let mut files = StagedFiles::default();
+        files.push(&path, b"new page").unwrap();
+        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false };
+        write_prepared(
+            &mut app,
+            Arc::new(Mutex::new(work)),
+            ExportTo { folder: dir.to_string_lossy().into_owned(), hidden: None, open_location: false, enabled: true },
+            asking,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        background::wait_all(&mut app);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new page");
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+    }
+
+    /// Retrying a batch reads bytes back from disk and keeps only one output in memory.
+    #[test]
+    fn staged_batches_keep_payloads_on_disk_for_retry() {
+        let mut batch = StagedFiles::default();
+        let mut bytes = vec![0_u8; 1024 * 1024];
+        for index in 0..12 {
+            bytes.fill(index);
+            batch.push(&format!("picture-{index}.png"), &bytes).unwrap();
+        }
+        drop(bytes);
+        let stored = batch.spool.as_ref().expect("staged bytes must be disk backed");
+        assert!(stored.metadata().unwrap().len() > 8 * 1024 * 1024);
+        for index in [11, 0, 5, 5] {
+            let output = batch.read(index).unwrap();
+            assert!(output.iter().all(|byte| *byte == index as u8));
+        }
+        // A failed disk read must be reported, rather than silently retaining a heap copy.
+        batch.spool.as_ref().unwrap().set_len(0).unwrap();
+        assert!(batch.read(5).unwrap_err().contains("picture-5.png"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    /// A cancel seen right before a file is written stops it, but for the rest of the files that
+    /// are written together once the first of them has begun.
+    #[test]
+    fn a_cancel_stops_a_write_unless_files_written_together_have_begun() {
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        for (together, begun) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut wrote = false;
+            let r = cancel::scope(&token, None, || {
+                commit_file(together, begun, || {
+                    wrote = true;
+                    Ok(cancel::is_cancelled())
+                })
+            });
+            let goes_on = together && begun;
+            assert_eq!(wrote, goes_on, "together: {together}, begun: {begun}");
+            // The write that goes on does not see the cancel.
+            assert_eq!(r.ok(), goes_on.then_some(false), "together: {together}, begun: {begun}");
+        }
+    }
 
     /// Selection export reports a fallback raised while cropping even when encoding has none.
     #[test]
@@ -788,10 +1780,10 @@ mod tests {
         let path = Some("/out/sel.vectorcraft".into());
         let params = json!({ "exportSelection": true });
         let reply = with_trim_inner_lobes(true, || {
-            export_with_crop(&mut app, Some("vectorcraft"), path, &params, |st, cmd, text| {
+            export_with_crop(&mut app, Some("vectorcraft"), path, &params, |st, cmd, format| {
                 note_lobe_fallback();
                 note_lobe_fallback();
-                fileio::selection_doc(st, cmd, text)
+                fileio::selection_doc(st, cmd, format)
             })
         })
         .unwrap();
@@ -805,10 +1797,10 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
         let st = app.session.active().unwrap();
         let (_, encoded) = with_trim_inner_lobes(true, || {
-            crate::dialogs::svg_options::encode_page(st, &json!({}), true, |st, cmd, text| {
+            crate::dialogs::svg_options::encode_page(st, &json!({}), true, |st, cmd, format| {
                 note_lobe_fallback();
                 note_lobe_fallback();
-                fileio::selection_doc(st, cmd, text)
+                fileio::selection_doc(st, cmd, format)
             })
         })
         .unwrap();

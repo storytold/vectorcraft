@@ -1,6 +1,7 @@
 //! Separations: the inks of a job ([`print_inks`]) and the document as one ink's plate, every
 //! colour (and image pixel) replaced by the grey of that ink's coverage. An image placed from a
-//! DCS file prints its own plates ([`vectorcraft_doc::separated`]).
+//! DCS file prints its own plates ([`vectorcraft_doc::separated`]), and any other CMYK image its
+//! ink amounts ([`CmykImages`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -12,16 +13,19 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
 use vectorcraft_doc::overprint::{
-    DiscardWhite, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image,
-    refuses_colorize,
+    DiscardWhite, OverprintBlack, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink,
+    is_colorized_image, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
-use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
+use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
+use crate::output::CmykImages;
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
 /// up, not searched for each ink.
@@ -31,6 +35,17 @@ fn ink_options(set: &PrintSettings) -> HashMap<&str, &InkSettings> {
         options.entry(o.name.as_str()).or_insert(o);
     }
     options
+}
+
+/// The spot inks of `doc` that separations of `set` print on the process plates: all of them
+/// with Convert All Spot Colors to Process, else those set to convert to process.
+pub(super) fn converted_spots(doc: &Document, set: &PrintSettings) -> BTreeSet<String> {
+    let spots = doc.spot_ink_names();
+    if set.output.spots_to_process {
+        return spots;
+    }
+    let options = ink_options(set);
+    spots.into_iter().filter(|name| options.get(name.as_str()).is_some_and(|o| o.convert_to_process)).collect()
 }
 
 /// The inks of a separation of `doc`: the process inks, then one per spot swatch (none for a spot
@@ -104,6 +119,63 @@ fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
     }
 }
 
+/// Run `write` with the color settings that separations of `doc` convert with ([`separation_cms`],
+/// at the job's rendering intent) as the active ones: a writer that draws a page for
+/// [`OutputMode::InRip`] converts the colors of images and brushes with them.
+pub fn in_separation_spaces<T>(doc: &Document, set: &PrintSettings, write: impl FnOnce() -> T) -> T {
+    let own = separation_cms(doc, set);
+    let settings = cms::ColorSettings { intent: set.color.intent, ..own.settings().clone() };
+    let own = if settings == *own.settings() { own } else { Cms::new(&settings).map_or(own, Arc::new) };
+    cms::with_active(own, write)
+}
+
+/// `doc` with the spot swatches that `set` converts to process ([`converted_spots`]) as process
+/// swatches, so they have no ink of their own.
+pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Document {
+    let converted = converted_spots(doc, set);
+    let mut d = doc.clone();
+    for s in d.swatches_iter_mut().filter(|s| converted.contains(&s.name)) {
+        s.spot = false;
+    }
+    d
+}
+
+/// The composite page of [`OutputMode::InRip`]: `doc` in CMYK, every color separated as a plate of
+/// [`OutputMode::Separations`] separates it. The spot inks that print as spot inks and Registration
+/// keep their swatch links. An amount of cyan, magenta or yellow up to half a percent beside a 100%
+/// black is left out, as an overprinting black's is on a PostScript plate ([`Separator::no_ink`]).
+/// The document's `brush_plate` converts the art of brushes, which is made while drawing from the
+/// strokes' own paints ([`keep_brush_paints`]).
+pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
+    let colors = Separator::new(doc, set, true).colors;
+    let mut d = without_converted_spots(doc, set);
+    d.color_mode = ColorMode::Cmyk;
+    // Opacity masks keep their source colors: the symbols and patterns they use get copies.
+    let mask_brushes = MaskBrushes::new(doc);
+    let mut masks = MaskArt::new(doc, &mask_brushes);
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+        keep_mask_pixels(n, &mut masks);
+        let n = Arc::make_mut(n);
+        keep_brush_paints(n, false);
+        colors.composite(doc, n);
+    }
+    masks.finish(&mut d, BTreeMap::new());
+    let swatches = swatch_document(doc);
+    let discard_white = DiscardWhite::of(&d);
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, BTreeMap::new()));
+    d
+}
+
+/// A document of no art with the swatches of `doc`, which color conversions look up.
+fn swatch_document(doc: &Document) -> Document {
+    let mut d = Document::new(1.0, 1.0);
+    d.swatches.clone_from(&doc.swatches);
+    d.swatch_groups.clone_from(&doc.swatch_groups);
+    d.spot_use_lab = doc.spot_use_lab;
+    d
+}
+
 /// The color conversion shared by stored artwork and brush pieces generated while drawing.
 struct PlateColors {
     cms: Arc<Cms>,
@@ -159,6 +231,277 @@ impl PlateColors {
             *plates = None;
         });
     }
+
+    /// Recolor the artwork to the CMYK amounts its colors separate into, except the colors that
+    /// print a spot ink of `doc` or Registration ([`in_rip_document`]).
+    fn composite(&self, doc: &Document, n: &mut Node) {
+        visit_node_colors(n, &mut |c, swatch, tint, plates| {
+            if swatch.as_deref() == Some(REGISTRATION) {
+                // Art that is written without its link prints the tint on the process plates.
+                let ink = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 };
+                *c = Color::cmyk(ink, ink, ink, ink);
+                return;
+            }
+            if swatch.as_deref().is_some_and(|name| !self.converts(name) && doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some())) {
+                return;
+            }
+            let link = swatch.as_deref().map(|s| (s, *tint));
+            let mut inks = cms::PROCESS_PLATES.map(|plate| self.stop_ink(doc, plate, c, link, *plates));
+            if plates.is_none() && is_black_ink(c, 1.0, false) {
+                for ink in inks.iter_mut().take(3).filter(|ink| **ink <= 0.005) {
+                    *ink = 0.0;
+                }
+            }
+            let [cyan, m, y, k] = inks;
+            *c = Color::cmyk(cyan, m, y, k);
+            *swatch = None;
+            *tint = 1.0;
+            *plates = None;
+        });
+    }
+}
+
+/// The art that objects which isolate blending ([`Node::isolate`]) draw: the names of the symbols and
+/// patterns, and the colorized images inside the objects.
+#[derive(Default)]
+struct IsolatedArt<'a> {
+    symbols: HashSet<&'a str>,
+    patterns: HashSet<&'a str>,
+    images: HashSet<*const Node>,
+}
+
+impl<'a> IsolatedArt<'a> {
+    fn of(doc: &'a Document) -> Self {
+        let mut symbols = HashMap::new();
+        for s in &doc.symbols {
+            symbols.entry(s.name.as_str()).or_insert(&s.art);
+        }
+        let mut patterns = HashMap::new();
+        for p in &doc.patterns {
+            patterns.entry(p.name.as_str()).or_insert(&p.art);
+        }
+        let mut found = Self::default();
+        // The symbols and patterns whose art is still to be visited.
+        let (mut symbol_names, mut pattern_names) = (vec![], vec![]);
+        let roots = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        for n in roots {
+            found.visit(n, false, &mut symbol_names, &mut pattern_names);
+        }
+        loop {
+            let art = if let Some(name) = symbol_names.pop() {
+                symbols.get(name).map_or(&[][..], |art| std::slice::from_ref(*art))
+            } else if let Some(name) = pattern_names.pop() {
+                patterns.get(name).map_or(&[][..], |art| art.as_slice())
+            } else {
+                return found;
+            };
+            for n in art {
+                found.visit(n, true, &mut symbol_names, &mut pattern_names);
+            }
+        }
+    }
+
+    /// Adds what `n` draws. `isolated`: `n` is inside an object that isolates blending. Each name is
+    /// added to `symbols` or `patterns` once, when it is first found.
+    fn visit(&mut self, n: &'a Node, isolated: bool, symbols: &mut Vec<&'a str>, patterns: &mut Vec<&'a str>) {
+        if isolated && is_colorized_image(n) {
+            self.images.insert(std::ptr::from_ref(n));
+        }
+        let isolated = isolated || n.isolate;
+        if isolated {
+            let (instance, runs) = match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => (Some(symbol), &[][..]),
+                NodeKind::Text(t) => (None, t.runs.as_slice()),
+                _ => (None, &[][..]),
+            };
+            let names = instance.into_iter().chain(runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| &art.symbol));
+            symbols.extend(names.map(String::as_str).filter(|name| self.symbols.insert(*name)));
+            for paint in node_paints(n).chain(override_paints(n)) {
+                if let Paint::Pattern { pattern, .. } = paint
+                    && self.patterns.insert(pattern)
+                {
+                    patterns.push(pattern);
+                }
+            }
+        }
+        for c in n.children().into_iter().flatten() {
+            self.visit(c, isolated, symbols, patterns);
+        }
+    }
+}
+
+/// How an object is drawn, for [`IsolatedCopies`].
+#[derive(Clone, Copy, Default)]
+struct Drawn {
+    /// It isolates blending, or is inside an object that does.
+    isolated: bool,
+    /// A symbol instance, repeat or live blend draws it, and can give it another paint.
+    repainted: bool,
+}
+
+impl Drawn {
+    /// Object `n`, in an object drawn as `self`.
+    fn member(self, n: &Node) -> Self {
+        let repainted = self.repainted || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+        Self { isolated: self.isolated || n.isolate, repainted }
+    }
+}
+
+/// Gives the objects of a plate that isolate blending ([`Node::isolate`]) copies of the symbols and
+/// patterns they draw, so that the copies keep the paint that has no ink on the plate
+/// ([`Separator::clear_inkless_overprints`]) and the definitions other objects draw don't.
+struct IsolatedCopies<'m, 'a> {
+    masks: &'m mut MaskArt<'a>,
+    discard_white: &'m DiscardWhite,
+    /// The name of the copy of each symbol.
+    symbols: BTreeMap<String, String>,
+    /// The name of the copy of each pattern, and whether all of its paint overprints
+    /// ([`overprints_throughout`]).
+    patterns: BTreeMap<String, (String, bool)>,
+    /// The copies whose own art is still to be visited, each symbol with the name it was copied from.
+    pending_symbols: Vec<(String, Symbol)>,
+    pending_patterns: Vec<PatternDef>,
+}
+
+impl<'m, 'a> IsolatedCopies<'m, 'a> {
+    /// Adds the copies after the definitions of `d`, a clone of the document of `masks`.
+    fn add(d: &mut Document, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite) {
+        let mut copies =
+            Self { masks, discard_white, symbols: BTreeMap::new(), patterns: BTreeMap::new(), pending_symbols: vec![], pending_patterns: vec![] };
+        for n in d.layers.iter_mut().chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+            copies.visit(n, Drawn::default());
+        }
+        for s in &mut d.symbols {
+            copies.visit(&mut s.art, Drawn { isolated: false, repainted: true });
+        }
+        loop {
+            if let Some((source, mut symbol)) = copies.pending_symbols.pop() {
+                copies.visit(&mut symbol.art, Drawn { isolated: true, repainted: true });
+                copy_symbol_metadata(copies.masks.doc, d, &source, &symbol.name);
+                d.symbols.push(symbol);
+            } else if let Some(mut tile) = copies.pending_patterns.pop() {
+                for n in &mut tile.art {
+                    copies.visit(n, Drawn { isolated: true, repainted: false });
+                }
+                d.patterns.push(tile);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Points `n`, in an object drawn as `within`, and its members at the copies where they isolate.
+    fn visit(&mut self, n: &mut Arc<Node>, within: Drawn) {
+        let n = Arc::make_mut(n);
+        let drawn = within.member(n);
+        if drawn.isolated {
+            self.point_at_copies(n, drawn.repainted);
+        }
+        let repeat = matches!(n.kind, NodeKind::Repeat(_)).then_some(self.masks.doc);
+        for c in n.children_mut().into_iter().flatten() {
+            keep_template_name(c, repeat, |c| self.visit(c, drawn));
+        }
+    }
+
+    fn point_at_copies(&mut self, n: &mut Node, repainted: bool) {
+        match &mut n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
+            NodeKind::Text(text) => {
+                for inline in text.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    self.symbol(&mut inline.symbol);
+                }
+            }
+            _ => {}
+        }
+        // The fill of an instance recolors the art of its symbol and is not drawn itself.
+        let keeps_paint = !repainted && !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let frame = match &mut n.kind {
+            NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+            _ => None,
+        };
+        for row in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
+            // A renderer that draws the tile by itself finds no art below its Darken. With Darken on
+            // the row, the tile leaves the inks of the group's other art there too. Effects and brush
+            // art can have paint of their own.
+            if self.pattern(row.paint_mut()) && keeps_paint && row.blend() == BlendMode::Normal && row.effects().is_empty() {
+                match row {
+                    AppearanceItem::Fill(l) => l.blend = BlendMode::Darken,
+                    AppearanceItem::Stroke(l) if l.brush.is_none() => l.blend = BlendMode::Darken,
+                    AppearanceItem::Stroke(_) => {}
+                }
+            }
+        }
+        for paint in vectorcraft_doc::swatches::node_paints_mut(n) {
+            self.pattern(paint);
+        }
+        if let Some(extras) = n.extras_if_any() {
+            for paint in extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
+                self.pattern(paint);
+            }
+        }
+    }
+
+    /// Points `name` at the copy of the symbol. It stays when the document has no such symbol or no
+    /// IDs left for the copy.
+    fn symbol(&mut self, name: &mut String) {
+        if let Some(copy) = self.symbols.get(name.as_str()) {
+            name.clone_from(copy);
+        } else if let Some(source) = self.masks.symbol_defs.get(name.as_str()) {
+            let mut symbol = (*source).clone();
+            if self.masks.number_copy(std::slice::from_mut(&mut symbol.art)) {
+                symbol.name = self.masks.private_name(name, "isolated");
+                let source = std::mem::replace(name, symbol.name.clone());
+                self.symbols.insert(source.clone(), symbol.name.clone());
+                self.pending_symbols.push((source, symbol));
+            }
+        }
+    }
+
+    /// Points `paint` at the copy of its pattern, as [`Self::symbol`] does, and returns whether all of
+    /// the pattern's paint overprints. `false` for a paint that is no pattern or is a copy already.
+    fn pattern(&mut self, paint: &mut Paint) -> bool {
+        let Paint::Pattern { pattern, .. } = paint else { return false };
+        if let Some((copy, overprints)) = self.patterns.get(pattern.as_str()) {
+            pattern.clone_from(copy);
+            return *overprints;
+        }
+        let Some(source) = self.masks.pattern_defs.get(pattern.as_str()) else { return false };
+        let mut tile = (*source).clone();
+        if !self.masks.number_copy(&mut tile.art) {
+            return false;
+        }
+        tile.name = self.masks.private_name(pattern, "isolated");
+        let overprints = tile.art.iter().all(|n| overprints_throughout(n, self.discard_white));
+        let source = std::mem::replace(pattern, tile.name.clone());
+        self.patterns.insert(source, (tile.name.clone(), overprints));
+        self.pending_patterns.push(tile);
+        overprints
+    }
+}
+
+/// Whether all the paint of `n`, art of a pattern, overprints the art below the pattern. `false` when
+/// that takes more than the fills and strokes of paths to tell.
+fn overprints_throughout(n: &Node, discard_white: &DiscardWhite) -> bool {
+    if !n.visible {
+        return true;
+    }
+    let members = match &n.kind {
+        // The members of a compound path are painted as one, with the compound's rows.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => &[][..],
+        NodeKind::Group { children, .. } => children.as_slice(),
+        _ => return false,
+    };
+    let overprints = |row: &AppearanceItem| {
+        let brushed = matches!(row, AppearanceItem::Stroke(st) if st.brush.is_some());
+        let plain = !brushed && !matches!(row.paint(), Paint::Pattern { .. }) && row.effects().is_empty() && row.blend() == BlendMode::Normal;
+        plain && row.overprint() && !discard_white.discards(row.paint())
+    };
+    // Paint in a group of its own finds no art below the group.
+    let grouped = n.isolate || n.opacity < 1.0 || n.extras().mask.is_some() || !n.appearance.effects.is_empty();
+    !grouped
+        && n.blend == BlendMode::Normal
+        && n.appearance.items.iter().filter(|row| row.visible() && !row.paint().is_none()).all(overprints)
+        && members.iter().all(|c| overprints_throughout(c, discard_white))
 }
 
 /// Separates colours into inks as the job's colour options say.
@@ -167,8 +510,61 @@ pub(super) struct Separator<'a> {
     colors: Arc<PlateColors>,
     mask_brushes: std::cell::OnceCell<MaskBrushes>,
     brush_swatches: std::cell::OnceCell<Arc<Document>>,
+    cmyk_images: CmykImages,
+    /// The warning for a CMYK image that prints on a plate and whose profile can't be used
+    /// ([`CmykImages::read`]).
+    pub image_warning: std::cell::Cell<Option<&'static str>>,
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
+}
+
+/// Finds the colorized images that a PDF separation hides on every plate it prints.
+pub struct InklessImages<'a> {
+    separator: Separator<'a>,
+    discard_white: DiscardWhite,
+    inks: Vec<String>,
+    /// With Overprint Black on, the swatches whose colors it doesn't take for black.
+    overprint_black_spots: Option<Vec<String>>,
+    brushes: BrushLookup,
+    /// The images that are a symbol's art or an object of a pattern's tile by themselves: the
+    /// writer draws those hidden too.
+    drawn_hidden: HashSet<*const Node>,
+    /// The images inside an object that isolates blending, which cover the art below it.
+    isolated: HashSet<*const Node>,
+}
+
+impl<'a> InklessImages<'a> {
+    pub fn new(doc: &'a Document, set: &PrintSettings) -> Self {
+        let separator = Separator::new(doc, set, false);
+        let discard_white = DiscardWhite::printing(doc, |n| !separator.colors.converts(n));
+        let inks = print_inks(doc, set).0.into_iter().filter(|ink| ink.print).map(|ink| ink.name).collect();
+        let overprint_black_spots = (set.output.mode == OutputMode::Separations && set.output.overprint_black).then(|| overprint_black_spots(doc));
+        let roots = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        let drawn_hidden = roots.filter(|n| is_colorized_image(n)).map(Arc::as_ptr).collect();
+        let isolated = IsolatedArt::of(doc).images;
+        Self { separator, discard_white, inks, overprint_black_spots, brushes: BrushLookup::default(), drawn_hidden, isolated }
+    }
+
+    /// Whether image `n` of the document overprints as a whole, puts down none of the inks that
+    /// print, is not drawn hidden and is not inside an object that isolates blending.
+    pub fn omits(&self, n: &Node) -> bool {
+        if [&self.drawn_hidden, &self.isolated].iter().any(|kept| kept.contains(&std::ptr::from_ref(n))) {
+            return false;
+        }
+        let mut overprinted;
+        let n = if let Some(spots) = &self.overprint_black_spots
+            && is_colorized_image(n)
+        {
+            overprinted = n.clone();
+            OverprintBlack::default().apply(&mut overprinted, spots);
+            &overprinted
+        } else {
+            n
+        };
+        let defer_stroke = |st: &StrokeLayer| self.brushes.stroke(self.separator.doc, st).is_some();
+        image_overprints_whole(n, &self.discard_white, &self.separator.doc.images)
+            && self.inks.iter().all(|ink| self.separator.inkless_image(ink, n, &defer_stroke))
+    }
 }
 
 impl<'a> Separator<'a> {
@@ -180,7 +576,20 @@ impl<'a> Separator<'a> {
             spots_to_process: set.output.spots_to_process,
             converted: ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name.to_owned()).collect(),
         };
-        Self { doc, colors: Arc::new(colors), mask_brushes: Default::default(), brush_swatches: Default::default(), postscript }
+        Self::with_colors(doc, Arc::new(colors), postscript)
+    }
+
+    fn with_colors(doc: &'a Document, colors: Arc<PlateColors>, postscript: bool) -> Self {
+        let cmyk_images = CmykImages::new(colors.cms.clone(), colors.intent, !colors.preserve_numbers);
+        Self {
+            doc,
+            colors,
+            mask_brushes: Default::default(),
+            brush_swatches: Default::default(),
+            cmyk_images,
+            image_warning: Default::default(),
+            postscript,
+        }
     }
 
     pub(super) fn node(&self, plate: &str, n: &mut Node) {
@@ -189,29 +598,14 @@ impl<'a> Separator<'a> {
 
     fn brush_plate(&self, plate: &str, discard_white: DiscardWhite, symbols: BTreeMap<String, Arc<Node>>) -> vectorcraft_doc::BrushPlate {
         let colors = self.colors.clone();
-        let swatches = self
-            .brush_swatches
-            .get_or_init(|| {
-                let mut doc = Document::new(1.0, 1.0);
-                doc.swatches.clone_from(&self.doc.swatches);
-                doc.swatch_groups.clone_from(&self.doc.swatch_groups);
-                doc.spot_use_lab = self.doc.spot_use_lab;
-                Arc::new(doc)
-            })
-            .clone();
+        let swatches = self.brush_swatches.get_or_init(|| Arc::new(swatch_document(self.doc))).clone();
         let plate = plate.to_owned();
         if self.postscript {
             let policy = discard_white.clone();
             vectorcraft_doc::BrushPlate::postscript(
                 move |piece| {
-                    let separator = Separator {
-                        doc: &swatches,
-                        colors: colors.clone(),
-                        mask_brushes: Default::default(),
-                        brush_swatches: Default::default(),
-                        postscript: true,
-                    };
-                    separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false);
+                    let separator = Separator::with_colors(&swatches, colors.clone(), true);
+                    separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false, false);
                     separator.node(&plate, piece);
                 },
                 discard_white,
@@ -290,6 +684,16 @@ impl<'a> Separator<'a> {
         }
     }
 
+    /// Whether an image overprinting as a whole has no ink in its color or drawing rows on this plate.
+    fn inkless_image(&self, plate: &str, n: &Node, defer_stroke: &impl Fn(&StrokeLayer) -> bool) -> bool {
+        n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p))
+            && n.appearance
+                .items
+                .iter()
+                .filter(|i| image_row_draws(i))
+                .all(|i| !matches!(i, AppearanceItem::Stroke(st) if defer_stroke(st)) && self.no_ink(plate, i.paint()))
+    }
+
     /// Overprinting fills and strokes of `a`'s subtree with a Normal blending mode, and
     /// overprinting character fills and strokes, that put none of ink `plate` down leave its plate
     /// as it is: they are drawn as nothing on it. Paper white ones that `discard_white` knocks out
@@ -304,19 +708,39 @@ impl<'a> Separator<'a> {
     /// none of the ink down is hidden on the plate once none of its rows draws there; while a row
     /// draws, the PostScript writer leaves out the image's paper-white pixels and draws the row.
     /// A colorized image that does not overprint as a whole, or whose pixels don't take its color
-    /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate.
-    fn clear_inkless_overprints(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
-        let inkless = |overprint: bool, p: &Paint| overprint && !p.is_none() && !discard_white.discards(p) && self.no_ink(plate, p);
+    /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate. `tile`: `n` is art of
+    /// a pattern, where [`vectorcraft_doc::PatternDef::stand_in_paint`] takes an overprinting row
+    /// without a paint for one cleared here, so a row that has none of its own stops overprinting.
+    /// It keeps its setting elsewhere: a symbol instance or a blend can give it a paint. `isolated`:
+    /// `n` is drawn inside an object that isolates blending. On a PDF plate such an object is an
+    /// isolated group, so the paint inside it that puts none of the ink down keeps its place there:
+    /// its Darken leaves the inks of the group's other art and covers the art below the group. An
+    /// image that overprints as a whole does so with the art below it, also when it isolates.
+    fn clear_inkless_overprints(
+        &self,
+        plate: &str,
+        n: &mut Node,
+        discard_white: &DiscardWhite,
+        defer_stroke: &impl Fn(&StrokeLayer) -> bool,
+        tile: bool,
+        isolated: bool,
+    ) {
         let whole = image_overprints_whole(n, discard_white, &self.doc.images);
+        let inside = isolated || (n.isolate && !self.postscript);
+        let covers = if whole { isolated } else { inside };
+        let inkless = |overprint: bool, p: &Paint| !covers && overprint && !p.is_none() && !discard_white.discards(p) && self.no_ink(plate, p);
         if n.colorize_overprints() && !whole {
             n.extras_mut().colorize_overprint = false;
         }
-        let image = whole && n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p));
+        let image = whole && !isolated && self.inkless_image(plate, n, defer_stroke);
         let frame = match &mut n.kind {
             NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
             _ => None,
         };
         for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+            if tile && it.paint().is_none() {
+                *it.overprint_mut() = false;
+            }
             // Symbol overrides and live blends can change the brush's source ink before it draws.
             if let AppearanceItem::Stroke(st) = it
                 && st.overprint
@@ -332,12 +756,16 @@ impl<'a> Separator<'a> {
                 AppearanceItem::Stroke(l) => l.blend == BlendMode::Normal,
             };
             if normal && inkless(it.overprint(), it.paint()) {
+                // In a pattern, a gradient that shows on no plate isn't counted on this one either.
+                if tile && matches!(it.paint(), Paint::Gradient(g) if !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)) {
+                    *it.overprint_mut() = false;
+                }
                 *it.paint_mut() = Paint::None;
             } else if normal && it.overprint() {
                 self.clear_inkless_stops(plate, it.paint_mut());
             }
         }
-        if image && !n.appearance.items.iter().any(image_row_draws) {
+        if image {
             n.visible = false;
         }
         if let NodeKind::Text(t) = &mut n.kind {
@@ -356,8 +784,9 @@ impl<'a> Separator<'a> {
                 }
             }
         }
+        let tile = tile && !matches!(n.kind, NodeKind::Blend { .. });
         for c in n.children_mut().into_iter().flatten() {
-            self.clear_inkless_overprints(plate, Arc::make_mut(c), discard_white, defer_stroke);
+            self.clear_inkless_overprints(plate, Arc::make_mut(c), discard_white, defer_stroke, tile, inside);
         }
     }
 
@@ -387,13 +816,24 @@ impl<'a> Separator<'a> {
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
         let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
         let mut brush_symbols = BTreeMap::new();
+        // PostScript plates have no transparency groups.
+        if !self.postscript {
+            IsolatedCopies::add(&mut d, &mut masks, &discard_white);
+        }
+        // The definitions after those of the source are the copies that isolating objects draw.
+        let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
+        // The symbol the art is of, the art, whether it is a pattern's, and whether an object that
+        // isolates blending draws it.
         let nodes = d
             .layers
             .iter_mut()
-            .map(|n| (None, n))
-            .chain(d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art)))
-            .chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n)));
-        for (symbol, n) in nodes {
+            .map(|n| (None, n, false, false))
+            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, false, i >= symbol_count)))
+            .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
+                let copy = i >= pattern_count;
+                p.art.iter_mut().map(move |n| (None, n, true, copy))
+            }));
+        for (symbol, n, tile, inside) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
                 brush_symbols.entry(name.to_owned()).or_insert_with(|| {
@@ -403,7 +843,7 @@ impl<'a> Separator<'a> {
                 });
             }
             keep_brush_paints(Arc::make_mut(n), false);
-            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke);
+            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
             darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
@@ -421,7 +861,8 @@ impl<'a> Separator<'a> {
             }
             None => p.cmyk,
         };
-        for blob in d.images.values_mut() {
+        let mut warned = BTreeMap::new();
+        for (key, blob) in &mut d.images {
             let separated = if cancellable {
                 match blob.separated_cancellable() {
                     Ok(planes) => planes,
@@ -437,6 +878,13 @@ impl<'a> Separator<'a> {
                 }
                 continue;
             }
+            if let Some((inks, warning)) = self.cmyk_images.read(blob) {
+                warned.extend(warning.map(|w| (key.clone(), w)));
+                if let Some(gray) = plate_image(plate, &inks) {
+                    *blob = gray;
+                }
+                continue;
+            }
             let gray = blob.map_rgb(|[r, g, b]| {
                 let rgb = |v: u8| v as f32 / 255.0;
                 let v = (255.0 * (1.0 - self.colors.ink(self.doc, plate, &Color::rgb(rgb(r), rgb(g), rgb(b)), None))).round() as u8;
@@ -444,6 +892,18 @@ impl<'a> Separator<'a> {
             });
             if let Some(gray) = gray {
                 *blob = gray;
+            }
+        }
+        // The images of layers that don't print and those of masks don't warn: no art names them here.
+        if !warned.is_empty() {
+            for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
+                n.walk_art(&mut |n| {
+                    if let NodeKind::Image(im) = &n.kind
+                        && let Some(w) = warned.get(&im.key)
+                    {
+                        self.image_warning.set(Some(*w));
+                    }
+                });
             }
         }
         masks.finish(&mut d, colorized);
@@ -454,19 +914,50 @@ impl<'a> Separator<'a> {
     }
 }
 
-/// Retain inputs to brush colorization before the plate converts them.
+/// `inks` on plate `plate` as a grayscale PNG, black for solid ink: white on a spot ink's plate.
+/// `None` when it can't be written.
+fn plate_image(plate: &str, inks: &vectorcraft_doc::cmyk::Inks) -> Option<ImageBlob> {
+    let ink = cms::PROCESS_PLATES.iter().position(|p| *p == plate);
+    let gray = inks.data.as_chunks::<4>().0.iter().map(|px| 255 - ink.and_then(|i| px.get(i)).copied().unwrap_or(0)).collect();
+    let img = image::GrayImage::from_raw(inks.width, inks.height, gray)?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(ImageBlob::png(png))
+}
+
+/// Retain original paints for live blends and brush colorization before separating them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
+    if let NodeKind::Blend { children, spec } = &mut node.kind {
+        vectorcraft_doc::blend::retain_plate_sources(children, spec);
+    }
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
+    let is_color_paint = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::Gradient(_));
     let frame = match &mut node.kind {
-        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        NodeKind::Text(text) => {
+            if blend_key {
+                for run in &mut text.runs {
+                    let style = &mut run.style;
+                    if style.overprint_fill && is_color_paint(&style.fill) {
+                        style.fill_plate_source = Some(Box::new(style.fill.clone()));
+                    }
+                    if style.overprint_stroke && is_color_paint(&style.stroke) {
+                        style.stroke_plate_source = Some(Box::new(style.stroke.clone()));
+                    }
+                }
+            }
+            text.type_path_paint.as_deref_mut()
+        }
         _ => None,
     };
     for item in node.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
-        if let AppearanceItem::Stroke(st) = item
-            && (blend_key || st.brush.is_some())
-            && matches!(st.paint, Paint::Solid { .. } | Paint::Gradient(_))
-        {
-            st.plate_source = Some(Box::new(st.paint.clone()));
+        match item {
+            AppearanceItem::Fill(fill) if blend_key && fill.overprint && is_color_paint(&fill.paint) => {
+                fill.plate_source = Some(Box::new(fill.paint.clone()));
+            }
+            AppearanceItem::Stroke(st) if (blend_key || st.brush.is_some()) && is_color_paint(&st.paint) => {
+                st.plate_source = Some(Box::new(st.paint.clone()));
+            }
+            _ => {}
         }
     }
     if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
@@ -477,6 +968,10 @@ fn keep_brush_paints(node: &mut Node, blend_key: bool) {
         }
         if vectorcraft_doc::symbol_overrides::stain(node).is_some() {
             node.extras_mut().plate_stain = Some(Box::new(node.appearance.fill_paint()));
+        }
+        // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
+        if let Some(color) = node.extras().repeater_color.clone() {
+            node.extras_mut().plate_repeater_color = Some(color);
         }
     }
     let blend_key = blend_key || matches!(node.kind, NodeKind::Blend { .. });
@@ -531,6 +1026,19 @@ fn keep_mask_pixels(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
 }
 
 const SYMBOL_METADATA: [&str; 5] = [SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_SIZES];
+
+/// Give symbol `to` of `d` the size, 9-slice guides and options of symbol `from` of `source`, the
+/// document `d` was cloned from.
+fn copy_symbol_metadata(source: &Document, d: &mut Document, from: &str, to: &str) {
+    d.copy_symbol_placement(source, from, to);
+    for field in SYMBOL_METADATA {
+        if let Some(entries) = d.unknown.get_mut(field).and_then(Value::as_object_mut)
+            && let Some(value) = entries.get(from).cloned()
+        {
+            entries.insert(to.to_owned(), value);
+        }
+    }
+}
 
 /// Copies named definitions once per plate, preserving sharing and cycles.
 struct MaskArt<'a> {
@@ -658,7 +1166,7 @@ impl<'a> MaskArt<'a> {
         } else if let Some(source) = self.symbol_defs.get(name.as_str()) {
             let mut symbol = (*source).clone();
             if self.number_copy(std::slice::from_mut(&mut symbol.art)) {
-                symbol.name = self.private_name(name);
+                symbol.name = self.private_name(name, "opacity-mask");
                 self.symbols.insert(name.clone(), symbol.name.clone());
                 let source = std::mem::replace(name, symbol.name.clone());
                 self.pending.push((source, symbol));
@@ -675,7 +1183,7 @@ impl<'a> MaskArt<'a> {
         } else if let Some(source) = self.pattern_defs.get(pattern.as_str()) {
             let mut tile = (*source).clone();
             if self.number_copy(&mut tile.art) {
-                tile.name = self.private_name(pattern);
+                tile.name = self.private_name(pattern, "opacity-mask");
                 self.patterns.insert(pattern.clone(), tile.name.clone());
                 pattern.clone_from(&tile.name);
                 self.pending_patterns.push(tile);
@@ -698,7 +1206,7 @@ impl<'a> MaskArt<'a> {
             for (node, art) in brush.art_mut().into_iter().zip(roots) {
                 *node = Arc::unwrap_or_clone(art);
             }
-            brush.name = self.private_name(name);
+            brush.name = self.private_name(name, "opacity-mask");
             self.brushes.insert(name.clone(), brush.name.clone());
             name.clone_from(&brush.name);
             self.pending_brushes.push((index, brush));
@@ -715,15 +1223,15 @@ impl<'a> MaskArt<'a> {
         }
         let mut art: Vec<_> = brush.art().into_iter().cloned().map(Arc::new).collect();
         if !art.is_empty() && self.number_copy(&mut art) {
-            let private = self.private_name(name);
+            let private = self.private_name(name, "opacity-mask");
             self.mounted_brushes.insert(entry, private.clone());
             self.pending_mounted_brushes.push((entry.0, entry.1, private.clone(), art));
             *name = private;
         }
     }
 
-    fn private_name(&mut self, source: &str) -> String {
-        let key = private_key(source, "opacity-mask", |n| self.taken.contains(n));
+    fn private_name(&mut self, source: &str, role: &str) -> String {
+        let key = private_key(source, role, |n| self.taken.contains(n));
         self.taken.insert(key.clone());
         key
     }
@@ -807,14 +1315,7 @@ impl<'a> MaskArt<'a> {
         loop {
             if let Some((source, mut symbol)) = self.pending.pop() {
                 keep_mask_art(&mut symbol.art, self);
-                d.copy_symbol_natural_size(self.doc, &source, &symbol.name);
-                for field in SYMBOL_METADATA {
-                    if let Some(entries) = d.unknown.get_mut(field).and_then(Value::as_object_mut)
-                        && let Some(value) = entries.get(&source).cloned()
-                    {
-                        entries.insert(symbol.name.clone(), value);
-                    }
-                }
+                copy_symbol_metadata(self.doc, d, &source, &symbol.name);
                 d.symbols.push(symbol);
             } else if let Some(mut pattern) = self.pending_patterns.pop() {
                 for art in &mut pattern.art {
@@ -993,8 +1494,22 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
         keep_mask_art(&mut mask.art, masks);
     }
+    let repeat = matches!(node.kind, NodeKind::Repeat(_)).then_some(masks.doc);
     for child in node.children_mut().into_iter().flatten() {
-        keep_mask_art(child, masks);
+        keep_template_name(child, repeat, |child| keep_mask_art(child, masks));
+    }
+}
+
+/// Runs `change`, which can point `n` at a copy of its symbol. When `n` is in a repeat of the document
+/// `repeat`, it keeps the name by which a Template Repeater finds the area it fills.
+fn keep_template_name(n: &mut Arc<Node>, repeat: Option<&Document>, change: impl FnOnce(&mut Arc<Node>)) {
+    if repeat.is_none() {
+        return change(n);
+    }
+    let name = template_name_in(n, repeat).map(str::to_owned);
+    change(n);
+    if template_name_in(n, repeat) != name.as_deref() {
+        Arc::make_mut(n).name = name;
     }
 }
 
@@ -1211,6 +1726,45 @@ mod mask_tests {
         }
     }
 
+    /// A Template Repeater finds the source of an area by its name, which for an unnamed instance is its
+    /// symbol's. A source that draws a copy of the symbol on a plate takes that name.
+    #[test]
+    fn a_repeaters_source_keeps_its_template_name_on_a_symbol_copy() {
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask, RepeatSpec};
+
+        for masked in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |side: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+            let square = |id: NodeId, side: f64| Node::path(id, shape(side), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let art = Arc::new(square(doc.alloc_id(), 10.0));
+            doc.symbols.push(Symbol { name: "Star".into(), art, dynamic: false });
+            let source = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+            let boundary = Arc::new(square(doc.alloc_id(), 50.0));
+            let spec = RepeatSpec::repeater(vec![Arc::new(source)], boundary);
+            let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            let owner = if masked {
+                let mut owner = Node::group(doc.alloc_id(), vec![]);
+                owner.extras_mut().mask = Some(Box::new(OpacityMask::new(repeat, true)));
+                owner
+            } else {
+                repeat.isolate = true;
+                repeat
+            };
+            doc.insert(doc.default_layer(), 0, owner).unwrap();
+            let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Black");
+            let mut sources = vec![];
+            for layer in &plate.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        sources.push((symbol.clone(), n.name.clone()));
+                    }
+                });
+            }
+            let copy = if masked { "Star.opacity-mask" } else { "Star.isolated" };
+            assert_eq!(sources, [(copy.to_owned(), Some("Star".to_owned()))], "masked: {masked}");
+        }
+    }
+
     #[test]
     fn opacity_mask_resources_keep_source_art_at_the_id_ceiling() {
         use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
@@ -1389,6 +1943,123 @@ mod mask_tests {
             });
         }
         assert_eq!(preserved, [blob]);
+    }
+
+    /// Every plate takes a dense pattern's color from the same row of its art: a row that overprints
+    /// without the plate's ink still counts there, and one that never had a paint doesn't.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_pattern_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let ink = |c: f32, m: f32| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns
+            .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false);
+        let cyan = stand_in("Cyan").unwrap();
+        assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
+        let magenta = stand_in("Magenta").unwrap();
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// The overprinting fill of a clipping path counts on the plates it puts no ink on too, before the
+    /// art it clips.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_clipping_path_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, color: Color, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let children = vec![square(901, Color::cmyk(1.0, 0.0, 0.0, 0.0), true), square(902, Color::cmyk(0.0, 1.0, 0.0, 0.0), false)];
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(Node::new(NodeId(903), NodeKind::Group { children, clip: true }))]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap();
+        assert!(matches!(stand_in("Cyan").paint, Paint::Solid { .. }));
+        let magenta = stand_in("Magenta");
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// An overprinting gradient whose stops are all at 0% opacity shows on no plate, so each plate
+    /// takes a dense pattern's color from the row after it. In a symbol, whose instances can give the
+    /// row a paint, it keeps its overprint.
+    #[test]
+    fn plates_skip_a_clear_gradient_for_the_stand_in_paint_of_a_pattern() {
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Arc::new(n)
+        };
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        for opacity in [0.0, 1.0] {
+            let stops = [0.0, 1.0].map(|at| GradientStop { opacity, ..GradientStop::new(at, cyan) }).to_vec();
+            let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = ColorMode::Cmyk;
+            let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Ramp".into(), art: square(903, ramp.clone()), dynamic: true });
+            d.patterns.push(PatternDef::new("Tile", vec![square(901, ramp), square(902, magenta)]));
+            let separator = Separator::new(&d, &PrintSettings::default(), false);
+            let plate = separator.plate("Black");
+            let fill = plate.symbols[0].art.appearance.fill().unwrap();
+            assert!(fill.overprint && fill.paint.is_none(), "the symbol's fill at {opacity}: {fill:?}");
+            let blank = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap().paint.is_none();
+            // The magenta square puts no ink on the cyan plate, and the visible gradient none on the magenta one.
+            assert_eq!([blank("Cyan"), blank("Magenta")], [opacity == 0.0, opacity > 0.0], "at {opacity}");
+        }
+    }
+
+    /// A symbol instance can give a paint to a fill, a stroke or a brushed stroke that has none in the
+    /// symbol, so each keeps its overprint on the plates. A row in a pattern's tile stops overprinting.
+    #[test]
+    fn a_row_without_a_paint_keeps_its_overprint_on_plates_outside_pattern_tiles() {
+        use vectorcraft_doc::{Appearance, NodeId, Symbol};
+
+        let art = |brush: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(901), shape, Appearance::basic(Paint::None, Paint::None, 2.0));
+            for i in &mut n.appearance.items {
+                *i.overprint_mut() = true;
+                if let AppearanceItem::Stroke(st) = i
+                    && brush
+                {
+                    st.brush = Some("Custom".into());
+                }
+            }
+            Arc::new(n)
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        let tip = vectorcraft_brush::ArtBrush { art: (*art(false)).clone(), ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Custom".into(), kind: vectorcraft_brush::BrushKind::Art(tip) }]);
+        for (name, brush) in [("Plain", false), ("Brushed", true)] {
+            d.symbols.push(Symbol { name: name.into(), art: art(brush), dynamic: true });
+            d.patterns.push(PatternDef::new(name, vec![art(brush)]));
+        }
+        let plate = Separator::new(&d, &PrintSettings::default(), false).plate("Black");
+        let overprints = |n: &Node| n.appearance.items.iter().map(|i| (i.is_fill(), i.overprint())).collect::<Vec<_>>();
+        for name in ["Plain", "Brushed"] {
+            let symbol = plate.symbols.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(overprints(&symbol.art), [(true, true), (false, true)], "symbol {name}");
+            assert_eq!(overprints(&plate.pattern(name).unwrap().art[0]), [(true, false), (false, false)], "pattern {name}");
+        }
     }
 
     #[test]
@@ -1696,6 +2367,141 @@ mod mask_tests {
     }
 
     #[test]
+    fn smooth_color_blend_uses_the_same_step_positions_on_every_plate() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, color| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+        };
+        let children = vec![
+            key(20.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+            key(120.0, Color::cmyk(0.0, 0.5, 0.0, 0.0)),
+            key(240.0, Color::cmyk(0.0, 0.0, 0.0, 0.0)),
+        ];
+        let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+        let positions = |children: &[Arc<Node>], spec: &BlendSpec| {
+            blend_expand(children, spec).into_iter().map(|step| step.visual_bounds().unwrap().center()).collect::<Vec<_>>()
+        };
+        let expected = positions(&children, &spec);
+        assert!(expected.len() > 100, "Smooth Color generates intermediate artwork");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            let actual = positions(children, spec);
+            assert_eq!(actual.len(), expected.len(), "{ink} plate");
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.distance(*b) < 0.001), "{ink} plate");
+        }
+    }
+
+    /// The first pair of keys changes more in cyan than in opacity and the second only in opacity,
+    /// so every plate needs both the composite's color change and its opacity change.
+    #[test]
+    fn smooth_color_plate_counts_the_larger_of_the_composite_color_and_opacity_changes() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, cyan, opacity| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            let mut appearance = Appearance::basic(Paint::solid(Color::cmyk(cyan, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        };
+        let children = vec![key(20.0, 1.0, 1.0), key(120.0, 0.0, 0.75), key(240.0, 0.0, 0.25)];
+        let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+        assert_eq!(blend_steps(&children, &spec), vec![254, 127], "composite");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            assert_eq!(blend_steps(children, spec), vec![254, 127], "{ink} plate");
+        }
+    }
+
+    /// With Fill to Stroke as Rings, the first pair of keys changes only in the opacity between its
+    /// fill and its stroke, and the second changes more in cyan than in opacity. The steps between
+    /// each pair are rings, so every plate counts both changes from the composite's rows.
+    #[test]
+    fn smooth_color_plate_counts_the_color_and_opacity_changes_of_rings() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, appearance| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        };
+        let cyan = |c| Paint::solid(Color::cmyk(c, 0.0, 0.0, 0.0));
+        let filled = |c, opacity| {
+            let mut appearance = Appearance::basic(cyan(c), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            appearance
+        };
+        let mut stroked = Appearance::basic(Paint::None, cyan(1.0), 4.0);
+        stroked.stroke_mut().unwrap().opacity = 0.5;
+        let children = vec![key(20.0, filled(1.0, 1.0)), key(120.0, stroked), key(240.0, filled(0.0, 0.25))];
+        let spec = Box::new(BlendSpec { no_spine: true, rings: true, ..Default::default() });
+        assert_eq!(blend_steps(&children, &spec), vec![127, 254], "composite");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            assert_eq!(blend_steps(children, spec), vec![127, 254], "{ink} plate");
+        }
+    }
+
+    #[test]
+    fn smooth_color_plate_measures_composite_overprint_strokes_after_scaling() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec, LineJoin, StrokeLayer};
+
+        for (size, gap, weight, colors, expected) in [(0.1, 2.0, 3.0, [0.5, 0.575], 19), (1.0, 100.0, 10.0, [1.0, 1.0], 8)] {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut key = |x, magenta| {
+                let path = shapes::rectangle(Rect::new(x, 20.0, x + size, 20.0 + size));
+                let mut appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::cmyk(0.0, magenta, 0.0, 0.0)), weight);
+                stroke.overprint = true;
+                stroke.join = LineJoin::Round;
+                appearance.items.push(AppearanceItem::Stroke(stroke));
+                Arc::new(Node::path(doc.alloc_id(), path, appearance))
+            };
+            let children = vec![key(20.0, colors[0]), key(20.0 + gap, colors[1])];
+            let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+            let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+            let id = blend.id;
+            doc.insert(doc.default_layer(), 0, blend.clone()).unwrap();
+            let plate = crate::print::plate_document(&doc, &process_plate("Cyan"), "Cyan");
+            let mut separated = plate.node(id).unwrap().clone();
+            let steps = |node: &Node| {
+                let NodeKind::Blend { children, spec } = &node.kind else { panic!("live blend keys") };
+                blend_steps(children, spec)
+            };
+            assert_eq!(steps(&blend), vec![expected]);
+            assert_eq!(steps(&separated), steps(&blend));
+
+            for node in [&mut blend, &mut separated] {
+                node.transform(Affine::scale_non_uniform(0.4, 0.25), false);
+            }
+            assert_eq!(steps(&separated), steps(&blend));
+        }
+    }
+
+    #[test]
     fn a_plain_blend_key_supplies_source_paint_to_a_brushed_step() {
         use craft_geom::{PathData, SubPath};
         use vectorcraft_doc::blend::{blend_expand, lerp_paint};
@@ -1723,6 +2529,73 @@ mod mask_tests {
         assert_eq!(first.plate_source.as_deref(), Some(&lerp_paint(&cyan, &magenta, 0.25)));
         assert!(steps[3].appearance.stroke().unwrap().brush.is_none());
         assert_eq!(steps.last().unwrap().appearance.stroke().unwrap().plate_source.as_deref(), Some(&magenta));
+    }
+
+    #[test]
+    fn inkless_overprints_switch_at_halfway_in_live_blends() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, CharStyle, FillLayer, NodeId, TextObject};
+
+        let mut d = Document::new(100.0, 100.0);
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+        let mut insert_blend = |children| {
+            let id = d.alloc_id();
+            let blend = Node::new(id, NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            d.insert(d.default_layer(), 0, blend).unwrap();
+            id
+        };
+        let path = |id, x, overprint, extra_fill| {
+            let mut appearance = Appearance::basic(magenta.clone(), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().overprint = overprint;
+            if extra_fill {
+                appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            }
+            Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance))
+        };
+        let same = insert_blend(vec![path(NodeId(10), 0.0, false, false), path(NodeId(11), 50.0, true, false)]);
+        let different = insert_blend(vec![path(NodeId(12), 0.0, false, false), path(NodeId(13), 50.0, true, true)]);
+        let text = |id, x, overprint| {
+            let style = CharStyle {
+                fill: magenta.clone(),
+                stroke: magenta.clone(),
+                stroke_width: 2.0,
+                overprint_fill: overprint,
+                overprint_stroke: overprint,
+                ..Default::default()
+            };
+            let text = TextObject::point(Point::new(x, 20.0), "Type", style);
+            Arc::new(Node::new(id, NodeKind::Text(Box::new(text))))
+        };
+        let characters = insert_blend(vec![text(NodeId(14), 0.0, false), text(NodeId(15), 50.0, true)]);
+        let plate = crate::print::plate_document(&d, &process_plate("Cyan"), "Cyan");
+        let steps = |id| {
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            blend_expand(children, spec)
+        };
+        for id in [same, different] {
+            let steps = steps(id);
+            let early = steps[1].appearance.fill().unwrap();
+            let late = steps[3].appearance.fill().unwrap();
+            assert!(!early.paint.is_none() && !early.overprint);
+            assert!(late.paint.is_none() && late.overprint);
+        }
+        let steps = steps(characters);
+        let NodeKind::Text(early) = &steps[1].kind else { panic!("early text step") };
+        let NodeKind::Text(late) = &steps[3].kind else { panic!("late text step") };
+        let (early, late) = (&early.runs[0].style, &late.runs[0].style);
+        assert!(!early.fill.is_none() && !early.overprint_fill);
+        assert!(!early.stroke.is_none() && !early.overprint_stroke);
+        assert!(late.fill.is_none() && late.overprint_fill);
+        assert!(late.stroke.is_none() && late.overprint_stroke);
+
+        let mut unpainted = path(NodeId(17), 50.0, true, false);
+        Arc::make_mut(&mut unpainted).appearance.fill_mut().unwrap().paint = Paint::None;
+        let composite = blend_expand(&[path(NodeId(16), 0.0, false, false), unpainted], &spec);
+        let late = composite[3].appearance.fill().unwrap();
+        assert_eq!(late.paint, magenta);
+        assert!(!late.overprint);
     }
 
     #[test]
@@ -2436,8 +3309,9 @@ mod mask_tests {
                 ..Default::default()
             }),
         };
-        let placed =
-            place_brush_file(&mut doc, "translated-scatter-mask", craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
+        // Read files are kept by key for every test of the process: each document has a key of its own.
+        let key = if repeated { "repeated-scatter-mask" } else { "translated-scatter-mask" };
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
         let mask = if repeated {
             let grid = vectorcraft_doc::RepeatKind::Grid {
                 h_spacing: 10.0,
@@ -2891,5 +3765,27 @@ mod mask_tests {
             let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
             assert_eq!(image::load_from_memory(&plate.images[&im.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
         }
+    }
+
+    /// A sampled symbol that stays an instance on a plate keeps its source Repeater color for the
+    /// brushed strokes of its art, while the color it draws with becomes the plate's coverage.
+    #[test]
+    fn a_plate_keeps_a_sampled_symbols_source_repeater_color() {
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = Arc::new(Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)));
+        doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(cyan.clone()));
+        let id = instance.id;
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        let plate = Separator::new(&doc, &PrintSettings::default(), false).plate("Cyan");
+        let extras = plate.node(id).unwrap().extras();
+        assert_eq!(extras.plate_repeater_color.as_deref(), Some(&cyan));
+        assert_ne!(extras.repeater_color.as_deref(), Some(&cyan), "the drawn color is the plate's coverage");
     }
 }

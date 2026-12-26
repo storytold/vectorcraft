@@ -115,6 +115,14 @@ impl Writer<'_> {
         self.opts.profile == Profile::Tiny12
     }
 
+    /// The id of a new `<clipPath>`. The SVG Tiny 1.2 profile keeps clipping paths, with a warning.
+    pub(super) fn clip_path_id(&mut self) -> String {
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no clipping paths: viewers limited to it draw clipped art whole");
+        }
+        self.fresh_id("clip-path")
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
         fmt_num(v, self.decimals)
     }
@@ -224,10 +232,11 @@ impl Writer<'_> {
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker.
+    /// as `data-*` attributes. Sublayers also retain their import marker. An element written without
+    /// the object's identity still says that it blends with the art below ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
         if self.anonymous || self.suppress_identity {
-            return String::new();
+            return self.mixes(n).to_string();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
         if self.opts.editor_markers {
@@ -256,6 +265,7 @@ impl Writer<'_> {
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
         }
+        out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
             .extras()
             .attrs
@@ -374,9 +384,13 @@ impl Writer<'_> {
         }
     }
 
+    /// `m` as an SVG `matrix(…)`. Its scale and skew multiply coordinates (an image's pixels among
+    /// them), so they take four more decimals than a coordinate: art up to 10,000 units wide keeps
+    /// its size within the rounding of one.
     pub(super) fn matrix(&self, m: Affine) -> String {
-        let c = m.as_coeffs();
-        format!("matrix({} {} {} {} {} {})", self.num(c[0]), self.num(c[1]), self.num(c[2]), self.num(c[3]), self.num(c[4]), self.num(c[5]))
+        let [a, b, c, d, e, f] = m.as_coeffs();
+        let [a, b, c, d] = [a, b, c, d].map(|v| fmt_num(v, self.decimals.saturating_add(4)));
+        format!("matrix({a} {b} {c} {d} {} {})", self.num(e), self.num(f))
     }
 
     /// How style properties are written: the styling option, but SVG Tiny has presentation
@@ -390,11 +404,19 @@ impl Writer<'_> {
         if props.is_empty() {
             return String::new();
         }
+        // An attribute of ours, which no style sheet takes.
+        if let Some(at) = props.iter().position(|p| p.0 == crate::import::FACE) {
+            let mut rest = props.clone();
+            let (key, face) = rest.remove(at);
+            return format!("{} {key}=\"{}\"", self.attrs(&rest), xml_escape(&face));
+        }
         match self.styling() {
             Styling::PresentationAttributes => {
-                // CSS-only properties go in a style attribute (SVG Tiny has none: left out).
-                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|(k, _)| {
-                    matches!(*k, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
+                // the CSS values of a hard-pixel request, which viewers ignore as attributes.
+                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
+                    matches!(p.0, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                        || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
@@ -409,8 +431,19 @@ impl Writer<'_> {
             Styling::InlineStyle => format!(" style=\"{}\"", xml_escape(&css::declarations(props))),
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
+                // The fill and stroke are also presentation attributes, which the style rule overrides
+                // (https://www.w3.org/TR/SVG11/styling.html#UsingPresentationAttributes). A reader
+                // that skips `<style>` otherwise takes their initial values: an opaque black fill
+                // under the nonzero rule, also in unfilled shapes and holes, and no stroke (#10564).
+                // So are the opacity, which a fill or stroke drawn as a group (outlines, brush art,
+                // an image) has on that group, and `display`, which hides kept hidden art.
+                let paint: String = props
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || matches!(*k, "paint-order" | "opacity" | "display"))
+                    .map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v)))
+                    .collect();
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
+                format!("{paint} class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
     }

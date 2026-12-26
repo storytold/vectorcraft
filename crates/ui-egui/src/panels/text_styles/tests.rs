@@ -52,9 +52,33 @@ fn switching_documents_dismisses_text_styles_row_menus() {
     }
 }
 
+/// A style just made is scrolled into view where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_a_made_style() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..60 {
+        app.run("charStyle.new", json!({"name": format!("Style {i}")})).unwrap();
+    }
+    let mut panel = Panel::measured(app, |app, ui| show(app, ui, Kind::Char));
+    panel.exact_window(egui::vec2(280.0, 300.0));
+    let in_view = |panel: &Panel, name: &str| panel.shows(name) && panel.in_view(name);
+    // One of the two ends of the list is outside the view, whichever the panel starts at.
+    let made = if in_view(&panel, "Style 59") { "Style 0" } else { "Style 59" };
+    assert!(!in_view(&panel, made), "{made} starts outside the list's view");
+    highlight_made(&mut panel.app(), Kind::Char, vec![made.to_string()]);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(in_view(&panel, made), "the list scrolls to {made}");
+}
+
 // PLAN: assumed type-w19 items reachable through `super::*`: `run_action(app, kind, action)`,
 // `StylesPanel { highlight: Vec<String>, .. }` and `StylesPanels { char, para, made }` at
-// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> Vec<String>`, `TextStyleAction`, and a
+// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> &[String]`, `TextStyleAction`, and a
 // style id that is the style's row in `styles` (Normal is 0).
 
 /// Runs `action` as the panel's button or menu does.
@@ -85,7 +109,7 @@ fn undo_len(app: &VectorcraftApp) -> usize {
 fn highlighted_now(app: &mut VectorcraftApp, ctx: &egui::Context, kind: Kind) -> Vec<String> {
     draw(app, ctx, kind);
     let all = styles(app, kind);
-    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>())
+    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>()).to_vec()
 }
 
 /// Highlights `names` in `kind`'s panel through a `show` pass, as a row click does.
@@ -132,8 +156,26 @@ fn confirm_new(app: &mut VectorcraftApp, name: &str) {
 
 /// Whether the type the panel acts on overrides the style `name`.
 fn overridden(app: &mut VectorcraftApp, kind: Kind, name: &str) -> bool {
-    let attrs = styles(app, kind).into_iter().find(|s| s.0 == name).expect("the style is listed").1;
-    has_overrides(app, kind, &attrs)
+    let rows = styles(app, kind);
+    let attrs = &rows.iter().find(|s| s.0 == name).expect("the style is listed").1;
+    has_overrides(app, kind, attrs)
+}
+
+#[test]
+fn an_empty_style_definition_has_no_overrides_of_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"kerning": 40, "composer": "singleLine"})).unwrap();
+    let empty = textstyles::StyleAttrs::default();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(!has_overrides(&app, kind, &empty), "an undefined attribute is not an override");
+    }
+    app.run("select.none", json!({})).unwrap();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(has_overrides(&app, kind, &empty), "the no-selection result stays distinct");
+    }
 }
 
 #[test]
@@ -150,6 +192,37 @@ fn auto_leading_style_marks_only_real_overrides() {
     }
     app.run("charStyle.apply", json!({"name": "Automatic", "clearOverrides": true})).unwrap();
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
+}
+
+/// Type in a style whose file stores a size as a whole number shows no override until its size
+/// changes.
+#[test]
+fn a_whole_number_in_a_style_is_no_override() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (size, expected) in [(20, false), (21, true)] {
+        let style = textstyles::StyleAttrs { attrs: json!({ "size": size }).as_object().unwrap().clone(), ..Default::default() };
+        assert_eq!(has_overrides(&app, Kind::Char, &style), expected, "{size}");
+    }
+}
+
+/// An imported style gives the PostScript name of its font, or null for none.
+#[test]
+fn a_style_with_a_font_selector_marks_only_real_overrides() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (name, selector) in [("Installed", Value::Null), ("Named", json!("Test-Custom"))] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"font_family": "Test", "font_postscript": selector}})).unwrap();
+    }
+    for (name, other) in [("Installed", "Named"), ("Named", "Installed")] {
+        app.run("charStyle.apply", json!({"name": name, "clearOverrides": true})).unwrap();
+        assert!(!overridden(&mut app, Kind::Char, name), "{name} text matches its style");
+        assert!(overridden(&mut app, Kind::Char, other), "{name} text has another selector than {other}");
+    }
 }
 
 /// Styles made from new type hold its Auto alignment and its attributes at their defaults;
@@ -173,6 +246,110 @@ fn styles_made_from_type_mark_only_real_overrides() {
             assert_eq!(overridden(&mut app, kind, "Plain"), expected, "{} Styles", kind.what());
         }
     }
+}
+
+/// The Paragraph Styles panel marks a character attribute that differs from the paragraph style's,
+/// on the characters it acts on, but not one that the character's own style sets.
+#[test]
+fn a_character_that_differs_from_its_paragraph_style_marks_an_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"size": 18.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    // The last four characters in their own size, then in a character style that sets it.
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 34})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Lead"));
+    app.run("charStyle.apply", json!({"name": "Untouched", "id": id.0, "start": 2, "end": 6})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the character style sets the size");
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 0, "end": 2, "size": 40})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Lead"));
+    select_type_range(&mut app, id, 3, 5);
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the selected characters follow it");
+}
+
+/// The Character Styles panel marks the Normal style on a character that differs from what its
+/// paragraph style gives, also when Normal itself sets nothing.
+#[test]
+fn a_character_that_differs_from_its_paragraph_style_marks_the_normal_character_style() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"size": 24}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 40})).unwrap();
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 24, "tracking": 80})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), "neither style sets the tracking");
+}
+
+/// Type with the look its styles give together overrides none of them: Normal under a paragraph
+/// style that sets a size, and a paragraph style's font settings under a character style's font.
+#[test]
+fn type_that_follows_its_styles_together_marks_no_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("charStyle.setAttrs", json!({"name": textstyles::NORMAL_CHAR, "attrs": {"size": 10}})).unwrap();
+    let chars = json!({"size": 24, "font_family": "Paragraph Sans", "fontAxes": {"wght": 500}});
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": chars})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 10})).unwrap();
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), "Normal's own size is an override here");
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 24})).unwrap();
+    app.run("charStyle.new", json!({"name": "Emphasis", "attrs": {"font_family": "Emphasis Serif"}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Emphasis", "id": id.0})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the character style's font has no settings of the other font");
+    // A paragraph style without character attributes gives those of the Normal paragraph style.
+    app.run("paraStyle.new", json!({"name": "Plain", "attrs": {}})).unwrap();
+    app.run("paraStyle.setAttrs", json!({"name": textstyles::NORMAL_PARA, "charAttrs": {"tracking": 30}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Plain", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Plain"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "tracking": 80})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Plain"));
+}
+
+/// A leading that differs from the style's only in its last bits, as Dynamic Text's Block can leave
+/// it, marks no override on a paragraph style, on the Normal character style over it or on a
+/// character style. A comparison of the exact numbers marks all three.
+#[test]
+fn a_leading_off_by_rounding_marks_no_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"leading": 30.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    let set = |app: &mut VectorcraftApp, leading: f64| {
+        app.run("text.setStyle", json!({"leading": leading})).unwrap();
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        let mut leadings: Vec<_> = t.runs.iter().map(|r| r.style.leading).collect();
+        leadings.dedup();
+        assert_eq!(leadings, [Some(leading)], "{leading} is stored as given");
+    };
+    let rounded = 30.0_f64.next_up();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Para, "Lead"), expected, "Lead: {leading}");
+        assert_eq!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), expected, "Normal: {leading}");
+    }
+    app.run("charStyle.new", json!({"name": "Open", "attrs": {"leading": 30.0}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Open", "id": id.0, "clearOverrides": true})).unwrap();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Char, "Open"), expected, "Open: {leading}");
+    }
+}
+
+/// New Paragraph Style from selected type makes a style that gives the type's character attributes,
+/// which the dialog's rows do not show.
+#[test]
+fn a_new_paragraph_style_takes_the_selected_types_character_attributes() {
+    let (mut app, id, _ctx) = capture_app();
+    select_type_range(&mut app, id, 3, 5);
+    act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
+    confirm_new(&mut app, "Lead");
+    let style = app.session.doc().unwrap().doc.para_styles.iter().find(|style| style.name == "Lead").unwrap();
+    assert_eq!(style.char_attrs.get("size").and_then(Value::as_f64), Some(34.0));
 }
 
 /// A document with type that both kinds' style `Body` is applied to, the type selected.
@@ -230,13 +407,13 @@ fn a_panel_action_runs_its_style_command() {
         highlight(&mut app, &ctx, kind, &["A", "C"]);
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DuplicateHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["A", "B", "C", "D", "A copy", "C copy"], "{what} Styles: A and C are duplicated");
         assert_eq!(undo_len(&app), undo + 1, "{what} Styles: one undo step");
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A copy", "C copy"]);
         highlight(&mut app, &ctx, kind, &["A", "C", "A copy"]);
         act(&mut app, kind, TextStyleAction::DeleteHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["B", "D", "C copy"], "{what} Styles: the highlighted styles are deleted");
         assert_eq!(undo_len(&app), undo + 2);
         assert!(highlighted_now(&mut app, &ctx, kind).is_empty());
@@ -570,7 +747,7 @@ fn select_all_unused_highlights_the_unused_styles_for_delete() {
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A", "C", "D"], "{} Styles", kind.what());
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DeleteHighlighted);
-        let left: Vec<String> = styles(&mut app, kind).into_iter().map(|s| s.0).collect();
+        let left: Vec<String> = styles(&mut app, kind).iter().map(|s| s.0.clone()).collect();
         assert_eq!(left[1..], ["B"], "{} Styles: the unused styles are deleted", kind.what());
         assert_eq!(undo_len(&app), undo + 1, "one undo step");
         assert!(highlighted_now(&mut app, &ctx, kind).is_empty());
@@ -592,7 +769,7 @@ fn panel_menu_duplicate_copies_every_highlighted_style() {
         let before = styles(&mut app, kind);
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DuplicateHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["A", "B", "C", "D", "A copy", "C copy", "D copy"], "{what} Styles: A, C and D are duplicated");
         assert_eq!(undo_len(&app), undo + 1, "{what} Styles: one undo step");
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A copy", "C copy", "D copy"], "{what} Styles: the copies are highlighted");
@@ -611,11 +788,13 @@ fn the_styles_are_listed_once_per_document_version() {
         let ctx = ui_context();
         let listed = || LISTED.with(|n| n.get());
         draw(&mut app, &ctx, kind);
+        let rows = styles(&mut app, kind);
         let first = listed();
         for _ in 0..4 {
             draw(&mut app, &ctx, kind);
         }
         assert_eq!(listed(), first, "{what} Styles: unchanged passes list nothing again");
+        assert!(Rc::ptr_eq(&rows, &styles(&mut app, kind)), "{what} Styles: unchanged passes keep the parsed rows");
         app.run(&format!("{}.new", kind.prefix()), json!({"name": "E", "attrs": {}})).unwrap();
         draw(&mut app, &ctx, kind);
         assert_eq!(listed(), first + 1, "{what} Styles: an edit lists the styles again");
@@ -683,6 +862,41 @@ fn selection_tool_styles_reach_every_frame_of_the_story() {
     }
 }
 
+/// After Select All in an empty threaded story, a click on a character style sets it on every frame. At a caret in the
+/// same empty frame a click sets nothing.
+#[test]
+fn clicking_a_character_style_after_select_all_sets_an_empty_story() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+    for name in ["Body", "Caption"] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"size": 26}})).unwrap();
+    }
+    let area = json!({"x": 10, "y": 10, "text": "Text", "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    super::super::character::text_key(&mut app, vectorcraft_tools::ToolKey::Delete, vectorcraft_tools::Mods::default());
+    end_typing(&mut app);
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)), "the edited frame is empty");
+    let names = |app: &VectorcraftApp| [a, b].map(|id| frame_style_names(app, Kind::Char, id));
+
+    let mut panel = Panel::new(app, |app, ui| show(app, ui, Kind::Char));
+    panel.click("Body");
+    let body = [vec![Some("Body".to_string())], vec![Some("Body".to_string())]];
+    assert_eq!(names(&panel.app()), body, "every frame takes the style");
+
+    panel.app().session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    panel.frame();
+    panel.click("Caption");
+    assert_eq!(names(&panel.app()), body, "a click at a caret sets nothing");
+}
+
 /// The panel menus' Load Character Styles… (Load Paragraph Styles…) add that kind of style from
 /// the picked document, and Load All Styles… adds both kinds, each in one undo step. A cancelled pick
 /// loads nothing.
@@ -697,7 +911,7 @@ fn panel_menus_load_the_styles_of_a_picked_document() {
     let path = dir.join("Styles.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save(&src.doc().unwrap().doc, false)).unwrap();
     let picked = path.to_string_lossy().to_string();
-    let names = |app: &mut VectorcraftApp, kind| styles(app, kind).into_iter().skip(1).map(|s| s.0).collect::<Vec<_>>();
+    let names = |app: &mut VectorcraftApp, kind| styles(app, kind).iter().skip(1).map(|s| s.0.clone()).collect::<Vec<_>>();
     for kind in [Kind::Char, Kind::Para] {
         let (mut app, _) = several_app();
         let ctx = ui_context();
@@ -792,7 +1006,7 @@ fn new_character_style_without_selection_uses_japanese_defaults() {
     assert_ne!(fields_of(&app, "newTextStyle").unwrap().get("charAlign"), Some(&json!("emBoxCenter")), "Reset Panel drops charAlign");
     answer(&mut app, "newTextStyle", &[], false);
 
-    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true);
+    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true).attrs;
     act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
     let edited = app.dialogs().unwrap().with(|host| host.get_mut::<crate::dialogs::new_text_style::NewTextStyle>().map(|d| d.edited()));
     assert_eq!(edited, Some(Ok(defaults.clone())), "the dialog opens with the paragraph defaults");

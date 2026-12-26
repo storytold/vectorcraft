@@ -1,9 +1,10 @@
 //! Strings in fonts over Adobe's predefined CMaps (<https://github.com/adobe-type-tools/cmap-resources>)
 //! read as characters: the codes of a predefined Unicode CMap are the characters; those of the
 //! others map to CIDs of a character collection, whose CID → Unicode CMap gives the characters.
-//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name.
+//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name, also
+//! over the Identity CMaps and the file's own, whose CIDs [`cid_text`] reads.
 
-use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, load_embedded};
+use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, CidFamily, load_embedded};
 
 /// How a composite font's strings decode.
 #[derive(Debug)]
@@ -116,6 +117,57 @@ impl CMapCodes {
             }
         }
     }
+}
+
+/// Is `c` a variation selector (U+FE00 to U+FE0F, U+E0100 to U+E01EF)?
+pub(super) fn variation_selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// The characters of `text`, each with the variation selector after it. A selector with no
+/// character before it is a character of its own.
+pub(crate) fn with_selectors(text: &str) -> impl Iterator<Item = (char, Option<char>)> {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || Some((chars.next()?, chars.next_if(|&c| variation_selector(c)))))
+}
+
+/// The predefined CMap that legacy `.ai` files name for horizontal Japanese type (version 7
+/// specification, §15.4.12): Shift-JIS with the Macintosh extensions.
+pub(crate) const JAPANESE: &str = "83pv-RKSJ-H";
+
+/// The code in [`JAPANESE`] of character `c` with the variation selector `selector` after it, one
+/// byte or two (the high byte first): the first code that [`CMapCodes::codes`] reads as those
+/// characters. `None` when no code does. A kanji that decodes only with a selector, which names the
+/// form of its glyph (鍵 and U+E0100), has that code without one too: Shift-JIS has one code for the
+/// kanji. The one-byte codes 0xFD to 0xFF (©, ™, …) are left out: Shift-JIS without the Macintosh
+/// extensions doesn't have them.
+pub(crate) fn japanese_code(c: char, selector: Option<char>) -> Option<u16> {
+    type Codes = std::collections::HashMap<(char, Option<char>), u16>;
+    static CODES: std::sync::LazyLock<Codes> = std::sync::LazyLock::new(|| {
+        let mut table = Codes::new();
+        let mut forms = Vec::new();
+        let Some(map) = codes(JAPANESE) else { return table };
+        let one_byte = [0x09].into_iter().chain(0x20..=0x80).chain(0xa0..=0xdf);
+        for code in one_byte.chain(0x8140..=0x9ffc).chain(0xe040..=0xfcfc) {
+            let [high, low] = u16::to_be_bytes(code);
+            let Decoded { text, codes } = if high == 0 { map.codes(&[low]) } else { map.codes(&[high, low]) };
+            if !matches!(codes.as_slice(), [(value, _)] if *value == u32::from(code)) {
+                continue;
+            }
+            let mut chars = with_selectors(&text);
+            if let (Some((c, selector)), None) = (chars.next(), chars.next()) {
+                table.entry((c, selector)).or_insert(code);
+                if selector.is_some() {
+                    forms.push((c, code));
+                }
+            }
+        }
+        for (c, code) in forms {
+            table.entry((c, None)).or_insert(code);
+        }
+        table
+    });
+    CODES.get(&(c, selector)).copied()
 }
 
 /// A string's characters, and its codes: each code's value and how many of the characters it
@@ -252,11 +304,63 @@ fn cid_codes(cmap: &str) -> Option<CMapCodes> {
         let (name, high_bit) = stand_in(stem?).flatten()?;
         Some((read(name)?, high_bit))
     })?;
-    let table = codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?;
-    let unicode = CMap::parse(load_embedded(table)?, load_embedded)?;
+    let unicode = cid_unicode(codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?)?;
     // A row-and-cell code read in its EUC form falls in the EUC CMap's code space.
     let space = if high_bit { stand_in(stem?).flatten().and_then(|(name, _)| code_space(name)) } else { code_space(cmap) };
     Some(CMapCodes::Cids { codes: Box::new(codes), unicode: Box::new(unicode), high_bit, space })
+}
+
+/// The CID → Unicode CMap `table` of a character collection ([`CidFamily::ucs2_cmap`]).
+pub(super) fn cid_unicode(table: CMapName<'static>) -> Option<CMap> {
+    CMap::parse(load_embedded(table)?, load_embedded)
+}
+
+/// The characters CID `cid` stands for in its character collection's CID → Unicode CMap
+/// `unicode`; `None` when it stands for none, or for a private-use character only. An accent on
+/// its own, which the CMap gives as a combining mark, is the character that takes a space of its
+/// own.
+pub(super) fn cid_text(unicode: &CMap, cid: u32) -> Option<String> {
+    let text: String = match unicode.lookup_bf_string(cid)? {
+        BfString::Char(c) => String::from(match c {
+            '\u{300}' => '`',
+            '\u{301}' => '´',
+            '\u{302}' => 'ˆ',
+            '\u{303}' => '~',
+            '\u{304}' => '¯',
+            '\u{305}' => '‾',
+            '\u{306}' => '˘',
+            '\u{307}' => '˙',
+            '\u{308}' => '¨',
+            '\u{30a}' => '˚',
+            '\u{30b}' => '˝',
+            '\u{30c}' => 'ˇ',
+            '\u{328}' => '˛',
+            c => c,
+        }),
+        BfString::String(s) => s,
+    };
+    // Private-use characters say nothing in another font: some CIDs have only one, others one
+    // before the characters it says how to join (U+F862).
+    let private = |c: char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..);
+    let text: String = text.chars().filter(|&c| c != char::REPLACEMENT_CHARACTER && !c.is_control() && !private(c)).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The character collection of the CIDFonts that PostScript printers and PDF readers have
+/// installed, which files name without carrying them: the Japanese ones of Adobe Technical Note
+/// #5014 (appendix A.2, <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5014.CIDFont_Spec.pdf>)
+/// and those of the Asian font packs, as ReportLab lists them
+/// (<https://sources.debian.org/data/main/p/python-reportlab/1.13-1/pdfbase/_cidfontdata.py>).
+/// `None` for other names.
+pub(super) fn known_cid_font(name: &str) -> Option<CidFamily> {
+    Some(match name {
+        "Ryumin-Light" | "GothicBBB-Medium" | "HeiseiMin-W3" | "HeiseiKakuGo-W5" => CidFamily::AdobeJapan1,
+        "STSong-Light" => CidFamily::AdobeGB1,
+        "MSung-Light" | "MHei-Medium" => CidFamily::AdobeCNS1,
+        // Files spell the second name both ways.
+        "HYSMyeongJo-Medium" | "HYGoThic-Medium" | "HYGothic-Medium" => CidFamily::AdobeKorea1,
+        _ => return None,
+    })
 }
 
 /// The code space of predefined CMap `cmap`, as Adobe's CMap files give it
@@ -359,7 +463,7 @@ pub(super) fn vertical(cmap: &str) -> bool {
 /// predefined CMap ([`known`]). A name ending in an Identity CMap is not read as one, nor is one
 /// that ends in an unknown CMap name with an encoding part (`UniFoo-UTF8-H`), which would otherwise
 /// end in `H`.
-pub(super) fn composite_font(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn composite_font(name: &str) -> Option<(&str, &str)> {
     if !(name.ends_with("-H") || name.ends_with("-V")) {
         return None;
     }

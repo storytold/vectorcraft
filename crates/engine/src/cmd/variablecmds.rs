@@ -392,11 +392,12 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let xml_id = s.prefs.identify_objects_by == "xmlId";
     let st = s.doc()?;
     let vars = &st.doc.variables.variables;
+    let objects = st.doc.variables.objects_by_name();
     let variables: Vec<Value> = variable_order(st, xml_id)
         .into_iter()
         .filter_map(|i| vars.get(i))
         .map(|v| {
-            let bindings = st.doc.variables.objects_of(&v.name).len();
+            let bindings = objects.get(v.name.as_str()).map_or(0, Vec::len);
             json!({"name": v.name, "kind": v.kind.label(), "bindings": bindings})
         })
         .collect();
@@ -612,10 +613,11 @@ pub fn variable_order(st: &crate::DocState, xml_id: bool) -> Vec<usize> {
     let sort = st.variables_sort;
     let mut order: Vec<usize> = (0..vars.len()).collect();
     if sort.by != VariableSortKey::Defined {
+        let objects = if sort.by == VariableSortKey::Object { st.doc.variables.objects_by_name() } else { BTreeMap::new() };
         order.sort_by_cached_key(|&i| {
             let v = &vars[i];
             let (rank, label) = match sort.by {
-                VariableSortKey::Object => match st.doc.variables.objects_of(&v.name).as_slice() {
+                VariableSortKey::Object => match objects.get(v.name.as_str()).map(Vec::as_slice).unwrap_or_default() {
                     [] => (0, String::new()),
                     [one] => (1, st.doc.node(*one).map(|n| n.identify_label(xml_id)).unwrap_or_default()),
                     _ => (2, String::new()),
@@ -861,6 +863,7 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         let mut skipped = 0usize;
         // Collects the type objects whose text the row rewrote, for the reply's `overflow`.
         let mut typed = Vec::new();
+        let images = d.variables.variables.iter().any(|v| v.kind == VariableKind::Image).then(|| links::shown_files(d));
         for (id, var) in pairs {
             // A binding whose variable is gone, whose value this row doesn't carry, or whose
             // value doesn't fit the variable's kind, is left alone and counted, never
@@ -896,7 +899,10 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                     true
                 }),
                 // Swap the linked file; keep the object's bounds. A missing path skips.
-                (VariableKind::Image, DataValue::Image(path)) => links::set_image_from_path(d, id, path, doc_path.as_deref()).is_ok(),
+                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref()) {
+                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                    set => set.is_ok(),
+                },
                 (VariableKind::Graph, DataValue::Graph(csv)) => super::graph::apply_csv(d, id, csv).is_ok(),
                 _ => false,
             };
@@ -905,6 +911,9 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
             } else {
                 skipped += 1;
             }
+        }
+        if let Some(before) = images {
+            links::note_dataset_given(d, before);
         }
         d.variables.active_dataset = Some(name.to_string());
         // Every selected object left hidden or locked, such as one the row hid, is deselected.

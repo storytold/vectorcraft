@@ -22,6 +22,7 @@
 //! and `fractions`. Setting `selected` to a name finds its library itself.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
@@ -665,7 +666,7 @@ fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
             .as_ref()
             .map_or_else(blank, |(doc, art, _)| vectorcraft_render::effects::stroke::with_trim_inner_lobes(trim & 1 != 0, || thumbnail(doc, art)))
     };
-    Picture::new("", Revision::of(&key).get(), &image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
+    Picture::new("", Revision::of(&key).get(), image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 
 fn blank() -> egui::ColorImage {
@@ -751,6 +752,8 @@ impl StackDialog for GraphDesignDialog {
             }),
         })
     }
+
+    super::batch::sets_all_or_none!(selection, name, column, held);
 
     /// Sets a field as its row does: a design the document and the libraries no longer hold is refused, and in
     /// Column `each` and `fractions` take no input unless `columnType` is `repeating`.
@@ -847,12 +850,14 @@ fn names(app: &VectorcraftApp) -> Result<Vec<String>, String> {
 /// is the one used), by library: its id, its name and the design names, libraries with none left
 /// out.
 fn library_designs(app: &VectorcraftApp) -> Vec<(String, String, Vec<String>)> {
-    let own = names(app).unwrap_or_default();
+    let own: HashSet<&str> = app.session.active().into_iter().flat_map(|st| st.doc.graph_designs.iter()).map(|g| g.name.as_str()).collect();
     app.session
         .graph_design_libraries
         .iter()
-        .map(|l| (l.id.clone(), l.name.clone(), l.doc.graph_designs.iter().map(|g| g.name.clone()).filter(|n| !own.contains(n)).collect::<Vec<_>>()))
-        .filter(|(.., names)| !names.is_empty())
+        .filter_map(|l| {
+            let names: Vec<_> = l.doc.graph_designs.iter().filter(|g| !own.contains(g.name.as_str())).map(|g| g.name.clone()).collect();
+            (!names.is_empty()).then(|| (l.id.clone(), l.name.clone(), names))
+        })
         .collect()
 }
 
@@ -1238,6 +1243,18 @@ mod tests {
         set(&app, &ctx, "selected", json!(null)).unwrap();
         ok(&mut app, &ctx);
         assert_eq!(app.session.execute("graph.column", &json!({})).unwrap()["design"], json!(null));
+    }
+
+    /// A refused batch puts back the options of a repeating design, which take input for that column type only.
+    #[test]
+    fn a_refused_batch_keeps_the_options_of_another_column_type() {
+        let (mut app, _) = app_with_design();
+        select_graph(&mut app, "column");
+        super::open_column(&mut app).unwrap();
+        let before = fields(&app);
+        let batch = [("columnType", json!("repeating")), ("each", json!(0.5)), ("fractions", json!("nonsense"))];
+        crate::dialogs::batch::refused_in::<GraphDesignDialog>(&app, &batch);
+        assert_eq!(fields(&app), before);
     }
 
     #[test]

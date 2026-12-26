@@ -1,0 +1,1 @@
+A `command.batch` that fails after its `edit.undoGroup.end {cancel: true}` step canceled an undo group begun before the batch now puts back the journal entries that step removed, along with the group and its edits, so playing the journal back gives the same document.

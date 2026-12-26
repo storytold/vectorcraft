@@ -22,19 +22,20 @@ mod tests;
 const PIXELS_PER_INCH: f64 = 72.0;
 
 /// The units a right click on the rulers offers, in the order of the document's units.
-const UNITS: [UnitKind; 9] = [
+const UNITS: [UnitKind; Unit::ALL.len()] = [
     UnitKind::Points,
     UnitKind::Picas,
     UnitKind::Inches,
     UnitKind::Millimetres,
     UnitKind::Centimetres,
     UnitKind::Pixels,
-    UnitKind::Feet,
+    UnitKind::FeetInches,
     UnitKind::Metres,
     UnitKind::Yards,
+    UnitKind::Feet,
 ];
 
-/// The framework's unit kind of a document unit. Feet and Feet-Inches both count feet.
+/// The framework's unit kind of a document unit.
 pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
     match unit {
         Unit::Points => UnitKind::Points,
@@ -43,7 +44,8 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
         Unit::Millimeters => UnitKind::Millimetres,
         Unit::Centimeters => UnitKind::Centimetres,
         Unit::Pixels => UnitKind::Pixels,
-        Unit::FeetInches | Unit::Feet => UnitKind::Feet,
+        Unit::FeetInches => UnitKind::FeetInches,
+        Unit::Feet => UnitKind::Feet,
         Unit::Yards => UnitKind::Yards,
         Unit::Meters => UnitKind::Metres,
         Unit::Q => UnitKind::Q,
@@ -161,6 +163,12 @@ pub(super) fn hidden(app: &mut VectorcraftApp) {
 /// document keeps it, and a drag edits it once, at its release ([`apply`]).
 pub(super) fn strips(zero: Point, kind: BodyKind) -> Rulers<'static> {
     Rulers::new(tl!("Rulers"), Bind::given(zero)).units(units()).interactive(kind == BodyKind::Live)
+}
+
+/// The part of a canvas's `area` inside its rulers, where it draws the view.
+pub(super) fn inside(ui: &Ui, area: egui::Rect) -> egui::Rect {
+    let (_, _, corner) = Rulers::strips(ui, area);
+    egui::Rect::from_min_max(corner.max, area.max)
 }
 
 /// A drag in progress, kept between passes: what it started in, and whether it no longer counts.

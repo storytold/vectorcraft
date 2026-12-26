@@ -13,137 +13,7 @@ use vectorcraft_render::{RenderOptions, Renderer};
 use crate::cmd::printadvanced::outline_simulated_characters;
 use crate::*;
 
-/// A 200 × 100 CMYK document: a cyan square under a yellow one whose fill overprints, and a
-/// half-transparent magenta one; their ids.
-fn session() -> (Session, [u64; 3]) {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
-    let mut ids = [0; 3];
-    for (i, (x, color)) in [(10, "#00ffff"), (40, "#ffff00"), (120, "#ff00ff")].into_iter().enumerate() {
-        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap();
-        ids[i] = r["id"].as_u64().unwrap();
-        s.execute("paint.setFill", &json!({"ids": [ids[i]], "color": color})).unwrap();
-        s.execute("paint.setStroke", &json!({"ids": [ids[i]], "none": true})).unwrap();
-    }
-    s.execute("object.setOverprint", &json!({"ids": [ids[1]], "fill": true})).unwrap();
-    s.execute("transparency.set", &json!({"ids": [ids[2]], "opacity": 50, "item": null})).unwrap();
-    (s, ids)
-}
-
-fn settings(v: Value) -> PrintSettings {
-    serde_json::from_value(v).unwrap()
-}
-
-fn doc(s: &Session) -> &Document {
-    &s.doc().unwrap().doc
-}
-
-/// `doc` rendered over its artboard at 2 px/pt on white.
-fn pixels(doc: &Document, opts: RenderOptions) -> Vec<u8> {
-    let opts = RenderOptions { background: Some([255; 4]), skip_templates: true, ..opts };
-    Renderer::new().render_region_with(doc, Rect::new(0.0, 0.0, 200.0, 100.0), 2.0, &opts).pixels
-}
-
-/// The pixel of the page `pdf` prints at document point `(x, y)` of the first sheet.
-fn printed_pixel(s: &mut Session, settings: Value, (x, y): (f64, f64)) -> [u8; 4] {
-    let v = s.execute("file.print", &json!({ "settings": settings })).unwrap();
-    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
-    let pv = s.execute("print.preview", &json!({ "settings": settings })).unwrap();
-    let t: Vec<f64> = pv["sheets"][0]["transform"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    let back = vectorcraft_pdf::import(&bytes).unwrap();
-    let page = back.artboards[0].rect;
-    let (px, py) = (page.x0 + t[0] * x + t[2] * y + t[4], page.y0 + t[1] * x + t[3] * y + t[5]);
-    let img = Renderer::new().render_region(&back, Rect::new(px - 0.5, py - 0.5, px + 0.5, py + 0.5), 1.0, true);
-    img.pixels[..4].try_into().unwrap()
-}
-
-fn near(a: [u8; 4], b: [u8; 4]) -> bool {
-    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4)
-}
-
-#[test]
-fn simulated_overprints_print_what_overprint_preview_shows() {
-    let (mut s, _) = session();
-    let preview = pixels(doc(&s), RenderOptions { overprint_preview: true, ..Default::default() });
-    let simulated = vectorcraft_pdf::printed_document(doc(&s), &settings(json!({"advanced": {"overprints": "simulate"}})));
-    assert_eq!(pixels(&simulated, RenderOptions::default()), preview, "the same pixels as Overprint Preview");
-    assert_ne!(pixels(doc(&s), RenderOptions::default()), preview, "overprinting shows");
-    // On the printed page too: where yellow overprints cyan it prints green; discarded, yellow.
-    let at = (55.0, 30.0);
-    let i = ((30.0 * 2.0) as usize * 400 + (55.0 * 2.0) as usize) * 4;
-    let shown: [u8; 4] = preview[i..i + 4].try_into().unwrap();
-    let sim = printed_pixel(&mut s, json!({"advanced": {"overprints": "simulate"}}), at);
-    assert!(near(sim, shown), "{sim:?} vs {shown:?}");
-    let discarded = printed_pixel(&mut s, json!({"advanced": {"overprints": "discard"}}), at);
-    assert!(!near(discarded, shown) && discarded[2] < 64 && discarded[0] > 192, "yellow knocks out: {discarded:?}");
-}
-
-fn prints_simulated_character_inks(format: &str, options: Value) {
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{CharStyle, Node, TextObject};
-
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#00ffff"})).unwrap();
-    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap();
-    s.execute("shape.ellipse", &json!({"x": 220, "y": 20, "width": 12, "height": 12})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
-    s.execute("symbol.new", &json!({"name": "Dot"})).unwrap();
-    s.execute("edit.clear", &json!({})).unwrap();
-    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let mut fill_id = None;
-    for (x, fills, strokes) in [(20.0, true, false), (110.0, false, true)] {
-        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
-        let style = CharStyle {
-            size: 48.0,
-            fill: if fills { yellow.clone() } else { Paint::None },
-            stroke: if strokes { yellow } else { Paint::None },
-            stroke_width: 5.0,
-            overprint_fill: fills,
-            overprint_stroke: strokes,
-            ..Default::default()
-        };
-        let text = TextObject::point(craft_geom::Point::new(x, 65.0), "H", style);
-        let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
-        if fills {
-            fill_id = Some(node.id.0);
-        }
-        d.insert(d.default_layer(), usize::MAX, node).unwrap();
-    }
-    s.execute("text.insertInline", &json!({"id": fill_id.unwrap(), "at": 1, "symbol": "Dot"})).unwrap();
-
-    let settings = json!({"autoRotate": false, "advanced": options});
-    let result = s.execute("file.print", &json!({"format": format, "settings": settings})).unwrap();
-    let bytes = vectorcraft_format::base64_decode(result["dataBase64"].as_str().unwrap()).unwrap();
-    let printed = if format == "postscript" { vectorcraft_eps::import(&bytes).unwrap().document } else { vectorcraft_pdf::import(&bytes).unwrap() };
-    let page = printed.artboards[0].rect;
-    let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
-    let transform: Vec<_> = preview["sheets"][0]["transform"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    let at = craft_geom::Affine::new(transform.try_into().unwrap());
-    let mut renderer = Renderer::new();
-    for (label, source) in [("fill", Rect::new(0.0, 0.0, 100.0, 100.0)), ("stroke", Rect::new(100.0, 0.0, 200.0, 100.0))] {
-        let region = at.transform_rect_bbox(source) + page.origin().to_vec2();
-        let image = renderer.render_region(&printed, region, 1.0, true);
-        let (pixels, _) = image.pixels.as_chunks::<4>();
-        let green = pixels.iter().filter(|p| p[1] > 128 && p[1].saturating_sub(p[0].max(p[2])) >= 64).count();
-        assert!(green > 20, "{format} should print green where the overprinting character {label} overlaps cyan, got {green} green pixels");
-        if label == "fill" {
-            let magenta = pixels.iter().filter(|p| p[0].min(p[2]).saturating_sub(p[1]) >= 64).count();
-            assert!(magenta > 20, "{format} should still show the inline magenta dot, got {magenta} magenta pixels");
-        }
-    }
-}
-
-#[test]
-fn bitmap_print_simulates_character_overprints() {
-    prints_simulated_character_inks("pdf", json!({"overprints": "simulate", "printAsBitmap": true}));
-}
-
-#[test]
-fn flattened_postscript_simulates_character_overprints() {
-    prints_simulated_character_inks("postscript", json!({"overprints": "simulate"}));
-}
+include!("support/printadvanced.rs");
 
 #[test]
 fn a_flattener_preset_flattens_transparency_before_printing() {
@@ -168,6 +38,26 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &ok).is_ok() && s.execute("file.print", &ok).is_ok());
     let bad = json!({"settings": {"advanced": {"flattenerPreset": "Nope"}}});
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
+}
+
+#[test]
+fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let saved = s.prefs.flattener_presets.clone();
+    let set = settings(json!({"advanced": {"flattenerPreset": "High Resolution"}}));
+    let o = crate::cmd::flatten::FlattenOptions::default();
+    assert!(crate::cmd::flatten::symbol_art_shows_transparency(doc(&s), &o));
+    let flat = crate::cmd::printadvanced::prepare("file.print", doc(&s), &set, &saved, false).unwrap().unwrap();
+    assert!(!crate::cmd::flatten::symbol_art_shows_transparency(&flat, &o), "the instance's mask is flattened");
 }
 
 #[test]
@@ -248,211 +138,6 @@ fn print_as_bitmap_of_a_resolution_that_is_not_a_number_prints_at_72_ppi() {
     assert!(widths(144.0)[0] > at_72[0], "the resolution decides the image's size");
 }
 
-/// The images `file.print` prints with `settings`: their pixel sizes and their places on the page
-/// in the print-ready PDF (read back), their pixel sizes in the PostScript file (its image
-/// dictionaries, each size once), and the warnings of both.
-struct Printed {
-    pdf: Vec<(u32, u32)>,
-    placed: Vec<Rect>,
-    ps: Vec<(u32, u32)>,
-    warnings: Vec<String>,
-}
-
-fn printed_images(s: &mut Session, settings: &Value) -> Printed {
-    let warnings = |v: &Value| -> Vec<String> { v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect() };
-    let v = s.execute("file.print", &json!({ "settings": settings })).unwrap();
-    let back = vectorcraft_pdf::import(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
-    let (mut pdf, mut placed) = (vec![], vec![]);
-    back.walk(|n| {
-        if let NodeKind::Image(im) = &n.kind {
-            pdf.push((im.width, im.height));
-            placed.push(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height))));
-        }
-    });
-    let mut all = warnings(&v);
-    let v = s.execute("file.print", &json!({ "settings": settings, "format": "postscript" })).unwrap();
-    let ps = String::from_utf8_lossy(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).into_owned();
-    let mut sizes = vec![];
-    for part in ps.split("<< /ImageType ").skip(1) {
-        let after = |key: &str| part.split_once(key).and_then(|(_, r)| r.split_whitespace().next()).and_then(|n| n.parse::<u32>().ok());
-        if let (Some(w), Some(h)) = (after("/Width "), after("/Height ")) {
-            sizes.push((w, h));
-        }
-    }
-    sizes.sort_unstable();
-    sizes.dedup();
-    all.extend(warnings(&v));
-    Printed { pdf, placed, ps: sizes, warnings: all }
-}
-
-const CAPPED: &str = "Print as Bitmap prints at";
-
-/// `advanced.bitmapResolution` sets how many pixels Print as Bitmap prints the art with, in a
-/// print-ready PDF and in PostScript, on the same place of the page; 0 or none keeps the
-/// document's raster effects resolution.
-#[test]
-fn bitmap_resolution_sets_the_printed_image_size() {
-    let (mut s, _) = session();
-    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
-    let mut places = vec![];
-    for (ppi, size) in [(Value::Null, (200, 100)), (json!(0), (200, 100)), (json!(144), (400, 200)), (json!(36), (100, 50)), (json!(1), (3, 2))] {
-        let mut advanced = json!({"printAsBitmap": true});
-        if !ppi.is_null() {
-            advanced["bitmapResolution"] = ppi.clone();
-        }
-        let p = printed_images(&mut s, &json!({ "advanced": advanced }));
-        assert_eq!((p.pdf.as_slice(), p.ps.as_slice()), ([size].as_slice(), [size].as_slice()), "{ppi}");
-        assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{ppi}: {:?}", p.warnings);
-        // At 1 ppi the image is rounded up to whole pixels past the artboard.
-        if ppi != json!(1) {
-            places.extend(p.placed);
-        }
-    }
-    let first = places[0];
-    for r in &places {
-        let apart = (r.x0 - first.x0).abs() + (r.y0 - first.y0).abs() + (r.width() - first.width()).abs() + (r.height() - first.height()).abs();
-        assert!(apart < 1.0, "the image covers the same part of the page: {r:?} vs {first:?}");
-    }
-    // Art that does not print as a bitmap leaves it unused.
-    let p = printed_images(&mut s, &json!({"advanced": {"bitmapResolution": 144}}));
-    assert!(p.pdf.is_empty(), "{:?}", p.pdf);
-}
-
-#[test]
-fn print_as_bitmap_keeps_its_resolution_at_unlinked_print_scales() {
-    let (mut s, _) = session();
-    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
-    let set = json!({
-        "advanced": {"printAsBitmap": true, "bitmapResolution": 144},
-        "scaling": "custom", "scale": {"width": 200, "height": 100, "linked": false}
-    });
-    let p = printed_images(&mut s, &set);
-    assert_eq!((p.pdf.as_slice(), p.ps.as_slice()), ([(800, 200)].as_slice(), [(800, 200)].as_slice()));
-    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
-    let [placed] = p.placed[..] else { panic!("one image: {:?}", p.placed) };
-    assert!((placed.width() - 400.0).abs() < 0.01 && (placed.height() - 100.0).abs() < 0.01, "{placed:?}");
-}
-
-/// Print as Bitmap prints at `bitmapResolution` on paper: a job printed at 200% renders twice the
-/// pixels, and so does one that Fit to Page enlarges, so the image keeps its resolution.
-#[test]
-fn print_as_bitmap_keeps_its_resolution_at_a_print_scale() {
-    let (mut s, _) = session();
-    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
-    let advanced = json!({"printAsBitmap": true, "bitmapResolution": 144});
-    let p = printed_images(&mut s, &json!({"advanced": advanced, "scaling": "custom", "scale": {"width": 200}}));
-    assert_eq!((p.pdf.as_slice(), p.ps.as_slice()), ([(800, 400)].as_slice(), [(800, 400)].as_slice()));
-    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
-    let fit = printed_images(&mut s, &json!({"advanced": advanced, "scaling": "fit"}));
-    let [(w, _)] = fit.pdf[..] else { panic!("one image: {:?}", fit.pdf) };
-    let [placed] = fit.placed[..] else { panic!("one image: {:?}", fit.placed) };
-    let ppi = f64::from(w) / placed.width() * 72.0;
-    assert!((ppi - 144.0).abs() < 2.0, "{w} pixels across {} pt: {ppi} ppi", placed.width());
-}
-
-/// A `bitmapResolution` given to `file.print` applies to that job alone; `print.setup` saves it.
-#[test]
-fn a_bitmap_resolution_given_to_file_print_applies_to_that_job() {
-    let (mut s, _) = session();
-    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
-    let undo = s.active().unwrap().history.undo.len();
-    let p = printed_images(&mut s, &json!({"advanced": {"printAsBitmap": true, "bitmapResolution": 144}}));
-    assert_eq!(p.pdf, [(400, 200)]);
-    assert!(doc(&s).print_setup.is_none(), "the saved settings stay as they are");
-    assert_eq!(doc(&s).raster_effects_ppi, 72.0, "and so does the raster effects resolution");
-    assert_eq!(s.active().unwrap().history.undo.len(), undo, "printing adds no undo step");
-    let v = s.execute("print.setup", &json!({"settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 144}}})).unwrap();
-    assert_eq!(v["settings"]["advanced"]["bitmapResolution"], 144.0);
-    assert_eq!(printed_images(&mut s, &json!({})).pdf, [(400, 200)], "a job without settings prints at the saved one");
-    assert_eq!(printed_images(&mut s, &json!({"advanced": {"bitmapResolution": 0}})).pdf, [(200, 100)], "0 over it: the document's");
-    // A saved 0 is left out of the settings, which read it back as 0.
-    let v = s.execute("print.setup", &json!({"settings": {"advanced": {"bitmapResolution": 0}}})).unwrap();
-    assert!(v["settings"]["advanced"].get("bitmapResolution").is_none(), "{}", v["settings"]["advanced"]);
-}
-
-/// A `bitmapResolution` outside 0 and 1–9600 ppi, or that is not a number, is refused by
-/// `print.setup`, `print.preview` and `file.print` alike, and nothing is saved.
-#[test]
-fn a_bitmap_resolution_out_of_range_is_refused() {
-    let (mut s, _) = session();
-    let undo = s.active().unwrap().history.undo.len();
-    for bad in [json!(0.5), json!(-1), json!(-0.001), json!(9600.5), json!(1e300), json!("high"), json!(true), json!([300])] {
-        let p = json!({"settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": bad}}});
-        for cmd in ["print.setup", "print.preview", "file.print"] {
-            let e = s.execute(cmd, &p).map(|v| panic!("{cmd} {bad}: {v}")).unwrap_err().to_string();
-            assert!(!bad.is_number() || e.contains("advanced.bitmapResolution must be 1–9600 ppi"), "{cmd} {bad}: {e}");
-        }
-    }
-    assert!(doc(&s).print_setup.is_none());
-    assert_eq!(s.active().unwrap().history.undo.len(), undo);
-    for ok in [1.0, 9600.0] {
-        s.execute("print.preview", &json!({"settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": ok}}})).unwrap();
-    }
-}
-
-/// A page the pixel limits print below the `bitmapResolution` asked for gets a warning that names
-/// the resolution it prints at, in `file.print`'s PDF and PostScript replies and in
-/// `print.preview`.
-#[test]
-fn a_bitmap_resolution_the_pixel_limits_lower_is_named() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 9000, "height": 2})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 9000, "height": 2})).unwrap();
-    let set = json!({"advanced": {"printAsBitmap": true, "bitmapResolution": 600}});
-    let p = printed_images(&mut s, &set);
-    // 32,766 pixels across 9,000 pt: 262.1 ppi.
-    let note = "Print as Bitmap prints at 262 ppi, not the 600 ppi bitmapResolution asks for";
-    assert_eq!(p.warnings.iter().filter(|w| w.starts_with(note)).count(), 2, "{:?}", p.warnings);
-    let [(w, _)] = p.pdf[..] else { panic!("one image: {:?}", p.pdf) };
-    assert!((32_000..=vectorcraft_render::MAX_RASTER_SIDE).contains(&w), "{w} pixels");
-    assert_eq!(p.ps, p.pdf);
-    let pv = s.execute("print.preview", &json!({ "settings": set })).unwrap();
-    assert!(pv["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with(note)), "{}", pv["warnings"]);
-    // A resolution that fits, the document's resolution, and output that is not a bitmap: no note.
-    for set in [
-        json!({"advanced": {"printAsBitmap": true, "bitmapResolution": 200}}),
-        json!({"advanced": {"printAsBitmap": true}}),
-        json!({"advanced": {"bitmapResolution": 600}}),
-        json!({"advanced": {"printAsBitmap": true, "bitmapResolution": 600}, "output": {"mode": "separations"}}),
-    ] {
-        let pv = s.execute("print.preview", &json!({ "settings": set })).unwrap();
-        assert!(!pv["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with(CAPPED)), "{set}: {}", pv["warnings"]);
-    }
-}
-
-/// An artboard with no art prints no image, so the pixel limits a bitmap of it would meet name no
-/// lower resolution, also with only art that draws nothing on it in `file.print`; once a background
-/// color or art that draws is on it, they do.
-#[test]
-fn an_empty_artboard_does_not_name_a_lower_bitmap_resolution() {
-    let (mut s, _) = session();
-    s.execute("artboard.new", &json!({"x": 0, "y": 500, "width": 9000, "height": 2})).unwrap();
-    let set = json!({"advanced": {"printAsBitmap": true, "bitmapResolution": 600}});
-    let p = printed_images(&mut s, &set);
-    assert_eq!(p.pdf.len(), 1, "only the artboard with art prints an image: {:?}", p.pdf);
-    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
-    let pv = s.execute("print.preview", &json!({ "settings": set })).unwrap();
-    assert!(!pv["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with(CAPPED)), "{}", pv["warnings"]);
-    // A background color prints, in file.print and in what print.preview says alike.
-    s.execute("artboard.setProps", &json!({"index": 1, "color": "#336699"})).unwrap();
-    let p = printed_images(&mut s, &set);
-    assert_eq!(p.pdf.len(), 2, "{:?}", p.pdf);
-    assert_eq!(p.warnings.iter().filter(|w| w.starts_with(CAPPED)).count(), 2, "{:?}", p.warnings);
-    let pv = s.execute("print.preview", &json!({ "settings": set })).unwrap();
-    assert!(pv["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with(CAPPED)), "{}", pv["warnings"]);
-    s.execute("artboard.setProps", &json!({"index": 1, "color": null})).unwrap();
-    let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 500, "width": 9000, "height": 2})).unwrap()["id"].clone();
-    // Art that draws nothing prints no image either.
-    s.execute("object.setProps", &json!({"ids": [id], "opacity": 0})).unwrap();
-    let p = printed_images(&mut s, &set);
-    assert_eq!(p.pdf.len(), 1, "{:?}", p.pdf);
-    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
-    s.execute("object.setProps", &json!({"ids": [id], "opacity": 100})).unwrap();
-    let p = printed_images(&mut s, &set);
-    assert_eq!(p.pdf.len(), 2, "{:?}", p.pdf);
-    assert_eq!(p.warnings.iter().filter(|w| w.starts_with(CAPPED)).count(), 2, "{:?}", p.warnings);
-}
-
 /// Appearance of Black › Printing / Exporting (#394): Print as Bitmap draws pure CMYK black as RGB
 /// black when `rich_black` is on.
 #[test]
@@ -498,35 +183,12 @@ fn print_as_bitmap_honours_rich_black() {
     assert_eq!(rich, [0, 0, 0, 255], "rich: RGB black");
 }
 
-fn text(doc: &mut Document, overprints: bool, inlines: &[&str]) -> Node {
-    let style = CharStyle { size: 24.0, overprint_fill: overprints, ..Default::default() };
-    let mut text = TextObject::point(Point::new(10.0, 28.0), "H", style);
-    text.runs.extend(inlines.iter().map(|name| TextRun::inline(InlineArt::new(*name), CharStyle::default())));
-    Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
-}
-
-fn patch(doc: &mut Document, name: &str, color: Color, rect: Rect) -> Node {
-    let mut node = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
-    node.name = Some(name.to_string());
-    node
-}
-
 fn define(doc: &mut Document, name: &str, art: Node) {
     doc.symbols.push(Symbol { name: name.to_string(), art: Arc::new(art), dynamic: false });
 }
 
 fn insert(doc: &mut Document, node: Node) {
     doc.insert(doc.default_layer(), usize::MAX, node).unwrap();
-}
-
-fn named<'a>(root: &'a Node, name: &str) -> Option<&'a Node> {
-    let mut found = None;
-    root.walk(&mut |node| {
-        if node.name.as_deref() == Some(name) {
-            found = Some(node);
-        }
-    });
-    found
 }
 
 fn instance(doc: &mut Document, name: &str, symbol: &str, xf: Affine) -> Node {
@@ -568,6 +230,32 @@ fn simulated_character_outlines_interpolate_live_text_blends() {
     assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the text blend should be evaluated before outlining");
     assert_eq!(prepared.knockout, Knockout::Off, "the evaluated steps follow the live knockout rule");
     assert_eq!(pixels(&doc, RenderOptions::default()), pixels(&expected, RenderOptions::default()));
+}
+
+/// The group of a type blend's steps leaves out the blend's visible Pathfinder effect, which does
+/// nothing on a blend, and keeps the hidden one.
+#[test]
+fn simulated_character_outlines_do_not_combine_a_blend_by_its_pathfinder_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [20.0, 60.0]
+        .map(|x| {
+            let style = CharStyle { size: 48.0, overprint_fill: true, ..Default::default() };
+            let text = TextObject::point(Point::new(x, 65.0), "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let hidden = effect("pathfinder.divide", false);
+    blend.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+    insert(&mut doc, blend);
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
+    assert_eq!(prepared.appearance.effects, [hidden]);
 }
 
 #[test]
@@ -1487,10 +1175,13 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
     }
 }
 
+/// `content` in an Arc envelope that maps type from its glyphs, as a session's envelopes do.
 fn print_envelope(doc: &mut Document, content: Vec<Arc<Node>>, bend: f64) -> Node {
     use vectorcraft_doc::EnvelopeKind;
     use vectorcraft_doc::live::EnvelopeOptions;
 
+    // Print evaluation registers this too, so art expanded before it would map from other bounds.
+    vectorcraft_text::register_envelope_ink();
     Node::new(
         doc.alloc_id(),
         NodeKind::Envelope {
@@ -1793,26 +1484,6 @@ fn darkens_paint(root: &Node, paint: &Paint) -> bool {
     darkens
 }
 
-/// A clip group whose clipping path is area type with an overprinting stroke and no fill.
-fn stroked_type_clip(doc: &mut Document, stroke: &Paint) -> Node {
-    use vectorcraft_doc::TextKind;
-
-    let mut mask = text(doc, false, &[]);
-    let frame = Rect::new(10.0, 10.0, 180.0, 90.0);
-    let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
-    t.xf = Affine::IDENTITY;
-    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
-    let style = &mut t.runs[0].style;
-    style.fill = Paint::None;
-    style.stroke = stroke.clone();
-    style.stroke_width = 4.0;
-    style.overprint_stroke = true;
-    let art = patch(doc, "Clipped art", Color::rgb(0.0, 1.0, 1.0), frame);
-    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
-    group.set_clips(true);
-    group
-}
-
 #[test]
 fn simulated_character_outlines_keep_the_paint_of_warped_clipping_type() {
     let mut doc = Document::new(300.0, 100.0);
@@ -1829,6 +1500,112 @@ fn simulated_character_outlines_keep_the_paint_of_warped_clipping_type() {
     outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
     assert!(named(&doc.layers[0], "Clipped art").is_some(), "the warped clip keeps its contents");
     assert!(darkens_paint(&doc.layers[0], &magenta), "the clipping type's stroke still prints with its simulated ink");
+}
+
+#[test]
+fn simulated_character_outlines_reshape_warped_clipping_type_with_its_paint() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects;
+
+    let paths = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |c| out.extend(c.path_data().cloned()));
+        out
+    };
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    for (painted, distort) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut mask = text(&mut doc, false, &[]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        let mut run = t.runs[0].clone();
+        run.text = "I".into();
+        t.runs.push(run);
+        if !painted {
+            t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
+        }
+        mask.appearance.effects.push(transform(json!({"moveH": 30, "moveV": 10})));
+        let frame = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let art = patch(&mut doc, "Clipped art", Color::BLACK, frame);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.name = Some("Warped clip".into());
+        group.set_clips(true);
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, frame);
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(group)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.distort_appearance = distort;
+        }
+        let drawn = effects::expand_live_deep(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let clip = named(&doc.layers[0], "Warped clip").unwrap();
+        let members = clip.children().unwrap();
+        assert!(clip.clips() && members.len() == if painted { 3 } else { 2 }, "the letters, their fill and the art: {clip:?}");
+        let region = |clip: &Node| effects::clip_outline(&clip.children().unwrap()[0]).unwrap().0;
+        assert!(region(clip) == region(named(&drawn, "Warped clip").unwrap()), "the print clips to the region the canvas draws");
+        if painted {
+            let (letters, fill) = (&members[0], &members[1]);
+            assert_eq!(paths(fill), paths(letters), "the fill covers what the letters clip to");
+            assert_eq!(fill.appearance.effects, letters.appearance.effects, "the type's effect reshapes both after the bend");
+        }
+    }
+}
+
+/// Clipping type with an Outline Stroke effect without a width, in an envelope, clips to the outline
+/// of its characters' 6 pt strokes in simulated print artwork, as on the canvas, and the fill of the
+/// characters covers that region.
+#[test]
+fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
+    use craft_geom::Shape;
+    use vectorcraft_render::effects;
+
+    fn clip_group(n: &Node) -> Option<&Node> {
+        if n.clips() { Some(n) } else { n.children()?.iter().find_map(|c| clip_group(c)) }
+    }
+    // The letters that clip, their fill and the art.
+    let members = |root: &Node| -> [Arc<Node>; 3] {
+        let clip = clip_group(named(root, "Warped clip").unwrap()).unwrap();
+        clip.children().unwrap().clone().try_into().unwrap()
+    };
+    let region = |root: &Node| effects::clip_outline(&members(root)[0]).unwrap().0.bounding_box();
+    let mut canvas = vec![];
+    for width in [1.0, 6.0] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut mask = text(&mut doc, false, &[]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), width);
+        mask.appearance.effects.push(effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+        let frame = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let art = patch(&mut doc, "Clipped art", Color::BLACK, frame);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.name = Some("Warped clip".into());
+        group.set_clips(true);
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, frame);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(group)], 55.0);
+        let drawn = region(&effects::expand_live_deep(Some(&doc), &envelope));
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let printed = region(&doc.layers[0]);
+        let near = |a: f64, b: f64| (a - b).abs() < 0.05;
+        assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
+        assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
+        // The effect on the instance's fill moves the letters' fill 3 pt to the right, and that fill
+        // paints the whole region there.
+        let fill = vectorcraft_render::painted_bounds(&doc, &members(&doc.layers[0])[1]).unwrap();
+        assert!(near(fill.x0, printed.x0 + 3.0) && near(fill.x1, printed.x1 + 3.0), "{width} pt: the fill {fill:?} covers {printed:?}");
+        assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        canvas.push(drawn);
+    }
+    assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");
 }
 
 #[test]
@@ -1850,7 +1627,9 @@ fn simulated_character_outlines_budget_unmatched_compound_blend_members() {
     let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
     compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let key = |doc: &mut Document, extra: Option<Node>| {
-        let rect = patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+        // The compound's turn falls on this group, which is not shared, so it stays unmatched.
+        let rect = Arc::new(patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0)));
+        let rect = Node::group(doc.alloc_id(), vec![rect]);
         let glyph = text(doc, true, &[]);
         let members = [rect, glyph].into_iter().chain(extra).map(Arc::new).collect();
         Arc::new(Node::group(doc.alloc_id(), members))
@@ -1986,6 +1765,100 @@ fn simulated_character_outlines_distort_envelope_appearance() {
 }
 
 #[test]
+fn simulated_character_outlines_bend_pattern_tiles_in_envelopes() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::{Effect, PatternDef};
+    use vectorcraft_render::effects;
+
+    let motifs = |root: &Node| {
+        let mut out = vec![];
+        root.walk(&mut |n| {
+            if n.name.as_deref() == Some("Motif") {
+                out.extend(n.path_data().cloned());
+            }
+        });
+        out
+    };
+    for (clipping, distort) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let motif = patch(&mut doc, "Motif", Color::BLACK, Rect::new(0.0, 0.0, 3.0, 3.0));
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(motif)]);
+        pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(pattern);
+        // 18 by 6 tiles.
+        let shape = Rect::new(10.0, 10.0, 190.0, 70.0);
+        let mut patterned = patch(&mut doc, "Patterned", Color::BLACK, shape);
+        patterned.appearance = Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0).into();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let fill = patterned.appearance.fill_mut().unwrap();
+        fill.effects.push(shadow.clone());
+        fill.overprint = true;
+        if clipping {
+            let art = patch(&mut doc, "Clipped art", Color::WHITE, Rect::new(10.0, 10.0, 20.0, 20.0));
+            patterned = Node::group(doc.alloc_id(), vec![Arc::new(patterned), Arc::new(art)]);
+            patterned.set_clips(true);
+        }
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(patterned)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            (options.distort_appearance, options.distort_pattern_fills) = (true, distort);
+        }
+        let drawn = effects::expand_live_deep(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        let effects = [shadow, placed.appearance.fill().unwrap().effects[0].clone()];
+        placed.appearance.fill_mut().unwrap().effects.insert(0, offset.clone());
+        insert(&mut doc, placed);
+        let source = doc.clone();
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut pattern_fills = 0;
+        let mut tiled = vec![];
+        doc.layers[0].walk(&mut |n| {
+            pattern_fills += n.appearance.items.iter().filter(|item| matches!(item.paint(), Paint::Pattern { .. })).count();
+            if n.clips() && n.children().and_then(|c| c.get(1)).is_some_and(|c| c.name.as_deref() == Some("Motif")) {
+                tiled.push(n.clone());
+            }
+        });
+        let mut refused = source.clone();
+        let result = outline_simulated_characters("file.print", &mut refused, 100);
+        if !distort {
+            assert_eq!(pattern_fills, 1, "without Distort Pattern Fills the fill stays a pattern (clipping: {clipping})");
+            assert!(motifs(&doc.layers[0]).is_empty());
+            assert!(result.is_ok(), "{result:?}");
+            continue;
+        }
+        assert_eq!(pattern_fills, 0, "the pattern fill prints as its tiles (clipping: {clipping})");
+        let tiles = motifs(&doc.layers[0]);
+        assert_eq!(tiles.len(), 108);
+        assert!(tiles == motifs(&drawn), "the tiles bend as the envelope bends them outside a symbol (clipping: {clipping})");
+        let [tiled] = tiled.as_slice() else { panic!("one group of tiles: {tiled:?}") };
+        assert_eq!(tiled.appearance.effects, effects, "the tiles take the shadow and Transform together");
+        assert_eq!(tiled.blend, BlendMode::Darken, "the tiles of an overprinting fill simulate its overprint");
+        let members = tiled.children().unwrap();
+        assert_eq!(members[0].appearance.effects, [offset], "Offset Path reshapes only the clipping path");
+        for motif in &members[1..] {
+            assert!(motif.appearance.effects.is_empty() && motif.appearance.items.iter().all(|item| item.effects().is_empty()));
+        }
+        let mut unoffset = tiled.clone();
+        Arc::make_mut(&mut unoffset.children_mut().unwrap()[0]).appearance.effects.clear();
+        let evaluated = effects::evaluate_container(Some(&doc), tiled).unwrap();
+        let reference = effects::evaluate_container(Some(&doc), &unoffset).unwrap();
+        let evaluated_motifs = motifs(&evaluated);
+        assert_eq!(evaluated_motifs.len(), tiles.len());
+        assert!(evaluated_motifs == motifs(&reference), "Offset Path leaves the evaluated motifs unchanged");
+        let region_width =
+            |group: &Node| effects::clip_region_path(&group.children().unwrap()[0]).unwrap().path_data().unwrap().bounds().unwrap().width();
+        assert!(region_width(&evaluated) > region_width(&reference), "Offset Path grows the painted region");
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "the tiles count toward the limit");
+        assert!(refused == source, "a refused print leaves the artwork intact");
+    }
+}
+
+#[test]
 fn simulated_character_outlines_skip_contents_of_empty_glyph_clips() {
     use vectorcraft_render::effects;
 
@@ -2031,65 +1904,6 @@ fn simulated_character_outlines_skip_contents_of_empty_glyph_clips_in_envelopes(
     let result = outline_simulated_characters("file.print", &mut doc, 250);
     assert!(result.is_ok(), "{result:?}");
     assert!(named(&doc.layers[0], "Inline chip").is_none(), "nothing shows through an empty glyph clip");
-}
-
-#[test]
-fn simulated_character_outlines_charge_glyph_clip_wrappers() {
-    use std::cell::Cell;
-
-    use vectorcraft_render::effects;
-
-    let mut doc = Document::new(300.0, 100.0);
-    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
-    let group = stroked_type_clip(&mut doc, &magenta);
-    let reserved = Cell::new(0);
-    let separated = effects::try_separate_type_clip_reserving(
-        &group,
-        |nodes| {
-            reserved.set(reserved.get() + nodes);
-            Ok::<_, ()>(())
-        },
-        |_| Ok(()),
-    )
-    .unwrap()
-    .unwrap();
-    let [inner, stroke] = separated.children().unwrap().as_slice() else { panic!("expected the glyph clip and the stroke") };
-    assert!(inner.clips() && !stroke.clips());
-    // The glyph clip path and the inner clip group are new; the clipped art and the stroke's
-    // source type are not.
-    assert_eq!(reserved.get(), 2, "the split charges the nodes it makes");
-
-    let refused = effects::try_separate_type_clip_reserving(&group, |_| Err(()), |_| Ok(()));
-    assert!(refused.is_err(), "a refused charge stops the split");
-}
-
-#[test]
-fn simulated_character_outlines_keep_the_stroke_of_empty_glyph_clips() {
-    use vectorcraft_render::effects;
-
-    let mut doc = Document::new(300.0, 100.0);
-    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
-    let mut group = stroked_type_clip(&mut doc, &magenta);
-    let Some(NodeKind::Text(t)) = group.children_mut().and_then(|c| c.first_mut()).map(|c| &mut Arc::make_mut(c).kind) else {
-        panic!("expected clipping text")
-    };
-    for run in &mut t.runs {
-        run.text = "   ".into();
-    }
-    let mut visited = Vec::new();
-    let separated = effects::try_separate_type_clip_reserving(
-        &group,
-        |_| Ok::<_, ()>(()),
-        |piece| {
-            visited.push(piece.name.clone());
-            Ok(())
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert!(named(&separated, "Clipped art").is_none(), "nothing shows through an empty glyph clip");
-    assert_eq!(visited.len(), 1, "only the stroke is visited");
-    assert_eq!(separated.children().map(Vec::len), Some(1), "the stroke stays outside the clip");
 }
 
 #[test]

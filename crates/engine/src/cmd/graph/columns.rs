@@ -2,19 +2,20 @@ use super::data::fmt_value;
 use super::designs::{bring_in_for, design_names, from_library, libraries_json};
 use super::edit::{regenerate, spec_of, target};
 use super::generate::generate_with;
-use super::markers::{design_frame, fit_affine};
+use super::markers::fit_affine;
 use super::series::{picked_series, reselect_series};
 use super::{
-    Affine, Arc, ColumnDesign, ColumnType, Document, FillRule, Fractions, GraphSpec, Node, NodeKind, Point, Rect, Result, Session, TextObject, Value,
-    bad, json, refresh_bounds, shapes,
+    Affine, Arc, ColumnDesign, ColumnType, Document, FillRule, Fractions, GraphDesign, GraphSpec, Node, NodeKind, Point, Rect, Result, Session,
+    TextObject, Value, bad, json, refresh_bounds, shapes,
 };
 
-/// Most objects a graph's column designs may add (each column, repeated copy and legend swatch draws a copy).
+/// Most objects a graph's column designs may add (each column, repeated copy and legend swatch draws a copy, and each
+/// column is a group).
 const COLUMN_BUDGET: usize = 200_000;
 
 /// A series' column design (Object › Graph › Column): its options; its art without guide lines and without the totals
 /// taken out of it ([`without_totals`]); the bounds of those guides; those totals; its frame (the art's without guides,
-/// totals included, [`design_frame`]); whether its art still holds totals (inside groups that do more than group, or
+/// totals included, [`GraphDesign::frame`]); whether its art still holds totals (inside groups that do more than group, or
 /// inside other objects that hold objects), which are filled where they are; and its art without any total for the
 /// legend swatch, `None` when that draws nothing.
 pub(super) struct ColumnArt {
@@ -30,7 +31,7 @@ pub(super) struct ColumnArt {
 impl ColumnArt {
     /// A copy of `art` with the design's frame fitted to `cell`, as [`fit_design`] fits it. Fresh ids.
     pub(super) fn fit(&self, d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-        let art = crate::cmd::place::transformed(art.clone(), fit_affine(self.frame?, cell));
+        let art = crate::cmd::place::placed(art.clone(), fit_affine(self.frame?, cell));
         Some(Arc::new(d.reid(&art)))
     }
 }
@@ -112,7 +113,7 @@ pub(super) fn fill_totals(t: &mut TextObject, v: f64) -> bool {
 }
 
 /// Is `n` type that holds a total ([`total_spans`])?
-fn holds_total(n: &Node) -> bool {
+pub(crate) fn holds_total(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if !total_spans(&t.plain_text()).is_empty())
 }
 
@@ -198,7 +199,7 @@ pub(super) fn column_designs(d: &Document, g: &GraphSpec) -> Vec<Option<ColumnAr
                 }
             });
             let art = without_guides(art);
-            let frame = design_frame(&art);
+            let frame = GraphDesign::frame(&art);
             let legend = without_totals(&art, true, &mut vec![]);
             let mut draws = false;
             legend.walk(&mut |n| draws |= n.children().is_none());
@@ -269,7 +270,7 @@ pub(super) fn column_art(
     // by `a` and clipped to what it paints, cut at `at` (an x when `along_x`, else a y) with the side below `at` kept when
     // `keep_low` (two objects more).
     let copy = |d: &mut Document, a: Affine| {
-        let mut art = d.reid(&crate::cmd::place::transformed(c.art.clone(), a));
+        let mut art = d.reid(&crate::cmd::place::placed(c.art.clone(), a));
         if c.in_place {
             fill_in_place(&mut art, value);
         }
@@ -305,10 +306,14 @@ pub(super) fn column_art(
     };
     // The column's group: `parts`, then the totals, each showing `value` at its own size, moved as `a` moves the point it
     // is set from; with `sliding` (the kept part's map, the stretched part's map and the guide, as [`slide`] gives them),
-    // as the map of the part on its side of the guide moves it. One object each.
+    // as the map of the part on its side of the guide moves it. One object each, and the art of its opacity masks. The
+    // group is one more.
     let group = |d: &mut Document, mut parts: Vec<Arc<Node>>, a: Affine, sliding: Option<(Affine, Affine, f64)>, left: &mut Allowance| {
+        if !left.take(1) {
+            return None;
+        }
         for t in &c.totals {
-            if !left.take(1) {
+            if !left.take(t.count_with_masks()) {
                 return None;
             }
             let mut n = t.clone();
@@ -326,7 +331,7 @@ pub(super) fn column_art(
                 fill_totals(text, value);
                 by = Affine::translate(a * p - p);
             }
-            parts.push(Arc::new(d.reid(&crate::cmd::place::transformed(n, by))));
+            parts.push(Arc::new(d.reid(&crate::cmd::place::placed(n, by))));
         }
         let mut n = Node::group(d.alloc_id(), parts);
         n.extras_mut().graph_design_art = true;
@@ -349,7 +354,8 @@ pub(super) fn column_art(
         ColumnType::Repeating => {
             // When the value per copy is unusable, too small to draw or makes one copy longer than the canvas, the design
             // is drawn vertically scaled.
-            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::MAX_COORD) else {
+            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::coord_limit())
+            else {
                 parts.push(fit(d, rect, left)?);
                 return group(d, parts, label, None, left);
             };

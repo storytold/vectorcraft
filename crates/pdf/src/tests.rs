@@ -34,9 +34,11 @@ pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
+mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
+mod nested_patterns;
 mod output;
 mod pdf13;
 mod pdfx;
@@ -46,10 +48,13 @@ mod reader_compat;
 mod reader_streaming;
 mod realtext;
 mod reshaped;
+mod rgb_spot;
 mod settings;
 mod spread;
+mod stretched_strokes;
 pub(super) mod stroke;
 mod strokeout;
+mod tagged;
 mod text_placement;
 mod textstroke;
 mod webview;
@@ -96,6 +101,16 @@ fn roundtrip(d: &Document) -> Document {
 fn uncompressed(d: &Document) -> String {
     let bytes = export(d, &PdfOptions { created: Some(0), ..PdfOptions::uncompressed() }).expect("export");
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// A font with Hebrew letters: Noto Sans Hebrew where craft-fonts is built in, or an installed one.
+/// `None` where there is none, and an error where craft-fonts is required.
+fn hebrew_face() -> Option<Arc<vectorcraft_text::FontFace>> {
+    let db = vectorcraft_text::FontDb::global();
+    let families = ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"];
+    let face = families.into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'));
+    assert!(face.is_some() || std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Hebrew is required");
+    face
 }
 
 fn page_count(bytes: &[u8]) -> usize {
@@ -299,6 +314,30 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
     let l = leaves(&out);
     assert_eq!(l.len(), 1, "the nib's art");
     assert!(close(l[0].geometric_bounds().unwrap(), Rect::new(-15.0, 30.0, 5.0, 70.0), 0.01), "{:?}", l[0].geometric_bounds());
+}
+
+#[test]
+fn an_instance_whose_character_strokes_reach_the_page_is_written() {
+    // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
+    // past the glyphs. Their joins are round, as a miter could draw farther. The type's box ends
+    // 6 pt left of the page.
+    let mut d = doc(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
+    let place =
+        |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((x, 60.0)) * Affine::scale(10.0) });
+    for (gap, written) in [(6.0, true), (100.0, false)] {
+        let mut d = d.clone();
+        add(&mut d, place(-10.0 * right - gap));
+        assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "{gap} pt left of the page");
+    }
 }
 
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
@@ -755,6 +794,107 @@ fn dash_offsets_beyond_a_billion_points_wrap_into_their_pattern() {
     n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![5.0, 5.0], offset: -2_147_483_649.0, align_corners: false });
     add(&mut d, n);
     assert!(uncompressed(&d).contains("[5 5]1 d"));
+}
+
+/// A 40 pt square painted with a pattern of `art` whose tiles are too small for a tiling pattern and
+/// too many for a fill, in a document whose one brush is Dots.
+fn dense_pattern_doc(art: Node, stroked: bool) -> Document {
+    let mut d = doc(100.0, 100.0);
+    let dots = vectorcraft_brush::BrushKind::Scatter(Default::default());
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: dots }]);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art)]) });
+    let tiled = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e-7) };
+    let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+    add(&mut d, Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, 4.0)));
+    d
+}
+
+/// The colors `d` is written with, and its warnings about patterns.
+fn written_fills(d: &Document) -> (Vec<String>, Vec<String>) {
+    let mut out = export_with_report(d, &PdfOptions::default()).unwrap();
+    out.warnings.retain(|w| w.contains("pattern"));
+    (leaf_fills(&import(&out.bytes).unwrap()), out.warnings)
+}
+
+/// A pattern fill or stroke written as its tiles that needs more of them than a fill places is
+/// written in its art's color, or gray where the art has none to take, with a warning. Art that
+/// paints nothing writes nothing.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let square = |fill: Paint| Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+    for stroked in [false, true] {
+        let (fills, warnings) = written_fills(&dense_pattern_doc(square(Paint::solid(red)), stroked));
+        assert_eq!(fills, [red.to_hex()], "stroked: {stroked}");
+        assert!(warnings.len() == 1 && warnings[0].contains("as one color"), "{warnings:?}");
+    }
+    let mut gray = doc(100.0, 100.0);
+    add(&mut gray, rect_node(Rect::new(20.0, 20.0, 60.0, 60.0), Color::gray(0.5)));
+    let brushed = |brush: &str| {
+        let mut n = square(Paint::None);
+        let stroke = vectorcraft_doc::StrokeLayer { brush: Some(brush.into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(red), 1.0) };
+        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(written_fills(&dense_pattern_doc(brushed("Dots"), false)).0, written_fills(&gray).0, "the brush draws its own art");
+    assert_eq!(written_fills(&dense_pattern_doc(brushed("Missing"), false)).0, [red.to_hex()], "a plain line");
+    assert_eq!(written_fills(&dense_pattern_doc(square(Paint::None), false)), (vec![], vec![]));
+    // The color is as see-through as the art. It blends as the art does while the fill is opaque.
+    let mut d = dense_pattern_doc(Node { opacity: 0.5, blend: BlendMode::Multiply, ..square(Paint::solid(red)) }, false);
+    let text = uncompressed(&d).replace(' ', "");
+    assert!(text.contains("/ca0.5") && text.contains("/BM/Multiply"));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    let text = uncompressed(&d).replace(' ', "");
+    assert!(text.contains("/ca0.25") && !text.contains("/BM/Multiply"));
+}
+
+/// The color that stands in for a pattern overprints as the art it comes from does. On a separation
+/// plate it darkens what is below, art without the plate's ink adds nothing, and art without a color
+/// to take is left out with a warning, since gray there is ink.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_overprints_and_separates_as_its_art_does() {
+    let square = |overprint: bool| {
+        let fill = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut n = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().overprint = overprint;
+        n
+    };
+    let cmyk = |art: Node| {
+        let mut d = dense_pattern_doc(art, false);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d
+    };
+    let plate = |d: &Document, ink: &str| crate::print::plate_document(d, &Default::default(), ink);
+    for overprint in [false, true] {
+        let d = cmyk(square(overprint));
+        assert_eq!(uncompressed(&d).contains("/OP true/op true"), overprint);
+        let cyan = plate(&d, "Cyan");
+        assert_eq!(written_fills(&cyan).0, [Color::BLACK.to_hex()], "full ink");
+        assert_eq!(uncompressed(&cyan).contains("/Darken"), overprint);
+        let magenta = written_fills(&plate(&d, "Magenta")).0;
+        assert_eq!(magenta, if overprint { vec![] } else { vec![Color::WHITE.to_hex()] }, "white knocks out unless it overprints");
+    }
+    // Simulated overprints darken on the page.
+    let settings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+    let simulated = uncompressed(&crate::print::printed_document(&cmyk(square(true)), &settings));
+    assert!(simulated.contains("/Darken") && !simulated.contains("/OP true"));
+
+    let symbol = || Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let (fills, warnings) = written_fills(&plate(&cmyk(symbol()), "Cyan"));
+    assert!(fills.is_empty(), "{fills:?}");
+    assert!(warnings.len() == 1 && warnings[0].contains("left out of plates"), "{warnings:?}");
+
+    // An opacity mask's art isn't ink: its fill is gray on a plate too.
+    let mut masked = cmyk(symbol());
+    let id = masked.layers[0].children().unwrap()[0].id;
+    let shown = masked.node_mut(id).unwrap();
+    let art = Node { id: NodeId(901), ..shown.clone() };
+    shown.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    shown.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let (_, warnings) = written_fills(&plate(&masked, "Cyan"));
+    assert!(warnings.len() == 1 && warnings[0].contains("as one color"), "{warnings:?}");
 }
 
 /// The page of an artboard beyond a billion points is left blank: what is on it would be placed
@@ -1671,4 +1811,85 @@ fn colr_glyphs_export_as_vector_art() {
     assert!(fills(&v1).iter().any(|p| matches!(p, Paint::Gradient(_))), "with its gradients");
     let sweep = page(true, COLR_SWEEP_CHAR, true);
     assert!(leaves(&sweep).iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "a sweep glyph is an image");
+}
+
+/// The layers of a COLR glyph drawn as art are written on an artboard away from the document's
+/// origin, for type that is moved, and for type that is turned and scaled too.
+#[test]
+fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let page = |v1: bool, turned: Affine| {
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        let fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let st = CharStyle { font_family: colr_family(v1).into(), size: 24.0, fill, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &COLOUR_CHAR.to_string(), st);
+        t.xf *= turned;
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        import_with_report(&export(&d, &o).unwrap(), &ImportOptions::default()).unwrap().document
+    };
+    let fills = |d: &Document| -> Vec<Paint> { leaves(d).iter().map(|n| n.appearance.fill_paint()).collect() };
+    let near =
+        |p: &Paint, rgb: [f32; 3]| matches!(p, Paint::Solid { color, .. } if color.to_rgb().iter().zip(rgb).all(|(a, b)| (a - b).abs() < 0.02));
+    for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+        let v0 = fills(&page(false, turned));
+        assert!(v0.iter().any(|p| near(p, [1.0, 0.0, 0.0])), "the red layer ({turned:?}): {v0:?}");
+        assert!(v0.iter().any(|p| near(p, [0.0, 0.0, 1.0])), "the foreground layer in the fill ({turned:?}): {v0:?}");
+        let v1 = fills(&page(true, turned));
+        assert!(v1.iter().any(|p| matches!(p, Paint::Gradient(_))), "the clipped layers with their gradients ({turned:?}): {v1:?}");
+    }
+}
+
+/// Registers the reader of SVG glyphs that these tests share, since the first one a process
+/// registers stays. It stands in for the SVG importer: a document that holds an index gives the
+/// square of [`cmykblend::glyph_fill`], and any other gives a square one em wide that multiplies,
+/// in a group at 50%.
+fn read_svg_glyphs() {
+    use kurbo::Shape as _;
+    vectorcraft_text::set_svg_glyph_reader(|document, _, upem, _, _| {
+        if let Some(square) = cmykblend::glyph_fill(document) {
+            return Some((square, false));
+        }
+        let path = PathData::from_bezpath(&Rect::new(0.0, -upem, upem, 0.0).to_path(0.1));
+        let mut square = Node::path(NodeId(u64::MAX), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        square.blend = BlendMode::Multiply;
+        let mut group = Node::group(NodeId(u64::MAX), vec![Arc::new(square)]);
+        group.opacity = 0.5;
+        Some((group, false))
+    });
+}
+
+/// The mask that carries the opacity of a color glyph's group is filled when the type is scaled
+/// down so far that the page, in the type's own space, is beyond the coordinates a file holds. An
+/// empty mask hides the group.
+#[test]
+fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    const FAMILY: &str = "Svgtest Opacity";
+    read_svg_glyphs();
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    vectorcraft_text::FontDb::global().add_font(svg_font(FAMILY, &[(g, g, "<svg/>")]).unwrap());
+    // At the last size the square ends half a unit below the largest coordinate a file holds, so
+    // the mask has no room for its whole margin of one unit.
+    for size in [24.0, 24e7, 999_999_999.5] {
+        let scale = 24.0 / size;
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        // 24 pt on the page at every size.
+        let st = CharStyle { font_family: FAMILY.into(), size, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &SVG_CHAR.to_string(), st);
+        t.xf *= Affine::scale(scale);
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        let pdf = String::from_utf8_lossy(&export(&d, &o).unwrap()).replace(' ', "");
+        assert!(pdf.contains("/S/Alpha") && pdf.contains("/BM/Multiply"), "the group, through a mask (size {size}): {pdf}");
+        // Nothing else on the page is white.
+        assert!(pdf.contains("111rg"), "the mask's fill (size {size}): {pdf}");
+    }
 }

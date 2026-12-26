@@ -1,7 +1,13 @@
+use vectorcraft_render::effects::take_group_effects;
+
+use super::super::flatten::in_clipping_path;
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
-use super::common::{fix_ids, ids_json, is_envelope, roots_param, selected_of, wrap};
-use super::mesh::{envelope_edit_grid, handle_param, index_param, mesh_envelope, warp_point_stays, whole};
+use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
+use super::mesh::{
+    check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
+    warp_point_stays, whole,
+};
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
     PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
@@ -63,13 +69,14 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 }
 
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = warp_kind(p, "object.envelope.makeWithWarp", None)?;
+    const C: &str = "object.envelope.makeWithWarp";
+    let kind = warp_kind(p, C, None)?;
     let roots = roots_param(s, p)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -92,7 +99,7 @@ pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
     let kind = EnvelopeKind::Mesh { rows, cols, points: live::grid_points(src, rows, cols), handles: vec![] };
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -118,9 +125,11 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
     let defaults = envelope_defaults(s);
     let id = s.edit("Make Envelope", |d, sel| {
-        let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
-        d.remove(top)?;
-        Ok(id)
+        d.keep_template_sources(&roots, |d| {
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            d.remove(top)?;
+            Ok(id)
+        })
     })?;
     Ok(json!({ "id": id.0 }))
 }
@@ -242,28 +251,43 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
     EnvelopeMap::of(env).map(|map| Node::new(NodeId(0), NodeKind::Mesh(map.surface_mesh(rows, cols, grey))))
 }
 
-/// Released content keeps envelope `env`'s opacity, blend mode, isolation, knockout and opacity
-/// mask: a single object without its own takes them, else a new group around the content does.
-fn carry_transparency(d: &mut Document, env: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
-    if env.has_default_transparency() {
+/// The art a live object `from` (an envelope or a Repeat) releases keeps `from`'s object effects,
+/// opacity, blend mode, isolation, knockout and opacity mask. Effects go on a group around the art
+/// with `from`'s id, which seeds random effects. A visible Pathfinder effect is left off, as it would
+/// combine the art in the group, unless a 3D effect builds faces from the art for it to combine
+/// ([`take_group_effects`]). The art of a Repeater holds its boundary, which the Repeater does not
+/// draw, so the effect is always left off there. `from` is still in the document. Without effects to
+/// carry, a single object without transparency of its own takes the rest, else a new group around the
+/// art does.
+pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
+    let effects = from.effects_as_group();
+    if effects.is_empty() && from.has_default_transparency() {
         return nodes;
     }
     let carry = |n: &mut Node| {
-        n.opacity = env.opacity;
-        n.blend = env.blend;
-        n.isolate = env.isolate;
-        n.knockout = env.knockout;
-        n.knockout_shape = env.knockout_shape;
-        n.extras_mut().mask = env.extras().mask.clone();
+        n.opacity = from.opacity;
+        n.blend = from.blend;
+        n.isolate = from.isolate;
+        n.knockout = from.knockout;
+        n.knockout_shape = from.knockout_shape;
+        n.extras_mut().mask = from.extras().mask.clone();
     };
-    if let [one] = nodes.as_mut_slice()
+    if effects.is_empty()
+        && let [one] = nodes.as_mut_slice()
         && one.has_default_transparency()
     {
         carry(one);
         return nodes;
     }
-    let mut g = Node::group(d.alloc_id(), nodes.into_iter().map(Arc::new).collect());
+    let id = if effects.is_empty() { d.alloc_id() } else { from.id };
+    let mut g = Node::group(id, nodes.into_iter().map(Arc::new).collect());
     carry(&mut g);
+    if !effects.is_empty() {
+        take_group_effects(d, &mut g, from, || in_clipping_path(d, from.id));
+        if matches!(&from.kind, NodeKind::Repeat(spec) if spec.boundary().is_some()) {
+            g.appearance.effects.retain(vectorcraft_doc::Effect::goes_on_art);
+        }
+    }
     vec![g]
 }
 
@@ -275,7 +299,7 @@ pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
         for e in &envs {
             let Some(n) = d.node(*e).cloned() else { continue };
             let NodeKind::Envelope { content, kind, .. } = &n.kind else { continue };
-            let mut nodes = carry_transparency(d, &n, content.iter().map(|c| (**c).clone()).collect());
+            let mut nodes = carry_look(d, &n, content.iter().map(|c| (**c).clone()).collect());
             if let Some(mut shape) = envelope_shape(&n, kind) {
                 shape.id = d.alloc_id();
                 nodes.push(shape);
@@ -332,22 +356,58 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
 pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
-/// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
-/// transparency and opacity mask; the generated pieces get ids of their own. An error, with the
-/// envelope unchanged, when Distort Appearance needs the outline of a stroke too complex to
-/// outline completely.
+/// The error for an envelope whose content has a geometry effect that could not be applied in full.
+pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
+
+/// Replace envelope `id` by the group of its distorted content ([`envelope_art`]). An error leaves
+/// the envelope unchanged. In a clipping path, symbol instances add nothing to the region and stay
+/// undistorted instances, and the art of each placed document is clipped to its bent frame, so the
+/// path clips to the same region.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_clipping_live_group, expanded_live_group};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
+    let framed = d.stored_in_clipping_path(id);
+    let clipping = in_clipping_path(d, id);
+    let g = envelope_art(d, &n, (clipping, false), |doc, n| {
+        Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) })
+    })?;
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    Ok(())
+}
+
+/// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
+/// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
+/// the generated pieces get ids of their own. `clipping` tells whether `n` is a clipping path or in
+/// one, where outlined type clips by its flat characters. `solid` tells whether a 3D effect around
+/// `n`, a copy that `d` does not hold, builds faces from it: type in the art is one object there
+/// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)). An error when
+/// `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to outline
+/// completely, or when a geometry effect that the distorted content replaces could not be applied in
+/// full.
+pub(in super::super) fn envelope_art(
+    d: &mut Document,
+    n: &Node,
+    (clipping, solid): (bool, bool),
+    expand: impl FnOnce(&Document, &Node) -> Result<Node>,
+) -> Result<Node> {
+    use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let doc = &*d;
-    let mut g = vectorcraft_render::effects::try_live_outlines(|| vectorcraft_render::effects::expanded_live_group(Some(doc), &n))
-        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?;
+    let mut g = try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
+        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))??;
+    keep_own_look(n, &mut g);
+    // Edit Contents keeps this for the envelope only.
+    if g.extras().envelope_edit_margin.is_some() {
+        g.extras_mut().envelope_edit_margin = None;
+    }
+    vectorcraft_render::effects::settle_object_pieces_in(d, &mut g, clipping, solid);
     fix_ids(d, &mut g);
     // Outlined type's emoji take their pixels into the document.
     d.adopt_pixels(&mut g);
     // Outlined type repeats its object's id on its pieces.
     vectorcraft_render::effects::fresh_ids(d, &mut g, &mut Default::default());
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
-    Ok(())
+    Ok(g)
 }
 
 /// Object → Expand: every envelope in `root`'s subtree (itself included) expanded
@@ -437,26 +497,41 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
     let index = index_param(p, "index", C)?;
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let handle = handle_param(p, C)?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        place_outline_point(s, id, (index, handle), q, p, C)?;
+        return ok();
+    }
+    // A mesh's handles are always independent.
+    switch_or(p, "independent", false, C)?;
     // A warp whose point or handle stays where it is stays a warp.
     if warp_point_stays(&s.doc()?.doc, id, index, handle, q, C)? {
         return ok();
     }
     s.edit("Move Envelope Point", |d, _| {
-        // A warp's first edited point makes it a mesh envelope on its grid, in the same step.
-        if let Some(n) = d.node(id)
-            && matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { .. }))
-        {
-            let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
-            if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-                **kind = mesh_envelope(&grid);
-            }
+        let Some(n) = d.node(id) else { return Err(bad(C, "not a mesh envelope point")) };
+        let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return Err(bad(C, "not a mesh envelope point")) };
+        if *editing {
+            return Err(contents_edited(C));
         }
+        // A warp's first edited point makes it a mesh envelope on its grid, in the same step.
+        let converted = if matches!(**kind, EnvelopeKind::Warp { .. }) {
+            let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
+            Some(mesh_envelope(&grid))
+        } else {
+            None
+        };
         let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) else {
             return Err(bad(C, "not a mesh envelope point"));
         };
+        if let Some(converted) = converted {
+            **kind = converted;
+        }
         let EnvelopeKind::Mesh { rows, cols, points, handles } = &mut **kind else {
             return Err(bad(C, "not a mesh envelope point"));
         };
+        if !live::valid_envelope_grid_size(*rows, *cols, points.len()) {
+            return Err(bad(C, "the envelope's mesh is malformed"));
+        }
         let at = *points.get(index).ok_or_else(|| bad(C, "not a mesh envelope point"))?;
         match handle {
             // The handles are offsets: they follow.
@@ -471,7 +546,7 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        Ok(())
+        check_edited_mesh_bounds(d, &[id], C)
     })?;
     ok()
 }

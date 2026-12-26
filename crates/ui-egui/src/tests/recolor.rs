@@ -295,6 +295,16 @@ fn enter_in_a_field_is_ok() {
     assert_eq!(doc.swatch_groups.last().map(|g| g.name.as_str()), Some("Enter Group"));
 }
 
+/// A click on an Edit › Edit Colors › Recolor with Preset item, and a key given to the item, open Recolor with Preset,
+/// not a form of the command's params.
+#[test]
+fn a_click_and_a_key_on_a_preset_item_open_recolor_with_preset() {
+    let one = json!({"colors": 1, "preset": true});
+    let clicked = crate::menus::click_target("1 Color Job…", "ui.recolorDialog", &one);
+    assert_eq!(clicked, ("ui.recolorDialog".to_string(), one.clone()));
+    assert_eq!(crate::shortcut_editor::item_row_target("ui.recolorDialog", &one), Some(clicked));
+}
+
 #[test]
 fn presets_open_colour_jobs_and_libraries_and_both_tabs_draw() {
     let mut app = app();
@@ -689,6 +699,25 @@ fn a_rows_spot_swatch_rewritten_with_another_color_shows_no_tint() {
     assert!(has(&r, "C"), "the CMYK sliders");
 }
 
+/// A spot swatch of the color group with a color finer than its color key: a row that leaves it as
+/// it is gives the group its key, which leaves the swatch its color, so art linked to it shows Tint.
+#[test]
+fn a_spot_swatch_finer_than_its_key_shows_tint_in_a_group_that_keeps_it() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0.0, "m": 0.700_04, "y": 0.0, "k": 0.200_03}, "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Other", "color": "cmyk 70 0 0 20", "spot": true})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Other"]})).unwrap();
+    art(&mut app, &["cmyk 0 70 0 20", "cmyk 70 0 0 20"]);
+    let mut r = assign(app, json!({"group": "Inks"}));
+    let mut rows = field(&r, "rows");
+    let cyan = row_of(&rows, "cmyk 70 0 0 20");
+    rows[cyan]["to"] = json!("cmyk 0 70 0 20");
+    rows[cyan]["swatch"] = json!({"name": "Ink", "library": "document"});
+    put(&mut r, "rows", rows);
+    put(&mut r, "__sel", json!([cyan]));
+    assert!(has(&r, "Tint"), "Ink keeps its color: Tint");
+}
+
 /// With Limit to Library on the document's swatches, a row whose new color is a spot swatch of the
 /// color group being edited shows Tint while OK leaves the swatch its color, and not once another
 /// row gives the swatch a new color: `recolor.apply` then links the row's art to nothing.
@@ -857,6 +886,7 @@ fn global_adjust_on_a_new_group_keeps_its_colors_in_the_library() {
     assert_eq!(field(&r, "limitTo"), "web-safe-216");
     let web = |k: &Value| vectorcraft_engine::cmd::color_value(k).unwrap().to_rgb().iter().all(|v| ((v * 5.0).round() - v * 5.0).abs() < 1e-3);
     let rows: Vec<Value> = field(&r, "rows").as_array().unwrap().iter().map(|row| row["to"].clone()).collect();
+    assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(web), "the rows open snapped: {rows:?}");
     r.set("globalAdjust", json!({"brightness": -60})).unwrap();
     r.confirm().unwrap();
@@ -933,6 +963,7 @@ fn dragging_a_wheel_handle_keeps_the_other_handles_apart() {
     }
     let held = handles(&r);
     let held_v = brightness(&r);
+    assert_eq!((moved_v.len(), held_v.len()), (2, 2));
     assert!(
         moved_v.iter().zip(&held_v).all(|(a, b)| (a - b).abs() < 0.01),
         "the brightness changed while the pointer was held still: {moved_v:?} -> {held_v:?}"
@@ -1114,6 +1145,42 @@ fn a_marker_on_the_brightness_wheel_sets_hue_and_brightness() {
         }
         assert_eq!(snapshot(&r.app()), before);
     }
+}
+
+/// A drag on the wheel goes on while Limit to Library keeps each new color a library color, away from the pointer.
+#[test]
+fn a_marker_drag_goes_on_with_colors_limited_to_a_library() {
+    let mut r = edit(&["#ff0000", "#0000ff"]);
+    put(&mut r, "linked", json!(false));
+    put(&mut r, "limitTo", json!("web-safe-216"));
+    let rows = field(&r, "rows");
+    let red = (0..2).find(|&i| rows[i]["to"] == json!("rgb 255 0 0")).expect("a red row");
+    let (c, radius) = wheel(&r);
+    let mut path = vec![marker(&r, red)];
+    path.extend((1..=20).map(|k| polar(c, 6.0 * k as f32, radius)));
+    drag_path(&mut r, &path);
+    let_go(&mut r, path[path.len() - 1]);
+    let rows = field(&r, "rows");
+    assert_eq!([&rows[red]["to"], &rows[1 - red]["to"]], ["rgb 0 255 0", "rgb 0 0 255"], "the red marker went around to green");
+}
+
+/// A drag on the hue and brightness wheel goes on after the pointer passes the center, where the color is black and has
+/// neither hue nor saturation.
+#[test]
+fn a_marker_drag_on_the_brightness_wheel_goes_on_past_the_center() {
+    let mut r = edit(&["rgb 200 100 100", "rgb 100 200 200"]);
+    put(&mut r, "__sel", json!([0]));
+    tap(&mut r, "Show brightness and hue on wheel");
+    let start = new_hsb(&r);
+    let (c, radius) = wheel(&r);
+    let end = polar(c, 120.0, radius * 0.6);
+    let mut path = line(marker(&r, 0), c, 6);
+    path.extend(line(c, end, 6));
+    drag_path(&mut r, &path);
+    let_go(&mut r, end);
+    let [hue, s, v] = new_hsb(&r)[0];
+    assert!(hue_gap(hue, 120.0) < 1.5 && (v - 0.6).abs() < 0.02, "hue {hue}, brightness {v}");
+    assert!((s - start[0][1]).abs() < 0.02, "saturation stays: {} -> {s}", start[0][1]);
 }
 
 /// On the hue and brightness wheels the Add Color tool adds the hue and brightness clicked at the
@@ -1522,6 +1589,81 @@ fn a_picker_over_the_dialog_offers_the_color_swatches_view() {
     assert!(has(&r, "Color Swatches"), "the picker has the Color Swatches button");
     tap(&mut r, "Color Swatches");
     assert!(has(&r, "Color Models"), "the button switches the picker to its swatches");
+}
+
+/// Recolor Artwork open on the Assign tab over a Display P3 drawing with one color, `fill`.
+fn assign_in_a_wide_space(fill: &str) -> Recolor {
+    let mut app = app();
+    art(&mut app, &[fill]);
+    app.run("edit.assignProfile", json!({"rgb": vectorcraft_color::cms::DISPLAY_P3})).unwrap();
+    assign(app, json!({}))
+}
+
+/// With another drawing in front, a row's colors keep showing through the profile of the drawing the dialog opened on.
+#[test]
+fn rows_show_through_their_own_drawings_profile() {
+    if !crate::testing::in_own_process("tests::recolor::rows_show_through_their_own_drawings_profile") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#2a7b9d");
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    let [own, front] = super::panel_harness::behind_an_srgb_drawing(&mut r.app(), to);
+    r.settled();
+    let shapes = r.frame_shapes();
+    let filled = |color: Color| {
+        let fill = crate::panels::c32(&color);
+        shapes.iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill)).count()
+    };
+    assert!(filled(own) > 0, "the row's swatches show the drawing's color");
+    assert_eq!(filled(front), 0, "none shows it through the front drawing's profile");
+    assert_eq!(r.text_of("Color 1").trim_start_matches('#').to_lowercase(), own.to_hex().trim_start_matches('#'), "the row's hex field");
+}
+
+/// A request for a row's Color Picker that is answered while another drawing is in front opens it on the color the row
+/// shows.
+#[test]
+fn a_rows_picker_opens_on_the_rows_color_behind_another_drawing() {
+    if !crate::testing::in_own_process("tests::recolor::a_rows_picker_opens_on_the_rows_color_behind_another_drawing") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#2a7b9d");
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    let [own, _] = super::panel_harness::behind_an_srgb_drawing(&mut r.app(), to);
+    r.request_row_picker(0);
+    r.settled();
+    let opened = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten();
+    assert_eq!(opened.expect("the row's Color Picker is open").color.to_hex(), crate::panels::srgba(&own).to_hex());
+}
+
+/// A double-click on a row's new color opens no picker behind another drawing, where the row could not take its answer:
+/// the status bar says why, and the picker does not open later when the dialog's drawing comes back.
+#[test]
+fn a_double_click_behind_another_drawing_opens_no_picker() {
+    let mut app = app();
+    art(&mut app, &["#ff0000"]);
+    let mut r = assign(app, json!({}));
+    r.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    r.settled().double_click("New 1").settled();
+    assert!(picker(&r).is_none(), "no picker opens");
+    assert_eq!(r.app().ui.status, "Return to the document where Recolor Artwork opened.");
+    r.app().run("document.activate", json!({"index": 0})).unwrap();
+    r.settled();
+    assert!(picker(&r).is_none(), "nor once the drawing is back in front");
+    r.double_click("New 1").settled();
+    assert!(picker(&r).is_some(), "a double-click there opens it");
+}
+
+/// A hex code typed for a row is the color the field then shows, also where the document's RGB space gives those numbers
+/// another color.
+#[test]
+fn a_typed_row_color_is_the_color_it_shows() {
+    if !crate::testing::in_own_process("tests::recolor::a_typed_row_color_is_the_color_it_shows") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#804020");
+    r.type_into("Color 1", "2a7b9d").settled();
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    assert_eq!(to.to_hex(), "#2a7b9d");
 }
 
 /// Pick from Swatches opens the picker on its swatches, showing the library that Limit to Library
@@ -2326,7 +2468,7 @@ fn a_one_color_job_limited_to_document_swatches_links_gray_art_to_the_ink() {
         let ink = r.app().session.doc().unwrap().doc.swatch("Ink").unwrap().paint.color().unwrap();
         let mut rows = field(&r, "rows").as_array().unwrap().clone();
         let row = rows.iter().position(|r| !r["exclude"].as_bool().unwrap_or(false)).unwrap();
-        assert!(rows.iter().enumerate().all(|(i, r)| i == row || r["exclude"].as_bool().unwrap_or(false)), "one row: {rows:?}");
+        assert_eq!(rows.iter().filter(|r| !r["exclude"].as_bool().unwrap_or(false)).count(), 1, "one row: {rows:?}");
         rows[row]["to"] = json!(ColorKey::of(&ink).to_string());
         r.set("rows", Value::Array(rows)).unwrap();
         r.settled();

@@ -390,6 +390,31 @@ fn the_blob_brush_and_eraser_size_can_follow_the_pen_pressure() {
     assert!(o.get("sizeMode").is_none() && o.get("sizeVariation").is_none());
 }
 
+/// The Blob Brush's and the Eraser's Size on Pressure with a Variation of 0 says under the Variation field that the
+/// size does not change, until a Variation above 0 is typed; Size on Fixed says nothing.
+#[test]
+fn a_pressure_size_with_no_variation_says_it_does_not_change() {
+    use crate::tests::panel_harness::Panel;
+    let help = "At a Variation of 0, the value does not change.";
+    for tool in ["blobBrush", "eraser"] {
+        for mode in ["fixed", "pressure"] {
+            let mut app = app();
+            app.run("tool.setOption", json!({"tool": tool, "values": {"sizeMode": mode, "sizeVariation": 0}})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1000.0, 1200.0));
+            crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+            panel.frame();
+            // One line: the Eraser's Angle and Roundness stay Fixed.
+            assert_eq!(panel.painted(help).len(), usize::from(mode == "pressure"), "{tool} {mode}");
+            if mode == "pressure" {
+                crate::dialogs::tests::set(&mut panel.app(), "sizeVariation", json!(3));
+                panel.frame();
+                assert!(panel.painted(help).is_empty(), "{tool}: a Variation above 0 takes the line away");
+            }
+        }
+    }
+}
+
 /// The names and values the window's access tree shows.
 fn shown_text(app: &mut VectorcraftApp) -> String {
     crate::dialogs::tests::settle(app);
@@ -415,6 +440,38 @@ fn the_blob_brush_size_offers_the_stylus_wheel() {
     app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
     let text = shown_text(&mut app);
     assert!(text.contains("Stylus Wheel"), "it shows again on the next open: {text}");
+}
+
+/// The Blob Brush's Angle and Roundness have the Eraser's variation menus and Variation fields: they
+/// start Fixed, the dialog shows the mode chosen, and OK sets them. The Blob Brush keeps its Roundness
+/// from 0%.
+#[test]
+fn the_blob_brush_angle_and_roundness_have_variation_menus() {
+    let mut app = app();
+    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
+    let o = crate::dialogs::tests::fields(&app);
+    assert_eq!((&o["angleMode"], &o["roundnessMode"]), (&json!("fixed"), &json!("fixed")), "Fixed by default");
+    let chosen = [
+        ("angleMode", json!("bearing")),
+        ("angleVariation", json!(120.0)),
+        ("roundness", json!(0.0)),
+        ("roundnessMode", json!("random")),
+        ("roundnessVariation", json!(35.0)),
+        ("sizeMode", json!("tilt")),
+        ("sizeVariation", json!(4.0)),
+    ];
+    for (key, value) in &chosen {
+        crate::dialogs::tests::set(&mut app, key, value.clone());
+    }
+    let text = shown_text(&mut app);
+    for mode in ["Bearing", "Random", "Tilt"] {
+        assert!(text.contains(mode), "{mode}: {text}");
+    }
+    assert!(crate::dialogs::tests::confirm(&mut app), "OK closes the dialog");
+    let o = app.session.tool_options_of("blobBrush");
+    for (key, value) in &chosen {
+        assert_eq!(&o[*key], value, "{key}");
+    }
 }
 
 /// The Fidelity the open Tool Options dialog holds, `None` once it is closed.

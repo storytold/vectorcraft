@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::ui::UnavailableWords;
 use craft::host::{FileFilter, Files, Host, PickId, PickKind, PickRequest, Picked};
-use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
+use craft::ui::dialog::{DialogId, DialogResult, PromptAnswer, PromptChoice, StandardPrompt};
 // PLAN: assumed re-export paths for `HostedParamDialog`, `PathRequest` and `Env`.
 use craft::ui::patterns::form_dialogs::HostedParamDialog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +32,9 @@ pub(crate) enum Owner {
     /// The active document when asked, made active before the continuation runs. Closing or
     /// reverting it retires the request.
     Document,
+    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
+    /// what a replace question allows after that goes on whatever is open.
+    MadeFile,
     /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
     Free,
 }
@@ -110,17 +113,27 @@ pub(crate) fn busy() -> &'static str {
     tl!("A file dialog is open: choose there first")
 }
 
+/// The English text of [`closed`].
+const CLOSED: &str = tl_later!("The document was closed while its file dialog was open");
+
 /// What the status bar says when the document a file dialog was asked for closed before it answered.
 pub(crate) fn closed() -> &'static str {
-    tl!("The document was closed while its file dialog was open")
+    tl!(CLOSED)
 }
 
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
 pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
     let before = std::mem::replace(&mut app.file_asks.automated, automated);
-    let r = f(app);
+    // A panic caught further up still turns the flag back.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
     app.file_asks.automated = before;
-    r
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Run `f`, which waited for an answer, under the `scope` and `automated` it was asked with and in the scope of the caller
+/// that answers: what a person asked for keeps to the automation roots when a control request answers it.
+pub(crate) fn as_answered<R>(app: &mut VectorcraftApp, scope: ScopeHandle, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    scope.within_current().run(|| as_automated(app, automated, f))
 }
 
 /// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web,
@@ -142,7 +155,10 @@ pub(crate) fn ask(
     start(app, owner, |files| files.pick(request), PickReply::Open, None, then)
 }
 
-/// Like [`ask`], but delivers an unavailable picker as a localized `Picked::Failed` answer.
+/// Like [`ask`], but delivers picker failures without checking or activating the owning drawing.
+/// An unavailable picker produces a localized `Picked::Failed` answer, and so does a document-owned
+/// request whose drawing was closed or reverted before the answer came: the answer carries the
+/// status bar's message.
 pub(crate) fn ask_with_picker_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -150,6 +166,18 @@ pub(crate) fn ask_with_picker_failures(
     then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
 ) -> Value {
     start(app, owner, |files| files.pick(request), PickReply::OpenWithPickerFailures, None, then)
+}
+
+/// Like [`ask_with_picker_failures`], but a browser picker that reads the chosen file checks its size
+/// against `limit` bytes before reading it, and answers `Picked::Failed` for a larger file.
+pub(crate) fn ask_reading_at_most(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    limit: usize,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String> + 'static,
+) -> Value {
+    start(app, owner, |files| files.pick_with_read_limit(request, limit), PickReply::OpenWithPickerFailures, None, then)
 }
 
 /// Like [`ask`], but drops a reply if its requester is gone, before choosing a document or reporting a picker error.
@@ -176,8 +204,8 @@ pub(crate) fn save(
     start(app, owner, |files| files.save(request, bytes), PickReply::Save, None, then)
 }
 
-/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed`, for a requester that shows
-/// the error where the status bar may be hidden.
+/// Like [`save`], but delivers a failed save to `then` as `Picked::Failed` regardless of the original
+/// document's state and without activating it, so the requester can show the error.
 pub(crate) fn save_with_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -200,7 +228,7 @@ fn start(
     let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) else { return Value::Null };
     let ticket = ask(host.files());
     let doc = match owner {
-        Owner::Document => app.session.active().map(|d| (d.uid, d.reverts)),
+        Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
@@ -303,17 +331,56 @@ pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
     Some(params)
 }
 
+/// The English text of [`reverted`].
+const REVERTED: &str = tl_later!("The drawing was reverted while its file dialog was open");
+
+/// What the status bar says when the drawing a file dialog was asked for was reverted before it answered.
+pub(crate) fn reverted() -> &'static str {
+    tl!(REVERTED)
+}
+
+/// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer, in English: the
+/// drawing is closed or was reverted since. `None` while it is still open at that revert count.
+fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str> {
+    match app.session.documents().iter().find(|d| d.uid == uid) {
+        None => Some(CLOSED),
+        Some(d) if d.reverts != reverts => Some(REVERTED),
+        Some(_) => None,
+    }
+}
+
+/// Makes drawing `uid` active again for a request made at its revert count `reverts`. The error says in English
+/// why the drawing can no longer receive the answer ([`retired`]), or is that of `document.activate`.
+pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), String> {
+    match retired(app, uid, reverts) {
+        Some(why) => Err(why.into()),
+        None => activate(app, uid),
+    }
+}
+
+/// Makes drawing `uid` active when it is open and another one is. The error is that of `document.activate`, such as
+/// the refusal of commands while a plug-in runs.
+fn activate(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let index = app.session.documents().iter().position(|d| d.uid == uid);
+    if let Some(i) = index
+        && app.session.active_index() != index
+    {
+        app.run("document.activate", json!({ "index": i }))?;
+    }
+    Ok(())
+}
+
 /// Make the original drawing active before running a continuation. The status bar explains why
 /// a closed drawing or a different loaded generation cannot receive the result.
 fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> bool {
-    back_to(app, uid, generation, closed(), tl!("The drawing was reverted while its file dialog was open"))
+    back_to(app, uid, generation, closed(), reverted())
 }
 
 /// Makes drawing `uid` active again, at its revert count `generation` when one is given. When the
 /// drawing is closed, or was reverted since, the status bar shows `closed` or `reverted` and the
 /// answer is false.
 pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>, closed: &str, reverted: &str) -> bool {
-    let Some((i, state)) = app.session.documents().iter().enumerate().find(|(_, d)| d.uid == uid) else {
+    let Some(state) = app.session.documents().iter().find(|d| d.uid == uid) else {
         app.status(closed);
         return false;
     };
@@ -321,9 +388,7 @@ pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64
         app.status(reverted);
         return false;
     }
-    if app.session.active_index() != Some(i)
-        && let Err(e) = app.run("document.activate", json!({ "index": i }))
-    {
+    if let Err(e) = activate(app, uid) {
         app.status(e);
         return false;
     }
@@ -356,7 +421,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         if w.current.is_some_and(|current| !current(app)) {
             continue;
         }
-        let picked = match picked {
+        let mut picked = match picked {
             Picked::Cancelled => continue,
             Picked::Failed(error) if matches!(w.reply, PickReply::Save) => {
                 // The file service already had the bytes. It can report a failure without a drawing.
@@ -375,11 +440,28 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             }
             picked => picked,
         };
-        if w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
+        let mut report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        let mut retired_by = None;
+        if !report_failure
+            && matches!(w.reply, PickReply::OpenWithPickerFailures)
+            && let Some(why) = w.doc.and_then(|(uid, reverts)| retired(app, uid, reverts))
+        {
+            // A requester that takes picker failures also hears why its drawing retired the request, so it can show it.
+            // It gets the English text, which it translates where it draws it.
+            picked = Picked::Failed(why.into());
+            retired_by = Some(why);
+            report_failure = true;
+        }
+        if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;
         let result = scope.run(|| as_automated(app, automated, |app| then(app, picked)));
+        // The status bar has no message row for this text, so it takes the translation, as `on_document` gives it.
+        let result = match retired_by {
+            Some(why) => result.map_err(|error| if error == why { tl!(why).into() } else { error }),
+            None => result,
+        };
         report(app, result);
     }
 }
@@ -391,7 +473,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let mut proceed = Vec::new();
     let mut open = Vec::new();
     let previous = std::mem::take(&mut app.file_asks.replacing);
-    let files = dialogs.with(|host| {
+    let shows_modal = dialogs.with(|host| {
         for r in previous {
             match host.take_by_id::<StandardPrompt>(r.dialog) {
                 Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed => proceed.push(r),
@@ -401,13 +483,40 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 None => {}
             }
         }
-        host.take::<ReplaceFilesPrompt>()
+        host.shows_modal()
     });
+    let files = take_replace_answer(app);
+    let new = std::mem::take(&mut app.saves.replace_asked);
+    // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
+    // without an answer went with a window's replaced graphics context.
+    if files.is_none() && !shows_modal && !new {
+        app.saves.replace_unanswered.clear();
+    }
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
+    run_replace_answer(app, files);
+}
+
+/// The answer of the replace-files question, once; that question then no longer counts as unanswered.
+fn take_replace_answer(app: &mut VectorcraftApp) -> Option<DialogResult<PromptAnswer>> {
+    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+    let unanswered = &mut app.saves.replace_unanswered;
+    unanswered.drain(..1.min(unanswered.len()));
+    Some(files)
+}
+
+/// Settles the replace-files question that was answered since the last frame, for a command that reads
+/// whether one is open before the next frame does.
+pub(crate) fn settle_replace_answer(app: &mut VectorcraftApp) {
+    let files = take_replace_answer(app);
+    run_replace_answer(app, files);
+}
+
+/// Runs the replace-files question's command when `files` allows it.
+fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<PromptAnswer>>) {
     if let Some(DialogResult::Ok(mut answer)) = files
         && answer.choice == PromptChoice::Proceed
         && let Some(r) = answer.take_tag::<ReplaceFiles>()
@@ -416,7 +525,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         let ReplaceFiles { scope, automated, then, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
 }

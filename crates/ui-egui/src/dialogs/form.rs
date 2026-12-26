@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, encode};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab, encode};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
@@ -94,7 +94,7 @@ fn choices(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// A row's label from its text: the parameter rows draw the colon themselves.
-fn label(text: &str) -> Label {
+pub(super) fn label(text: &str) -> Label {
     Label::from(text.trim_end_matches([':', '：', ' ', '\u{a0}']).to_owned())
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
         .collect()
 }
 
-/// A colour as a JSON value holds it: `#rrggbb` is display sRGB as typed, a colour object is a colour of the working
+/// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
 /// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
@@ -167,6 +167,8 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
         Some(ParamKind::Range { .. } | ParamKind::Number { .. } | ParamKind::Angle { .. } | ParamKind::OptionalNumber { .. }) => {
             value.as_f64().map(FieldValue::Number)
         }
+        // A recorded count can be 3.0.
+        Some(ParamKind::Int { .. }) if whole_number(value).is_some() => whole_number(value).map(FieldValue::Int),
         Some(ParamKind::Color { .. }) => color_in(value).map(FieldValue::Color),
         Some(ParamKind::Point { .. }) => match value.as_array()?.as_slice() {
             [x, y] => Some(FieldValue::Point([x.as_f64()?, y.as_f64()?])),
@@ -254,6 +256,11 @@ pub(super) fn choice_label(label: &'static str) -> &'static str {
 /// Commands that take any number read either.
 pub(crate) fn typed_number(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 1e15 { json!(x as i64) } else { json!(x) }
+}
+
+/// The whole number `value` holds, written as `3` or `3.0`.
+pub(super) fn whole_number(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| typed_number(value.as_f64()?).as_i64())
 }
 
 /// The unit a plug-in names, as the framework spells it; `None` for a unit it has no kind for.
@@ -385,7 +392,12 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
             )
         }
         ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
+        ParamSpec::File { max_files, .. } => super::plugin_files::row(key, name, *max_files > 1),
     };
+    if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
+        let decimals = if matches!(&p.spec, ParamSpec::Int { .. }) { 0 } else { 12 };
+        row = row.popup_slider_under_thumb().popup_slider_close_on_enter().typed_decimals(decimals);
+    }
     if let Some(unit) = unit {
         row = row.unit(unit);
     }
@@ -398,7 +410,7 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
     row
 }
 
-/// A plug-in's parameter rows from its manifest (the filter, live effect and exporter dialogs): a row each, labelled
+/// A flat list of plug-in parameter rows from its manifest: a row each, labeled
 /// as the manifest says in the UI language (else from the parameter's name), with its help on the label and on a help
 /// button that opens its page ([`open_help`]). Parameters outside any group come first, then each group as a section
 /// that folds ([`Manifest::sections`]), headed by the group's text in the UI language.
@@ -410,7 +422,29 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
 // PLAN: the values are not read here (the rows hide themselves from the dialog's values); the contract's signature
 // keeps the parameter.
 pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -> Vec<Param> {
-    let mut conditions: HashMap<&str, Vec<(String, Vec<FieldValue>)>> = HashMap::new();
+    plugin_section_rows(manifest, manifest.sections(), &mut plugin_conditions(manifest), false)
+}
+
+/// Native shared rows and tab contents, with all conditional rows present so pair identities survive hiding.
+pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) {
+    let mut conditions = plugin_conditions(manifest);
+    let mut shared = Vec::new();
+    let mut tabs = Vec::new();
+    for (tab, sections) in manifest.tab_sections() {
+        let rows = plugin_section_rows(manifest, sections, &mut conditions, true);
+        if let Some(tab) = tab {
+            tabs.push(ParamTab::new(Label::from(plugin_text(manifest.tab_in(tab, plugin_lang()))), rows).key(tab));
+        } else {
+            shared = rows;
+        }
+    }
+    (shared, tabs)
+}
+
+type PluginConditions<'a> = HashMap<&'a str, Vec<(String, Vec<FieldValue>)>>;
+
+fn plugin_conditions(manifest: &Manifest) -> PluginConditions<'_> {
+    let mut conditions = PluginConditions::new();
     for (name, p) in &manifest.params {
         let mut own: Vec<(String, Vec<FieldValue>)> =
             p.ui.visible_when
@@ -418,18 +452,37 @@ pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -
                 .map(|(other, allowed)| (other.clone(), allowed.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()))
                 .collect();
         for other in p.ui.visible_when.keys() {
-            own.extend(conditions.get(other.as_str()).cloned().unwrap_or_default());
+            for (key, allowed) in conditions.get(other.as_str()).into_iter().flatten() {
+                if let Some((_, values)) = own.iter_mut().find(|(name, _)| name == key) {
+                    values.retain(|value| allowed.contains(value));
+                } else {
+                    own.push((key.clone(), allowed.clone()));
+                }
+            }
         }
         conditions.insert(name.as_str(), own);
     }
+    conditions
+}
+
+fn plugin_section_rows(
+    manifest: &Manifest,
+    sections: Vec<vectorcraft_plugins::dialog::Section<'_>>,
+    conditions: &mut PluginConditions<'_>,
+    pair_fields: bool,
+) -> Vec<Param> {
     let mut rows = Vec::new();
-    for (group, members) in manifest.sections() {
+    for (group, members) in sections {
         if let Some(group) = group {
-            rows.push(Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang())))));
+            let mut head = Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang()))));
+            head.key = format!("section:{group}");
+            rows.push(head);
         }
         for (key, p) in members {
             let when = conditions.remove(key.as_str()).unwrap_or_default();
-            rows.push(when.into_iter().fold(plugin_row(manifest, key, p), |row, (other, allowed)| row.visible_when_in(other, allowed)));
+            let row = plugin_row(manifest, key, p);
+            let row = if pair_fields && p.ui.beside_next { row.beside_next() } else { row };
+            rows.push(when.into_iter().fold(row, |row, (other, allowed)| row.visible_when_in(other, allowed)));
         }
     }
     rows
@@ -542,13 +595,14 @@ mod plugin_field_tests {
     fn fields_and_json_round_trip_by_row_kind() {
         let flag = ParamKind::radio(vec![("true".into(), Label::from("Relative")), ("false".into(), Label::from("Absolute"))], None);
         let params = [Param::new("size", "Size", ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)), Param::new("relative", "Mode", flag)];
-        let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { return };
+        let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { panic!("an object") };
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
     }
 
     /// The `{n} ppi` row keeps the number first and a space before the unit, so every reader of the row (the
     /// resolution fields' units) can show the unit after the number.
     #[test]
+    // test-lint: allow census the rule is about the row of each language's catalog
     fn every_catalog_writes_the_ppi_unit_after_the_number() {
         for lang in crate::i18n::Lang::all() {
             let row = crate::i18n::tr(lang, "{n} ppi");

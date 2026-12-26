@@ -111,6 +111,7 @@ pub(crate) fn cg_image(p: &Picture) -> Option<CFRetained<CGImage>> {
 mod tests {
     use super::{CGPoint, CGRect, CGSize, aspect_fit, context_size};
 
+    // test-lint: allow never-run macOS only; CI runs tests on Linux, FreeBSD and Windows
     #[test]
     fn thin_artwork_is_centered_in_a_context_that_meets_the_minimum() {
         let art = CGSize::new(256.0, 1.0);

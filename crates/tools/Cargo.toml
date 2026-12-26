@@ -18,6 +18,7 @@ vectorcraft-doc = { workspace = true }
 vectorcraft-brush = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-effects = { workspace = true }
+vectorcraft-plugins = { workspace = true }
 vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 serde = { workspace = true }
@@ -30,3 +31,5 @@ craft-image-codecs = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # How many times a path is flattened, and how often art is measured for the locked artboards.
 vectorcraft-doc = { workspace = true, features = ["spine-count", "locked-artboard-count"] }
+# The plug-ins the tests install, in WebAssembly text.
+wat = { workspace = true }

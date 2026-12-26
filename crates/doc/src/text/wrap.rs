@@ -1,37 +1,329 @@
 //! Object → Text Wrap: area type flows around the wrap objects stacked above it in the same layer.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
-use craft_geom::{PathData, shapes};
+use craft_geom::{FillRule, PathData, Rect, shapes, union_opt};
 
 use super::{TextKind, TextObject, WrapShape};
+use crate::hit::LIVE_KEPT_SIZE;
 use crate::{Document, Node, NodeId, NodeKind};
 
 #[cfg(test)]
 thread_local! {
+    /// How many overlaps [`overlap`] has measured on this thread (for tests).
+    pub(super) static OVERLAPS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many wrap outlines [`each_text`] has made on this thread (for tests).
     pub(super) static OUTLINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many wrap shapes [`shapes_of`] has copied into text space on this thread (for tests).
     pub(super) static SHAPES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many roots [`items_of`] has walked on this thread (for tests).
+    pub(super) static ROOTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The clipping path of a clip group with `children` when it clips to where its visible members
+/// overlap ([`crate::NodeExtras::clip_intersect`]). A nested clip group is asked for its own
+/// clipping path.
+fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
+    children.first().filter(|clip| matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect)
+}
+
+/// The most wrap work ([`wrap_copy_units`], [`wrap_work`]) that one document, or one edit of it, is
+/// resolved with. A count past it is refused whatever its size, so counting stops measuring overlaps
+/// there.
+pub const MAX_WRAP_WORK: usize = 2_000_000;
+
+/// The most [`wrap_outline_units`] of art that takes the text wrap options of the object it replaces
+/// ([`Node::take_text_wrap`]). Each area type object below copies the outline, so this leaves
+/// [`MAX_WRAP_WORK`] room for more than 90 of them. It is a limit of VectorCraft's own.
+pub const MAX_TAKEN_WRAP: usize = 20_000;
+
+/// The most anchors the members of a clipping path hold together for [`overlap_area`] to intersect
+/// them, and the most anchors that the area where they overlap can have.
+pub(super) const MAX_OVERLAP_ANCHORS: usize = 4096;
+
+/// The most [`overlap_work`] that goes into the clip groups and clipping paths of one stack of wrap
+/// objects, such as a layer. It is less than [`MAX_WRAP_WORK`], so overlaps alone never refuse an
+/// edit of one layer.
+pub(super) const MAX_OVERLAP_WORK: usize = 300_000;
+
+/// The most objects and anchors that the live objects which clip only in part ([`Node::clips_in_part`])
+/// hold and make when they are evaluated for one stack of wrap objects. One such object holds and
+/// makes [`LIVE_KEPT_SIZE`] each at most, so the first one always has room. This is a limit of its own
+/// and no part of the wrap work, so it never refuses a document or an edit.
+const MAX_EVALUATION_WORK: usize = 2 * LIVE_KEPT_SIZE;
+
+/// The [`overlap_work`] of any overlap, however simple its members are.
+const OVERLAP_BASE_WORK: usize = 64;
+
+/// The wrap work of finding where members with `anchors` anchors together overlap. The pairs of
+/// segments that can cross grow with the square of the anchors.
+pub(super) fn overlap_work(anchors: usize) -> usize {
+    (anchors.saturating_mul(anchors) / 64).saturating_add(anchors).saturating_add(OVERLAP_BASE_WORK)
+}
+
+/// The box of an object that clips and how many anchors its shape has, measured without copying the
+/// shape: those of a path or of every path of a compound path, and the four corners of the frame or
+/// box ([`OverlapBudget::clip_object_box`]) of any other object.
+fn overlap_measure(n: &Node, budget: &mut OverlapBudget) -> (Option<Rect>, usize) {
+    match &n.kind {
+        NodeKind::Path { path, .. } => (path.bounds(), path.anchor_count()),
+        NodeKind::Compound { children, .. } => children
+            .iter()
+            .filter_map(|c| c.path_data())
+            .fold((None, 0usize), |(bounds, anchors), path| (union_opt(bounds, path.bounds()), anchors.saturating_add(path.anchor_count()))),
+        _ => (budget.clip_object_box(n), 4),
+    }
+}
+
+/// The visible members of a clipping path that clips to where they overlap.
+struct OverlapMembers<'a> {
+    /// The box that the boxes of the members share.
+    shared: Rect,
+    /// The anchors of all the members together.
+    anchors: usize,
+    /// The objects of each member that clip, with their boxes ([`overlap_measure`]).
+    sources: Vec<Vec<(&'a Node, Option<Rect>)>>,
+}
+
+/// The members whose overlap `clip` clips to. None when no member is visible or their boxes share no
+/// area, as the clip group then hides its art.
+fn overlap_members<'a>(clip: &'a Node, budget: &mut OverlapBudget) -> Option<OverlapMembers<'a>> {
+    let mut shared: Option<Rect> = None;
+    let mut anchors = 0usize;
+    let mut sources = vec![];
+    for member in clip.children().into_iter().flatten().filter(|c| c.visible) {
+        let objects: Vec<&Node> = match member.clip_sources() {
+            Some(objects) => objects.into_iter().map(Arc::as_ref).collect(),
+            None if member.has_clip_shapes() => vec![member.as_ref()],
+            None => vec![],
+        };
+        let mut bounds = None;
+        let mut measured = Vec::with_capacity(objects.len());
+        for n in objects {
+            let (b, a) = overlap_measure(n, budget);
+            bounds = union_opt(bounds, b);
+            anchors = anchors.saturating_add(a);
+            measured.push((n, b));
+        }
+        shared = Some(bounds.map(|b| shared.map_or(b, |s| s.intersect(b))).filter(|b| b.width() > 0.0 && b.height() > 0.0)?);
+        sources.push(measured);
+    }
+    shared.map(|shared| OverlapMembers { shared, anchors, sources })
+}
+
+/// The area that every one of `members` covers, in document coordinates, as contours that do not
+/// cross. A member covers the union of the objects in it that clip: a path or compound path by its
+/// shape, an image or placed document by its frame and any other object by its box
+/// ([`OverlapBudget::clip_object_box`]). Live effects are left out, as they are for a wrap object that
+/// is a path. It is the box that the members' boxes share when they can't be intersected or the area
+/// has more than [`MAX_OVERLAP_ANCHORS`] anchors.
+fn overlap_area(members: OverlapMembers<'_>) -> PathData {
+    let OverlapMembers { shared, sources, .. } = members;
+    // The shapes of every member, each with the place of its member, member by member.
+    let (mut filled, mut owners): (Vec<(PathData, FillRule)>, Vec<usize>) = (vec![], vec![]);
+    let members = sources.len();
+    for (member, objects) in sources.into_iter().enumerate() {
+        for (n, bounds) in objects {
+            let own = match &n.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
+                    n.clip_shapes(None).iter().map(|(path, rule)| (PathData::from_bezpath(path), *rule)).collect()
+                }
+                _ => bounds.map(|b| (shapes::rectangle(b), FillRule::NonZero)).into_iter().collect::<Vec<_>>(),
+            };
+            owners.resize(owners.len() + own.len(), member);
+            filled.extend(own);
+        }
+    }
+    let paths: Vec<_> = filled.iter().map(|(path, rule)| (path, *rule)).collect();
+    // The places of a member's shapes are next to one another, and the shapes a point is inside
+    // are listed in ascending order.
+    let covered = |inside: &[usize]| inside.chunk_by(|a, b| owners.get(*a) == owners.get(*b)).count() == members;
+    match craft_pathops::try_boolean_n(&paths, covered) {
+        Ok(area) if area.anchor_count() <= MAX_OVERLAP_ANCHORS => area,
+        _ => shapes::rectangle(shared),
+    }
+}
+
+/// The [`overlap_area`] of a clipping path. While the weak pointer is held, nothing else can be at
+/// the object's address, and the object can't be changed in place (`Arc::get_mut` refuses it and
+/// `Arc::make_mut` moves it), so a changed clipping path no longer matches.
+struct KeptOverlap {
+    clip: Weak<Node>,
+    /// What the bounds of envelopes that hold type depend on outside the clipping path.
+    inputs: Option<u64>,
+    area: Rc<PathData>,
+}
+
+impl KeptOverlap {
+    /// Never more than the wrap work counted for the overlap and for copying its outline once, so
+    /// the overlaps of any one document within [`MAX_WRAP_WORK`] are kept together.
+    fn size(&self) -> usize {
+        self.area.anchor_count().saturating_add(OVERLAP_BASE_WORK)
+    }
+}
+
+/// The overlaps kept on one thread, by the address of their clipping path. Their sizes add up to at
+/// most [`MAX_WRAP_WORK`]: one that does not fit takes the place of all of them.
+#[derive(Default)]
+struct KeptOverlaps {
+    by_clip: HashMap<*const Node, KeptOverlap>,
+    size: usize,
+    /// How many overlaps are kept when those of clipping paths that are gone are next dropped.
+    sweep_at: usize,
+}
+
+impl KeptOverlaps {
+    fn get(&self, clip: &Arc<Node>, inputs: Option<u64>) -> Option<Rc<PathData>> {
+        self.by_clip.get(&Arc::as_ptr(clip)).filter(|e| e.inputs == inputs).map(|e| e.area.clone())
+    }
+
+    fn insert(&mut self, clip: &Arc<Node>, inputs: Option<u64>, area: Rc<PathData>) {
+        let new = KeptOverlap { clip: Arc::downgrade(clip), inputs, area };
+        let size = new.size();
+        if self.by_clip.len() >= self.sweep_at || self.size.saturating_add(size) > MAX_WRAP_WORK {
+            self.by_clip.retain(|_, e| e.clip.strong_count() > 0);
+            self.size = self.by_clip.values().map(KeptOverlap::size).sum();
+            self.sweep_at = (2 * self.by_clip.len()).max(256);
+        }
+        if self.size.saturating_add(size) > MAX_WRAP_WORK {
+            self.by_clip.clear();
+            self.size = 0;
+        }
+        let replaced = self.by_clip.insert(Arc::as_ptr(clip), new).map_or(0, |old| old.size());
+        self.size = self.size.saturating_add(size).saturating_sub(replaced);
+    }
+}
+
+thread_local! {
+    /// The overlaps [`OverlapBudget::area`] has measured.
+    static OVERLAPS: RefCell<KeptOverlaps> = RefCell::default();
+}
+
+/// The [`MAX_OVERLAP_WORK`] of one stack of wrap objects. Each overlap is charged by the anchors of
+/// its members, whether its area is kept or not, so equal stacks always get equal outlines. The
+/// passes that count and outline a stack go through its wrap objects in the same order.
+struct OverlapBudget {
+    left: usize,
+    /// The [`overlap_work`] charged so far.
+    spent: usize,
+    /// What is left of [`MAX_EVALUATION_WORK`]. It is charged for kept evaluations too.
+    evaluations_left: usize,
+    /// An overlap or a live object that the whole budget has room for did not fit in what was left of
+    /// it.
+    exceeded: bool,
+    /// The count is past [`MAX_WRAP_WORK`]: [`Self::size`] measures no more overlaps, and
+    /// [`Self::clip_object_box`] evaluates no more live objects.
+    stopped: bool,
+    /// Overlaps are charged and not measured: [`Self::area`] gives the box that the members' boxes
+    /// share. Live objects are not evaluated and count by their whole boxes, so an overlap can be
+    /// charged here that has no area.
+    charge_only: bool,
+}
+
+impl OverlapBudget {
+    fn new() -> Self {
+        Self { left: MAX_OVERLAP_WORK, spent: 0, evaluations_left: MAX_EVALUATION_WORK, exceeded: false, stopped: false, charge_only: false }
+    }
+
+    /// Charge no more than `most` in all, with what is charged already.
+    fn limit(&mut self, most: usize) {
+        self.left = self.left.min(most.saturating_sub(self.spent));
+    }
+
+    /// The box that an object in a clipping path counts by when its shape is not used: its geometric
+    /// bounds, or the box of what clips for a live object that clips only in part
+    /// ([`Node::clips_in_part`]). Such an object counts by its geometric bounds too when it is too
+    /// large to evaluate or has no room in what is left of [`MAX_EVALUATION_WORK`]. What an evaluation
+    /// makes shows only after it, so one that turns out to have no room takes all that is left.
+    fn clip_object_box(&mut self, n: &Node) -> Option<Rect> {
+        if self.stopped || self.charge_only || !n.clips_in_part() {
+            return n.geometric_bounds();
+        }
+        // Too large: it is not evaluated.
+        let Some(own) = n.clip_evaluation_size() else { return n.geometric_bounds() };
+        if own > self.evaluations_left {
+            self.exceeded = true;
+            return n.geometric_bounds();
+        }
+        let shapes = n.evaluated_clip();
+        // An evaluation that gives nothing can have made as much as its limit.
+        let work = own.saturating_add(shapes.as_ref().map_or(LIVE_KEPT_SIZE, |shapes| shapes.made.min(LIVE_KEPT_SIZE)));
+        let Some(left) = self.evaluations_left.checked_sub(work) else {
+            self.exceeded = true;
+            self.evaluations_left = 0;
+            return n.geometric_bounds();
+        };
+        self.evaluations_left = left;
+        shapes.map_or_else(|| n.geometric_bounds(), |shapes| shapes.bounds)
+    }
+
+    /// The area text wraps around for a clip group with the clipping path `clip`, or for `clip` with
+    /// options of its own, which clips to where its members overlap: that overlap
+    /// ([`overlap_area`]), empty when they share no area. It is the box that the members' boxes share
+    /// when they have more than [`MAX_OVERLAP_ANCHORS`] anchors together or what is left of the
+    /// budget has no room for them. Invert Wrap gets that box too, since an empty area would leave no
+    /// room for its text.
+    fn area(&mut self, clip: &Arc<Node>) -> Rc<PathData> {
+        let Some(members) = overlap_members(clip, self) else { return Rc::default() };
+        if members.anchors > MAX_OVERLAP_ANCHORS {
+            return Rc::new(shapes::rectangle(members.shared));
+        }
+        let work = overlap_work(members.anchors);
+        let Some(left) = self.left.checked_sub(work) else {
+            self.exceeded = true;
+            return Rc::new(shapes::rectangle(members.shared));
+        };
+        self.left = left;
+        self.spent += work;
+        if self.charge_only {
+            return Rc::new(shapes::rectangle(members.shared));
+        }
+        let inputs = crate::live::type_ink_inputs();
+        if let Some(area) = OVERLAPS.with_borrow(|kept| kept.get(clip, inputs)) {
+            return area;
+        }
+        #[cfg(test)]
+        OVERLAPS_MEASURED.with(|c| c.set(c.get() + 1));
+        let area = Rc::new(overlap_area(members));
+        OVERLAPS.with_borrow_mut(|kept| kept.insert(clip, inputs, area.clone()));
+        area
+    }
+
+    /// The anchors and subpaths of [`Self::area`], and the most it can have once the count has
+    /// stopped.
+    fn size(&mut self, clip: &Arc<Node>) -> (usize, usize) {
+        if self.stopped {
+            return (MAX_OVERLAP_ANCHORS, MAX_OVERLAP_ANCHORS);
+        }
+        let area = self.area(clip);
+        (area.anchor_count(), area.subpaths.len())
+    }
 }
 
 /// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
-fn outline(n: &Node, out: &mut PathData) {
+fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
     match &n.kind {
         NodeKind::Path { path, guide: false, .. } => {
             out.subpaths.extend(path.subpaths.iter().filter(|sp| sp.closed || sp.anchors.len() > 2).cloned())
         }
         NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => {
             for c in children.iter().filter(|c| c.visible) {
-                outline(c, out);
+                outline(c, budget, out);
             }
         }
-        // A clip group wraps by its clipping path.
-        NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
-                outline(c, out);
+        // A clip group wraps by the objects in its clipping path that clip, or by the area where the
+        // members of its clipping path overlap when it clips to that.
+        NodeKind::Group { children, clip: true } => match overlapping(children) {
+            Some(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
+            None => {
+                for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                    clip_object_outline(c, budget, out);
+                }
             }
-        }
+        },
         _ => {
             if let Some(b) = n.geometric_bounds() {
                 out.subpaths.extend(shapes::rectangle(b).subpaths);
@@ -40,34 +332,163 @@ fn outline(n: &Node, out: &mut PathData) {
     }
 }
 
+/// [`outline`] of an object in the clipping path of a clip group. A live object that clips only in
+/// part ([`Node::clips_in_part`]) gives the box of what clips ([`OverlapBudget::clip_object_box`]).
+fn clip_object_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
+    if !n.clips_in_part() {
+        outline(n, budget, out);
+    } else if let Some(b) = budget.clip_object_box(n) {
+        out.subpaths.extend(shapes::rectangle(b).subpaths);
+    }
+}
+
+/// Keep the contours of each group member together, so a member's holes remain holes
+/// but overlapping members can be united before measuring the text's line bands. The members
+/// of a clip group are the objects in its clipping path that clip. The area where they overlap is
+/// one member when it clips to that.
+fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>) {
+    let push =
+        |budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>, outline: fn(&Node, &mut OverlapBudget, &mut PathData), n: &Node| {
+            let start = out.subpaths.len();
+            outline(n, budget, out);
+            if out.subpaths.len() > start {
+                ends.push(out.subpaths.len());
+            }
+        };
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => {
+            for child in children.iter().filter(|child| child.visible) {
+                member_outline(child, budget, out, ends);
+            }
+        }
+        NodeKind::Group { children, clip: true } if overlapping(children).is_none() => {
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                if matches!(c.kind, NodeKind::Group { .. }) {
+                    member_outline(c, budget, out, ends);
+                } else {
+                    push(budget, out, ends, clip_object_outline, c);
+                }
+            }
+        }
+        _ => push(budget, out, ends, outline, n),
+    }
+}
+
 /// The outline area type wraps around for wrap object `n`, in document coordinates, as
 /// [`resolve_wrap`] makes it: a path's subpaths that are closed or have more than two anchors, those
-/// of the shown members of a group or compound path, a clip group's clipping object's, and the
-/// bounds of other art. Empty when `n` has none.
+/// of the shown members of a group or compound path, those of the objects in a clip group's clipping
+/// path that clip ([`Node::clip_objects`]), the area where the members of that clipping path overlap
+/// when it clips to that ([`Node::clips_by_overlap`]), and the bounds of other art. Empty when `n`
+/// has none. In a layer with more overlaps than [`resolve_wrap`] measures, a clip group can wrap by a
+/// simpler box than the overlap given here. A group that is itself a clipping path is outlined by
+/// [`clipping_wrap_members`].
 pub fn wrap_outline(n: &Node) -> PathData {
     let mut pd = PathData::default();
-    outline(n, &mut pd);
+    outline(n, &mut OverlapBudget::new(), &mut pd);
     pd
 }
 
+/// The members of the wrap shape [`resolve_wrap`] makes of wrap object `n`, bottom first, in document
+/// coordinates: for a group, the outline of each object in it that has one ([`wrap_outline`]), at any
+/// depth, and for a clip group those of the objects in its clipping path that clip, or one member of
+/// the area where they overlap when it clips to that. Type keeps out of what any member covers, and a
+/// member's own holes stay open. Other objects make one member. The members of a group that is itself
+/// a clipping path are given by [`clipping_wrap_members`].
+pub fn wrap_members(n: &Node) -> Vec<PathData> {
+    let mut path = PathData::default();
+    let mut ends = vec![];
+    member_outline(n, &mut OverlapBudget::new(), &mut path, &mut ends);
+    let mut subpaths = path.subpaths.into_iter();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let member = subpaths.by_ref().take(end - start).collect();
+            start = end;
+            PathData::new(member)
+        })
+        .collect()
+}
+
+/// [`wrap_members`] for `clip` as the clipping path of a clip group or clipped layer: one member, the
+/// area where its members overlap, when it is a plain group that clips to that
+/// ([`Node::clips_by_overlap`]). As with [`wrap_outline`], it can wrap by a simpler box in a layer
+/// with more overlaps than [`resolve_wrap`] measures.
+pub fn clipping_wrap_members(clip: &Arc<Node>) -> Vec<PathData> {
+    match overlapping(std::slice::from_ref(clip)) {
+        Some(clip) => vec![OverlapBudget::new().area(clip).as_ref().clone()],
+        None => wrap_members(clip),
+    }
+}
+
+/// A wrap object where it stands in the document.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    node: &'a Node,
+    /// The object again when it is the clipping path of the clip group or clipped layer that holds
+    /// it and clips to where its members overlap ([`overlapping`]). Text wraps around that area. The
+    /// same group in another place wraps by the outlines of its members.
+    overlap: Option<&'a Arc<Node>>,
+}
+
+impl Source<'_> {
+    /// The outline in document coordinates and where its members end but the last
+    /// ([`WrapShape::member_ends`]).
+    fn outline(self, budget: &mut OverlapBudget) -> (PathData, Vec<usize>) {
+        if let Some(clip) = self.overlap {
+            return (budget.area(clip).as_ref().clone(), vec![]);
+        }
+        let (mut pd, mut member_ends) = (PathData::default(), vec![]);
+        if matches!(self.node.kind, NodeKind::Group { .. }) {
+            member_outline(self.node, budget, &mut pd, &mut member_ends);
+            member_ends.pop();
+        } else {
+            outline(self.node, budget, &mut pd);
+        }
+        (pd, member_ends)
+    }
+
+    /// The anchors and subpaths of [`Self::outline`], as [`outline_size`] counts them.
+    fn size(self, budget: &mut OverlapBudget) -> (usize, usize) {
+        match self.overlap {
+            Some(clip) => budget.size(clip),
+            None => outline_size(self.node, budget),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Item<'a> {
-    Wrap(&'a Node),
+    Wrap(Source<'a>),
     Text(&'a Node),
 }
 
-fn collect<'a>(n: &'a Node, out: &mut Vec<Item<'a>>) {
+/// The wrap objects and area text objects under `roots`, bottom first.
+fn items_of<'a>(roots: impl IntoIterator<Item = &'a Node>) -> Vec<Item<'a>> {
+    let mut items = vec![];
+    for root in roots {
+        #[cfg(test)]
+        ROOTS_WALKED.with(|c| c.set(c.get() + 1));
+        collect(root, None, &mut items);
+    }
+    items
+}
+
+/// `overlap` is `n` as [`Source::overlap`] holds it.
+fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'a>>) {
     if !n.visible {
         return;
     }
     if n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }) {
-        out.push(Item::Wrap(n));
+        out.push(Item::Wrap(Source { node: n, overlap }));
         return;
     }
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => out.push(Item::Text(n)),
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            // The clipping path is the first child.
+            let mut overlap = overlapping(children).filter(|_| *clip);
             for c in children {
-                collect(c, out);
+                collect(c, overlap.take(), out);
             }
         }
         _ => {}
@@ -76,7 +497,7 @@ fn collect<'a>(n: &'a Node, out: &mut Vec<Item<'a>>) {
 
 /// The anchors and subpaths [`outline`] would collect for wrap object `n`, counted without copying
 /// them.
-fn outline_size(n: &Node) -> (usize, usize) {
+fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
     match &n.kind {
         NodeKind::Path { path, guide: false, .. } => path
             .subpaths
@@ -86,9 +507,21 @@ fn outline_size(n: &Node) -> (usize, usize) {
         NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children
             .iter()
             .filter(|c| c.visible)
-            .map(|c| outline_size(c))
+            .map(|c| outline_size(c, budget))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        NodeKind::Group { children, clip: true } => children.first().map_or((0, 0), |c| outline_size(c)),
+        NodeKind::Group { children, clip: true } => match overlapping(children) {
+            Some(clip) => budget.size(clip),
+            None => children
+                .first()
+                .into_iter()
+                .flat_map(|c| c.clip_objects())
+                .map(|c| match c.clips_in_part() {
+                    // A rectangle of the box of what clips, as in [`clip_object_outline`].
+                    true => budget.clip_object_box(c).map_or((0, 0), |_| (4, 1)),
+                    false => outline_size(c, budget),
+                })
+                .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
+        },
         // A rectangle of the object's bounds.
         _ => {
             if n.geometric_bounds().is_some() {
@@ -100,9 +533,18 @@ fn outline_size(n: &Node) -> (usize, usize) {
     }
 }
 
+/// The anchors and subpaths of the outline type wraps around when `n` is a wrap object
+/// ([`wrap_outline`]), counted without making it.
+pub fn wrap_outline_units(n: &Node) -> usize {
+    let (anchors, subpaths) = outline_size(n, &mut OverlapBudget::new());
+    anchors.saturating_add(subpaths)
+}
+
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:
-/// each wrap object's outline (its anchors, plus one for the shape) once for each area text object
-/// below it in its layer.
+/// each wrap object's outline (its anchors, group member boundaries, plus one for the shape)
+/// once for each area text object below it in its layer. The work of finding where the members of a
+/// clipping path overlap counts once for each clip group or clipping path that wraps by that. Past
+/// [`MAX_WRAP_WORK`] no more overlaps are measured, and each counts as the largest there can be.
 pub fn wrap_work(doc: &Document) -> usize {
     work(doc, false)
 }
@@ -113,47 +555,80 @@ pub fn wrap_copy_units(doc: &Document) -> usize {
 }
 
 fn work(doc: &Document, count_subpaths: bool) -> usize {
+    doc.layers.iter().fold(0, |done, layer| done.saturating_add(stack_work([layer.as_ref()], count_subpaths, false, done)))
+}
+
+/// Count the outline allocations and per-frame copies made by [`resolve_symbol_wrap`].
+pub fn symbol_wrap_copy_units(art: &Arc<Node>, group: bool) -> usize {
+    stack_work(symbol_wrap_roots(art, group).iter().map(Arc::as_ref), true, true, 0)
+}
+
+/// Count outline allocations and text-space copies for layers that [`resolve_wrap`] will reflow.
+pub fn changed_wrap_copy_units(before: &Document, doc: &Document) -> usize {
+    doc.layers
+        .iter()
+        .enumerate()
+        .filter(|(index, layer)| !same_layer(before, *index, layer))
+        .fold(0, |done, (_, layer)| done.saturating_add(stack_work([layer.as_ref()], true, true, done)))
+}
+
+fn stack_work<'a>(roots: impl IntoIterator<Item = &'a Node>, count_subpaths: bool, count_outlines: bool, done: usize) -> usize {
+    items_work(&items_of(roots), count_subpaths, count_outlines, done)
+}
+
+/// The wrap work of one stack. `done` is what is already counted toward [`MAX_WRAP_WORK`]: once the
+/// two are past it together, no more overlaps are measured.
+fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool, done: usize) -> usize {
+    let Some(first_text) = items.iter().position(|item| matches!(item, Item::Text(_))) else { return 0 };
+    let mut budget = OverlapBudget::new();
     let mut total = 0usize;
-    for layer in &doc.layers {
-        let mut items = vec![];
-        collect(layer, &mut items);
-        let mut above = 0usize;
-        for it in items.iter().rev() {
-            match it {
-                Item::Wrap(n) => {
-                    let (anchors, subpaths) = outline_size(n);
-                    if anchors > 0 {
-                        let subpaths = if count_subpaths { subpaths } else { 0 };
-                        above = above.saturating_add(anchors).saturating_add(subpaths).saturating_add(1);
-                    }
+    let mut above = 0usize;
+    for item in items[first_text..].iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                // The shapes above are still to be copied into at least one area text object.
+                budget.stopped = [total, above, budget.spent].into_iter().fold(done, usize::saturating_add) > MAX_WRAP_WORK;
+                let (anchors, subpaths) = source.size(&mut budget);
+                let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
+                // A group can store at most one member boundary per subpath.
+                let units = units.saturating_add(if matches!(source.node.kind, NodeKind::Group { .. }) { subpaths } else { 0 });
+                if count_outlines {
+                    total = total.saturating_add(units);
                 }
-                Item::Text(_) => total = total.saturating_add(above),
+                if anchors > 0 {
+                    above = above.saturating_add(units);
+                }
             }
+            Item::Text(_) => total = total.saturating_add(above),
         }
     }
-    total
+    total.saturating_add(budget.spent)
 }
 
 /// Each area text object of `layer`, from the top down, with the wrap objects above it in the
 /// layer whose outlines aren't empty, topmost first, each with the shape its outline makes in
 /// document coordinates. Each wrap object's outline is made once.
-fn each_text<'a>(layer: &'a Node, mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
-    let mut items = vec![];
-    collect(layer, &mut items);
+fn each_text<'a>(roots: impl IntoIterator<Item = &'a Node>, f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
+    each_text_in(&items_of(roots), f);
+}
+
+/// [`each_text`] over `items`, as [`items_of`] gives them.
+fn each_text_in<'a>(items: &[Item<'a>], mut f: impl FnMut(&'a Node, &[(&'a Node, WrapShape)])) {
     let mut above: Vec<(&Node, WrapShape)> = vec![];
+    let mut budget = OverlapBudget::new();
     // A wrap object below every area text object of the layer wraps none of them: its outline is
     // not made.
     let first_text = items.iter().position(|it| matches!(it, Item::Text(_)));
     for (i, it) in items.iter().enumerate().rev() {
         match it {
             Item::Wrap(_) if first_text.is_none_or(|t| i < t) => {}
-            Item::Wrap(n) => {
+            Item::Wrap(source) => {
                 #[cfg(test)]
                 OUTLINES_MADE.with(|c| c.set(c.get() + 1));
-                let mut pd = PathData::default();
-                outline(n, &mut pd);
-                if !pd.is_empty() {
-                    above.push((n, WrapShape { path: pd, wrap: n.extras().wrap.unwrap_or_default() }));
+                let (path, member_ends) = source.outline(&mut budget);
+                if !path.is_empty() {
+                    let n = source.node;
+                    above.push((n, WrapShape { path, member_ends, wrap: n.extras().wrap.unwrap_or_default() }));
                 }
             }
             Item::Text(n) => f(n, &above),
@@ -173,7 +648,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
             SHAPES_COPIED.with(|c| c.set(c.get() + 1));
             let mut path = s.path.clone();
             path.transform(inv);
-            WrapShape { path, wrap: s.wrap }
+            WrapShape { path, member_ends: s.member_ends.clone(), wrap: s.wrap }
         })
         .collect()
 }
@@ -183,7 +658,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
 /// [`resolve_wrap`] works them out. The copying is [`wrap_work`].
 pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>, Vec<WrapShape>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        each_text([layer.as_ref()], |n, above| {
             if let NodeKind::Text(t) = &n.kind
                 && !above.is_empty()
             {
@@ -193,11 +668,16 @@ pub fn wrap_sources<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a N
     }
 }
 
-/// [`wrap_sources`] without the shapes: each area text object that gets wrap shapes, with the wrap
-/// objects whose outlines make them, bottom first. No shape is copied into text space.
-pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Vec<&'a Node>)) {
+/// [`wrap_sources`] without the shapes, for the layers that hold a wrap object in `ids`: each area
+/// text object that gets wrap shapes, with the wrap objects whose outlines make them, bottom first.
+/// No shape is copied into text space.
+pub fn wrap_source_objects<'a>(doc: &'a Document, ids: &[NodeId], mut f: impl FnMut(&'a Node, Vec<&'a Node>)) {
     for layer in &doc.layers {
-        each_text(layer, |n, above| {
+        let items = items_of([layer.as_ref()]);
+        if !items.iter().any(|item| matches!(item, Item::Wrap(source) if ids.contains(&source.node.id))) {
+            continue;
+        }
+        each_text_in(&items, |n, above| {
             if matches!(n.kind, NodeKind::Text(_)) && !above.is_empty() {
                 f(n, above.iter().rev().map(|(s, _)| *s).collect());
             }
@@ -205,34 +685,314 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, mut f: impl FnMut(&'a Node, Ve
     }
 }
 
+/// Whether any of the wrap objects in `ids` has area type below it in its layer, regardless of its outline.
+pub fn has_area_type_below(doc: &Document, ids: &[NodeId]) -> bool {
+    doc.layers.iter().any(|layer| {
+        let mut text_below = false;
+        for item in items_of([layer.as_ref()]) {
+            match item {
+                Item::Text(_) => text_below = true,
+                Item::Wrap(source) if text_below && ids.contains(&source.node.id) => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {
+    before.layers.get(index).is_some_and(|b| Arc::ptr_eq(b, layer)) || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer))
+}
+
+/// Whether only artwork unrelated to a stored stack's wrap sources and area frames changed.
+pub fn same_wrap_inputs(before: &[Arc<Node>], after: &[Arc<Node>]) -> bool {
+    let inputs = |roots: &[Arc<Node>]| {
+        let mut items = Vec::new();
+        for root in roots {
+            collect(root, None, &mut items);
+        }
+        items
+            .into_iter()
+            .map(|item| match item {
+                Item::Wrap(source) => (true, source.overlap.is_some(), std::ptr::from_ref(source.node)),
+                Item::Text(node) => (false, false, std::ptr::from_ref(node)),
+            })
+            .collect::<Vec<_>>()
+    };
+    inputs(before) == inputs(after)
+}
+
 /// Resolve the wrap shapes (`TextObject::wrap`, text space) of each area text object from the
 /// outlines of the wrap objects above it in its layer. With `before`, the layers it holds unchanged
 /// are skipped; without it, every layer is resolved. Returns the area text objects whose shapes
 /// changed, whose cached bounds are then out of date.
 pub fn resolve_wrap(before: Option<&Document>, doc: &mut Document) -> Vec<NodeId> {
-    let mut updates: Vec<(NodeId, Vec<WrapShape>)> = vec![];
-    for (idx, layer) in doc.layers.iter().enumerate() {
-        if let Some(before) = before
-            && (before.layers.get(idx).is_some_and(|b| Arc::ptr_eq(b, layer))
-                || before.layers.iter().any(|b| b.id == layer.id && Arc::ptr_eq(b, layer)))
-        {
-            continue;
+    let mut updates = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if !before.is_some_and(|before| same_layer(before, index, layer)) {
+            collect_layer_updates(layer, &mut updates);
         }
-        each_text(layer, |n, above| {
-            if let NodeKind::Text(t) = &n.kind {
-                let shapes = shapes_of(t, above);
-                if shapes != t.wrap {
-                    updates.push((n.id, shapes));
-                }
-            }
-        });
     }
+    apply_wrap_updates(doc, updates)
+}
+
+fn collect_layer_updates(layer: &Node, updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
+    collect_item_updates(&items_of([layer]), updates);
+}
+
+fn collect_item_updates(items: &[Item<'_>], updates: &mut Vec<(NodeId, Vec<WrapShape>)>) {
+    each_text_in(items, |node, above| {
+        if let NodeKind::Text(text) = &node.kind {
+            let shapes = shapes_of(text, above);
+            if shapes != text.wrap {
+                updates.push((node.id, shapes));
+            }
+        }
+    });
+}
+
+fn apply_wrap_updates(doc: &mut Document, updates: Vec<(NodeId, Vec<WrapShape>)>) -> Vec<NodeId> {
     let mut changed = Vec::with_capacity(updates.len());
     for (id, shapes) in updates {
-        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.wrap = shapes;
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+            text.wrap = shapes;
             changed.push(id);
         }
     }
     changed
+}
+
+struct ReleasedWrap {
+    remaining: usize,
+    frames: Vec<(NodeId, Vec<usize>)>,
+}
+
+fn same_wrap_source(before: Source<'_>, after: Source<'_>) -> bool {
+    if before.overlap.is_some() != after.overlap.is_some() {
+        return false;
+    }
+    let (before, after) = (before.node, after.node);
+    if std::ptr::eq(before, after) {
+        return true;
+    }
+    // A path's wrap uses its own contours, independent of its appearance.
+    before.id == after.id
+        && before.extras().wrap == after.extras().wrap
+        && matches!(
+            (&before.kind, &after.kind),
+            (NodeKind::Path { path: a, guide: false, .. }, NodeKind::Path { path: b, guide: false, .. }) if a == b
+        )
+}
+
+/// Text content and its measured bounds do not affect the contours stored in text space.
+fn same_wrap_frame(old: &Node, current: &Node) -> bool {
+    std::ptr::eq(old, current)
+        || (old.id == current.id && matches!((&old.kind, &current.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a.xf == b.xf && a.wrap == b.wrap))
+}
+
+/// `items` from the lowest area text object up. The wrap objects below it wrap no text.
+fn from_first_text<'a, 'b>(items: &'b [Item<'a>]) -> &'b [Item<'a>] {
+    items.iter().position(|item| matches!(item, Item::Text(_))).map_or(&[], |first| &items[first..])
+}
+
+/// Whether `current` is `old` with only wrap objects removed, and `remaining` has room for the work
+/// of the overlaps of `old`. No overlap is measured.
+/// Also false when the old layer had more overlaps than its [`OverlapBudget`]: with a wrap object
+/// gone, the budget can have room for the overlap of one that stays.
+fn only_releases(old: &[Item<'_>], current: &[Item<'_>], remaining: usize) -> bool {
+    let mut current = current.iter().rev().peekable();
+    let mut budget = OverlapBudget { charge_only: true, ..OverlapBudget::new() };
+    for item in old.iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                current.next_if(|item| matches!(item, Item::Wrap(now) if same_wrap_source(*source, *now)));
+                source.size(&mut budget);
+                if budget.exceeded || budget.spent > remaining {
+                    return false;
+                }
+            }
+            Item::Text(frame) => {
+                if !matches!(current.next(), Some(Item::Text(node)) if same_wrap_frame(frame, node)) {
+                    return false;
+                }
+            }
+        }
+    }
+    current.next().is_none()
+}
+
+/// The cached shapes to remove when a full rebuild is too expensive.
+/// `current` holds the changed layer's items, as [`items_of`] gives them. `measured` is set to the
+/// work of measuring the overlaps of the removed wrap objects, also when this gives None. Those of
+/// the wrap objects that stay are part of the work of `current`.
+/// None when this takes more work than `remaining`, and when the layer has more changes than
+/// [`only_releases`] allows.
+fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: usize, measured: &mut usize) -> Option<ReleasedWrap> {
+    let mut updates = Vec::new();
+    let old = items_of([old_layer]);
+    let (old, current) = (from_first_text(&old), from_first_text(current));
+    if !only_releases(old, current, remaining) {
+        return None;
+    }
+    let mut current = current.iter().rev().peekable();
+    let mut slots = 0;
+    let mut removed = Vec::new();
+    let mut budget = OverlapBudget::new();
+    for item in old.iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                let kept = current.next_if(|item| matches!(item, Item::Wrap(now) if same_wrap_source(*source, *now))).is_some();
+                // An overlap that costs more than what the copies above left ends the attempt, so it is
+                // not measured.
+                budget.limit(remaining);
+                let spent = budget.spent;
+                let anchors = source.size(&mut budget).0;
+                if !kept {
+                    *measured += budget.spent - spent;
+                }
+                if budget.exceeded {
+                    return None;
+                }
+                if anchors != 0 {
+                    if !kept {
+                        removed.push(slots);
+                    }
+                    slots += 1;
+                }
+            }
+            Item::Text(frame) => {
+                current.next();
+                let NodeKind::Text(text) = &frame.kind else { return None };
+                if text.wrap.len() != slots {
+                    return None;
+                }
+                if !removed.is_empty() {
+                    remaining = remaining.checked_sub(slots)?;
+                    // Obtaining the shared text node mutably clones its cached shapes.
+                    // The anchors remain shared, but their chunk tables and the subpath lists are copied.
+                    for shape in &text.wrap {
+                        remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                        remaining = remaining.checked_sub(shape.member_ends.len())?;
+                        for subpath in &shape.path.subpaths {
+                            remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
+                        }
+                    }
+                    updates.push((frame.id, removed.clone()));
+                }
+            }
+        }
+    }
+    Some(ReleasedWrap { remaining: remaining.checked_sub(budget.spent)?, frames: updates })
+}
+
+/// Reflow changed layers within one edit's shared work limit. A layer with the same wrap
+/// inputs, or with only wrap sources removed, can keep matching cached shapes.
+/// The document and work balance are updated only after every affected layer fits.
+pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut usize) -> Option<Vec<NodeId>> {
+    let mut remaining = *work;
+    let mut rebuild = Vec::new();
+    let mut releases = Vec::new();
+    let mut updates = Vec::new();
+    for (index, layer) in doc.layers.iter().enumerate() {
+        if same_layer(before, index, layer) {
+            continue;
+        }
+        let items = items_of([layer.as_ref()]);
+        // Without area type the layer has no wrap shapes to resolve.
+        if !items.iter().any(|item| matches!(item, Item::Text(_))) {
+            continue;
+        }
+        let units = items_work(&items, true, true, MAX_WRAP_WORK.saturating_sub(remaining));
+        // No wrap object above area type: the shapes come from these items without a second
+        // walk, and the items are not kept.
+        if units == 0 {
+            collect_item_updates(&items, &mut updates);
+            continue;
+        }
+        let mut measured = 0;
+        let saved = units.checked_sub(1).and_then(|cheaper| {
+            let old = before.layers.iter().find(|old| old.id == layer.id)?;
+            let allowance = remaining.min(cheaper);
+            let release = released_wrap_frames(old, &items, allowance, &mut measured)?;
+            Some((allowance - release.remaining, release.frames))
+        });
+        if let Some((cost, frames)) = saved {
+            remaining -= cost;
+            releases.extend(frames);
+        } else {
+            // The overlaps measured for a release that failed never refuse this layer. They leave less
+            // for the next ones, as the limit is for the whole edit's work.
+            remaining = remaining.checked_sub(units)?.saturating_sub(measured);
+            rebuild.push(index);
+        }
+    }
+    for index in rebuild {
+        collect_layer_updates(&doc.layers[index], &mut updates);
+    }
+    *work = remaining;
+    let mut changed = apply_wrap_updates(doc, updates);
+    changed.extend(apply_cached_releases(doc, releases));
+    Some(changed)
+}
+
+fn apply_cached_releases(doc: &mut Document, frames: Vec<(NodeId, Vec<usize>)>) -> Vec<NodeId> {
+    let mut changed = Vec::with_capacity(frames.len());
+    for (id, removed) in frames {
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            // Resolved shapes are stored bottom first; the old stack scan was top first.
+            let mut old_slot = text.wrap.len();
+            let mut removed = removed.into_iter().rev().peekable();
+            text.wrap.retain(|_| {
+                old_slot -= 1;
+                removed.next_if_eq(&old_slot).is_none()
+            });
+            changed.push(id);
+        }
+    }
+    changed
+}
+
+fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
+    if group { art.children().map_or(&[][..], Vec::as_slice) } else { std::slice::from_ref(art) }
+}
+
+/// Resolve Text Wrap in a symbol's own coordinate system. An editing layer for a group
+/// holds its members directly, so use those members as the wrap stack in that case.
+pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+    fn apply(node: &Arc<Node>, updates: &mut HashMap<NodeId, Vec<WrapShape>>, refresh: &impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+        if let Some(shapes) = updates.remove(&node.id)
+            && matches!(node.kind, NodeKind::Text(_))
+        {
+            let mut copy = (**node).clone();
+            if let NodeKind::Text(text) = &mut copy.kind {
+                text.wrap = shapes;
+                refresh(text);
+            }
+            return Some(Arc::new(copy));
+        }
+        let mut copy = None;
+        for (i, child) in node.children().into_iter().flatten().enumerate() {
+            if updates.is_empty() {
+                break;
+            }
+            if let Some(child) = apply(child, updates, refresh)
+                && let Some(children) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+        copy.map(Arc::new)
+    }
+
+    let roots = symbol_wrap_roots(art, group);
+    let mut updates = HashMap::new();
+    each_text(roots.iter().map(Arc::as_ref), |n, above| {
+        if let NodeKind::Text(t) = &n.kind {
+            let shapes = shapes_of(t, above);
+            if shapes != t.wrap {
+                updates.insert(n.id, shapes);
+            }
+        }
+    });
+    if updates.is_empty() { None } else { apply(art, &mut updates, &refresh) }
 }

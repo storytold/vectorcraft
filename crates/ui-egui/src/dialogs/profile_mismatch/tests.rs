@@ -25,6 +25,44 @@ fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
     host(app, |h| h.is_open::<D>())
 }
 
+#[test]
+fn a_mismatching_ai_open_asks_which_artwork_to_use_or_cancels() {
+    use vectorcraft_testkit::ai;
+
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let bytes = ai::ai(data.as_bytes(), "1 0 0 rg 105 8 87 84 re f");
+    let mut app = app();
+    let initial = app.session.documents().len();
+    let id = dialog_id(EDITING_DATA_KIND);
+    let ask = |app: &mut VectorcraftApp, name: &str| {
+        let result = crate::io::open_document(app, name, &bytes, None, &json!({})).unwrap();
+        assert_eq!(result["dialog"], EDITING_DATA_KIND);
+        result
+    };
+    let before = vectorcraft_pdf::imports_of(&bytes);
+    ask(&mut app, "first.ai");
+    assert_eq!(ask(&mut app, "keep-pdf.ai")["queued"], true);
+    assert_eq!(ask(&mut app, "cancel.ai")["queued"], true);
+    assert_eq!(top_id(&app), id);
+    assert_eq!(fields(&app, id)["source"], "pdf");
+    assert_eq!(vectorcraft_pdf::imports_of(&bytes) - before, 3, "one import per open while choices are pending");
+
+    answer_cancel(&mut app, id);
+    assert!(answer_ok(&mut app, id));
+    answer_cancel(&mut app, id);
+    assert_eq!(app.session.documents().len(), initial + 1);
+    assert_eq!(app.session.doc().unwrap().doc.title, "keep-pdf.ai");
+    assert_eq!(vectorcraft_pdf::imports_of(&bytes) - before, 3, "keeping PDF and canceling do not import again");
+
+    ask(&mut app, "editable.ai");
+    set_field(&app, id, "source", json!("editable")).unwrap();
+    assert!(answer_ok(&mut app, id));
+    let document = &app.session.doc().unwrap().doc;
+    assert!(document.layers.iter().any(|layer| layer.name.as_deref() == Some("Editable artwork")));
+}
+
 /// The id of the open dialog of type `D`.
 fn open_id<D: StackDialog>(app: &VectorcraftApp) -> DialogId {
     host(app, |h| h.get::<D>().map(|d| d.id())).expect("the dialog is open")
@@ -130,6 +168,79 @@ fn png(rgb: [u8; 3]) -> Vec<u8> {
     let layout = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
     let img = craft_image_codecs::Image::from_raw(8, 8, layout.0, layout.1, [r, g, b, 255].repeat(64)).unwrap();
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// The bytes of the only image of the document in front, a PNG, and whether it has an ICC profile.
+fn only_png(app: &VectorcraftApp) -> (Vec<u8>, bool) {
+    use image::ImageDecoder as _;
+    let images = &app.session.doc().unwrap().doc.images;
+    assert_eq!(images.len(), 1);
+    let bytes = images.values().next().unwrap().bytes.to_vec();
+    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+    let tagged = decoder.icc_profile().unwrap().is_some();
+    (bytes, tagged)
+}
+
+/// An image file asks about the profile it embeds: the question starts on what the policy does with
+/// it, Cancel opens nothing, and OK opens the image as chosen, for that file only. One that embeds
+/// the working space opens at once. The box for a mismatch is on, the RGB policy is Convert to
+/// Working Space, and the working space is sRGB.
+fn an_image_file_asks_about_the_profile_it_embeds(app: &mut VectorcraftApp) {
+    use image::ImageEncoder as _;
+    let tagged = |name: &str| {
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder.set_icc_profile(cms::icc_bytes(name).unwrap().to_vec()).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([100, 160, 100])).write_with_encoder(encoder).unwrap();
+        png
+    };
+    let wide = tagged(cms::WIDE_GAMUT_RGB);
+    let docs = app.session.documents().len();
+    let ask = |app: &mut VectorcraftApp| {
+        let r = crate::io::open_bytes(app, "wide.png", &wide, None).unwrap();
+        assert_eq!(r, json!({ "dialog": OPEN_KIND }));
+        let id = open_id::<ProfileMismatchDialog>(app);
+        assert_eq!(fields(app, id)["action"], "convertToWorking", "the policy's choice comes first");
+        id
+    };
+    let id = ask(app);
+    answer_cancel(app, id);
+    assert!(app.pending_profile_open.is_none() && !is_open::<ProfileMismatchDialog>(app));
+    assert_eq!(app.session.documents().len(), docs, "Cancel opens nothing");
+
+    let id = ask(app);
+    set_field(app, id, "action", json!("useEmbedded")).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    assert!(only_png(app).0 == wide, "kept as the file has it, though the policy converts");
+
+    let id = ask(app);
+    set_field(app, id, "action", json!("discard")).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 2);
+    let (discarded, has_profile) = only_png(app);
+    assert!(!has_profile && discarded != wide, "opened without its profile");
+
+    let r = crate::io::open_bytes(app, "own.png", &tagged(cms::SRGB), None).unwrap();
+    assert!(r.get("index").is_some() && !is_open::<ProfileMismatchDialog>(app), "nothing to ask: {r}");
+    assert_eq!(app.session.documents().len(), docs + 3);
+}
+
+/// An image file without a profile asks about that, and the profile it is assigned goes to the
+/// document and to the image. The box for a missing profile is on, and the RGB policy is Preserve
+/// Embedded Profiles.
+fn an_image_file_without_a_profile_asks_about_it(app: &mut VectorcraftApp) {
+    let docs = app.session.documents().len();
+    let r = crate::io::open_bytes(app, "plain.png", &png([100, 160, 100]), None).unwrap();
+    assert_eq!(r, json!({ "dialog": OPEN_KIND }));
+    let id = open_id::<ProfileMismatchDialog>(app);
+    assert_eq!(fields(app, id)["action"], "leaveAsIs");
+    set_field(app, id, "action", json!("assignProfile")).unwrap();
+    set_field(app, id, "profile", json!(cms::canonical_name(cms::DISPLAY_P3))).unwrap();
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    assert_eq!(rgb_profile(app).as_deref(), Some(cms::DISPLAY_P3));
+    assert!(only_png(app).1, "the image has the profile too");
 }
 
 /// The linked files of a document asked about under automation roots, and confirmed outside them,
@@ -483,14 +594,13 @@ fn paste_asked_before_its_drawing_is_reverted(app: &mut VectorcraftApp) {
     assert!(app.pending_paste.is_none());
 }
 
-/// A drag of the art of the document assigned Display P3 into the active one asks as Paste does:
-/// Cancel drops nothing, and OK drops it as chosen. When the source document's profile changes while
-/// the question is open, OK drops nothing and asks again about the new profile. `count` counts the
-/// active document's objects.
-fn drop_asks_as_paste_does(app: &mut VectorcraftApp, count: impl Fn(&VectorcraftApp) -> usize) {
-    let p3 = Some(cms::DISPLAY_P3);
+/// A drag of the art of the document `source`, which has RGB colors and is assigned Display P3, into
+/// the active one asks as Paste does: Cancel drops nothing, and OK drops it as chosen. When the
+/// source document's profile changes while the question is open, OK drops nothing and asks again
+/// about the new profile. `count` counts the active document's objects.
+fn drop_asks_as_paste_does(app: &mut VectorcraftApp, source: u64, count: impl Fn(&VectorcraftApp) -> usize) {
     let docs = app.session.documents();
-    let at = docs.iter().position(|st| vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc).0.as_deref() == p3).unwrap();
+    let at = docs.iter().position(|st| st.uid == source).unwrap();
     let source = &docs[at];
     let ids: Vec<u64> = source.doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
     let n = ids.len();
@@ -560,6 +670,42 @@ fn a_drop_approval_does_not_copy_restored_source_art() {
     answer_ok(&mut app, paste_id_open());
     let after = app.session.active().unwrap();
     assert_eq!(after.doc.layers[0].children().unwrap().len(), 1, "a fresh approval copies the restored art");
+    assert_eq!(after.history.undo.len(), undo + 1);
+}
+
+/// Undo can free a source node ID for different artwork without changing the document or profile.
+fn a_drop_approval_does_not_copy_source_art_replaced_after_undo() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let first = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = first["id"].as_u64().unwrap();
+    let source = app.session.active().unwrap();
+    let (uid, restores) = (source.uid, source.history_restores);
+    let original = source.doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let drop = json!({"sourceDocument": uid, "ids": [id], "grab": [0, 0], "at": [50, 50]});
+    assert_eq!(app.run(DROP, drop.clone()).unwrap(), json!({"dialog": PASTE_KIND}));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let replacement = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 12, "height": 14})).unwrap();
+    assert_eq!(replacement["id"], json!(id), "Undo frees the old node ID");
+    let source = app.session.active().unwrap();
+    assert_eq!(source.uid, uid);
+    assert_eq!(source.history_restores, restores + 1);
+    assert_ne!(source.doc.node(vectorcraft_doc::NodeId(id)), Some(&original));
+    assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_ok(&mut app, paste_id_open());
+    assert!(app.session.active().unwrap().doc == before, "stale approval leaves the destination intact");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert!(app.pending_paste.is_none());
+    assert_eq!(app.run(DROP, drop).unwrap(), json!({"dialog": PASTE_KIND}));
+    answer_ok(&mut app, paste_id_open());
+    let after = app.session.active().unwrap();
+    assert_eq!(after.doc.layers[0].children().unwrap().len(), 1, "fresh approval still drops the replacement");
     assert_eq!(after.history.undo.len(), undo + 1);
 }
 
@@ -676,9 +822,11 @@ fn opening_and_pasting_ask_about_profiles() {
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
     files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
     a_replaced_context_releases_profile_questions(&tagged);
+    an_image_file_asks_about_the_profile_it_embeds(&mut app);
 
     // Missing Profiles: Ask When Opening, and a profile the list doesn't offer.
     app.run("edit.colorSettings", json!({"askMismatchOpen": false, "askMissingOpen": true, "rgbPolicy": "preserveEmbedded"})).unwrap();
+    an_image_file_without_a_profile_asks_about_it(&mut app);
     crate::io::open_bytes(&mut app, "plain.vectorcraft", &plain, None).unwrap();
     let id = open_id::<ProfileMismatchDialog>(&app);
     assert_eq!(fields(&app, id)["action"], "leaveAsIs");
@@ -689,6 +837,7 @@ fn opening_and_pasting_ask_about_profiles() {
     answer_ok(&mut app, id);
     assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
     assert!(app.session.doc().unwrap().is_dirty(), "assigning changed the document");
+    let assigned = app.session.active().unwrap().uid;
 
     // Profile Mismatches: Ask When Pasting.
     app.run("edit.colorSettings", json!({"askMissingOpen": false, "askMismatchPaste": true})).unwrap();
@@ -709,7 +858,8 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_another_document_is_active(&mut app);
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
-    drop_asks_as_paste_does(&mut app, count);
+    a_drop_approval_does_not_copy_source_art_replaced_after_undo();
+    drop_asks_as_paste_does(&mut app, assigned, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();
     let r = app.run("edit.paste", json!({})).unwrap();

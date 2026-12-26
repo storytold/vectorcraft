@@ -30,6 +30,90 @@ pub const MAX_FILE: usize = 4 << 20;
 /// systems allow, takes up to 765 of them).
 pub const MAX_FILE_NAME: usize = 1024;
 
+/// Most items one panel takes, including the items in folded groups.
+pub const MAX_ITEMS: usize = 500;
+
+/// How deeply the rows and groups of one panel nest.
+pub const MAX_DEPTH: usize = 6;
+
+/// Longest label an explicitly requested numeric slider takes, in characters.
+pub const MAX_SLIDER_LABEL: usize = 256;
+
+/// A panel slider's validated bounds and stepping policy, shared by decoding and rendering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumericSlider {
+    /// A finite, nonempty range. Integer sliders contain only exactly representable whole numbers.
+    pub range: std::ops::RangeInclusive<f64>,
+    /// The explicit step; an integer slider always steps by at least one whole number.
+    pub step: Option<f64>,
+    /// Whether typed values are whole numbers.
+    pub integer: bool,
+}
+
+/// Parses an explicitly requested `widget: "slider"`. Other items retain their existing behavior.
+/// A malformed slider is refused before the host accepts the answer's commands or state.
+pub fn numeric_slider(item: &Value) -> Result<Option<NumericSlider>> {
+    if item.get("widget").and_then(Value::as_str) != Some("slider") {
+        return Ok(None);
+    }
+    let bad = |why: &str| Error::Output(format!("panel slider: {why}"));
+    let integer = match item.get("type").and_then(Value::as_str) {
+        Some("number") => false,
+        Some("int") => true,
+        _ => return Err(bad("only a number or int item can request a slider")),
+    };
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.trim().is_empty() || id.len() > MAX_TARGET || id.chars().any(char::is_control) {
+        return Err(bad("id must be 1-64 printable bytes"));
+    }
+    if let Some(label) = item.get("label") {
+        let label = label.as_str().ok_or_else(|| bad("label must be text"))?;
+        if !label.is_empty() && (label.trim().is_empty() || label.chars().count() > MAX_SLIDER_LABEL || label.chars().any(char::is_control)) {
+            return Err(bad("label must be at most 256 printable characters, or empty to use the id"));
+        }
+    }
+    let bound = |key| item.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| bad("min and max must be finite numbers"));
+    let (mut min, mut max) = (bound("min")?, bound("max")?);
+    if integer {
+        const EXACT_INT: f64 = (1_u64 << 53) as f64;
+        if min < -EXACT_INT || max > EXACT_INT {
+            return Err(bad("an int slider's bounds must be within the exactly representable whole numbers, -2^53 to 2^53"));
+        }
+        min = min.ceil();
+        max = max.floor();
+    }
+    if min >= max || !(max - min).is_finite() {
+        return Err(bad("min and max must hold a finite increasing range; an int slider needs at least two whole numbers"));
+    }
+    let step = match item.get("step") {
+        None => integer.then_some(1.0),
+        Some(value) => {
+            let step = value.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| bad("step must be a finite positive number"))?;
+            Some(if integer { step.round().max(1.0) } else { step })
+        }
+    };
+    if step.is_some_and(|step| !((max - min) / step).is_finite()) {
+        return Err(bad("step is too small for the range"));
+    }
+    Ok(Some(NumericSlider { range: min..=max, step, integer }))
+}
+
+/// Validates new slider descriptions only among the items the existing renderer takes.
+fn validate_sliders(parent: &Value, depth: usize, budget: &mut usize) -> Result<()> {
+    let Some(items) = parent.get("items").and_then(Value::as_array) else { return Ok(()) };
+    for item in items {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        numeric_slider(item)?;
+        if depth < MAX_DEPTH && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group")) {
+            validate_sliders(item, depth + 1, budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// What happened in a panel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -43,17 +127,22 @@ pub enum Event {
     /// base64 encoded. The host reads the file and checks the base64 (this crate has no base64 of
     /// its own); the plug-in never learns where the file is.
     File { target: String, name: String, data_base64: String },
-    /// The selection changed: another document came to the front, or other objects were selected.
+    /// The selection changed: another document came to the front, or other objects, or other
+    /// anchors or segments of them, were selected.
     /// Only a panel that asks for it in its manifest ([`crate::PanelEvent::Selection`]) is sent it,
     /// and its answer runs no commands (the host refuses them): commands that select would send it
     /// again.
     Selection,
+    /// The active document or its settled persistent content changed. Its answer runs no commands.
+    Document,
+    /// The interface theme changed. Its answer runs no commands.
+    Theme { dark: bool },
 }
 
 impl Event {
     /// The event `v` describes: `{"type": "open"}`, `{"type": "click", "target"}`,
     /// `{"type": "change", "target", "value"}`, `{"type": "file", "target", "name", "dataBase64"}`
-    /// or `{"type": "selection"}`.
+    /// `{"type": "selection"}`, `{"type": "document"}` or `{"type": "theme", "dark"}`.
     pub fn parse(v: &Value) -> std::result::Result<Event, String> {
         let target = || match v.get("target").and_then(Value::as_str) {
             Some(t) if !t.is_empty() && t.len() <= MAX_TARGET => Ok(t.to_string()),
@@ -78,7 +167,12 @@ impl Event {
                 Ok(Event::File { target, name, data_base64 })
             }
             Some("selection") => Ok(Event::Selection),
-            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\" or \"selection\"".into()),
+            Some("document") => Ok(Event::Document),
+            Some("theme") => {
+                let dark = v.get("dark").and_then(Value::as_bool).ok_or_else(|| "`event.dark` must be a boolean".to_string())?;
+                Ok(Event::Theme { dark })
+            }
+            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\", \"selection\", \"document\" or \"theme\"".into()),
         }
     }
 
@@ -90,6 +184,8 @@ impl Event {
             Event::Change { target, value } => json!({"type": "change", "target": target, "value": value}),
             Event::File { target, name, data_base64 } => json!({"type": "file", "target": target, "name": name, "dataBase64": data_base64}),
             Event::Selection => json!({"type": "selection"}),
+            Event::Document => json!({"type": "document"}),
+            Event::Theme { dark } => json!({"type": "theme", "dark": dark}),
         }
     }
 }
@@ -104,8 +200,10 @@ pub struct Given<'a> {
     pub values: &'a Value,
     /// The document and the ids of the selected objects (`None` without a document, or without
     /// `doc.read`): the panel is given their paths and compound paths as a filter is given them
-    /// ([`crate::objects::encode_input_with`]), within what is left of its input allowance.
+    /// ([`crate::objects::encode_input_picked`]), within what is left of its input allowance.
     pub objects: Option<(&'a vectorcraft_doc::Document, &'a [vectorcraft_doc::NodeId])>,
+    /// The document's selection, whose picked anchors and segments the objects come with.
+    pub selection: Option<&'a vectorcraft_doc::Selection>,
     /// What it keeps with the active document (`null` without one, or when it keeps nothing).
     pub document_data: Value,
 }
@@ -153,7 +251,7 @@ fn input(given: &Given, capacity: usize) -> Result<Vec<u8>> {
     // closing `}`, the list and `,"objects":` add 13 to it.
     let room = capacity.saturating_sub(input.len()).saturating_add(1);
     let objects = match given.objects {
-        Some((doc, ids)) => crate::objects::encode_input_with(doc, ids, &[], room)?.0,
+        Some((doc, ids)) => crate::objects::encode_input_picked(doc, ids, &[], given.selection, room)?.0,
         None => b"{\"objects\":[]}".to_vec(),
     };
     // `{"objects":[…]}` becomes the last member of the input.
@@ -173,6 +271,8 @@ pub fn decode(bytes: &[u8]) -> Result<Answer> {
         return Err(e);
     }
     let panel = v.get("panel").filter(|p| p.is_object()).cloned().ok_or_else(|| Error::Output("expected {\"panel\": {…}}".into()))?;
+    let mut budget = MAX_ITEMS;
+    validate_sliders(&panel, 0, &mut budget)?;
     let state = v.get("state").cloned();
     if let Some(s) = &state {
         let size = serde_json::to_vec(s).map_or(usize::MAX, |b| b.len());
@@ -291,6 +391,54 @@ mod tests {
         assert!(matches!(decode(json!({"panel": {}, "commands": many}).to_string().as_bytes()), Err(Error::Output(_))));
     }
 
+    /// An explicitly requested slider is validated before the answer can carry commands or state into the host.
+    #[test]
+    fn malformed_numeric_sliders_are_refused_before_an_answer_is_accepted() {
+        let item = json!({"type": "number", "id": "amount", "label": "Amount", "widget": "slider", "min": 0, "max": 10});
+        let output = |item: Value| {
+            json!({"panel": {"items": [{"type": "group", "label": "Folded", "open": false, "items": [item]}]},
+                "state": {"approved": true}, "commands": [{"command": "shape.rectangle"}]})
+            .to_string()
+        };
+        assert!(decode(output(item.clone()).as_bytes()).is_ok(), "the ordinary declared numeric slider is a valid control");
+        let mut plain = item.clone();
+        plain.as_object_mut().unwrap().remove("widget");
+        plain["min"] = json!(10);
+        plain["max"] = json!(1);
+        assert!(decode(output(plain).as_bytes()).is_ok(), "existing number-only rows retain their previous range contract");
+        let mut accepted = Vec::new();
+        for (key, bad) in [
+            ("type", json!("string")),
+            ("id", json!("")),
+            ("id", json!("x".repeat(MAX_TARGET + 1))),
+            ("label", json!("x".repeat(257))),
+            ("min", Value::Null),
+            ("min", json!(10)),
+            ("min", json!(11)),
+            ("step", json!(0)),
+            ("step", json!(-1)),
+            ("step", json!(1e-310)),
+            ("step", json!("fast")),
+        ] {
+            let mut invalid = item.clone();
+            let case = format!("{key}={bad}");
+            invalid[key] = bad;
+            if decode(output(invalid).as_bytes()).is_ok() {
+                accepted.push(case);
+            }
+        }
+        for (min, max) in [(-1e308, 1e308), (1.2, 1.8), (1.2, 2.8), (1e20, 2e20)] {
+            let mut invalid = item.clone();
+            invalid["type"] = json!(if min == -1e308 { "number" } else { "int" });
+            invalid["min"] = json!(min);
+            invalid["max"] = json!(max);
+            if decode(output(invalid).as_bytes()).is_ok() {
+                accepted.push(format!("range={min}..{max}"));
+            }
+        }
+        assert!(accepted.is_empty(), "unusable numeric sliders became executable answers: {accepted:?}");
+    }
+
     /// The input carries the event, state, values and selected paths; a selection past the input
     /// allowance is a limit error, not an input that is cut short or built whole first.
     #[test]
@@ -308,7 +456,7 @@ mod tests {
             })
             .collect();
         let (event, state, values) = (Event::Open, json!({"k": 1}), json!({"width": 40}));
-        let given = Given { event: &event, state: &state, values: &values, objects: Some((&d, &ids)), document_data: Value::Null };
+        let given = Given { event: &event, state: &state, values: &values, objects: Some((&d, &ids)), selection: None, document_data: Value::Null };
         let whole = input(&given, usize::MAX).unwrap();
         let v: Value = serde_json::from_slice(&whole).unwrap();
         assert_eq!((&v["event"], &v["state"], &v["values"]), (&json!({"type": "open"}), &state, &values));

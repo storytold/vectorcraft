@@ -1,0 +1,1 @@
+In a CMYK document, the Color Picker opened from the Properties panel's Line Color, Extension Line Color, or Text Color swatch previews its swatches through the profiles of the document it opened in, also while another document is in front.

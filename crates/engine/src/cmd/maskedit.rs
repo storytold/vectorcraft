@@ -254,31 +254,46 @@ pub(crate) fn follow_history(st: &mut crate::DocState, was: Option<NodeId>) {
     }
 }
 
-/// Write the editing layer's art into the object's mask (called after every edit). Leaves the
-/// mode when the object or the layer is gone (e.g. deleted).
-pub(crate) fn sync(d: &mut Document) {
+/// Close a mask editor whose host, mask or editing layer was removed by the current edit.
+pub(crate) fn discard_invalid_editor(d: &mut Document) {
     let Some(me) = d.mask_edit else { return };
+    if d.node(me.layer).and_then(Node::children).is_none() || d.node(me.object).is_none_or(|n| n.extras().mask.is_none()) {
+        d.mask_edit = None;
+        let _ = d.remove_edit_layer(me.layer);
+    }
+}
+
+/// Write the editing layer's art into the object's mask (called after every edit). Leaves the
+/// mode when the object or the layer is gone (e.g. deleted). Returns whether mask art changed.
+pub(crate) fn sync(d: &mut Document) -> bool {
+    discard_invalid_editor(d);
+    let Some(me) = d.mask_edit else { return false };
     // The layer's art: ruler guides on it are not part of the mask.
     let art: Option<Vec<Arc<Node>>> =
         d.node(me.layer).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect());
-    let (Some(art), true) = (art, d.node(me.object).is_some_and(|n| n.extras().mask.is_some())) else {
-        d.mask_edit = None;
-        let _ = d.remove_edit_layer(me.layer);
-        return;
-    };
+    let stored = d.node(me.object).and_then(|n| n.extras().mask.as_deref());
+    let (Some(art), Some(stored)) = (art, stored) else { return false };
     let new_art = match art.as_slice() {
+        [one] if Arc::ptr_eq(&stored.art, one) => return false,
         [one] => one.clone(),
         // Several objects (or none): a group, so the mask keeps one art node.
-        many => Arc::new(mask_group(many.to_vec())),
+        many => {
+            if is_mask_group(&stored.art)
+                && stored
+                    .art
+                    .children()
+                    .is_some_and(|children| children.len() == many.len() && children.iter().zip(many).all(|(a, b)| Arc::ptr_eq(a, b)))
+            {
+                return false;
+            }
+            Arc::new(mask_group(art))
+        }
     };
-    if let Some(m) = d.node(me.object).and_then(|n| n.extras().mask.as_ref())
-        && Arc::ptr_eq(&m.art, &new_art)
-    {
-        return;
-    }
     if let Some(m) = d.node_mut(me.object).and_then(|n| n.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = new_art;
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

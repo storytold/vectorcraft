@@ -1,0 +1,1 @@
+The font menus and font fields draw a sample at a variable font's axis coordinates when one of its axis tags breaks the OpenType tag rules, such as a tag that starts with a space, instead of closing the app.

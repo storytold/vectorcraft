@@ -408,6 +408,176 @@ fn export_as_with_a_range_then_png_options_writes_one_file_per_artboard() {
     assert!(img.pixels().all(|p| p[3] == 0 || p[3] == 255), "no anti-aliasing");
 }
 
+/// Export As promises one file named after each chosen artboard, even if the range names only one.
+#[test]
+fn export_as_single_artboard_suggests_the_artboard_name() {
+    let (mut app, written) = app(3);
+    app.session.active_mut().unwrap().path = Some("/source/Logo.vectorcraft".into());
+    app.run("artboard.setProps", json!({"index": 2, "name": "Hero / Wide"})).unwrap();
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "range": "3"})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+    assert_eq!(fields(&app)["path"], "/out/Logo-Hero---Wide.png");
+    assert!(written.borrow().is_empty());
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/Logo-Hero---Wide.png"]);
+}
+
+/// The embedded web host must receive a complete extension, even for a long artboard name.
+#[test]
+fn export_as_single_artboard_keeps_the_extension_on_long_web_names() {
+    for board in ["A".repeat(300), "界".repeat(300)] {
+        let written = Written::default();
+        let w = written.clone();
+        let services = Services {
+            host_bridge: true,
+            download: Some(Box::new(move |name, bytes| {
+                w.borrow_mut().push((name.to_string(), bytes.to_vec()));
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
+        app.run("artboard.setProps", json!({"index": 0, "name": board})).unwrap();
+        app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "range": "1"})).unwrap();
+        confirm(&mut app);
+        assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+        confirm(&mut app);
+        let written = written.borrow();
+        let [(name, bytes)] = written.as_slice() else { panic!("one PNG download") };
+        assert!(name.starts_with("Untitled-1-"), "{name}");
+        assert_eq!(crate::io::host_file_name(name).as_deref(), Some(name.as_str()), "the host must not truncate the download name");
+        assert!(name.ends_with(".png"), "{name}");
+        assert_eq!(rgba(bytes).dimensions(), (60, 40));
+    }
+}
+
+/// All on a one-artboard document uses the same suggestion, but the name remains editable.
+#[test]
+fn export_as_single_artboard_respects_an_edited_file_name() {
+    let (mut app, written) = app_saving(1, |pick| {
+        assert_eq!(pick.file_name.as_deref(), Some("Untitled-1-Artboard-1.png"));
+        "/out/Custom.png".into()
+    });
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+    assert_eq!(fields(&app)["path"], "/out/Custom.png");
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/Custom.png"]);
+}
+
+#[test]
+fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separate() {
+    let (mut app, written) = app(2);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "jpg", "useArtboards": true, "range": "2"})).unwrap();
+    set(&mut app, "quality", json!(60));
+    set(&mut app, "format", json!("png"));
+    assert!(try_set(&mut app, "quality", json!(50)).is_err());
+    assert_eq!(fields(&app)["background"], "transparent");
+    set(&mut app, "ppi", json!(144));
+    set(&mut app, "interlaced", json!(true));
+    confirm(&mut app);
+    assert!(kind(&app).is_none(), "a raster options dialog no longer follows");
+    assert_eq!(names(&written), ["/out/Untitled-1-Artboard-2.png"]);
+    let png = &written.borrow()[0].1;
+    assert_eq!(png[28], 1, "interlaced");
+    assert_eq!(rgba(png).dimensions(), (120, 80), "144 ppi");
+}
+
+#[test]
+fn inline_raster_batch_checks_the_rows_of_the_new_format_atomically() {
+    let (mut app, written) = app(1);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "jpg", "useArtboards": true})).unwrap();
+
+    let batch = |app: &VectorcraftApp, last: Value| {
+        on_top(app, |host, _, id| {
+            super::export_as::set_inline_batch(
+                host,
+                &json!({"dialog": id.value().to_string(), "fields": [{"field": "format", "value": "png"}, last]}),
+            )
+            .expect("the inline dialog handled the batch")
+        })
+        .expect("the dialog is open")
+    };
+    set(&mut app, "quality", json!(60));
+    let before = fields(&app);
+    assert!(batch(&app, json!({"field": "quality", "value": 50})).is_err());
+    assert_eq!(fields(&app), before, "a rejected batch leaves the prior format and quality intact");
+
+    batch(&app, json!({"field": "interlaced", "value": true})).unwrap();
+    assert_eq!(fields(&app)["format"], "png");
+    assert_eq!(fields(&app)["interlaced"], true);
+    confirm(&mut app);
+    assert_eq!(written.borrow()[0].1[28], 1, "the file uses the option set with the format");
+}
+
+#[test]
+fn inline_raster_batch_retires_a_named_resolution_draft_at_the_same_value() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let (app, _) = app(1);
+    // The panel gives the app its own window, so the dialog opens after it.
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    panel.app().run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "__otherPpi", json!(true));
+    set(&mut panel.app(), "ppi", json!(100.0));
+    panel.frame();
+    let stored = fields(&panel.app())["ppi"].clone();
+    // Whether OK files its answer: a typed text that is not a number holds it back.
+    let ok_files = |panel: &crate::tests::panel_harness::Panel| {
+        on_top(&panel.app(), |host, ctx, id| {
+            host.confirm_by_id(ctx, id);
+            matches!(host.held_state(id), Some(HeldOk::Waiting))
+        })
+        .expect("the dialog is open")
+    };
+    panel.click_role("Resolution:", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("x");
+    assert_eq!(fields(&panel.app())["ppi"], stored, "the typed text leaves the stored resolution as it was");
+    assert!(!ok_files(&panel), "the typed text is still a draft");
+
+    on_top(&panel.app(), |host, _, id| {
+        super::export_as::set_inline_batch(
+            host,
+            &json!({"dialog": id.value().to_string(), "fields": [
+                {"field": "ppi", "value": stored},
+                {"field": "interlaced", "value": true},
+            ]}),
+        )
+        .expect("the inline dialog handled the batch")
+        .unwrap();
+    })
+    .expect("the dialog is open");
+    panel.frame();
+    assert_eq!(fields(&panel.app())["ppi"], stored);
+    assert_eq!(fields(&panel.app())["interlaced"], true);
+    assert_eq!(fields(&panel.app())["__otherPpi"], true, "the Other row stays selected");
+    assert!(ok_files(&panel), "the batch dropped the draft of the field it named");
+}
+
+#[test]
+fn cancelling_the_inline_raster_destination_leaves_export_defaults_untouched() {
+    let (mut app, written) = app(1);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "webp", "useArtboards": true})).unwrap();
+    on_save(|_| None);
+    confirm(&mut app);
+    assert!(written.borrow().is_empty());
+    assert!(app.ui.export_as_last.is_none());
+    app.run("file.exportAs", json!({"format": "pdf"})).unwrap();
+    assert!(try_set(&mut app, "ppi", json!(144)).is_err(), "PDF retains its own options");
+}
+
 #[test]
 fn a_bad_range_keeps_export_as_open() {
     let (mut app, written) = app(2);
@@ -593,7 +763,8 @@ fn export_as_writes_only_the_chosen_artboard_in_every_format() {
                 confirm(&mut app);
             }
             assert!(kind(&app).is_none(), "{format} {range}: every dialog confirmed");
-            assert_eq!(names(&written), [format!("/out/Untitled-1.{format}")], "{format} {range}");
+            let expected = if format == "png" { format!("/out/Untitled-1-Artboard-{range}.{format}") } else { format!("/out/Untitled-1.{format}") };
+            assert_eq!(names(&written), [expected], "{format} {range}");
             if !ellipse.is_empty() {
                 let text = String::from_utf8_lossy(&written.borrow()[0].1).into_owned();
                 assert_eq!(text.contains(ellipse), on, "{format} {range}: {text}");
@@ -666,4 +837,82 @@ fn export_as_cannot_use_a_destination_selected_after_native_revert() {
     assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
     try_confirm(&mut app).unwrap();
     assert_eq!(names(&written), ["/output/Fresh.png"]);
+}
+
+#[test]
+fn export_as_remembers_only_successful_choices_and_resets_the_numbered_range() {
+    let (mut app, written) = app(3);
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert!(app.ui.export_as_last.is_none());
+    cancel(&mut app);
+    assert!(written.borrow().is_empty());
+
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("jpgOptions"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), 1);
+
+    app.run("file.exportAs", json!({})).unwrap();
+    assert_eq!(fields(&app)["format"], "jpg");
+    assert_eq!(fields(&app)["useArtboards"], true);
+    assert_eq!(fields(&app)["range"], "1-3");
+    cancel(&mut app);
+
+    app.run("file.exportAs", json!({"format":"png","useArtboards":false})).unwrap();
+    assert_eq!(fields(&app)["format"], "png");
+    assert_eq!(fields(&app)["useArtboards"], false);
+    cancel(&mut app);
+    assert_eq!(app.ui.export_as_last.as_ref().unwrap().format, "jpg");
+}
+
+#[test]
+fn export_as_refuses_artboard_choices_of_the_wrong_type() {
+    let (mut app, _) = app(3);
+    for (params, reason) in [
+        (json!({"useArtboards": "false"}), "`useArtboards` must be true or false"),
+        (json!({"useArtboards": true, "range": 2}), "`range` must be a string"),
+    ] {
+        assert_eq!(app.run("file.exportAs", params), Err(reason.into()));
+        assert_eq!(kind(&app), None);
+    }
+}
+
+/// An Export As that asks before it replaces files carries its scope through the answer: SVG Options confirmed meanwhile stay.
+#[test]
+fn svg_options_confirmed_while_an_export_asks_stay_the_default() {
+    use super::export_as::{Scope, scoped};
+    for confirmed_meanwhile in [true, false] {
+        let (mut app, written) = app(2);
+        app.session.prefs.background_export = false;
+        app.services.exists = Some(std::sync::Arc::new(|_: &str| true));
+        app.ui.svg_options = json!({"decimals": 5});
+        let scope = Scope::new(&app, true);
+        let params = json!({"path": "/out/Art.svg", "svg": {"decimals": 1, "useArtboards": true, "range": "1-2"}});
+        let asked = scoped(&mut app, Some(scope), |app| app.run("file.export.svg", params)).unwrap();
+        assert_eq!(asked["pending"], super::confirm::REPLACE_FILES);
+        assert!(written.borrow().is_empty());
+        if confirmed_meanwhile {
+            // What OK of SVG Options opened by another command does.
+            app.ui.svg_options_generation += 1;
+        }
+        confirm(&mut app);
+        assert!(!written.borrow().is_empty(), "the answer writes the files");
+        assert_eq!(app.ui.svg_options["decimals"], if confirmed_meanwhile { 5 } else { 1 });
+    }
+}
+
+#[test]
+fn an_export_started_while_another_writes_is_the_one_remembered() {
+    use super::export_as::{Scope, record_write, remember};
+    let (mut app, _) = app(1);
+    let (slow, quick) = (Some(Scope::new(&app, true)), Some(Scope::new(&app, false)));
+    // The second write runs to its end inside the first one, which it must not wait for.
+    let (inner, outer) = record_write(slow, || record_write(quick, || Ok::<_, String>(()))).unwrap();
+    let (first, second) = (outer.unwrap(), inner.1.unwrap());
+    remember(&mut app, quick, "txt", second);
+    remember(&mut app, slow, "svg", first);
+    let last = app.ui.export_as_last.as_ref().unwrap();
+    assert_eq!((last.format.as_str(), last.use_artboards), ("txt", false));
 }

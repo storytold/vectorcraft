@@ -23,14 +23,29 @@ macro_rules! tl {
     };
 }
 
+/// A UI string literal kept in English here, for code that translates it where it is drawn, as
+/// [`i18n::note`] does. The untranslated report lists it with the `tl!` literals.
+macro_rules! tl_later {
+    ($s:literal) => {
+        $s
+    };
+}
+
 pub mod addons;
 /// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+/// Apple events from other programs, for the macOS app (AppleScript).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod apple_events;
+pub mod application_frame;
+pub mod artcraft_account;
+pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
+mod caught;
 pub mod chrome;
 pub mod community;
 pub mod control;
@@ -47,6 +62,10 @@ pub mod export_progress;
 mod fields;
 mod file_asks;
 pub mod find_font;
+/// Downloads into the Craft apps' shared font store (desktop: the web has no store).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_downloads;
+pub mod font_library;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -64,6 +83,7 @@ pub mod menus;
 pub mod opening;
 mod original_editor;
 pub mod os_window;
+pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
@@ -76,6 +96,7 @@ pub mod place;
 pub mod placing;
 pub mod plugin_runs;
 pub mod prefs_dialog;
+mod preset_keys;
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -91,6 +112,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
+mod tab_picks;
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -133,7 +155,8 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
 pub use services::{DownloadFn, ExistsFn, Inbox, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn};
@@ -158,15 +181,20 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
-    pub canvas: CanvasCache,
+    /// What the canvas keeps between frames. Boxed: it is large, and this struct can lie on the stack.
+    pub canvas: Box<CanvasCache>,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
     pub perf: Perf,
+    /// The parts of the main window's last finished frame, which `ui.inspect` reports.
+    pub(crate) spans: caches::FrameSpans,
+    /// The panics caught while the window drew, and the parts of it that stopped for them.
+    pub(crate) caught: caught::Caught,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
-    /// macOS: the room the app bar keeps at its left for the window buttons over it, in points
-    /// (0 where the OS draws no buttons over the app bar).
+    /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the
+    /// interface's points (0 where the host centers none, and the title bar keeps its own room).
     pub titlebar_inset: f32,
     /// Last applied effect (Effect → Apply Last Effect).
     pub last_effect: Option<(String, serde_json::Value)>,
@@ -185,7 +213,8 @@ pub struct VectorcraftApp {
     run_count: u64,
     /// The control channel's requests and their replies, while the host opened one.
     pub(crate) channel: Option<ControlChannel>,
-    /// A `ui.pointer` or `ui.tool.select` held until the synthetic input sent before it reached the tool.
+    /// A control request held for a later frame, such as a `ui.pointer` or `ui.tool.select` held until the synthetic
+    /// input sent before it reached the tool ([`VectorcraftApp::run_control`]).
     deferred_control: Option<ControlRequest>,
     /// The dialog that the request [`control::handle`] answered last set with `action: "confirm"`, when that confirm
     /// filed the dialog's held OK: its reply shows it as `dialog` ([`control::HeldConfirm`]).
@@ -195,6 +224,8 @@ pub struct VectorcraftApp {
     pub(crate) held_before: control::Hiding,
     /// The confirms whose replies wait for the app's answer to a dialog's held OK.
     pub(crate) held_confirms: Vec<control::HeldConfirm>,
+    /// What the control requests left to the dialog pumps ([`Self::with_dialog_origin`]).
+    dialog_work: app::DialogWork,
     /// Where a control-channel Rotate View drag began, kept between its requests.
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
@@ -231,6 +262,9 @@ pub struct VectorcraftApp {
     /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
     /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
+    /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
+    /// ([`Self::set_frame_phase`]).
+    pub(crate) frame: application_frame::FrameState,
     /// The graphics adapter the window renders with ("name (backend)"), as the host reports it:
     /// shown in Help › About and `ui.inspect` for GPU bug reports. `None` when unknown.
     pub graphics_adapter: Option<String>,
@@ -273,13 +307,35 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
+    pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
+    pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_account: artcraft_account::Runtime,
+    /// The font list and the font download running ([`font_downloads`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fonts_panel: panels::fonts::Runtime,
+    /// The user's font library, whose marks the font menu filters by ([`font_library`]). The web has none.
+    pub(crate) font_library: font_library::Runtime,
+    /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) similar_fonts: panels::retype::similar::Similar,
+    /// Save Changes to File Automatically's timer ([`autosave`]).
+    pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
     pub(crate) closing: Option<unsaved::Closing>,
+    /// The closes put off until files being written in the background are done.
+    pub(crate) close_waits: unsaved::Waiting,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
@@ -304,6 +360,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// What the latest gesture in progress of a corner field has set on its corners.
+    pub(crate) corner_edit: Option<panels::CornerEdit>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The next command on the text the Type tool edits is the preview of a field's gesture
@@ -319,6 +377,8 @@ pub struct VectorcraftApp {
     pub(crate) three_d_dialog: Option<dialogs::three_d::Session>,
     /// The 3D and Materials panel's model.
     pub(crate) three_d: panels::three_d::Model,
+    /// The Export As run in progress; `None` outside Export As.
+    pub(crate) export_as_scope: Option<dialogs::export_as::Scope>,
     /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
     /// The open Cut dialog's last preview, while the dialog is open.
@@ -357,6 +417,8 @@ pub struct VectorcraftApp {
     pub(crate) para_style_preview: dialogs::char_style_options::Preview,
     /// The Justification dialog, while it is open.
     pub(crate) justification: Option<dialogs::justification::Open>,
+    /// The Warichu Settings dialog, while it is open.
+    pub(crate) warichu: Option<dialogs::warichu::Open>,
     /// The Bullets and Numbering dialog's live preview.
     pub(crate) bullets_preview: Option<dialogs::bullets_numbering::Preview>,
     /// The paste that waits for the answer to its colour profile question.
@@ -385,15 +447,23 @@ pub struct VectorcraftApp {
     /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
+    /// The Apple events other programs sent and those not answered yet ([`Self::with_apple_events`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) apple_events: apple_events::AppleEvents,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
+    /// The files File › Open asks import options for: the one asked about and those that wait for
+    /// its dialog to close. Kept out of [`UiState`], which the preferences saver copies: it holds
+    /// whole files.
+    pub(crate) import_opens: dialogs::import_opens::ImportOpens,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,
@@ -425,40 +495,46 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, true)
+        self.dialog_open(OpenFilter::Modal, true, false)
     }
 
     /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
     /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks, false)
+        self.dialog_open(OpenFilter::Asks, false, false)
     }
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
-    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// Options, the import options of a file that waits for another one's) wait their turn while this is true, so they
+    /// open while a panel shows in a flyout (#11411). The startup
     /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
     /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
     /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
     /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
     /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, false)
+        self.dialog_open(OpenFilter::Modal, false, false)
+    }
+
+    /// A delivered menu-bar command may run before the menu's popup leaves the last-pass overlay stack.
+    /// Actual modal layers, pending app modals and other popups still have the keys.
+    pub(crate) fn dialog_has_keys_for_menu_pick(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false, true)
     }
 
     /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
-    /// panel body shows in (an icon column's flyout) is left out.
-    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
-        // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-        let popup = |ctx: &egui::Context| {
-            overlay::top(ctx)
-                .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
-        };
-        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
-            || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
+    /// panel body shows in (an icon column's flyout) is left out. `menu_pick` leaves out the menu bar's own popup family.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool, menu_pick: bool) -> bool {
+        let left_out: &[egui::Id] = if flyouts { &[] } else { panel_docking::panel_layers(self) };
+        self.ui_ctx.as_ref().is_some_and(|ctx| layer_open_for(ctx, filter, left_out, menu_pick)) || self.modal_pending()
+    }
+
+    /// Whether the dialog host has a modal dialog open, drawn yet or not.
+    pub(crate) fn modal_pending(&self) -> bool {
+        self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }
 
     /// The background job service: the one the window's host installed, the app's own host (the one
@@ -477,4 +553,21 @@ impl VectorcraftApp {
     pub(crate) fn files_host(&self) -> Arc<Host> {
         self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
     }
+}
+
+/// Whether the last pass showed a layer matching the filter, or a popup that is not one of `left_out` on top.
+pub(crate) fn layer_open(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id]) -> bool {
+    layer_open_for(ctx, filter, left_out, false)
+}
+
+fn layer_open_for(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id], menu_pick: bool) -> bool {
+    // A delivered menu command leaves out the entire menu family, but other popups still own keys.
+    if menu_pick {
+        return overlay::any_open(ctx, filter)
+            || overlay::open_popups(ctx).iter().any(|(id, _, _)| !left_out.contains(id) && !craft::ui::menu::bar::owns_popup(ctx, *id));
+    }
+    // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
+    let popup =
+        || overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup && !left_out.contains(&e.id));
+    overlay::any_open(ctx, filter) || popup()
 }

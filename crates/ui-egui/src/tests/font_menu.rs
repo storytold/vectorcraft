@@ -7,7 +7,9 @@ use vectorcraft_engine::Session;
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
-use crate::font_menu::{PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text};
+use crate::font_menu::{
+    PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text, selected_text,
+};
 
 /// The owner every test preview is made by.
 fn owner() -> egui::Id {
@@ -48,31 +50,188 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
 }
 
+/// A font that no character takes is not a recent font: the text has it already, or Missing Glyph Protection keeps
+/// every letter in its font. A font chosen for empty text is one, since the text is then typed in it, and so is one
+/// that draws the capitals of All Caps. New type records a font when its family changes.
+#[test]
+fn a_font_no_character_takes_is_not_recent() {
+    const SHORT: &str = "Recent Fonts Without Letters 5207";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let info = vectorcraft_text::FileFontInfo { family: SHORT.into(), style: "Regular".into(), ..Default::default() };
+    let glyphs = ['7', 'Q', ' '].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).expect("the test font builds"));
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    // A private use character that neither font has, and a zero-width space.
+    let text = "no letters\nhere\u{200b} \u{f8a7}";
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": text, "font": "Inter"})).unwrap()["id"].clone();
+    let empty = app.run("text.create", json!({"x": 20, "y": 150, "text": "a", "font": "Inter"})).unwrap()["id"].clone();
+    app.run("text.setText", json!({"ids": [empty], "text": ""})).unwrap();
+    for (command, params) in [
+        ("text.setStyle", json!({"ids": [id], "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id, empty], "font": SHORT})),
+        ("text.setRangeStyle", json!({"id": id, "font": SHORT})),
+        ("text.keepFont", json!({"id": id, "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter"})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter", "style": "Bold"})),
+        ("text.setRangeStyle", json!({"id": id, "font": "Inter"})),
+        ("text.keepFont", json!({"id": id, "font": "Inter"})),
+    ] {
+        // Protection leaves the spaces in the new font, so each command starts from text all in Inter.
+        app.session.execute("text.setStyle", &json!({"ids": [id, empty], "font": "Inter", "style": "Regular"})).unwrap();
+        assert_eq!(app.run(command, params.clone()).unwrap()["fontChanged"], false, "{command} {params}");
+        assert!(app.recent_fonts().is_empty(), "{command} {params}: {:?}", app.recent_fonts());
+    }
+
+    app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "7"})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), [SHORT], "one character took it");
+    app.run("text.setText", json!({"ids": [id], "text": ""})).unwrap();
+    assert_eq!(app.run("text.setRangeStyle", json!({"id": id, "font": "Source Serif 4"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", SHORT]);
+    assert!(app.run("text.setStyle", json!({"ids": [id], "size": 20})).unwrap().get("fontChanged").is_none(), "no font given");
+
+    app.run("text.setText", json!({"ids": [id], "text": "q-"})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "allCaps": true})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true, "the font draws the capital");
+    assert_eq!(app.recent_fonts(), [SHORT, "Source Serif 4"]);
+
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "Inter"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Inter", SHORT, "Source Serif 4"]);
+    app.run("text.newTypeStyle", json!({"font": "JetBrains Mono"})).unwrap();
+    app.ui.recent_fonts.clear();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "JetBrains Mono", "style": "Bold"})).unwrap()["fontChanged"], false);
+    assert!(app.recent_fonts().is_empty(), "another style of the same family");
+}
+
+/// The steps of a batch, which is also how an action plays, list the fonts that text took, the last step's first. A
+/// discarded batch lists none.
+#[test]
+fn a_batch_lists_the_fonts_its_steps_applied() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Batch", "font": "Inter"})).unwrap()["id"].clone();
+
+    let discarded = json!({"discard": true, "commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}}]});
+    assert_eq!(app.run("command.batch", discarded).unwrap()["results"][0]["fontChanged"], true);
+    assert_eq!(font_of(&app, id.as_u64().unwrap()), "Inter");
+    assert!(app.recent_fonts().is_empty(), "{:?}", app.recent_fonts());
+
+    let steps = json!({"commands": [
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}},
+        {"command": "text.keepFont", "params": {"id": id, "font": "JetBrains Mono"}},
+        {"command": "text.setRangeStyle", "params": {"id": id, "font": "Inter"}},
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Inter", "style": "Bold"}},
+        {"command": "select.none"},
+        {"command": "text.newTypeStyle", "params": {"font": "Source Serif 4"}},
+    ]});
+    let reply = app.run("command.batch", steps).unwrap();
+    assert_eq!(reply["results"][3]["fontChanged"], false, "{reply}");
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", "Inter", "JetBrains Mono"]);
+
+    app.ui.recent_fonts.clear();
+    let unchanged = json!({"commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Inter"}}]});
+    app.run("command.batch", unchanged).unwrap();
+    assert!(app.recent_fonts().is_empty(), "the text is in that font already");
+
+    // A composite font is available only while its document is in front.
+    const COMPOSITE: &str = "Recent Fonts Composite 5207";
+    let parts = json!({"name": COMPOSITE, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "JetBrains Mono"}}});
+    app.run("type.compositeFonts.set", json!({"fonts": [parts]})).unwrap();
+    let switches = json!({"commands": [
+        {"command": "text.replaceFont", "params": {"from": {"family": "Inter"}, "to": {"family": COMPOSITE}}},
+        {"command": "file.new"},
+    ]});
+    app.run("command.batch", switches).unwrap();
+    assert_eq!(FontDb::global().stored_family(COMPOSITE, "Regular"), None);
+    assert_eq!(app.recent_fonts(), [COMPOSITE]);
+}
+
+#[test]
+fn the_font_sample_text_choice_is_shared_and_saved() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let before = picker_settings(&app);
+    assert!(before.sample_text.is_none());
+    let mut after = before.clone();
+    after.sample_text = Some("alphabet".to_owned());
+    crate::font_menu::store_picker_settings(&mut app, &before, after);
+    assert_eq!(picker_settings(&app).sample_text.as_deref(), Some("alphabet"));
+    let restored: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+    assert_eq!(restored.font_sample_text.as_deref(), Some("alphabet"));
+}
+
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {
-    // PLAN: assumed `craft::ui::testing::Fixture` (`new(|ui| ..)`, `settle()`, `texts() -> Vec<String>`) and
-    // `craft::ui::runtime::Env::of(ui)`; `ContentPainterCx::new(painter, env, ink)` is public (content.rs:43).
-    use craft::ui::primitives::ContentPainterCx;
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::SurfaceKind;
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
     use craft::ui::testing::Fixture;
+
     let mut fixture = Fixture::new(|ui| {
-        let env = Env::of(ui);
-        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
-        let at = ui.max_rect();
-        let (top, bottom) = (
-            egui::Rect::from_min_size(at.min, egui::vec2(160.0, 24.0)),
-            egui::Rect::from_min_size(at.min + egui::vec2(0.0, 40.0), egui::vec2(160.0, 24.0)),
-        );
-        // Japanese text in a Latin font, and the generic sample itself.
-        crate::font_menu::paint_family_sample(&cx, top, "Source Serif 4", "Regular", Some("雅楽"), false);
-        crate::font_menu::paint_family_sample(&cx, bottom, "Source Serif 4", "Regular", None, false);
+        let requests = [(0, Some("雅楽")), (1, None)];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).and_then(|(_, text)| *text);
+            let text = crate::font_menu::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                crate::font_menu::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+            })
+        });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(!texts.iter().any(|t| t.text == "雅楽"), "no glyphs from another font: {texts:?}");
     assert_eq!(texts.iter().filter(|t| t.text == "Sample").count(), 2, "both runs are the generic sample: {texts:?}");
+}
+
+/// A variable face whose axis tag starts with a space (` wgh`, against the OpenType tag rules) draws its sample at its
+/// own coordinates on that axis: the font lists draw each family's sample as they open, and such a tag closed the app
+/// (#12440). The Bold instance's sample is wider than the Regular one's, since the face widens `l` towards its heaviest
+/// weight.
+#[test]
+fn a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+    use vectorcraft_text::test_fonts::{SPACE_AXIS_TAG_FAMILY, space_axis_tag_font};
+
+    if !crate::testing::in_own_process("tests::font_menu::a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space") {
+        return;
+    }
+    let db = FontDb::global();
+    db.add_font(space_axis_tag_font().expect("the test font builds"));
+    let bold = db.face(SPACE_AXIS_TAG_FAMILY, "Bold").expect("the Bold instance is listed");
+    assert_eq!(bold.variations(), [(*b" wgh", 700.0)], "the sample's face is set on the axis with the odd tag");
+    assert!(db.face(SPACE_AXIS_TAG_FAMILY, "Regular").expect("the Regular face").variations().is_empty(), "Regular is the default");
+    let rows = [
+        egui::Rect::from_min_size(egui::pos2(10.0, 60.0), egui::vec2(300.0, 24.0)),
+        egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(300.0, 24.0)),
+    ];
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        crate::font_menu::paint_family_sample(&cx, rows[0], SPACE_AXIS_TAG_FAMILY, "Regular", None, false);
+        crate::font_menu::paint_family_sample(&cx, rows[1], SPACE_AXIS_TAG_FAMILY, "Bold", None, false);
+    });
+    fixture.settle();
+    let samples: Vec<(f32, egui::Rect)> = fixture
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(_, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sample" => Some((text.pos.y, text.galley.mesh_bounds)),
+            _ => None,
+        })
+        .collect();
+    let [(regular_y, regular), (bold_y, bold)] = samples[..] else { panic!("both rows draw the sample: {samples:?}") };
+    assert!(regular_y < bold_y, "the Regular sample is in the first row: {samples:?}");
+    assert!(regular.is_positive() && bold.is_positive(), "the samples are drawn with glyphs: {samples:?}");
+    assert!(bold.width() > regular.width(), "the Bold sample is drawn at 700 on ` wgh`: {samples:?}");
 }
 
 /// A face whose line box sits far from its glyphs (an ascent of 0.8 em over a descent of 3.2 em, so the baseline is near
@@ -209,6 +368,25 @@ fn a_face_without_hinting_instructions_draws_its_sample() {
     assert!(dark_hinting, "the dark theme hints text");
     assert!(fixture_has_glyph, "the sample's face maps U+05D1");
     assert!(nonempty_glyph, "the sample is one rasterized glyph for U+05D1");
+}
+
+/// The text samples are drawn from is the selected type's, in a group too, and never a whole long story.
+#[test]
+fn the_selected_text_reads_into_a_group_and_stops_after_a_sample() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Grouped"})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "tracking": 40})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert_eq!(selected_text(&app).as_deref(), Some("Grouped"));
+
+    let long = "é".repeat(10_000);
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": long})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let sample = selected_text(&app).unwrap();
+    assert!(!sample.is_empty() && sample.len() < long.len() && long.starts_with(&sample));
 }
 
 #[test]
@@ -382,14 +560,16 @@ fn picked_id() -> egui::Id {
     egui::Id::unique("font-menu-test-pick")
 }
 
-/// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back.
-fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+/// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back. It waits
+/// for the scan of the installed fonts that the app starts, because the picker is disabled and takes no click until then.
+pub(crate) fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
+    let _ = FontDb::global().catalog().families();
     let mut held = hold(app);
     let before = held.settings.clone();
     let out = {
-        let PickerHold { settings, filters, document, recently_added } = &mut held;
-        let sets = family_sets(document.as_deref(), recently_added);
+        let PickerHold { settings, filters, document, recently_added, library } = &mut held;
+        let sets = family_sets(document.as_deref(), recently_added, library);
         family_picker("Font", Bind::given("Inter".to_owned()), Bind::bound(settings), Bind::bound(filters), &sets).show(ui)
     };
     held.store(app, &before);
@@ -425,6 +605,85 @@ fn menus_that_only_pick_a_font_leave_the_document_alone() {
     panel.click("Favorite Source Serif 4");
     assert_eq!(panel.app().ui.favorite_fonts, ["Source Serif 4"], "a star is still toggled");
     assert_eq!(steps(&panel.app()), before);
+}
+
+/// A collection of the font library is chosen from the open list's Font Library dropdown and leaves its fonts, also
+/// after the library changed. One without an installed font can't be chosen, and without a library there is no
+/// dropdown.
+#[test]
+fn the_font_list_is_filtered_by_a_collection_of_the_font_library() {
+    use super::panel_harness::Panel;
+    use crate::font_library::library_of;
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), pick_only);
+    panel.click("Font");
+    assert!(!panel.shows("Font Library"), "no library");
+
+    let library = |headings: &str| library_of(Some(&["Inter"]), &[("Headings", &[headings]), ("Lost", &[])], &[("Client", &["Inter"])]);
+    panel.app().font_library.set_fonts(library("Source Serif 4"));
+    panel.click("Font Library");
+    panel.click("Lost");
+    assert!(panel.app().ui.font_filters.sets.is_empty(), "none of its fonts are installed");
+    panel.click("Headings");
+    assert_eq!(panel.app().ui.font_filters.sets, ["library-collection:0"]);
+    let listed = |panel: &Panel| ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+    assert_eq!(listed(&panel), [false, true]);
+
+    panel.app().font_library.set_fonts(library("Inter"));
+    panel.frame();
+    assert_eq!(listed(&panel), [true, false], "the open list follows the library");
+    assert!(panel.app().ui.favorite_fonts.is_empty(), "the library's favorites are not the app's stars");
+}
+
+/// In the Font Library dropdown, a collection the library holds no font in gives another reason than favorites whose
+/// fonts are not installed.
+#[test]
+fn an_empty_collection_of_the_font_library_gives_its_own_reason() {
+    use super::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.font_library.set_fonts(crate::font_library::library_of(Some(&[]), &[("New", &[])], &[]));
+    let mut panel = Panel::new(app, pick_only);
+    panel.click("Font");
+    panel.click("Font Library");
+    assert_eq!(panel.description("New").as_deref(), Some("It has no fonts"));
+    assert_eq!(panel.description("Library Favorites").as_deref(), Some("None of its fonts are installed"));
+}
+
+/// The font lists of Compare Fonts and of the Dimension Tool Options offer the library's filters too, also those of a
+/// library that was read after the dialog opened. The filter of a collection the library no longer has is turned off.
+#[test]
+fn the_font_lists_of_the_dialogs_offer_the_font_library() {
+    use super::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    let dialogs = [("Font 1", "type.compareFonts", json!({})), ("Font Family", "tool.options", json!({"tool": "dimension"}))];
+    for (field, command, params) in dialogs {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let text = json!({"x": 20, "y": 60, "text": "Compare", "font": "Source Sans 3"});
+        let id = app.run("text.create", text).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, super::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1600.0));
+        panel.app().run(command, params).unwrap();
+        panel.frame();
+        panel.click_role(field, Role::COMBO_BOX);
+        assert!(!panel.shows("Font Library"), "{command}: no library");
+        let library = || crate::font_library::library_of(None, &[("Headings", &["Source Serif 4"])], &[]);
+        panel.app().font_library.set_fonts(library());
+        panel.frame();
+        panel.click("Font Library");
+        panel.click("Headings");
+        let listed = ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+        assert_eq!(listed, [false, true], "{command}");
+        let chosen = |panel: &Panel| panel.value_role("Font Library", Role::COMBO_BOX);
+        assert_eq!(chosen(&panel).as_deref(), Some("Headings"), "{command}");
+        // The collection is deleted, and one with its key comes later: the filter does not come back with it.
+        for fonts in [crate::font_library::library_of(None, &[], &[("Client", &["Inter"])]), library()] {
+            panel.app().font_library.set_fonts(fonts);
+            panel.frame();
+            panel.frame();
+            assert_ne!(chosen(&panel).as_deref(), Some("Headings"), "{command}: the filter is off");
+        }
+    }
 }
 
 /// A document with a story in Source Sans 3 threaded from area type `a` (`width` points wide) into a second
@@ -622,9 +881,8 @@ fn a_wheel_run_that_moves_its_range_on_to_the_next_frame_stays_one_run() {
 }
 
 /// A wheel run over the family field while typing is in progress previews and sets the family on the whole
-/// selected range, the characters just typed included, with Real-time Drawing on and with it off, when the
-/// typed characters are not yet in the document as the run starts. With Real-time Drawing on, the picker's
-/// sample reads the typed characters before the run starts.
+/// selected range, the characters just typed included, with Real-time Drawing on and with it off. The
+/// picker's sample reads the typed characters before the run starts.
 #[test]
 fn a_wheel_run_during_typing_reaches_the_typed_characters() {
     for real_time in [true, false] {
@@ -642,11 +900,9 @@ fn a_wheel_run_during_typing_reaches_the_typed_characters() {
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
         assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
-        assert_eq!(frame_text(&app, id), if real_time { "AbCd" } else { "Ab" }, "the document holds the typing only with Real-time Drawing on");
+        assert_eq!(frame_text(&app, id), "AbCd", "the document holds the typing (real-time drawing {real_time})");
         app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-        if real_time {
-            assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters while the typing lasts");
-        }
+        assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters (real-time drawing {real_time})");
         let gesture = GestureId::new(1);
         apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
         apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
@@ -673,4 +929,26 @@ fn show_samples_on_white_is_a_saved_preference_the_menus_follow() {
     assert!(saved.font_samples_on_white, "saved and read back");
     let older: vectorcraft_engine::Prefs = serde_json::from_str("{}").unwrap();
     assert!(!older.font_samples_on_white, "preferences saved before it read as off");
+}
+
+/// The Contextual Task Bar hangs under the selection, and a live font preview changes the selected type's width: the
+/// bar, and the font list open from it, stay where they were while the preview shows, and follow the type again once it ends.
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_previews() {
+    use crate::canvas::task_bar::offered;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    selected_inter(&mut app);
+    let view = app.view_mut().unwrap();
+    view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let bounds = app.selection_bounds().unwrap();
+    assert_ne!(bounds.x1, before[1].x, "the preview resized the type");
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the bar stays under where the type was");
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "and through the next family's preview");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the type is back as it was");
+    apply_family(&mut app, set("Inter", "Source Serif 4"), None);
+    assert_ne!(offered(&mut app).unwrap().anchor, before, "a pick moves the bar with the type");
 }

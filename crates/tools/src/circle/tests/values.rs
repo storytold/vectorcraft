@@ -413,6 +413,27 @@ fn a_typed_value_leaves_no_third_point() {
     assert_eq!(size_shown(&t.overlays(&cx)).as_deref(), Some("D: 100.00 pt"), "the label by the pointer");
 }
 
+/// Select All and Cut's emptying act on the open box only: with the box closed they change nothing. Select All makes the
+/// next digit replace the typed diameter; emptying it lets the pointer size the circle again.
+#[test]
+fn select_all_and_clear_edit_only_the_open_box() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    assert!(!t.value_box_edit(&cx, ValueEdit::SelectAll) && !t.value_box_edit(&cx, ValueEdit::Clear), "no box");
+    click(&mut t, &cx, (300.0, 300.0));
+    step(&mut t, &cx, (400.0, 300.0));
+    keys(&mut t, &cx, &["40"]);
+    assert!(t.value_box_edit(&cx, ValueEdit::SelectAll));
+    keys(&mut t, &cx, &["6"]);
+    assert!((preview(&t.overlays(&cx)).unwrap().width() - 6.0).abs() < 1e-9);
+    assert!(t.value_box_edit(&cx, ValueEdit::Clear));
+    assert!(!t.values.is_typed() && t.value_box_open());
+    assert!((preview(&t.overlays(&cx)).unwrap().width() - 100.0).abs() < 1e-9, "the pointer sizes it again");
+    assert!(!t.value_box_edit(&cx, ValueEdit::Clear), "nothing left to empty");
+}
+
 /// Emptying a typed diameter during a held second drag keeps the dragged point with dragThird off.
 #[test]
 fn emptying_a_value_during_a_second_drag_keeps_the_dragged_point() {
@@ -990,5 +1011,74 @@ fn circle_shift_snap_hits_describe_the_constrained_endpoint() {
                 }
             }
         }
+    }
+}
+
+/// A typed diameter remains exact when the path fixes the direction. A parallel angle falls
+/// back to the pointer's side; an angle pointing across the path selects its side.
+#[test]
+fn tangent_diameter_keeps_its_size_with_a_conflicting_angle() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let a = Point::new(150.0, 100.0);
+    for (angle, pointer, expected) in [
+        ("0", (150.0, 170.0), Point::new(150.0, 140.0)),
+        ("90", (150.0, 170.0), Point::new(150.0, 60.0)),
+        ("270", (150.0, 70.0), Point::new(150.0, 140.0)),
+    ] {
+        let mut t = CircleTool::default();
+        t.set_option("tangentToStartPath", &json!(true));
+        click(&mut t, &cx, (a.x, a.y));
+        step(&mut t, &cx, pointer);
+        keys(&mut t, &cx, &["40", "Tab", angle]);
+        let o = t.overlays(&cx);
+        assert!(preview(&o).is_some(), "{angle}: {o:?}");
+        assert_eq!(cells(&o).unwrap()[ANGLE].name, "Angle (side)");
+        let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+        assert!(close(from, a) && close(to, expected), "{angle}: {from:?} {to:?}");
+        assert!(!t.busy());
+    }
+    // With the option off, the same angle still gives the ordinary horizontal diameter.
+    let mut t = CircleTool::default();
+    click(&mut t, &cx, (a.x, a.y));
+    step(&mut t, &cx, (150.0, 170.0));
+    keys(&mut t, &cx, &["40", "Tab", "0"]);
+    let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+    assert!(close(from, a) && close(to, Point::new(190.0, 100.0)));
+    // Canceling a typed tangent circle emits no drawing action.
+    t.set_option("tangentToStartPath", &json!(true));
+    click(&mut t, &cx, (a.x, a.y));
+    keys(&mut t, &cx, &["40", "Tab", "0"]);
+    assert!(keys(&mut t, &cx, &["Escape", "Escape"]).is_empty());
+    assert!(!t.busy());
+}
+
+/// Pixel snaps survive only when the tangent projection leaves the endpoint in place.
+#[test]
+fn tangent_round_sizes_only_keeps_a_retained_pixel_snap() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 100 L200 200").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Points, snap_to_pixel: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let first = Point::new(150.0, 150.0);
+    for (pointer, rounded, alt, expected) in [
+        ((181.0, 148.0), false, false, 33.0 / 2.0_f64.sqrt()),
+        ((181.0, 148.0), true, false, 25.0),
+        ((175.0, 125.0), true, false, 1250.0_f64.sqrt()),
+        ((175.0, 125.0), true, true, cx.unit.snap_to_ruler_tick(1250.0_f64.sqrt(), cx.zoom)),
+    ] {
+        let mut t = CircleTool::default();
+        t.set_option("tangentToStartPath", &json!(true));
+        t.set_option("roundSizes", &json!(rounded));
+        click(&mut t, &cx, (first.x, first.y));
+        t.pointer(&cx, &ev(PointerKind::Move, pointer, Mods { alt, ..Mods::default() }));
+        assert!(t.aim.unwrap().snapped);
+        let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+        assert!(close(from, first) && (from.distance(to) - expected).abs() < 1e-6, "{pointer:?}: {from:?} {to:?}, expected {expected}");
     }
 }

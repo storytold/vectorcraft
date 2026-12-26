@@ -1,5 +1,5 @@
 //! Paragraph Style Options fields shared by editing and creating a paragraph style: General, Basic
-//! Paragraph Formats (alignment, indents and spacing), Tabs (the style's tab stops), Composition
+//! Paragraph Formats (alignment, direction, indents and spacing), Tabs (the style's tab stops), Composition
 //! (composer and Roman Hanging Punctuation), Hyphenation, Justification and East Asian Composition
 //! Settings (Bunri-Kinshi and Korean Line Break Anywhere), as the tabs of a hosted properties dialog.
 //!
@@ -207,6 +207,13 @@ fn format_number(n: f64) -> String {
 pub(crate) fn fields_from_attrs(attrs: &Map<String, Value>, unit: Unit) -> Map<String, Value> {
     let mut fields = Map::new();
     fields.insert("justify".into(), attrs.get("justify").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null));
+    // An explicit Auto direction (a stored null) differs from leaving direction out of the style.
+    let direction = match attrs.get("direction") {
+        Some(Value::Null) => json!("auto"),
+        Some(v @ Value::String(_)) => v.clone(),
+        _ => Value::Null,
+    };
+    fields.insert("direction".into(), direction);
     for key in DISTANCES {
         fields.insert(key.into(), distance_field(attrs.get(key), unit));
     }
@@ -348,6 +355,13 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
 
     let same = unchanged("justify", "basic");
     keep_or(&mut attrs, "justify", same, choice("justify").filter(|v| v.as_str().is_some_and(|v| JUSTIFY_VALUES.contains(&v))));
+    let same = unchanged("direction", "basic");
+    let direction = match d.get("direction").and_then(Value::as_str) {
+        Some("auto") => Some(Value::Null),
+        Some("leftToRight" | "rightToLeft") => choice("direction"),
+        _ => None,
+    };
+    keep_or(&mut attrs, "direction", same, direction);
     for key in DISTANCES {
         let same = unchanged(key, "basic");
         let value = if same { None } else { distance(&d, key, unit, -MAX_DISTANCE, MAX_DISTANCE)?.map(Value::from) };
@@ -359,7 +373,9 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
         &mut attrs,
         "composer",
         same,
-        choice("composer").filter(|v| matches!(v.as_str(), Some("singleLine" | "everyLine" | "standardSingleLine" | "standardEveryLine"))),
+        choice("composer").filter(|v| {
+            matches!(v.as_str(), Some("singleLine" | "everyLine" | "balanced" | "standardSingleLine" | "standardEveryLine" | "standardBalanced"))
+        }),
     );
     let same = unchanged("roman_hanging", "composition");
     keep_or(&mut attrs, "roman_hanging", same, switch("roman_hanging"));
@@ -688,7 +704,8 @@ fn basic_rows() -> Vec<PropertyRow> {
     let alignments: Vec<(&'static str, &'static str)> = std::iter::once(("Auto", tl!("Auto")))
         .chain(JUSTIFY_VALUES[1..].iter().copied().zip(crate::panels::paragraph::ALIGNMENTS.iter().map(|(_, _, label, _)| tl!(*label))))
         .collect();
-    let mut params = vec![select("justify", tl!("Alignment:"), &alignments)];
+    let directions = [("auto", tl!("Auto")), ("leftToRight", tl!("Left to Right")), ("rightToLeft", tl!("Right to Left"))];
+    let mut params = vec![select("justify", tl!("Alignment:"), &alignments), select("direction", tl!("Direction:"), &directions)];
     params.extend(DISTANCES.iter().map(|key| text(*key, label_of(key))));
     rows(params)
 }
@@ -697,8 +714,10 @@ fn composition_rows() -> Vec<PropertyRow> {
     let composers = [
         ("singleLine", tl!("Middle Eastern & South Asian Single-line Composer")),
         ("everyLine", tl!("Middle Eastern & South Asian Every-line Composer")),
+        ("balanced", tl!("Middle Eastern & South Asian Balanced Composer")),
         ("standardSingleLine", tl!("Standard Single-line Composer")),
         ("standardEveryLine", tl!("Standard Every-line Composer")),
+        ("standardBalanced", tl!("Standard Balanced Composer")),
     ];
     rows(vec![select("composer", tl!("Composition"), &composers), tri_state("roman_hanging", tl!("Roman Hanging Punctuation"))])
 }

@@ -120,6 +120,65 @@ fn preserve_numbers_keeps_cmyk_values_that_destination_converts() {
 }
 
 #[test]
+fn keeps_process_numbers_tells_which_settings_write_cmyk_as_it_is() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let keeps = |settings: Value| keeps_process_numbers(&d, &serde_json::from_value(settings).unwrap());
+    assert!(keeps(json!({})), "no conversion");
+    assert!(keeps(json!({"output": {"conversion": "preserveNumbers", "destination": DEVICE_CMYK}})), "Preserve Numbers to CMYK");
+    assert!(keeps(json!({"output": {"conversion": "destination", "destination": &cms::active_settings().cmyk}})), "the document's own CMYK profile");
+    assert!(!keeps(json!({"output": {"conversion": "preserveNumbers", "destination": SRGB}})), "Preserve Numbers to RGB converts CMYK");
+    assert!(!keeps(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}})), "another CMYK profile");
+    assert!(!keeps(json!({"output": {"conversion": "destination", "destination": "No Such Profile"}})), "an unusable destination");
+    assert!(!keeps(json!({"output": {"profiles": "all"}})), "colours tagged with ICC profiles");
+    let mut x3: PdfSettings = serde_json::from_value(json!({"standard": "pdfX3"})).unwrap();
+    x3.compatibility = x3.standard.version();
+    assert!(keeps_process_numbers(&d, &x3), "DeviceCMYK in the output intent's profile");
+}
+
+#[test]
+fn printing_tells_which_jobs_keep_process_numbers_and_spot_plates() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let mut set = PrintSettings::default();
+    let (profile, device, srgb) = (Some(DocumentColors::Profile), Some(DocumentColors::Device), Some(DocumentColors::Srgb));
+    assert!(prints_process_numbers(&d, &set, device), "device CMYK without a printer profile");
+    assert!(!prints_process_numbers(&d, &set, profile), "ink numbers tagged with the document's profile");
+    assert!(!prints_process_numbers(&d, &set, srgb), "colors written in sRGB");
+    let mut over = d.clone();
+    for n in Arc::make_mut(&mut over.layers[0]).children_mut().into_iter().flatten() {
+        for item in &mut Arc::make_mut(n).appearance.items {
+            *item.overprint_mut() = true;
+        }
+    }
+    assert!(prints_process_numbers(&over, &set, profile), "art that overprints stays device CMYK");
+    set.color.profile = SRGB.into();
+    assert!(!prints_process_numbers(&d, &set, profile), "an RGB printer profile converts CMYK");
+    assert!(prints_process_numbers(&d, &set, None), "PostScript prints the document's colours");
+    set.output.mode = OutputMode::Separations;
+    assert!(prints_process_numbers(&d, &set, profile), "separations with Preserve CMYK Numbers");
+    set.color.preserve_numbers = false;
+    assert!(!prints_process_numbers(&d, &set, None), "separations that separate CMYK again");
+    let mut d = d;
+    // Names no default swatch has.
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+    }
+    let inks = |set: &PrintSettings, colors: Option<DocumentColors>| {
+        spots_printed_as_process(&d, set, colors).into_iter().filter(|n| n.starts_with("Ink ")).collect::<Vec<_>>()
+    };
+    let converted = |set: &PrintSettings| inks(set, profile);
+    assert!(converted(&set).is_empty(), "spot inks on their own plates");
+    set.output.inks = vec![InkSettings { name: "Ink A".into(), convert_to_process: true, ..Default::default() }];
+    assert_eq!(converted(&set), ["Ink A"], "one ink set to convert");
+    set.output.spots_to_process = true;
+    assert_eq!(converted(&set), ["Ink A", "Ink B"], "Convert All Spot Colors to Process");
+    set.output.mode = OutputMode::Composite;
+    assert!(converted(&set).is_empty(), "composite output");
+    assert!(inks(&set, srgb).is_empty(), "a printer profile decides how spot inks print");
+    set.color.profile.clear();
+    assert_eq!(inks(&set, srgb), ["Ink A", "Ink B"], "colors written in sRGB");
+}
+
+#[test]
 fn cmyk_inks_grey_and_spot_tints_are_written_as_the_document_holds_them() {
     let fills = [Color::cmyk(0.75, 0.0, 1.0, 0.0), Color::cmyk(0.04, 0.04, 0.04, 0.04), Color::Gray { k: 0.04 }];
     let mut d = doc(ColorMode::Cmyk, &fills);
@@ -254,9 +313,66 @@ fn a_lab_spot_ink_named_all_keeps_its_lab_alternate() {
     assert!(!text.contains("[/Separation/All/") && !text.contains("[/Separation/All["), "{text}");
 }
 
-/// The uncompressed PDF of a CMYK document whose rectangle is filled with gradient `stops`
-/// (Perceptual when `perceptual`), with spot swatch "Gold" (C0 M20 Y80 K10).
+/// The middle of a gradient between two amounts of black ink stays black ink alone when its
+/// midpoint is moved, also when a stop with other inks follows the grays.
+#[test]
+fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let moved = |a| GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) };
+    let to_half = "/C0[0 0 0 0]/C1[0 0 0 0.5]";
+    for (stops, ramps) in [
+        (vec![moved(Color::gray(0.0)), GradientStop::new(1.0, Color::gray(1.0))], ["/C0[1]/C1[0.5]", "/C0[0.5]/C1[0]"]),
+        (vec![moved(k(0.0)), GradientStop::new(1.0, k(1.0))], [to_half, "/C0[0 0 0 0.5]/C1[0 0 0 1]"]),
+        (
+            vec![moved(Color::gray(0.0)), GradientStop::new(0.5, Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))],
+            [to_half, "/C0[0 0 0 1]/C1[1 0 0 0]"],
+        ),
+    ] {
+        let text = gold_gradient_pdf(stops.clone(), false);
+        for ramp in ramps {
+            assert!(text.contains(ramp), "{stops:?}: no {ramp} in {text}");
+        }
+    }
+}
+
+/// Converted to a CMYK destination, a gray stop beside cyan is black ink alone; to an RGB one, it is
+/// the black a solid gray is.
+#[test]
+fn a_converted_gray_stop_beside_cyan_stays_black() {
+    let stops = vec![GradientStop::new(0.0, Color::gray(1.0)), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))];
+    let d = gold_gradient_doc(stops, false);
+    for (destination, black) in [(DEVICE_CMYK, "/C0[0 0 0 1]"), (SRGB, "/C0[0 0 0]")] {
+        let r = pdf(&d, json!({"output": {"conversion": "destination", "destination": destination}}));
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert!(text.contains(black), "{destination}: {text}");
+    }
+}
+
+/// A gradient in an opacity mask keeps its colors on screen: a gray black beside a CMYK white is not
+/// black ink alone, which is brighter.
+#[test]
+fn a_gray_stop_in_an_opacity_mask_is_not_black_ink_alone() {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::gray(1.0))];
+    let mut d = gold_gradient_doc(stops, false);
+    assert!(String::from_utf8_lossy(&pdf(&d, json!({})).bytes).contains("/C1[0 0 0 1]"), "outside a mask");
+    let l = d.layers[0].id;
+    let art = Node::clone(&d.children_mut(Some(l)).unwrap()[0]);
+    let n = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+    n.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let text = String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned();
+    assert!(text.contains("/C0[") && !text.contains("/C1[0 0 0 1]"), "{text}");
+}
+
+/// The uncompressed PDF of [`gold_gradient_doc`].
 fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
+    let d = gold_gradient_doc(stops, perceptual);
+    String::from_utf8_lossy(&export(&d, &PdfOptions::uncompressed()).unwrap()).into_owned()
+}
+
+/// A CMYK document whose rectangle is filled with gradient `stops` (Perceptual when `perceptual`),
+/// with spot swatch "Gold" (C0 M20 Y80 K10).
+fn gold_gradient_doc(stops: Vec<GradientStop>, perceptual: bool) -> Document {
     let mut d = doc(ColorMode::Cmyk, &[]);
     d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let mut g = Gradient::new(GradientKind::Linear, stops);
@@ -267,7 +383,7 @@ fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
     let l = d.layers[0].id;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
     d.insert(Some(l), 0, n).unwrap();
-    String::from_utf8_lossy(&export(&d, &PdfOptions::uncompressed()).unwrap()).into_owned()
+    d
 }
 
 /// A gradient stop at `offset` linked to "Gold" at `tint`.
@@ -276,6 +392,19 @@ fn gold_stop(offset: f32, tint: f32) -> GradientStop {
     s.swatch = Some("Gold".into());
     s.tint = tint;
     s
+}
+
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it, in a shading of
+/// one ink and in one of two.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds[0.01]"), (1.0, "/Bounds[0.99]")] {
+        let gold = GradientStop { midpoint, ..gold_stop(0.0, 0.8) };
+        let one = gold_gradient_pdf(vec![gold.clone(), gold_stop(1.0, 0.4)], false);
+        assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
+        let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
+        assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
 }
 
 #[test]
@@ -708,6 +837,41 @@ fn colours_are_in_the_profiles_assigned_to_the_document() {
 }
 
 /// A 4 × 4 greyscale PNG of one level.
+/// The stops of the first gradient fill of the PDF, read with sRGB as the working space.
+fn gradient_stops(bytes: &[u8]) -> Vec<[f32; 3]> {
+    let mut stops = vec![];
+    import(bytes).unwrap().walk(|n| {
+        if let (true, Some(Paint::Gradient(g))) = (stops.is_empty(), n.appearance.fill().map(|f| &f.paint)) {
+            stops = g.gradient.stops.iter().map(|s| s.color.to_rgb()).collect();
+        }
+    });
+    stops
+}
+
+/// A gray stop among RGB ones is written in the RGB space assigned to the document, exported and
+/// printed, while another RGB space is the working one.
+#[test]
+fn mixed_gradient_stops_are_in_the_rgb_profile_assigned_to_the_document() {
+    let (rose, gray) = (Color::rgb(0.5, 0.3, 0.4), Color::gray(0.4));
+    let mut d = doc(ColorMode::Rgb, &[rose]);
+    d.color_profiles.rgb = Some(SRGB.into());
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, rose), GradientStop::new(1.0, gray)]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance =
+        vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.0));
+    let want = [rose.to_rgb(), gray.to_rgb()];
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let (exported, printed) =
+        cms::with_active(wide, || (export(&d, &PdfOptions::default()).unwrap(), print(&d, &PrintOptions::default()).unwrap().bytes));
+    for (how, bytes) in [("exported", exported), ("printed", printed)] {
+        let stops = gradient_stops(&bytes);
+        assert_eq!(stops.len(), 2, "{how}");
+        for (got, want) in stops.iter().flatten().zip(want.iter().flatten()) {
+            assert!((got - want).abs() < 1.0 / 255.0, "{how}: {stops:?}, not {want}");
+        }
+    }
+}
+
 fn grey_png(level: u8) -> Vec<u8> {
     let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![level; 16])
         .unwrap();

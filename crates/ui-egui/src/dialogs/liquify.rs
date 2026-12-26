@@ -64,7 +64,7 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
         Param::number("angle", tl!("Angle:"), 0.0, 1.0, 1).unit(UnitKind::Degrees).bounds(Some(-360.0), Some(360.0)),
         Param::number("intensity", tl!("Intensity:"), 50.0, 1.0, 0)
             .unit(UnitKind::Percent)
-            .bounds(Some(1.0), Some(100.0))
+            .bounds(Some(0.0), Some(100.0))
             .enabled_when("usePressure", false),
         check("usePressure", tl!("Use Pressure Pen"), false),
         Param::section(crate::i18n::fmt(tl!("{tool} Options"), &[("tool", tl!(k.label()))])),
@@ -106,10 +106,12 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
         }
     }
     let fields = form::fields_of(&params, &values);
+    let opened = form::json_of(&params, &fields);
     let title = crate::i18n::fmt(tl!("{tool} Tool Options"), &[("tool", tl!(k.label()))]);
     let shown = params.clone();
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut values = form::json_of(&params, &result.fields);
+        values.retain(|key, value| opened.get(key) != Some(value));
         for key in PERCENT {
             if let Some(v) = values.get(key).and_then(Value::as_f64) {
                 values.insert(key.into(), json!(v / 100.0));
@@ -130,6 +132,7 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialogs::tests::{cancel, confirm, is_open, set};
     use vectorcraft_engine::Session;
 
     fn app() -> VectorcraftApp {
@@ -147,5 +150,58 @@ mod tests {
         let view = app.view_info();
         crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 105.0, 95.0), view);
         assert!(app.ui.status.contains("Bloat left 1 object under the brush"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn changing_brush_width_preserves_untouched_fractional_percentages() {
+        for intensity in [0.0, 0.304] {
+            for save in [false, true] {
+                let mut app = crate::testing::windowed(app());
+                app.run(
+                    "tool.setOption",
+                    json!({"tool": "wrinkle", "values": {
+                        "intensity": intensity, "horizontal": 0.457, "vertical": 0.623
+                    }}),
+                )
+                .unwrap();
+                let original = app.session.tool_options_of("wrinkle");
+                let document = app.session.active().unwrap().doc.clone();
+                let undo = app.session.active().unwrap().history.undo.len();
+                open(&mut app, "wrinkle").unwrap();
+                set(&mut app, "width", json!(73.0));
+                if save {
+                    assert!(confirm(&mut app));
+                } else {
+                    cancel(&mut app);
+                }
+                assert!(!is_open(&app));
+                let mut expected = original;
+                if save {
+                    expected["width"] = json!(73.0);
+                }
+                assert_eq!(app.session.tool_options_of("wrinkle"), expected);
+                assert_eq!(app.session.active().unwrap().doc, document);
+                assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+            }
+        }
+    }
+
+    #[test]
+    fn accepting_a_percentage_edit_keeps_the_other_percentages() {
+        let mut app = crate::testing::windowed(app());
+        app.run(
+            "tool.setOption",
+            json!({"tool": "wrinkle", "values": {
+                "intensity": 0.304, "horizontal": 0.457, "vertical": 0.623
+            }}),
+        )
+        .unwrap();
+        let mut expected = app.session.tool_options_of("wrinkle");
+        open(&mut app, "wrinkle").unwrap();
+        set(&mut app, "intensity", json!(65.0));
+        assert!(confirm(&mut app));
+        assert!(!is_open(&app));
+        expected["intensity"] = json!(0.65);
+        assert_eq!(app.session.tool_options_of("wrinkle"), expected);
     }
 }

@@ -1,0 +1,1 @@
+Copied type that holds an inline graphic, pasted over itself in the Type tool, is not an edit and adds no undo step. Pasted at a caret, it makes one undo step with what is typed after it. Test: `crates/engine/src/tests/inline.rs`. Headline numbers unchanged.

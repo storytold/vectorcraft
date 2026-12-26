@@ -34,9 +34,12 @@ use craft::ui::value_drag::{AngleDial, Slider};
 use egui::{Response, Ui};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::tool_options::{length_value, set_reference};
 use super::transform::{add_object_options, add_scale_options, with_scale_options}; // PLAN: assumed (app, &DialogFields, ..) forms of od.OS6
 use crate::VectorcraftApp;
 
@@ -58,9 +61,27 @@ pub(crate) struct Open {
     document: (u64, u64),
     /// The tool reset count when the current preview record was created.
     preview_tool_resets: u64,
+    /// The farthest the Move fields go, which the dialog's rows read.
+    move_limit: MoveLimit,
     /// Whether the OK the dialog holds was filed by the Copy button. Copy is kept here and not in the
     /// fields: a change to the fields ends the refusal shown under the rows.
     copying: bool,
+}
+
+/// The farthest the Move fields go (points, as bits), shared by the dialog's rows and [`Open`]: the
+/// document's canvas can change while the dialog is open.
+#[derive(Clone, Default)]
+struct MoveLimit(Arc<AtomicU64>);
+
+impl MoveLimit {
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Takes the limit of the canvas `doc` has now.
+    fn follow(&self, doc: &vectorcraft_doc::Document) {
+        self.0.store(vectorcraft_engine::cmd::transform_each_move_limit(doc.coord_limit()).to_bits(), Ordering::Relaxed);
+    }
 }
 
 impl Open {
@@ -208,6 +229,8 @@ const MAX_SCALE: f64 = 100_000.0;
 const SCALE_DECIMALS: usize = 3;
 /// Largest width or height (pt) the Scale fields take with Absolute (as `object.transformEach`).
 const MAX_ABSOLUTE: f64 = 1.0e7;
+/// The Transform effect's Move limit in points.
+pub(super) const STANDARD_MOVE_LIMIT: f64 = 1.0e7;
 /// The Scale sliders' rails: percentages, and points with Absolute (the fields take values past
 /// the rails).
 const SCALE_RAIL: RangeInclusive<f64> = 0.0..=200.0;
@@ -225,6 +248,9 @@ const MODE: &str = "__mode";
 const SEEN: &str = "__seen";
 /// The width and height the selected objects share ([`shared_size`]), kept for the set-time rule.
 const SHARED: [&str; 2] = ["__sharedH", "__sharedV"];
+/// The farthest the Move fields go ([`MoveLimit`]), kept for the set-time rule. The Transform effect holds none: its
+/// limit is [`STANDARD_MOVE_LIMIT`].
+const MOVE_LIMIT: &str = "__moveLimit";
 
 /// The link and mode rules, run before every pass and before a confirm or an automation set: a
 /// switch to Absolute shows the size the objects share, a turned link or a mode switch takes the
@@ -275,16 +301,29 @@ fn shared_of(f: &DialogFields) -> Shared {
     (f.number(SHARED[0]), f.number(SHARED[1]))
 }
 
-/// The Transform row's set-time rule: automation's value is written as the row keeps it (a size may come as text in a
-/// unit, "10 mm"), then the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and
-/// a scale set with the link on sets the other.
+/// The set-time rule of the numbers in the Scale, Move and Rotate groups: a distance or a size takes a length
+/// ([`length_value`]). A scale or an angle takes a number, or text that is one, and refuses a length's unit. A number
+/// past the limit of its field in [`rows`] is refused.
+pub(super) fn set_group_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let plain = |value: &Value| value.as_f64().or_else(|| vectorcraft_doc::parse_number(value.as_str()?.trim()));
+    let (number, limit) = match key {
+        "scaleH" | "scaleV" => (plain(&value), MAX_SCALE),
+        "rotate" => (plain(&value), f64::MAX),
+        "moveH" | "moveV" => (length_value(&value), f.number(MOVE_LIMIT).unwrap_or(STANDARD_MOVE_LIMIT)),
+        _ => (length_value(&value), MAX_ABSOLUTE),
+    };
+    f.set(key, number.filter(|number| number.abs() <= limit).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// The Transform row's set-time rule: automation's value is written as the row keeps it ([`set_group_number`]), then
+/// the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and a scale set with the
+/// link on sets the other.
 fn set_from_outside(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let refused = || FieldRefusal::Rejects(&value).message(key);
-    match (&value, matches!(key, "relative" | LINK)) {
-        (Value::Bool(on), true) => f.set(key, *on),
-        (Value::Number(n), false) => f.set(key, n.as_f64().ok_or_else(refused)?),
-        (Value::String(text), false) => f.set(key, vectorcraft_doc::Unit::Points.parse(text).ok_or_else(refused)?),
-        _ => return Err(refused()),
+    if matches!(key, "relative" | LINK) {
+        f.set(key, value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    } else {
+        set_group_number(f, key, value)?;
     }
     apply_links(f, shared_of(f));
     Ok(())
@@ -324,7 +363,7 @@ fn side(
     rail: &RangeInclusive<f64>,
     limit: f64,
 ) -> Option<f64> {
-    let name: Label = format!("{row} {label}").into();
+    let name: Label = side_name(row, label).into();
     let mut edit = None;
     Field::new(label).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt(key).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
@@ -377,11 +416,33 @@ fn rotate_row(ui: &mut Ui, angle: f64) -> Option<f64> {
     edit
 }
 
+/// The captions over the groups of [`rows`]: Scale, Move and Rotate.
+fn group_labels() -> [&'static str; 3] {
+    [tl!("Scale"), tl!("Move"), tl!("Rotate")]
+}
+
+/// The labels of the two sides of Scale and of Move.
+fn side_labels() -> [&'static str; 2] {
+    [tl!("Horizontal:"), tl!("Vertical:")]
+}
+
+/// The name of the control `label` in group `group`.
+fn side_name(group: &str, label: &str) -> String {
+    format!("{group} {label}")
+}
+
+/// The names of the settings of [`rows`], in the current language: each side of Scale and Move, then Rotate's angle.
+pub(crate) fn setting_labels() -> Vec<String> {
+    let [scale, shift, turn] = group_labels();
+    let sides = [scale, shift].into_iter().flat_map(|group| side_labels().map(|label| side_name(group, label)));
+    sides.chain([side_name(turn, tl!("Angle:"))]).collect()
+}
+
 /// The Scale, Move and Rotate rows of Transform Each and the Transform effect: sliders and fields
 /// for `scaleH` and `scaleV` (rails 0–200 %; with `link` also the proportion link and the Relative
 /// and Absolute choice, whose Absolute edits `absH` and `absV`), `moveH` and `moveV` (rails
 /// ±1000 pt), and a dial for `rotate`. The fields take values past the rails.
-pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits, link: ScaleLink) -> Response {
+pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits, link: ScaleLink, move_limit: f64) -> Response {
     let absolute = link == ScaleLink::Toggle && !relative(fields);
     let (hk, vk) = if absolute { ("absH", "absV") } else { ("scaleH", "scaleV") };
     let (measure, rail, limit) =
@@ -391,11 +452,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
     let (mut angle, mut toggled, mut mode) = (None, None, None);
     let read: &DialogFields = fields;
     let shown = Stack::new().show(ui, |ui, _| {
-        let scale = tl!("Scale");
+        let [scale, shift, turn] = group_labels();
         Text::new(scale).show(ui);
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
-                for (at, (key, label)) in [(hk, tl!("Horizontal:")), (vk, tl!("Vertical:"))].into_iter().enumerate() {
+                for (at, (key, label)) in [hk, vk].into_iter().zip(side_labels()).enumerate() {
                     scales[at] = side(ui, key, (scale, label), field_number(read, key), measure, &rail, limit);
                 }
             });
@@ -406,12 +467,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
         if link == ScaleLink::Toggle {
             mode = mode_radios(ui, !absolute);
         }
-        let shift = tl!("Move");
         Text::new(shift).show(ui);
-        for (at, (key, label)) in [("moveH", tl!("Horizontal:")), ("moveV", tl!("Vertical:"))].into_iter().enumerate() {
-            moves[at] = side(ui, key, (shift, label), Some(num(read, key, 0.0)), Measure::Length(lengths), &MOVE_RAIL, MAX_ABSOLUTE);
+        for (at, (key, label)) in ["moveH", "moveV"].into_iter().zip(side_labels()).enumerate() {
+            moves[at] = side(ui, key, (shift, label), Some(num(read, key, 0.0)), Measure::Length(lengths), &MOVE_RAIL, move_limit);
         }
-        Text::new(tl!("Rotate")).show(ui);
+        Text::new(turn).show(ui);
         angle = rotate_row(ui, num(read, "rotate", 0.0));
     });
     for (key, edit) in [(hk, scales[0]), (vk, scales[1]), ("moveH", moves[0]), ("moveV", moves[1]), ("rotate", angle)] {
@@ -467,9 +527,9 @@ fn labelled_reference_point(ui: &mut Ui, fields: &mut DialogFields) -> Response 
 }
 
 /// The dialog's rows: Scale, Move and Rotate in one row, then the options.
-fn dialog_params(lengths: LengthUnits) -> Vec<Param> {
+fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
     vec![
-        Param::custom("scaleH", tl!("Transform"), move |ui, f, _| rows(ui, f, lengths, ScaleLink::Toggle))
+        Param::custom("scaleH", tl!("Transform"), move |ui, f, _| rows(ui, f, lengths, ScaleLink::Toggle, move_limit.get()))
             .companions(["scaleV", "absH", "absV", "relative", LINK, "moveH", "moveV", "rotate"])
             .on_set(set_from_outside)
             .full_width(),
@@ -485,20 +545,15 @@ fn dialog_params(lengths: LengthUnits) -> Vec<Param> {
                 Ok(())
             })
             .full_width(),
-        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f))
-            .on_set(|f, key, value| {
-                let at = value.as_i64().filter(|at| (0..=8).contains(at)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
-                f.set(key, at);
-                Ok(())
-            })
-            .full_width(),
+        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f)).on_set(set_reference).full_width(),
     ]
 }
 
-/// The dialog over `fields`, after the link and mode rules.
-fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits) -> ParamDialog<'_> {
+/// The dialog over `fields`, after the link and mode rules and with the Move limit of now.
+fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits, move_limit: MoveLimit) -> ParamDialog<'_> {
+    fields.set(MOVE_LIMIT, move_limit.get());
     apply_links(fields, shared);
-    ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths))
+    ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths, move_limit))
         .values(Bind::bound(fields))
         .previews(true)
         .extra_buttons(vec![(COPY.to_string(), FooterButton::new(tl!("Copy"), DialogRole::Other).stays_open(true))])
@@ -507,7 +562,10 @@ fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits) -> Para
 /// Opens Transform Each on the values it was last confirmed with.
 pub(crate) fn open(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
-    let Some(document) = app.session.active().map(|doc| (doc.uid, doc.reverts)) else { return };
+    let Some(active) = app.session.active() else { return };
+    let document = (active.uid, active.reverts);
+    let move_limit = MoveLimit::default();
+    move_limit.follow(&active.doc);
     let shared = shared_size(app, app.session.general_unit());
     let lengths = crate::canvas::general_lengths(app); // PLAN: assumed path of cv.B5b
     let mut f = opening_fields(app, &ctx);
@@ -518,14 +576,18 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     }
     apply_links(&mut f, shared);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| match canvas {
-        Some(canvas) => form(fields, shared, lengths).canvas(canvas),
-        None => form(fields, shared, lengths),
+    let shown_limit = move_limit.clone();
+    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| {
+        let dialog = form(fields, shared, lengths, shown_limit.clone());
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
     });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     if let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, &ctx, result), options) {
         app.object_dialogs.each =
-            Some(Open { id, preview: LivePreview::default(), document, preview_tool_resets: app.session.tool_resets(), copying: false });
+            Some(Open { id, preview: LivePreview::default(), document, preview_tool_resets: app.session.tool_resets(), move_limit, copying: false });
     }
 }
 
@@ -580,6 +642,15 @@ fn ok(app: &mut VectorcraftApp, ctx: &egui::Context, result: &ParamResult) -> Re
     set_saved_value(ctx, &EACH_KEY, Some(kept));
     app.object_dialogs.each = None;
     Ok(())
+}
+
+/// Each frame and before a dialog request of automation: the Move limit follows the canvas the opening document has now.
+pub(crate) fn sync(app: &VectorcraftApp) {
+    if let Some(open) = app.object_dialogs.each.as_ref().filter(|open| open.in_source(app))
+        && let Some(active) = app.session.active()
+    {
+        open.move_limit.follow(&active.doc);
+    }
 }
 
 /// Each frame: previews the dialog's values while Preview is on, and turns a press of Copy into a
@@ -751,6 +822,80 @@ mod tests {
             Some(FieldValue::Int(n)) => n as f64,
             other => panic!("{key} is {other:?}"),
         }
+    }
+
+    #[test]
+    fn move_field_uses_the_document_canvas_limit() {
+        use egui::{Event, Key, Modifiers, accesskit::Role};
+
+        // The document's canvas when the dialog opens, and the one it has when the field is typed in.
+        let entered_move = |canvas: &str, then: &str| {
+            let (mut app, _) = square_app();
+            app.session.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+            let mut h = start(app);
+            open(h.state_mut());
+            set(&mut h, "preview", json!(false));
+            h.run_steps(2);
+            h.state_mut().session.execute("document.setup", &json!({"canvas": then})).unwrap();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::SpinButton, "Move Horizontal:").click();
+            h.run_steps(2);
+            h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+            h.run_steps(1);
+            h.input_mut().events.push(Event::Text("1800000000 pt".into()));
+            h.run_steps(2);
+            h.key_press(Key::Tab);
+            h.run_steps(2);
+
+            number(&h, "moveH")
+        };
+        assert_eq!(entered_move("standard", "standard"), 1.0e7);
+        assert_eq!(entered_move("infinite", "infinite"), 1.8e9);
+        assert_eq!(entered_move("standard", "infinite"), 1.8e9, "the limit follows the canvas");
+        assert_eq!(entered_move("infinite", "standard"), 1.0e7, "the limit follows the canvas");
+    }
+
+    /// Automation's numbers stay within the limits of the fields, and Move's follows the canvas as the field's does.
+    #[test]
+    fn set_refuses_a_number_past_the_limit_of_its_field() {
+        let (app, _) = square_app();
+        let mut h = start(app);
+        open(h.state_mut());
+        set(&mut h, "preview", json!(false));
+        h.run_steps(2);
+        let refused = |h: &Harness, key: &str, value: Value| {
+            let (ctx, id) = (h.ctx.clone(), id(h));
+            let answer = h.state().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value.clone()));
+            assert_eq!(answer, Err(format!("`{key}` can't take {value}")));
+        };
+        for (key, value) in [
+            ("moveH", json!(2.0e7)),
+            ("moveV", json!("-20000000 pt")),
+            ("scaleH", json!(100_001)),
+            ("scaleV", json!("-100001")),
+            ("absH", json!(1.1e7)),
+            ("absV", json!(-1.1e7)),
+        ] {
+            refused(&h, key, value);
+        }
+        assert_eq!(["moveH", "moveV", "scaleH", "scaleV"].map(|key| number(&h, key)), [0.0, 0.0, 100.0, 100.0]);
+        set(&mut h, "moveV", json!(-1.0e7));
+        set(&mut h, "scaleH", json!("50\n"));
+        assert_eq!((number(&h, "moveV"), number(&h, "scaleH")), (-1.0e7, 50.0));
+
+        // A request sees the canvas a request before it set, with no frame between them.
+        let mut on_canvas = |canvas: &str, value: f64| {
+            let app = h.state_mut();
+            app.session.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+            crate::testing::control_reply(app, "ui.dialog.set", json!({"field": "moveH", "value": value}))
+        };
+        let taken = on_canvas("infinite", 1.8e9);
+        assert_eq!(taken["ok"], true, "{taken}");
+        let past = on_canvas("infinite", 2.1e9);
+        assert_eq!(past["error"], "`moveH` can't take 2100000000.0", "{past}");
+        let past = on_canvas("standard", 1.8e9);
+        assert_eq!(past["error"], "`moveH` can't take 1800000000.0", "{past}");
+        assert_eq!(number(&h, "moveH"), 1.8e9, "a refused value leaves the one before");
     }
 
     fn confirm(h: &mut Harness) {

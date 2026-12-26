@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
 
 use crate::deferred::{Allowance, Reason, Stage};
+use crate::gradients::GivenGradients;
 use crate::objects::{declined, decode_value, output_geometry, paint_lists};
 pub use crate::overlay::Overlay;
 use crate::painted::{self, Piece, Scope};
@@ -75,6 +76,11 @@ pub fn installed(effect_id: &str) -> Option<std::sync::Arc<crate::Plugin>> {
     registry::get(plugin_id(effect_id)?).filter(|p| p.manifest().kind == Kind::Effect)
 }
 
+/// Is a live-effect plug-in installed? The answer stands until [`registry::revision`] changes.
+pub fn any_installed() -> bool {
+    registry::any(|p| p.manifest().kind == Kind::Effect)
+}
+
 /// What a live effect is given besides its geometry: the object's appearance and where in it the
 /// effect sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,13 +101,18 @@ struct Given {
     fills: Vec<Value>,
     strokes: Vec<Value>,
     item: Value,
+    /// The settings of the gradients of `fills` and `strokes`, which a painted result may return
+    /// past the ranges it is checked against.
+    gradients: GivenGradients,
 }
 
 impl Paints<'_> {
     /// What the plug-in is given: `item` is `"object"`, or `{"fill": i}` / `{"stroke": i}` with `i`
     /// counting the object's fills or strokes from the bottom.
     fn given(&self) -> Given {
-        let Some(ap) = self.appearance else { return Given { fills: Vec::new(), strokes: Vec::new(), item: json!("object") } };
+        let Some(ap) = self.appearance else {
+            return Given { fills: Vec::new(), strokes: Vec::new(), item: json!("object"), gradients: GivenGradients::default() };
+        };
         let (fills, strokes) = paint_lists(ap);
         let at = self.item.and_then(|i| Some((ap.items.get(i)?, ap.items.get(..i)?)));
         let item = match at {
@@ -109,7 +120,7 @@ impl Paints<'_> {
             Some((AppearanceItem::Stroke(_), below)) => json!({"stroke": below.iter().filter(|i| !i.is_fill()).count()}),
             None => json!("object"),
         };
-        Given { fills, strokes, item }
+        Given { fills, strokes, item, gradients: GivenGradients::of(ap.items.iter().map(AppearanceItem::paint)) }
     }
 
     /// Where the effect sits: what the pieces of an effect that declares `paintOutput` may paint.
@@ -398,6 +409,12 @@ pub fn paints_output(id: &str) -> bool {
     registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().paint_output)
 }
 
+/// Does live-effect plug-in `id` give the painted pieces it returns an opacity, a blending mode and
+/// effects of their own (its manifest declares `appearanceOutput`)?
+pub fn returns_looks(id: &str) -> bool {
+    registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().appearance_output)
+}
+
 /// Runs live-effect plug-in `id` on `path` (whose reference box is `bounds`), of an object painted
 /// with `paints`: the new geometry, or `None` when the plug-in isn't installed, isn't an effect,
 /// fails, or Safe Mode is on (the caller then keeps the geometry, and the object keeps its effect).
@@ -410,6 +427,13 @@ pub fn apply(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: Fill
         references_found(id, &plugin, pieces, doc, at)?;
     }
     Some(out.geometry())
+}
+
+/// Does live-effect plug-in `id` return, from the run [`apply`] makes of these inputs, pieces that
+/// name a swatch or pattern, so that [`apply`] refuses them without a document? `false` when the run
+/// fails.
+pub fn needs_document(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillRule, paints: Paints) -> bool {
+    matches!(evaluate(id, params, path, bounds, rule, paints), Some((_, Out::Pieces(pieces))) if painted::check_references(&pieces, None).is_err())
 }
 
 /// Runs live-effect plug-in `id`, which declares `paintOutput`, as [`apply`] does: its painted
@@ -612,7 +636,7 @@ fn run(
     let output = plugin.run_limited(&input, &params, &limits)?;
     if plugin.manifest().paint_output {
         let looks = plugin.manifest().appearance_output.then(painted::effect_check);
-        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks)?)));
+        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks, &given.gradients)?)));
     }
     read(&output, path, plugin.manifest().api)
 }
@@ -741,6 +765,34 @@ mod tests {
         view.first_view_done();
         assert!(in_view().is_none());
         assert_eq!(listed(), [(at, Reason::Failed)], "a later drawing leaves it listed");
+        registry::remove(ID);
+    }
+
+    /// A painted effect may return a gradient whose aspect is past the range it could set, where the
+    /// object it is given has that aspect; without it the result is refused and names the field.
+    #[test]
+    fn a_painted_effect_returns_the_out_of_range_aspect_it_was_given() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.givenaspect";
+        let manifest = format!(r#"{{"id":"{ID}","name":"Test","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+        let mut flat = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        flat.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        flat.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(9.0, 0.0), aspect: 0.0001, focal: None });
+        let flat = Paint::Gradient(Box::new(flat));
+        let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+        let output = json!({"objects": [{"path": square, "fills": [flat]}]}).to_string();
+        let src = crate::wat::with_imports(&manifest, "", "", &output);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let doc = Document::new(100.0, 100.0);
+        let draw = |fill: Paint| {
+            let ap = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(fill))], ..Appearance::default() };
+            let paints = Paints { appearance: Some(&ap), ..Paints::default() };
+            apply_painted(ID, &json!({}), &square, Rect::new(0.0, 0.0, 9.0, 9.0), FillRule::NonZero, paints, Some(&doc)).is_some()
+        };
+        assert!(draw(flat.clone()), "{:?}", last_error(ID));
+        assert!(!draw(Paint::solid(Color::WHITE)));
+        assert!(last_error(ID).unwrap().contains("fills[0].geom.aspect"));
         registry::remove(ID);
     }
 

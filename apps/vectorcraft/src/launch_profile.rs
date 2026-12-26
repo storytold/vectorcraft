@@ -102,11 +102,14 @@ mod tests {
                 args(&[flag]),
                 args(&["--launch-profile", VERSION, "--profile-root", absolute(), flag]),
                 args(&["--profile-root", absolute(), "--launch-profile", VERSION, flag]),
-                args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", flag]),
             ] {
                 let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::default()).unwrap();
                 assert!(launch.is_version_query(), "{argv:?}");
             }
+            // After the launcher's `--`, the flag is a document name, as `build_flavor::version_query` reads it.
+            let argv = args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", flag]);
+            let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::default()).unwrap();
+            assert!(!launch.is_version_query());
         }
     }
 

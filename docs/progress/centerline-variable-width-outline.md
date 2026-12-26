@@ -1,0 +1,7 @@
+# Centerline variable width follows the outline
+
+With `variableWidth` on, `addon.pathtools.centerline` measures the width profile of each open stroke from its path to the source outline, separately on the left and the right. The stroke follows the outside of bends, square corners and the ends of junctions, where a profile of inscribed circles fell short of the outline. A side with no outline within 2.5 inscribed radii plus two mask cells, as where another arm begins, uses the inscribed radius. The skeleton is smoothed before fitting. If the first fit lies more than 1.5 mask cells outside the shape, a tighter fit uses the samples from before smoothing. The profile keeps only the points its curve needs to stay within half the tolerance of the measured distances.
+
+A free end without a recovered square or round face runs on to the outline, and its profile closes there. This fills slanted, tapered and pointed ends and allows a square cap opposite an unclassified end.
+
+With `variableWidth` on or off, the mask is filled one row at a time between the outline edges that cross the row. Its cost depends on the number of cells, crossings and straight pieces of outline, avoiding work proportional to cells times anchors. Quadratic curves stored as cubic curves, which outlined type can contain, are sampled where they are drawn. A command is limited to 50,000,000 mask cells, 4,000,000 straight pieces of outline, and 200,000,000 crossings of outline edges with rows of cells. The limits for one object have not changed.

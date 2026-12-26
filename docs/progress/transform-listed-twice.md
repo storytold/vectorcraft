@@ -1,0 +1,1 @@
+`object.transform`, `object.distort` and `object.puppetWarp` change an object listed twice in `ids` once. When `object.transform` moves pattern tiles, those of such an object move once too. With `copy`, `object.transform` still copies the object once for each time it is listed, unless a group, compound path or other object that holds it is listed too.

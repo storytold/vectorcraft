@@ -1,0 +1,1 @@
+New art's default white fill and black stroke take the color mode of the document that comes to the front: RGB white and black in an RGB document, CMYK white and process black in a CMYK one. A fill or stroke chosen since the last reset keeps its color, and a default paint kept behind a pattern the document lacks changes as well.

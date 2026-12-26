@@ -52,14 +52,7 @@ fn shift_char_paints(t: &mut TextObject, was: &TextLayout, now: &TextLayout) {
         let first = was.lines.partition_point(|l| l.end <= start);
         let count = was.lines.iter().skip(first).take_while(|l| l.start < end).count();
         let Some(by) = longest_line(was, first..first + count).and_then(|i| line_displacement(was, now, i)) else { continue };
-        let a = Affine::translate(by);
-        for paint in [&mut run.style.fill, &mut run.style.stroke] {
-            match paint {
-                Paint::Gradient(g) => g.transform(a),
-                Paint::Pattern { xf, .. } => *xf = a * *xf,
-                Paint::None | Paint::Solid { .. } => {}
-            }
-        }
+        run.style.transform_placed_paints(Affine::translate(by));
     }
 }
 

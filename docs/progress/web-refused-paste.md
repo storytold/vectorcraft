@@ -1,0 +1,1 @@
+In the web build, a picture or file pasted into the page while a plug-in run holds the documents is refused, and a later Paste, in that document or another one, does not paste it. Test: `crates/ui-egui/src/tests/plugin_runs.rs`. Headline numbers unchanged.

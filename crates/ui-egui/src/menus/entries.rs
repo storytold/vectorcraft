@@ -1,7 +1,7 @@
 use craft::keymap::{Chord, CommandRef};
 
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, listed_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
@@ -78,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 31] = [
+const UI_STEP_COMMANDS: [&str; 32] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -110,6 +110,7 @@ const UI_STEP_COMMANDS: [&str; 31] = [
     "view.snapToPixel",
     "view.snapToPoint",
     "view.snapToGlyph",
+    super::snapping_presets::COMMAND,
 ];
 
 /// Whether a step that runs command `id` is a View menu command that the app runs itself
@@ -135,6 +136,7 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
+        && !super::snapping_presets::is_status(id, p)
         && !id.starts_with("edit.paste")
         && !id.starts_with("prefs.")
         && !id.starts_with("action.")
@@ -220,10 +222,7 @@ pub(super) fn flatten(
                     command: Some(id.to_string()),
                     params: p.clone(),
                     enabled,
-                    shortcut: item_shortcut_in(chord, id, p)
-                        .or_else(|| chord(&crate::keymap::command_of(id)))
-                        .map(|c| c.to_string())
-                        .unwrap_or_default(),
+                    shortcut: listed_shortcut_in(chord, id, p).map(|c| c.to_string()).unwrap_or_default(),
                     shown_path: shown.clone(),
                 })
             }

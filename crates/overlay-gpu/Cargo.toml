@@ -1,0 +1,21 @@
+[package]
+name = "vectorcraft-overlay-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The canvas overlay's wgpu drawing for the desktop and web apps: inverting the colors under selected text"
+
+[lints]
+workspace = true
+
+[dependencies]
+egui = { workspace = true }
+# The renderer the apps draw the window with; `wayland` and `x11` let the crate build alone on Linux.
+eframe = { workspace = true, features = ["wayland", "wgpu", "x11"] }
+
+[dev-dependencies]
+egui_kittest = { workspace = true, features = ["wgpu"] }
+# wgpu's noop backend, for the test of the pipeline under WebGL2's limits. MIT OR Apache-2.0, already in the build
+# through eframe.
+wgpu = { version = "30", default-features = false, features = ["noop"] }

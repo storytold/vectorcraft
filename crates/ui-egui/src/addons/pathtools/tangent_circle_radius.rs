@@ -32,8 +32,9 @@ pub(crate) struct Open {
     id: DialogId,
     click: Value,
     doc: Option<u64>,
-    /// The radius the circle was last looked for at, and the circle's parameters for [`DRAW`] (`None`: no circle).
-    tried: Option<(f64, Option<Value>)>,
+    /// The radius and the document's coordinate limit the circle was last looked for at, and the circle's parameters
+    /// for [`DRAW`] (`None`: no circle).
+    tried: Option<((f64, f64), Option<Value>)>,
     /// Why there is no circle at the radius the dialog held at the last frame (in English), which the dialog shows
     /// under its rows with OK off; `None` while there is one.
     note: Option<String>,
@@ -119,18 +120,21 @@ fn radius(open: &Open, fields: &DialogFields) -> Result<f64, String> {
 /// The radius `fields` hold and the circle of that radius, as [`DRAW`]'s parameters. `Err` says why there is none:
 /// a radius outside the tool's range, no document clicked in, either segment in it no longer the one clicked (a
 /// control request edited or removed its path), or no circle of that radius there. The circle is looked for again
-/// only when the radius changed.
+/// only when the radius or the document's coordinate limit changed.
 fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Result<(f64, Value), String> {
     let r = radius(open, fields)?;
     let no_circle = || tangent_circle::NO_CIRCLE.to_string();
     if !doc(app, open).is_some_and(|doc| tangent_circle::segments_unchanged(doc, &open.click)) {
         return Err(no_circle());
     }
+    // The circle may lie as far out as the clicked document's canvas allows.
+    let limit = doc(app, open).map_or(vectorcraft_doc::MAX_COORD, Document::coord_limit);
     let found = match &open.tried {
-        Some((tried, found)) if *tried == r => found.clone(),
+        Some((tried, found)) if *tried == (r, limit) => found.clone(),
         _ => {
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(limit);
             let found = tangent_circle::radius_circle(&open.click, r);
-            open.tried = Some((r, found.clone()));
+            open.tried = Some(((r, limit), found.clone()));
             found
         }
     };
@@ -409,6 +413,57 @@ mod tests {
         assert_eq!(count(&app), paths);
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
+    }
+
+    #[test]
+    fn a_canvas_made_infinite_while_the_dialog_is_open_takes_a_circle_past_the_standard_limit() {
+        let mut app = app_with_lines(&[]);
+        // Two lines at right angles, 100 pt inside the standard canvas's right edge and apart at the corner: a circle
+        // of radius 60 that touches both reaches 20 pt past the edge.
+        let x = vectorcraft_doc::MAX_COORD - 100.0;
+        for (a, b) in [([x + 10.0, 100.0], [x + 95.0, 100.0]), ([x, 120.0], [x, 400.0])] {
+            app.run("path.create", json!({"anchors": [{"x": a[0], "y": a[1]}, {"x": b[0], "y": b[1]}]})).unwrap();
+        }
+        app.session.select_tool(tool::ID, ViewInfo::default()).unwrap();
+        let paths = count(&app);
+        click(&mut app, x + 40.0, 100.0, false);
+        click(&mut app, x, 140.0, true);
+        assert!(is_open(&app), "{}", app.ui.status);
+        let id = dialog_id(&app);
+        set(&app, id, "radius", json!(60));
+        frame(&mut app);
+        assert_eq!(note(&app).as_deref(), Some(tool::NO_CIRCLE));
+        assert_eq!(count(&app), paths);
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app), None, "the circle is looked for again at the same radius");
+        assert_eq!(count(&app), paths + 1);
+    }
+
+    #[test]
+    fn a_canvas_made_standard_while_the_dialog_is_open_refuses_the_clicked_circle_past_its_limit() {
+        let mut app = app_with_lines(&[]);
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        // The lines of the test above, on an infinite canvas: the click itself finds the circle that reaches past the
+        // standard canvas's edge.
+        let x = vectorcraft_doc::MAX_COORD - 100.0;
+        for (a, b) in [([x + 10.0, 100.0], [x + 95.0, 100.0]), ([x, 120.0], [x, 400.0])] {
+            app.run("path.create", json!({"anchors": [{"x": a[0], "y": a[1]}, {"x": b[0], "y": b[1]}]})).unwrap();
+        }
+        app.session.select_tool(tool::ID, ViewInfo::default()).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "radius", "value": 60})).unwrap();
+        click(&mut app, x + 40.0, 100.0, false);
+        click(&mut app, x, 140.0, true);
+        assert!(is_open(&app), "{}", app.ui.status);
+        let id = dialog_id(&app);
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(60.0));
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+        app.run("document.setup", json!({"canvas": "standard"})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app).as_deref(), Some(tool::NO_CIRCLE));
+        press_ok_while_off(&mut app);
     }
 
     #[test]

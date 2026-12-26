@@ -161,11 +161,12 @@ fn build_rows(st: &DocState, xml_id: bool) -> Rows {
     BUILT.with(|n| n.set(n.get() + 1));
     // In the order `variable.sort` set, which `variable.list` reports too.
     let all = &st.doc.variables.variables;
+    let objects = st.doc.variables.objects_by_name();
     let vars: Vec<VarRow> = variable_order(st, xml_id)
         .into_iter()
         .filter_map(|i| all.get(i))
         .map(|v| {
-            let bound: Vec<u64> = st.doc.variables.objects_of(&v.name).iter().map(|i| i.0).collect();
+            let bound: Vec<u64> = objects.get(v.name.as_str()).into_iter().flatten().map(|id| id.0).collect();
             let object = match bound.as_slice() {
                 [] => String::new(),
                 [one] => st.doc.node(NodeId(*one)).map(|n| n.identify_label(xml_id)).unwrap_or_default(),
@@ -274,7 +275,6 @@ pub(crate) fn select_bound_object(app: &mut VectorcraftApp) {
 
 /// What the selection allows the bottom bar's and the panel menu's commands to do.
 struct Picked {
-    selected: Vec<u64>,
     has_selection: bool,
     /// Unbind needs a bound object under the selection, not just any selection.
     selection_bound: bool,
@@ -287,20 +287,20 @@ struct Picked {
 }
 
 fn picked(st: &vectorcraft_engine::DocState) -> Picked {
-    let selected: Vec<u64> = st.selection.objects.iter().map(|i| i.0).collect();
-    let selection_bound = selected.iter().any(|id| st.doc.variables.bindings.contains_key(&NodeId(*id)));
-    let single_type = match selected.as_slice() {
-        [one] if st.doc.node(NodeId(*one)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) => st
+    let selected = st.selection.objects.as_slice();
+    let selection_bound = selected.iter().any(|id| st.doc.variables.bindings.contains_key(id));
+    let single_type = match selected {
+        [one] if st.doc.node(*one).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) => st
             .doc
             .variables
             .bindings
-            .get(&NodeId(*one))
+            .get(one)
             .is_none_or(|bound| !st.doc.variables.variables.iter().any(|v| v.kind == VariableKind::Text && bound.contains(&v.name))),
         _ => false,
     };
-    let single_image = matches!(selected.as_slice(), [one] if st.doc.node(NodeId(*one)).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
-    let selection_graph = !selected.is_empty() && selected.iter().all(|id| st.doc.node(NodeId(*id)).is_some_and(|n| n.extras().graph.is_some()));
-    Picked { has_selection: !selected.is_empty(), selected, selection_bound, single_type, single_image, selection_graph }
+    let single_image = matches!(selected, [one] if st.doc.node(*one).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
+    let selection_graph = !selected.is_empty() && selected.iter().all(|id| st.doc.node(*id).is_some_and(|n| n.extras().graph.is_some()));
+    Picked { has_selection: !selected.is_empty(), selection_bound, single_type, single_image, selection_graph }
 }
 
 /// Delete Variable: the highlighted variable only (the command's default); the rest stay.
@@ -346,7 +346,7 @@ fn row_states(st: &DocState) -> RowStates {
     RowStates {
         picked: picked(st),
         locked: vars.locked,
-        highlighted_bound: highlighted.as_deref().is_some_and(|h| !vars.objects_of(h).is_empty()),
+        highlighted_bound: highlighted.as_deref().is_some_and(|h| vars.bindings.values().any(|names| names.contains(h))),
         highlighted,
         any_bound: !vars.bindings.is_empty(),
         has_variables: !vars.variables.is_empty(),
@@ -479,9 +479,10 @@ fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Ac
         Field::new(tl!("Data Set")).show(ui, |ui, _| {
             let typed = TextField::new(
                 tl!("Data Set"),
-                Bind::given(current.unwrap_or_default().to_owned()).check(|name| {
-                    // An empty or blank name is the box's to refuse; the engine refuses a taken one.
-                    if name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
+                Bind::given(current.unwrap_or_default().to_owned()).check_with(current.is_some(), |has_set, name| {
+                    // An empty or blank name is the box's to refuse; the engine refuses a taken one. With no current
+                    // data set the disabled box is empty, which is no error.
+                    if *has_set && name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
                 }),
             )
             .enabled(current.is_some())
@@ -680,7 +681,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
     };
     Some(match id {
         UNBIND => {
-            let ids = app.session.active().map(|st| picked(st).selected).unwrap_or_default();
+            let ids: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
             app.run("variable.unbind", json!({"ids": ids}))
         }
         DELETE_VARIABLE => done(delete_highlighted, app),
@@ -1235,6 +1236,32 @@ mod tests {
         panel.click_role(tl!("Data Set"), craft::ui::contract::Role::TEXT_INPUT);
         panel.key(egui::Key::A, egui::Modifiers::COMMAND);
         panel.type_text(text);
+    }
+
+    /// With no current data set the Data Set box is empty and disabled, and shows no error. A blank
+    /// name typed over a data set's shows the error, and Escape takes the error away with the name.
+    #[test]
+    fn the_data_set_box_shows_its_error_only_for_a_typed_blank_name() {
+        use crate::tests::panel_harness::Panel;
+        let field = craft::ui::contract::Role::TEXT_INPUT;
+        let error = tl!("A data set needs a name");
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(!panel.enabled_role(tl!("Data Set"), field), "there is no data set to rename");
+        assert!(panel.painted(error).is_empty(), "no error before any input: {:?}", panel.texts());
+        add_spring(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "a named data set is no error: {:?}", panel.texts());
+        start_typing(&mut panel, "  ");
+        panel.frame();
+        assert!(!panel.painted(error).is_empty(), "a typed blank name shows why it is refused: {:?}", panel.texts());
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "Escape puts the name back: {:?}", panel.texts());
+        assert_eq!(set_names(&mut panel.app()), ["Spring"], "nothing was renamed");
     }
 
     /// A name typed into the Data Set box renames nothing until it is committed, and it is dropped

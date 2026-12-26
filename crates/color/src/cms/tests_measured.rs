@@ -234,18 +234,15 @@ fn the_profiles_carry_the_paper_and_the_data_source() {
         let start = std::time::Instant::now();
         let bytes = icc_bytes(c.name).unwrap();
         println!("{}: {} bytes in {:?}", c.reference, bytes.len(), start.elapsed());
-        let p = moxcms::ColorProfile::new_from_slice(&bytes).unwrap();
-        assert_eq!(
-            (p.profile_class, p.color_space, p.pcs),
-            (moxcms::ProfileClass::OutputDevice, moxcms::DataColorSpace::Cmyk, moxcms::DataColorSpace::Lab)
-        );
-        assert!(p.lut_a_to_b_perceptual.is_some() && p.lut_b_to_a_perceptual.is_some() && p.lut_a_to_b_colorimetric.is_some());
+        let p = craft_cms::Profile::parse(&bytes).unwrap();
+        assert_eq!((p.class, p.color_space, p.pcs), (craft_cms::ProfileClass::Output, craft_cms::ColorSpace::Cmyk, craft_cms::Pcs::Lab));
+        assert!(p.a2b[0].is_some() && p.b2a[0].is_some() && p.a2b[1].is_some());
         let paper = lab::lab_to_xyz(measured::parse(c.data).unwrap()[0].lab);
-        let white = p.media_white_point.unwrap();
-        for (got, want) in [white.x, white.y, white.z].iter().zip(paper) {
+        let white = p.white_point;
+        for (got, want) in white.iter().zip(paper) {
             assert!((*got - f64::from(want)).abs() < 2e-3, "{}: {white:?} vs {paper:?}", c.reference);
         }
-        let text = format!("{:?}", p.copyright);
+        let text = p.copyright;
         assert!(text.contains(c.reference) && text.contains("Fogra"), "{text}");
     }
 }

@@ -41,6 +41,18 @@ overrides this with perpendicular bending.
 - **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
   The direct register searches above remain open.
 
+## Save Changes to File Automatically
+
+File Handling › Saving preference (`saveToFileAutomatically`, with `saveToFileInterval`): the desktop app saves the
+document in front to its own `.vectorcraft` file every few minutes while it has unsaved changes.
+
+- **Date:** 2026-12-13.
+- **Choice:** a sentence of plain descriptive words, in the style of the existing Automatically Save Recovery Data
+  preference. It deliberately avoids the one-word names that office and operating-system vendors give their own
+  versions of this feature.
+- **Registers:** not searched yet. The USPTO, TMview, EUIPO and WIPO searches still need to be run; per rule 5 the
+  label is open to a maintainer's call on the pull request.
+
 ## Contour Gradient
 
 Checked on 2026-12-15. The name describes a color ramp that follows an artwork outline. The
@@ -52,3 +64,22 @@ unrelated products. [AbsentMotion effect guide](https://absentmotion.com/effects
 The Adobe trademark list contains no exact match for the phrase. An exact-phrase web search
 returned descriptive uses. Direct searches in trademark registers remain open.
 [Adobe Trademark List for General Distribution](https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf).
+
+## Balanced Composer
+
+Middle Eastern & South Asian Balanced Composer and Standard Balanced Composer (Paragraph panel menu, paragraph
+styles, `text.setFormat {composer}`): area type broken over the whole paragraph with the lines of ragged text as
+close to the same length as they can be.
+
+- **Date:** 2026-11-30; owner's list checked 2026-12-18.
+- **Owner's trademark list:** Adobe Trademark List for General Distribution (as of May 21, 2026,
+  <https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf>): no mark
+  contains "Balanced" or "Composer".
+- **Registers:** not searched directly (USPTO, EUIPO, WIPO); a web search for "Balanced Composer" found no product
+  using the name.
+- **Descriptive use by unrelated products:** "Balanced" describes even line lengths in
+  [Android's `LineBreak.Strategy.Balanced`](https://developer.android.com/jetpack/compose/text/style-paragraph) and
+  [CSS `text-wrap: balance`](https://developer.chrome.com/docs/css-ui/css-text-wrap-balance) (Chrome, Firefox,
+  Safari). Adobe InDesign names its feature differently ("Balance Ragged Lines").
+- **Decision:** use the name, following the app's existing composer names. The direct register searches remain
+  open.

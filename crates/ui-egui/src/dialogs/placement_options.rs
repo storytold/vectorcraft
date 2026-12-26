@@ -4,7 +4,7 @@
 //!
 //! Fields: `preserve` (transforms|bounds|fileDimensions|fit|fill), `align` (0-8, row by row from
 //! the top left) and `clip`. OK runs `links.placementOptions` with them and the `ids` the dialog
-//! opened on (by default the images selected then): one undo step.
+//! opened on (by default the selected Links rows): one undo step.
 
 // PLAN: assumed craft_ui paths for ParamDialog, ParamKind, Param, DialogFields, FieldValue, HostedParamDialog and Label.
 use craft::ui::contract::Bind;
@@ -42,11 +42,14 @@ fn params() -> Vec<Param> {
     ]
 }
 
-/// Open the dialog on the placement options of images `ids` (default: the selected ones).
+/// Open Placement Options for `ids` (default: the selected Links rows).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let active = app.session.active().ok_or("no document open")?;
     let source = (active.uid, active.reverts, active.history_restores);
-    let query = p.get("ids").map_or_else(|| json!({}), |ids| json!({ "ids": ids }));
+    let query = p
+        .get("ids")
+        .filter(|ids| !ids.is_null())
+        .map_or_else(|| json!({ "ids": crate::panels::links::selected_rows_of_app(app) }), |ids| json!({ "ids": ids }));
     let r = app.session.execute(CMD, &query).map_err(|e| e.to_string())?;
     // The images read: OK applies to these, whatever is selected by then.
     let ids = r["ids"].clone();

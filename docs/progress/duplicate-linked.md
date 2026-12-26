@@ -1,0 +1,1 @@
+Object › Duplicate Linked (`symbol.duplicateLinked`) turns the selected objects into a shared static symbol and places a second linked instance of it, or copies a selected symbol instance with its existing definition. The objects keep their stacking order in the symbol, and its instance takes the frontmost one's place in the stacking order, as Group places its group.

@@ -5,7 +5,7 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
 use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
-use super::state::{checked, selected_image};
+use super::state::{checked, covered_document, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
 use crate::UiState;
@@ -15,11 +15,12 @@ use crate::i18n::LangExt as _;
 /// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
 pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
+    let canvas = app.canvas_of(None);
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
     let result = match app.view_mut() {
         Some(v) => {
-            v.zoom = next_zoom(v.zoom, up, print);
+            v.zoom = next_zoom(v.zoom, up, print, canvas);
             v.fit_zoom = None;
             if let Some(c) = focus {
                 v.center = c;
@@ -211,7 +212,11 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.newWithoutDialog" => crate::dialogs::new_document_without_dialog(app),
         "app.home" => {
+            // The marked text of a composition stays as typed before Home takes note of the document it covers, so
+            // keeping it does not count as an edit that shows the document again.
+            crate::type_editing::keep_marked_text(app);
             app.ui.home = Some(home_key(app));
+            app.ui.home_document = covered_document(app);
             Ok(Value::Null)
         }
         "file.open" => match s("path") {
@@ -270,6 +275,14 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::find_font::open(app);
             Ok(Value::Null)
         }
+        crate::dialogs::compare_fonts::CMD => {
+            if p.is_null() || p.as_object().is_some_and(|params| params.is_empty()) {
+                crate::dialogs::compare_fonts::open(app)
+            } else {
+                crate::canvas::font_comparison::start(app, p)
+            }
+        }
+        "type.addSessionFonts" => io::add_session_fonts(app),
         _ => return None,
     };
     Some(r)
@@ -287,6 +300,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.findFontsInFolder" => crate::dialogs::missing_fonts::find_in_folder_command(app, s("folder")),
         "file.clearRecent" => {
             app.ui.recent_files.clear();
+            app.ui.recent_keys.clear();
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),
@@ -396,7 +410,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         // A saved view: its zoom, centre and rotation, in the current window.
         id if saved_view_slot(id).is_some() => {
-            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv).map(|to| (sv.name.clone(), to)));
+            let canvas = app.canvas_of(None);
+            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv, canvas).map(|to| (sv.name.clone(), to)));
             match (saved, app.view_mut()) {
                 (Some((name, to)), Some(v)) => {
                     (v.center, v.zoom, v.rotation) = (to.center, to.zoom, to.rotation);
@@ -416,6 +431,18 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
             app.run("prefs.set", json!({"key": "usePreciseCursors", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
+        // The preference itself (File Handling › Save Changes to File Automatically), as
+        // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
+        "file.saveToFileAutomatically" => {
+            if crate::io::is_web(app) {
+                return Some(Err("the web version makes no automatic saves".into()));
+            }
+            let on = !app.session.prefs.save_to_file_automatically;
+            app.run("prefs.set", json!({"key": "saveToFileAutomatically", "value": on})).map(|_| {
                 crate::prefs_dialog::snapshot(app);
                 json!(on)
             })
@@ -467,7 +494,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         id if id.starts_with("type.recentFont") => {
             let n: usize = id["type.recentFont".len()..].parse().unwrap_or(0);
             match n.checked_sub(1).and_then(|i| app.recent_fonts().get(i)).cloned() {
-                Some(font) => app.run("text.setStyle", json!({ "font": font })),
+                Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
                 None => Err("no such recent font".into()),
             }
         }
@@ -494,6 +521,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
+        super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
         _ => return None,
     };
     Some(r)
@@ -515,10 +543,14 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
             };
+            if zoom.is_some_and(|z| z <= 0.0) {
+                return Some(Err("`zoom` must be a percentage above 0".into()));
+            }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
+            let canvas = app.canvas_of(None);
             match app.view_mut() {
                 Some(v) => {
-                    v.zoom = z.clamp(0.0313, 640.0);
+                    v.zoom = canvas.clamp_zoom(z);
                     // A percentage, not a fit: the first reading of the display keeps it.
                     v.fit_zoom = None;
                     v.fitted = true;
@@ -587,7 +619,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             if st.selection.objects.is_empty() {
                 return Some(Err("nothing selected".into()));
             }
-            let angle = craft_geom::normalize_deg(st.doc.bbox_angle(&st.selection.objects));
+            let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
+            let angle = craft_geom::normalize_deg(shown.bbox_angle(&st.selection.objects));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;
@@ -604,6 +637,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
+        "window.documentBar" => {
+            let on = !crate::workspaces::document_bar_on(&app.ui);
+            app.ui.document_bar = Some(on);
+            Ok(json!(on))
+        }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
         "window.control.dock" => {
@@ -639,9 +677,13 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "window.toolbar" => {
-            let on = !crate::toolbar::shown(&app.ui);
-            crate::toolbar::set_shown(app, on);
-            Ok(json!(on))
+            if let Some(reason) = crate::panel_docking::tools_reveal_unavailable(app) {
+                Err(reason.into())
+            } else {
+                let on = !crate::toolbar::shown(&app.ui);
+                crate::toolbar::set_shown(app, on);
+                Ok(json!(on))
+            }
         }
         "window.toolbarCompact" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.toolbar_compact);
@@ -708,6 +750,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         Ok(json!(*b))
     };
     let r = match id {
+        id if let Some(why) = crate::application_frame::off_reason(app, id) => Err(why.into()),
+        crate::application_frame::FRAME | crate::application_frame::BAR => crate::application_frame::run(app, id, p),
         "window.taskBar" => flag(&mut app.ui.task_bar),
         "window.pathfinder.compoundShapes" => flag(&mut app.ui.shape_modes_compound),
         "window.taskBar.pin" => pin_bar(&mut app.ui.task_bar_place, p),
@@ -1191,6 +1235,12 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
+            if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
+                return Some(Err("`useArtboards` must be true or false".into()));
+            }
+            if p.get("range").is_some_and(|v| !v.is_string()) {
+                return Some(Err("`range` must be a string".into()));
+            }
             crate::dialogs::open_export_as(app, s("format").as_deref(), p);
             Ok(Value::Null)
         }
@@ -1234,6 +1284,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
         crate::panels::actions::RENAME_ACTION => crate::panels::actions::rename_action(app, p),
         crate::panels::actions::INCLUDE_STEPS => crate::panels::actions::include_steps(app, p),
+        crate::panels::actions::STEP_DIALOGS => crate::panels::actions::set_step_dialogs(app, p),
         crate::panels::actions::NEW_ACTION => crate::panels::actions::new_action(app, p),
         crate::panels::actions::ACTION_OPTIONS => crate::panels::actions::action_options(app, p),
         crate::panels::actions::PLAY_ACTION => crate::panels::actions::play_action(app, p),
@@ -1266,6 +1317,16 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
     Some(r)
 }
 
+/// Collects the selected objects as assets (`assets.add`), one per object when `multiple` or else one of them all, and
+/// opens Export for Screens on its Assets tab with them checked → `{assets: [asset id…]}`. An error, with no dialog,
+/// when nothing is selected.
+fn export_selection_as_assets(app: &mut VectorcraftApp, multiple: bool) -> Result<Value, String> {
+    let r = app.run("assets.add", json!({ "multiple": multiple }))?;
+    let ids: Vec<u64> = r["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    crate::dialogs::open_export_for_screens_assets(app, Some(&ids));
+    Ok(json!({ "assets": ids }))
+}
+
 /// UI commands, part 12.
 fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -1289,19 +1350,22 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "file.saveForWeb" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::save_for_web::open(app),
         "file.saveForWeb" => crate::dialogs::save_for_web::save(app, p.clone()),
         "file.saveForWeb.browser" => crate::dialogs::save_for_web::browser_preview(app, p),
-        // File → Export Selection…: the selection becomes one asset (`multiple: true`: one per
-        // object), shown checked on Export for Screens' Assets tab.
+        // File → Export Selection…: collect as one asset or one per object, shown checked on
+        // Export for Screens' Assets tab. The preference supplies an omitted multiple parameter.
         "file.exportSelection" => {
             let multiple = match opt_bool(p, "multiple") {
-                Ok(multiple) => multiple.unwrap_or(false),
+                Ok(Some(multiple)) => multiple,
+                // Keep the existing meaning of an explicit null (one combined asset).
+                Ok(None) => p.get("multiple").is_none() && app.session.prefs.export_selection_per_object,
                 Err(e) => return Some(Err(e)),
             };
-            app.run("assets.add", json!({ "multiple": multiple })).map(|r| {
-                let ids: Vec<u64> = r["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-                crate::dialogs::open_export_for_screens_assets(app, Some(&ids));
-                json!({ "assets": ids })
-            })
+            export_selection_as_assets(app, multiple)
         }
+        // File → Export Selection as Multiple Assets…: one asset per object, whatever the preference says.
+        "file.exportSelectionMultiple" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err("file.exportSelectionMultiple takes no parameters".into())
+        }
+        "file.exportSelectionMultiple" => export_selection_as_assets(app, true),
         // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
         "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),
@@ -1310,6 +1374,7 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "file.print" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::print::open(app),
         "file.print" => crate::print::run(app, p),
         "print.printers" => Ok(crate::print::printers(app)),
+        "print.printerOptions" => crate::print::printer_options(app, p),
         "print.printerSetup" => {
             let printer = s("printer").filter(|n| !n.is_empty());
             match app.services.print.as_mut() {

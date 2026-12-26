@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use super::kind::NodeKind;
 use super::{Arc, Color, Deserialize, Node, Paint, Serialize, yes};
+use crate::{Appearance, Shared};
 
 /// Opacity mask: the luminance of the mask art sets the object's opacity (white = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,11 +27,56 @@ impl OpacityMask {
     pub fn new(art: Node, clip: bool) -> Self {
         Self { art: Arc::new(art), clip, invert: false, disabled: false, linked: true }
     }
+
+    /// The art as an enabled mask draws it: its root object draws also when it is hidden.
+    pub fn drawn_art(&self) -> Arc<Node> {
+        if self.art.visible { Arc::clone(&self.art) } else { Arc::new(Node { visible: true, ..(*self.art).clone() }) }
+    }
+
+    /// What identifies this mask while its art stays in memory.
+    pub fn id(&self) -> MaskId {
+        MaskId { art: Arc::as_ptr(&self.art) as usize, clip: self.clip, invert: self.invert }
+    }
+
+    /// The masks that drawing `parts` uses more than once, with the objects that use each. The
+    /// parts a clipping path paints ([`Node::clip_paint`]) are copies of it, so they share its
+    /// mask. A writer that draws a shared mask once does work that grows with the number of masks
+    /// nested in one another; drawing the mask for each part doubles the work at every level. The
+    /// objects read are the parts and the members of the plain groups in them, hidden ones
+    /// included, and not the art of the masks.
+    pub fn shared_by<'a>(parts: impl IntoIterator<Item = &'a Arc<Node>>) -> HashMap<MaskId, Vec<&'a Arc<Node>>> {
+        let mut uses: HashMap<MaskId, Vec<&Arc<Node>>> = HashMap::new();
+        let mut left: Vec<&Arc<Node>> = parts.into_iter().collect();
+        while let Some(n) = left.pop() {
+            if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+                uses.entry(m.id()).or_default().push(n);
+            }
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                left.extend(children);
+            }
+        }
+        uses.retain(|_, users| users.len() > 1);
+        uses
+    }
+}
+
+/// An opacity mask by the address of its art and how it applies ([`OpacityMask::id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MaskId {
+    art: usize,
+    clip: bool,
+    invert: bool,
 }
 
 /// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity
 /// mask's, whose luminance over the black outside the art is then the art's alpha.
+/// A child that shares its parent's appearance (a subpath of a compound path) goes on sharing it.
 pub fn whiten(n: &mut Node) {
+    whiten_in(n, None);
+}
+
+/// [`whiten`] for `n` in a parent whose appearance, before and after, is `parent`.
+fn whiten_in(n: &mut Node, parent: Option<(&Shared<Appearance>, &Shared<Appearance>)>) {
     let white = |p: &mut Paint| match p {
         Paint::Solid { color, swatch, tint } => {
             (*color, *swatch, *tint) = (Color::WHITE, None, 1.0);
@@ -40,8 +88,10 @@ pub fn whiten(n: &mut Node) {
         }
         Paint::None | Paint::Pattern { .. } => {}
     };
-    for item in &mut n.appearance.items {
-        white(item.paint_mut());
+    let before = n.appearance.clone();
+    match parent {
+        Some((was, now)) if Shared::ptr_eq(&before, was) => n.appearance = now.clone(),
+        _ => n.appearance.items.iter_mut().for_each(|item| white(item.paint_mut())),
     }
     match &mut n.kind {
         NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.set_paint(&Paint::solid(Color::WHITE))),
@@ -51,9 +101,10 @@ pub fn whiten(n: &mut Node) {
         }),
         _ => {}
     }
+    let after = n.appearance.clone();
     if let Some(ch) = n.children_mut() {
         for c in ch {
-            whiten(Arc::make_mut(c));
+            whiten_in(Arc::make_mut(c), Some((&before, &after)));
         }
     }
 }

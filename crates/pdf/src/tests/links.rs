@@ -110,6 +110,28 @@ fn a_linked_instance_keeps_its_link_when_its_art_has_effects() {
     assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
 }
 
+/// A linked symbol instance with a geometry effect of its own links over the art where the effect
+/// draws it.
+#[test]
+fn a_linked_instance_keeps_its_link_under_its_own_effect() {
+    let art = rect_node(Rect::new(10.0, 40.0, 20.0, 50.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut d = doc(200.0, 100.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    instance.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 100.0}),
+        visible: true,
+    });
+    instance.edit_attrs(|a| a.url = "https://example.com/symbol".into());
+    add(&mut d, instance);
+    let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+    let [(uri, rect)] = pages[0].as_slice() else { panic!("one link: {pages:?}") };
+    assert_eq!(uri, "https://example.com/symbol");
+    // x 110…120 after the 100 pt move; y up: 100 − 50 to 100 − 40.
+    assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);

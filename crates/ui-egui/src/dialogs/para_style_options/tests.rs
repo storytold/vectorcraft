@@ -101,6 +101,20 @@ const KEPT: &str = r#"{"justify": "Left", "left_indent": 0.0, "space_before": 7.
     "mojikumi": "lineEndHalf", "list": {"bullet": "dash"}, "hyphenation": {"words_longer_than": 5, "after_first": 3, "before_last": 3,
     "hyphen_limit": 0, "zone": 0.0, "capitalized": true}}"#;
 
+/// OK in Paragraph Style Options, which shows paragraph attributes, keeps the character attributes
+/// the style gives.
+#[test]
+fn an_edit_keeps_the_styles_character_attributes() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "left_indent", json!("12 pt"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, "Body")["left_indent"], json!(12.0));
+    let chars = app.session.doc().unwrap().doc.para_styles[0].char_attrs.clone();
+    assert_eq!(Value::Object(chars), json!({"size": 24.0}));
+}
+
 /// Paragraph Style Options opens on a style's attributes: an attribute the style sets, a default
 /// value included, fills its field, one it leaves out is empty or unset. OK with nothing changed
 /// keeps every attribute, those no section shows and a distance finer than its field shows
@@ -115,6 +129,7 @@ fn unchanged_fields_keep_every_attribute_and_set_no_undo_step() {
     open(&mut app, "Body");
     let d = fields(&app);
     assert_eq!(d["justify"], json!("Left"));
+    assert_eq!(d["direction"], json!("rightToLeft"));
     assert_eq!(d["left_indent"], json!("0 pt"), "an explicit 0 is shown");
     assert_eq!(d["right_indent"], json!(""), "an indent the style leaves out is empty");
     assert!(d["composer"].is_null() && d["roman_hanging"].is_null() && d["hyphenate"].is_null());
@@ -127,6 +142,33 @@ fn unchanged_fields_keep_every_attribute_and_set_no_undo_step() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
     assert!(app.run("ui.paraStyleOptions", json!({"name": "Missing"})).is_err());
     assert!(app.run("ui.paraStyleOptions", json!({})).is_err());
+}
+
+#[test]
+fn normal_paragraph_style_direction_can_be_set_and_cleared() {
+    use vectorcraft_engine::doc::ParaDirection;
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "One 123"})).unwrap()["id"].as_u64().unwrap();
+    open(&mut app, NORMAL_PARA);
+    assert!(fields(&app)["direction"].is_null());
+    set(&app, "direction", json!("leftToRight"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, NORMAL_PARA)["direction"], json!("leftToRight"));
+    assert_eq!(paras(&app, id)[0].direction, Some(ParaDirection::LeftToRight));
+    open(&mut app, NORMAL_PARA);
+    set(&app, "direction", json!("rightToLeft"));
+    assert!(ok(&mut app));
+    assert_eq!(paras(&app, id)[0].direction, Some(ParaDirection::RightToLeft));
+    open(&mut app, NORMAL_PARA);
+    set(&app, "direction", json!("auto"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, NORMAL_PARA).get("direction"), Some(&Value::Null));
+    assert_eq!(paras(&app, id)[0].direction, None);
+    open(&mut app, NORMAL_PARA);
+    assert_eq!(fields(&app)["direction"], json!("auto"));
+    set(&app, "direction", json!(""));
+    assert!(ok(&mut app));
+    assert!(!def(&app, NORMAL_PARA).contains_key("direction"));
 }
 
 /// Each section's fields set their attributes: Alignment and a distance typed with a unit in Basic,
@@ -293,11 +335,11 @@ fn invalid_hyphenation_options_do_not_block_turning_hyphenation_off() {
 #[test]
 fn reset_panel_clears_only_its_section() {
     let mut app = app();
-    let all = json!({"justify": "Center", "space_after": 6.0, "composer": "singleLine", "roman_hanging": true, "hyphenate": true,
+    let all = json!({"justify": "Center", "direction": "rightToLeft", "space_after": 6.0, "composer": "singleLine", "roman_hanging": true, "hyphenate": true,
         "hyphenation": {"words_longer_than": 8}, "justification": {"auto_leading": 150.0}, "tabs": [{"position": 20.0}],
         "korean_line_break_anywhere": true, "bunri_kinshi": true});
     for (at, (section, cleared)) in [
-        ("basic", &["justify", "space_after"][..]),
+        ("basic", &["justify", "direction", "space_after"][..]),
         ("tabs", &["tabs"]),
         ("composition", &["composer", "roman_hanging"]),
         ("hyphenation", &["hyphenate", "hyphenation"]),

@@ -1,7 +1,8 @@
 //! Hand-written Illustrator editing data (the format `vectorcraft_eps`'s reader documents) and the
 //! EPS, `.ai` and PDF files that carry it, for import tests. Nothing here comes from files another
-//! app wrote, except the key names that [`pdf`] uses, the XML node keys of [`xml_node`] and
-//! the keys of [`on_path_record`] and [`on_path_member`].
+//! app wrote, except the key names that [`pdf`] uses, the XML node keys of [`xml_node`],
+//! the keys of [`on_path_record`] and [`on_path_member`], and those of [`perspective_file`],
+//! [`two_point_grid`] and [`on_plane`].
 
 /// Editing data of a `width` × `height` page: header comments (the art's bounding box and the crop
 /// marks are the page), `body` (setup and layers), the trailer.
@@ -148,6 +149,31 @@ pub fn variable_library(variables: &[&str], data_sets: &[&str]) -> String {
     variable_library_data(&xml_element("variableSets", &[("xmlns", "&ns_vars;")], &[set]))
 }
 
+/// The `data` element of a graph's value in a data set: a `propertyRow` of `header` (the corner cell,
+/// then the series names) unless it is empty, and a `row` for each of `rows`, its first cell the
+/// category (`key="name"`).
+pub fn graph_data(header: &[&str], rows: &[&[&str]]) -> String {
+    let cell = |attributes: &[(&str, &str)], text: &str| {
+        let text = if text.is_empty() { vec![] } else { vec![xml_text(XmlValue::Unicode(text))] };
+        xml_element("value", attributes, &text)
+    };
+    let columns = rows.iter().map(|row| row.len()).max().unwrap_or(0).max(header.len()).to_string();
+    let mut parts = vec![];
+    if !header.is_empty() {
+        let names: Vec<String> = header.iter().map(|name| cell(&[("type", "string")], name)).collect();
+        parts.push(xml_element("propertyRow", &[("key", "name")], &names));
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<String> = row.iter().enumerate().map(|(i, text)| cell(if i == 0 { &[("key", "name")] } else { &[] }, text)).collect();
+            xml_element("row", &[], &cells)
+        })
+        .collect();
+    parts.push(xml_element("values", &[], &rows));
+    xml_element("data", &[("numDataColumns", &columns)], &parts)
+}
+
 /// The linked file of [`sample_variable_sets`]' second data set: a path that names no file.
 pub const SAMPLE_MISSING_FILE: &str = "/Users/test/Missing Folder (old)/a linked file that isn't there.eps";
 
@@ -246,6 +272,51 @@ pub fn on_path_member(id: &str, order: Option<usize>, angle: f64) -> String {
     }
 }
 
+/// Editing data of a 200 × 100 pt page with a perspective grid of the entries `grid` (without
+/// `PerspectiveGrid_`, with their values and types) and a layer holding `art`.
+pub fn perspective_file(grid: &[(&str, String)], art: &str) -> String {
+    let entries: String = grid.iter().map(|(key, value)| format!("%_{value}\n%_ (PerspectiveGrid_{key}) ,\n")).collect();
+    let data = format!("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n{entries}%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n");
+    editing_data(200.0, 100.0, &format!("{data}{}", layer("L", art))).replacen("%%EndComments", "%AI3_TemplateBox: 100 50 100 50\n%%EndComments", 1)
+}
+
+/// The grid value of the point `x`, `y` of [`perspective_file`]'s page (y down).
+pub fn grid_point(x: f64, y: f64) -> String {
+    format!("{} {} /RealPoint", x + 8091.5, y + 8141.5)
+}
+
+/// A two-point grid for [`perspective_file`]: the horizon at y 30, the ground at y 80 below the
+/// middle of the page, the vanishing points at x -20 and 140 and a viewing angle of 30°, so the
+/// viewer is 80√3 ≈ 138.564 pt from the left one and 80 pt from the right one.
+pub fn two_point_grid() -> Vec<(&'static str, String)> {
+    let ground = grid_point(100.0, 80.0);
+    let top = grid_point(100.0, 20.0);
+    vec![
+        ("Type", "2 /Int".into()),
+        ("HorizonHeight", "50 /Real".into()),
+        ("StationPoint", ground.clone()),
+        ("LeftFaceAngle", "30 /Real".into()),
+        ("LeftVanishingPoint", grid_point(-20.0, 30.0)),
+        ("RightVanishingPoint", grid_point(140.0, 30.0)),
+        ("LeftPlaneBottomPoint", ground.clone()),
+        ("RightPlaneBottomPoint", ground),
+        ("LeftPlaneTopPoint", top.clone()),
+        ("RightPlaneTopPoint", top),
+        ("LeftPlaneCellExtent", grid_point(40.0, 55.0)),
+        ("RightPlaneCellExtent", grid_point(110.0, 67.5)),
+        ("FloorOffset", "0 /Real".into()),
+        ("CellSize", "4 /Real".into()),
+        ("CellCount", "15 /Real".into()),
+        ("ShowHide", "1 /Bool".into()),
+    ]
+}
+
+/// The dictionary of an object on the plane `plane` of a perspective grid (0 left, 1 right, 2
+/// floor), which was moved `moved` points.
+pub fn on_plane(plane: u8, moved: f64) -> String {
+    format!("%_/ArtDictionary :\n%_{plane} /Int (ArtGridPlane) ,\n%_{moved} /Real (ArtGridPlaneOffset) ,\n%_;\n%_\n")
+}
+
 /// A document of 200 × 100 pt with a bit of everything the reader reads. A layer `Art` that shows:
 /// a group `Pair` (a red square `Red` and a hidden one), a compound path `Ring`, a clipping group
 /// `Window` (a grey square seen through a smaller one), what [`page_ps`] and [`page_pdf`] draw. A
@@ -314,6 +385,20 @@ pub fn eps(data: &[u8], page: &str) -> Vec<u8> {
     out
 }
 
+/// An EPS file that includes another placed EPS file, `depth` levels deep.
+pub fn nested_included_eps(depth: usize) -> String {
+    let prolog = "/Lb {10 {pop} repeat} def /Ln {pop} def /LB {} def /A {pop} def /` {gsave 5 {pop} repeat concat} def /~ {grestore} def";
+    let mut eps = format!("{PS_HEADER} EPSF-3.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n1 0 0 setrgbcolor\n10 20 40 30 rectfill\n%%EOF\n");
+    for _ in 0..depth {
+        eps = format!(
+            "{PS_HEADER} EPSF-3.0\n%%Creator: VectorCraft\n%AI5_FileFormat 4.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n\
+             %%BeginProlog\n{prolog}\n%%EndProlog\n%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Back) Ln\n0 A\n\
+             [1 0 0 1 0 0] 10 20 50 50 (art.eps) `\n%%BeginDocument: art.eps\n{eps}%%EndDocument\n~\nLB\n%AI5_EndLayer--\nshowpage\n%%EOF\n"
+        );
+    }
+    eps
+}
+
 /// An Illustrator `.ai` file: a 200 × 100 pt PDF page drawing `page` (PDF content), carrying
 /// `private` (the private data streams' contents, such as `%AI12_CompressedData` and zlib data) in
 /// two streams.
@@ -365,6 +450,13 @@ pub fn pdf_with_content(private: &[u8], page: &str, content: &str) -> Vec<u8> {
     with_private(private, page, "AIPDFPrivateData", "", content)
 }
 
+/// [`ai`] whose page has the colour spaces `color_spaces` (`/CS0 [/ICCBased 7 0 R]`) in its
+/// resources, with `extra` objects after the two private data streams (numbered from 7 on).
+pub fn ai_with_color_spaces(private: &[u8], page: &str, color_spaces: &str, extra: &[&str]) -> Vec<u8> {
+    let (first, second) = private.split_at(private.len() / 2);
+    with_parts_and(&[first, second], page, "AIPrivateData", "", "", "", (color_spaces, extra))
+}
+
 /// The file of [`ai`] and [`pdf`], with `private` in the streams `{key}1` and `{key}2`, `entries`
 /// more in the page dictionary and `content` more in its content stream's dictionary.
 fn with_private(private: &[u8], page: &str, key: &str, entries: &str, content: &str) -> Vec<u8> {
@@ -380,6 +472,13 @@ fn with_private_streams(private: &[u8], page: &str, key: &str, entries: &str, co
 /// [`with_private_streams`] with the private data in `parts`, one stream each, under `{key}1`,
 /// `{key}2`, ….
 fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str) -> Vec<u8> {
+    with_parts_and(parts, page, key, entries, content, streams, ("", &[]))
+}
+
+/// [`with_parts`] with `color_spaces` in the page's resources and `extra` objects after the parts.
+fn with_parts_and(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str, more: (&str, &[&str])) -> Vec<u8> {
+    let (color_spaces, extra) = more;
+    let color_spaces = if color_spaces.is_empty() { String::new() } else { format!("/ColorSpace << {color_spaces} >> ") };
     let stream = |part: &[u8], more: &str| {
         let mut s = format!("<< /Length {} {more}>>\nstream\n", part.len()).into_bytes();
         s.extend_from_slice(part);
@@ -392,7 +491,7 @@ fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &s
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entries} /Contents 4 0 R \
-             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> \
+             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> {color_spaces}>> \
              /PieceInfo << /{PIECE} << /Private << {refs}/NumBlock {} >> >> >> >>",
             parts.len()
         )
@@ -400,6 +499,7 @@ fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &s
         stream(page.as_bytes(), content),
     ];
     objects.extend(parts.iter().map(|part| stream(part, streams)));
+    objects.extend(extra.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.5\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objects.iter().enumerate() {

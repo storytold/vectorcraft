@@ -31,7 +31,9 @@ use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use craft_geom::{Point, Rect, Vec2};
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
+use vectorcraft_tools::drawn::selection_on_canvas;
 
 use super::first_selected;
 use crate::VectorcraftApp;
@@ -96,6 +98,14 @@ pub struct TransformUi {
     rotate_edit_target: Option<RotateFieldTarget>,
     /// The document uid and revision [`selection_target`] last worked out its target at, with that target.
     selection_edit_target: Option<((u64, u64), IdSalt)>,
+}
+
+/// The Control popover and the two inspectors must keep processing an open or interrupted edit.
+pub(crate) fn memo_pending(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let panel = &app.ui.transform_panel;
+    panel.popover
+        || panel.rotate_preview_left.is_some()
+        || (panel.closed_by_press && ctx.input(|input| input.pointer.any_down() || input.pointer.any_released()))
 }
 
 impl Default for TransformUi {
@@ -176,6 +186,8 @@ pub struct PanelReference {
     /// none of the box's nine points, as on a sheared instance, or on one turned by an angle that is
     /// not a multiple of 90° in the box square to the page).
     shift: Vec2,
+    /// Whether the page reference is a projected symbol registration point.
+    projected: bool,
 }
 
 impl PanelReference {
@@ -185,9 +197,9 @@ impl PanelReference {
     }
 
     /// The `origin` of `object.setBounds` that keeps [`Self::point`] in place while the selection is sized; `None`
-    /// when the point is the box's own reference point, which `object.setBounds` keeps.
+    /// when the point is the box's own unprojected reference point, which `object.setBounds` keeps.
     fn kept_origin(&self) -> Option<serde_json::Value> {
-        (self.shift != Vec2::ZERO).then(|| self.origin())
+        (self.shift != Vec2::ZERO || self.projected).then(|| self.origin())
     }
 
     /// The `origin` param of the rotations, shears and reflections: [`Self::point`].
@@ -204,15 +216,15 @@ impl PanelReference {
 /// the box square to the page ([`VectorcraftApp::selection_page_box`]); the rotations, shears and flips go
 /// by the bounding box, which turns with the art, so a selection turned and turned back is where it was.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
-    let Some(q) = symbol_registration(app) else {
+    let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
-        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO };
+        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO, projected: false };
     };
     // The nearest of the box's nine points, measured in the box's own frame.
     let (local, r) = (bx.to_local(q), bx.rect);
     let third = |v: f64, start: f64, len: f64| if len > 1e-9 { ((v - start) / len * 2.0).round().clamp(0.0, 2.0) as usize } else { 1 };
     let index = third(local.y, r.y0, r.height()) * 3 + third(local.x, r.x0, r.width());
-    PanelReference { index, point: q, shift: q - bx.reference_point(index) }
+    PanelReference { index, point: q, shift: q - bx.reference_point(index), projected }
 }
 
 /// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
@@ -231,18 +243,16 @@ fn gesture_origin(app: &mut VectorcraftApp) -> Value {
 }
 
 /// Where the registration point of the one selected symbol instance is on the page, while Use
-/// Registration Point for Symbol is on: the point of the symbol's art box on the 9-point grid,
-/// placed by the instance's transform.
-fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
+/// Registration Point for Symbol is on ([`vectorcraft_doc::Document::instance_registration_point`]).
+fn symbol_registration(app: &VectorcraftApp) -> Option<(Point, bool)> {
     if !app.session.prefs.use_registration_point_for_symbol {
         return None;
     }
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
-    let NodeKind::SymbolInstance { symbol, xf } = &st.doc.node(*id)?.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
-    let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    let shown = drawn_object(&st.doc, *id)?;
+    let (flat, projected) = st.doc.instance_registration_points(&shown, &st.doc.symbol_boxes())?;
+    Some((projected.unwrap_or(flat), projected.is_some() && st.selection.anchors.is_empty()))
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the
@@ -256,8 +266,22 @@ const PATTERN_MODES: [(&str, &str); 3] =
 /// Only (the pattern tiles alone) or Transform Both. Until one is chosen (`default`, or any other
 /// value) neither is passed: patterns follow General › Transform Pattern Tiles. → the command's result.
 fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-    let params = with_pattern_switches(app, params);
+    let params = panel_params(app, params);
     app.run(cmd, params)
+}
+
+/// `params` of a transform of the selection by the box the canvas and the panels show, with `drawn` set when a blend
+/// draws a selected object away from where it is stored. A preview runs on the document and the selection its
+/// interaction began with, so those decide.
+pub(crate) fn on_canvas(app: &VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
+    let Some(st) = app.session.active() else { return params };
+    let (doc, selection) = st.interaction.as_ref().map_or((&st.doc, &st.selection), |it| (&it.doc, &it.selection));
+    selection_on_canvas(doc, selection, params)
+}
+
+/// `params` for a transform command run from the Transform panel: [`with_pattern_switches`] and [`on_canvas`].
+pub(crate) fn panel_params(app: &VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
+    on_canvas(app, with_pattern_switches(app, params))
 }
 
 /// [`try_transform`] for a value of a field's gesture in its phase `live`: each value previews the transform from where
@@ -265,7 +289,7 @@ fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value)
 /// again with its Enter's modifiers (Alt: to a copy), and a relative transform (a shear, a pattern-only move) applies
 /// once. An error shows in the status bar.
 fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value, live: Live) {
-    let params = with_pattern_switches(app, params);
+    let params = panel_params(app, params);
     let label = vectorcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label);
     super::live_run(app, label, cmd, params, live);
 }
@@ -317,8 +341,8 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
-    let rects = app.ui.transform_panel.gesture_boards.clone();
-    if let Some(p) = artboard_props(app, index, refi, xywh, link, &rects) {
+    let rects = &app.ui.transform_panel.gesture_boards;
+    if let Some(p) = artboard_props(app, index, refi, xywh, link, rects) {
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
@@ -356,9 +380,31 @@ pub(crate) fn panel_groups() -> TransformGroups {
     groups
 }
 
-/// The corners of `bx` on the page, clockwise from the top left, with the reference as the pivot.
-fn box_state(app: &VectorcraftApp, bx: &OrientedBox) -> BoxState {
-    BoxState::new([bx.reference_point(0), bx.reference_point(2), bx.reference_point(8), bx.reference_point(6)], panel_reference(app, bx).point)
+/// The length, in points, that [`field_box`] gives a side with none. The fields show it as 0.
+const THINNEST: f64 = 1e-5;
+
+/// The box the transform fields edit for `bx`, its corners clockwise from the top left with the reference as the pivot,
+/// and the box they measure its scale from. The fields cannot scale a box that has a side with no length, such as the
+/// height of a horizontal line, along either side. Here that side is [`THINNEST`], laid out so that the reference point
+/// stays where it is.
+fn field_box(app: &VectorcraftApp, bx: &OrientedBox) -> (BoxState, Rect) {
+    let r = bx.rect;
+    let flat = |length: f64| length.abs() < THINNEST;
+    let reference = panel_reference(app, bx);
+    let (column, row) = (reference.index % 3, reference.index / 3);
+    let side = |from: f64, to: f64, place: usize| {
+        if !flat(to - from) {
+            return (from, to);
+        }
+        let start = from - THINNEST * place as f64 / 2.0;
+        (start, start + THINNEST)
+    };
+    let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1, column), side(r.y0, r.y1, row));
+    let thin = OrientedBox { rect: Rect::new(x0, y0, x1, y1), ..*bx };
+    let corners = [0, 2, 8, 6].map(|index| thin.reference_point(index));
+    // A scale measured from a side this short would leave a typed length no room below its limit.
+    let start = |length: f64| if flat(length) { 100.0 } else { length };
+    (BoxState::new(corners, reference.point), Rect::from_origin_size(r.origin(), (start(r.width()), start(r.height()))))
 }
 
 /// The transform fields over `state` (none: every field blank and disabled) measured in the document's general unit.
@@ -392,10 +438,10 @@ fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
 }
 
-/// The target of X, Y, W and H includes the document, selected objects, anchors, ruler guides,
-/// the selected symbol part or Objects on Path member, and selected type paths.
+/// The target of X, Y, W and H, and of the Path Length panel's field, includes the document, selected objects,
+/// anchors, segments, ruler guides, the selected symbol part or Objects on Path member, and selected type paths.
 /// The cache uses the active document's ID and revision.
-fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+pub(super) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
     if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
@@ -409,6 +455,7 @@ fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
         document,
         selection.objects.as_slice(),
         &selection.anchors,
+        &selection.segments,
         selection.guides.as_slice(),
         &selection.symbol_part,
         selection.on_path_member,
@@ -520,9 +567,8 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
 /// picks the cells shown.
 pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) {
     let measured = app.selection_page_readout();
-    let bx = measured.map(|readout| OrientedBox::aligned(readout.rect));
-    let state = bx.as_ref().map(|b| box_state(app, b));
-    let start = bx.map_or(Rect::ZERO, |b| b.rect);
+    let shown = measured.map(|readout| field_box(app, &OrientedBox::aligned(readout.rect)));
+    let (state, start) = shown.map_or((None, Rect::ZERO), |(state, start)| (Some(state), start));
     let target = selection_target(app);
     let out = fields(app, state, start, groups, false, target).show(ui);
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
@@ -539,10 +585,9 @@ fn show_bounds_quality(response: &egui::Response, approximate: bool) {
 /// absent with nothing selected and records the modifiers held when Enter applied a value.
 pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
     let measured = app.selection_page_readout()?;
-    let bx = OrientedBox::aligned(measured.rect);
-    let state = box_state(app, &bx);
+    let (state, start) = field_box(app, &OrientedBox::aligned(measured.rect));
     let target = selection_target(app);
-    let out = fields(app, Some(state), bx.rect, groups, true, target).caption_press(LabelPress::Link).show(ui);
+    let out = fields(app, Some(state), start, groups, true, target).caption_press(LabelPress::Link).show(ui);
     show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
@@ -805,10 +850,21 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
             }
         });
     }
-    guide_rotate_field(app, ui);
+    guide_rotate_field(app, ui, false);
+    guide_rotate_field(app, ui, true);
 }
 
-/// The selected ruler guides' Rotate field. It shows 0°. A new value turns the selected guides by that angle about the
+/// The line's orientation, counter-clockwise from horizontal. A vertical unoriented line is 90°.
+fn selected_guide_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let [id] = st.selection.guides.as_slice() else { return None };
+    let guide = st.doc.ruler_guide(*id)?;
+    let angle = (guide.slant().unwrap_or(if guide.vertical { 90.0 } else { 0.0 }) + 90.0).rem_euclid(180.0) - 90.0;
+    Some(if angle == -90.0 { 90.0 } else { angle })
+}
+
+/// The selected ruler guides' Rotate field shows 0°; Angle shows a single guide's current orientation and sets it.
+/// Either turns the selected guides by the appropriate increment about the
 /// center of their lines together, as `object.rotate` does, in one undo step: each stays a ruler guide, at its new
 /// angle, running edge to edge. The field drops an unfinished value when its document, content
 /// restore counters or selected guide ids change. Only the last committed value in each input frame applies, with
@@ -817,19 +873,24 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
 /// engine interaction running.
 /// With Transform Pattern Only chosen in the panel menu the field is off, as guides have no pattern tiles and the
 /// guides themselves stay.
-fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     let objects = with_pattern_switches(app, json!({}))["objects"] != false;
+    let label = if absolute { "Angle" } else { "Rotate" };
+    let value = if absolute { selected_guide_angle(app) } else { Some(0.0) };
     let target = app.session.active().map(|st| {
         let mut guides = st.selection.guides.clone();
         guides.sort_unstable();
         ((st.uid, st.reverts, st.history_restores, st.rollbacks), guides)
     });
-    let out = Field::new(tl!("Rotate"))
-        .sizing(Sizing::Content)
-        .side(SideLabel::new().tooltip(tl!("Rotate")).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
-        .enabled(objects)
+    let field = Field::new(tl!(label)).sizing(Sizing::Content).enabled(objects && value.is_some());
+    let field = if absolute {
+        field
+    } else {
+        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+    };
+    let out = field
         .show(ui, |ui, _| {
-            NumberField::new(tl!("Rotate"), Bind::given(Some(0.0)))
+            NumberField::new(tl!(label), Bind::given(value))
                 .unit("°")
                 .commit_decimals(2)
                 .range(-360.0..=f64::INFINITY)
@@ -847,7 +908,16 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
-    if let Some(a) = committed.flatten().map(craft_geom::normalize_deg)
+    let turn = committed.flatten().and_then(|a| {
+        if absolute {
+            let current = selected_guide_angle(app)?;
+            let delta = (a - current + 90.0).rem_euclid(180.0) - 90.0;
+            Some(if delta.abs() <= 1e-9 { 0.0 } else { delta })
+        } else {
+            Some(craft_geom::normalize_deg(a))
+        }
+    });
+    if let Some(a) = turn
         && a != 0.0
     {
         if app.session.in_interaction() {
@@ -858,16 +928,36 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. Lucide's flip icons are
-/// named for their mirror line: `flip-vertical-2` draws a vertical line (the left-right flip),
-/// `flip-horizontal-2` a horizontal one (top-bottom). The flips mirror along the selection's
-/// bounding box, which turns with rotated objects ([`vectorcraft_doc::Document::bbox_angle`]), so
-/// when the box is nearer a quarter turn than upright, Flip Horizontal mirrors top to bottom on the
-/// page and the two buttons swap icons.
+/// The icon of a button that mirrors left to right on the page. Lucide's flip icons are named for
+/// their mirror line, so this is `flip-vertical-2`, which draws a vertical line.
+pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
+
+/// The icon of a button that mirrors top to bottom on the page: `flip-horizontal-2`, which draws a
+/// horizontal mirror line.
+pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
+
+/// Whether axes turned by `degrees` lie nearer a quarter turn than upright, so that each one runs
+/// nearer the other page axis.
+pub(crate) fn nearer_quarter_turn(degrees: f64) -> bool {
+    let angle = degrees.to_radians();
+    angle.sin().abs() > angle.cos().abs()
+}
+
+/// The icons of a horizontal and a vertical flip, in that order, made along axes turned by `degrees`.
+/// Upright, the horizontal flip mirrors left to right ([`FLIP_LEFT_RIGHT_ICON`]); when the axes are
+/// nearer a quarter turn than upright ([`nearer_quarter_turn`]), it mirrors top to bottom on the page
+/// and the two icons swap.
+pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
+    if nearer_quarter_turn(degrees) { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
+}
+
+/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. The flips mirror
+/// along the selection's bounding box, which turns with rotated objects
+/// ([`vectorcraft_doc::Document::bbox_angle`]), so the icons follow the box's angle
+/// ([`turned_flip_icons`]).
 pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
-    let angle = app.selection_box().map_or(0.0, |b| b.angle.to_radians());
-    let (left_right, top_bottom) = (IconId::new("flip-vertical-2"), IconId::new("flip-horizontal-2"));
-    if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
+    let angle = app.selection_box().map_or(0.0, |b| b.angle);
+    turned_flip_icons(angle).map(IconId::new)
 }
 
 /// Whether the panel shows the object controls, whose options have two display sizes.
@@ -932,12 +1022,21 @@ fn option_check(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key:
 /// or a compound path). `None` with nothing selected.
 fn pixel_aligned_state(app: &VectorcraftApp) -> Option<PixelAligned> {
     let st = app.session.active()?;
-    let nodes: Vec<&Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
-    let first = nodes.first()?.extras().pixel_aligned;
-    let value = nodes.iter().all(|n| n.extras().pixel_aligned == first).then_some(first);
+    let mut nodes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id));
+    let first = nodes.next()?;
+    let first_value = first.extras().pixel_aligned;
     let in_compound = |n: &Node| st.doc.parent_of(n.id).and_then(|p| st.doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    let alignable = nodes.iter().all(|n| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n));
-    Some((value, alignable))
+    let is_alignable = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n);
+    let mut same = true;
+    let mut alignable = is_alignable(first);
+    for node in nodes {
+        same = same && node.extras().pixel_aligned == first_value;
+        alignable = alignable && is_alignable(node);
+        if !same && !alignable {
+            break;
+        }
+    }
+    Some((same.then_some(first_value), alignable))
 }
 
 /// [`pixel_aligned_state`], measured once per (document uid, revision)

@@ -78,6 +78,12 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 /// and threaded ones; nothing shows without area type. Returns whether the buttons were drawn.
 pub(crate) fn buttons(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let Some(s) = shown(app) else { return false };
+    buttons_showing(app, ui, s);
+    true
+}
+
+/// [`buttons`] for `s`, which [`shown`] read from `app` as it is.
+pub(crate) fn buttons_showing(app: &mut VectorcraftApp, ui: &mut Ui, s: Shown) {
     for (a, icon, tip, id) in [
         (VerticalAlign::Top, "dc-al-top", tl!("Align Top"), "top"),
         (VerticalAlign::Center, "dc-al-vcenter", tl!("Align Center"), "center"),
@@ -92,7 +98,6 @@ pub(crate) fn buttons(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
             app.status(e);
         }
     }
-    true
 }
 
 #[cfg(test)]

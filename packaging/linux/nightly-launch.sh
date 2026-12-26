@@ -1,8 +1,9 @@
 #!/bin/sh
-# The launcher every VectorCraft Nightly format starts: the same file in the plain tar (`vectorcraft`),
-# the deb/rpm (`/usr/bin/vectorcraft-nightly`), the AppImage (`AppRun`), the Arch handoff
-# (`bin/vectorcraft`) and the Flatpak (`/app/bin/vectorcraft`). It starts the GUI beside it
-# (`<app>-bin`, the standard Nightly layout) in the nightly-v1 channel's own profile.
+# Every packaged VectorCraft Nightly format starts the GUI through this launcher. The same file is
+# in the plain tar (`vectorcraft`), the deb/rpm (`/usr/bin/vectorcraft-nightly`), the AppImage
+# (`usr/bin/vectorcraft`), the Arch handoff (`bin/vectorcraft`) and the Flatpak (`/app/bin/vectorcraft`).
+# It starts the GUI beside it (`<app>-bin`, the standard Nightly layout) in the nightly-v1 channel's
+# own profile.
 #
 # An invocation that carries the Launcher's protocol, or a bare version or help query, goes straight
 # to the GUI: it answers those before it validates a profile root, and it treats everything after

@@ -40,14 +40,19 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let count = spec.rows.iter().map(Vec::len).max().unwrap_or(0).min(MAX_GRAPH_SERIES);
     // The series Column… and Marker… change: those picked with Group Selection when the selection is
     // only series, else every series (as `graph.column` and `graph.marker` pick them).
-    let picked: Option<Vec<usize>> = st.selection.objects.iter().map(|id| series_of(doc, graph, *id).filter(|i| *i < count)).collect();
-    let series = picked.unwrap_or_else(|| (0..count).collect());
-    let kinds: Vec<GraphKind> = series.iter().map(|i| spec.series_kind(*i)).collect();
-    let all = |ks: &[GraphKind]| !kinds.is_empty() && kinds.iter().all(|k| ks.contains(k));
-    Some(Shown {
-        column: all(&[GraphKind::Column, GraphKind::StackedColumn, GraphKind::Bar, GraphKind::StackedBar]),
-        marker: all(&[GraphKind::Line, GraphKind::Scatter, GraphKind::Radar]),
-    })
+    let initial = Shown { column: count != 0, marker: count != 0 };
+    let add_series = |shown: Shown, index| {
+        let kind = spec.series_kind(index);
+        Shown {
+            column: shown.column && matches!(kind, GraphKind::Column | GraphKind::StackedColumn | GraphKind::Bar | GraphKind::StackedBar),
+            marker: shown.marker && matches!(kind, GraphKind::Line | GraphKind::Scatter | GraphKind::Radar),
+        }
+    };
+    let picked = st.selection.objects.iter().try_fold(initial, |shown, id| {
+        let index = series_of(doc, graph, *id).filter(|i| *i < count)?;
+        Some(add_series(shown, index))
+    });
+    Some(picked.unwrap_or_else(|| (0..count).fold(initial, add_series)))
 }
 
 /// The graph `id` is or lies in.

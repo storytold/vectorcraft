@@ -285,7 +285,7 @@ fn open_panels(ui: &UiState) -> Vec<String> {
 
 /// Is a library panel of kind `K` open?
 pub(crate) fn any_open<K: LibraryKind>(ui: &UiState) -> bool {
-    open_panels(ui).iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
+    ui.dock_workspace.layout().panels().into_iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
 }
 
 /// The library panel opened or brought forward last that is open.
@@ -454,6 +454,21 @@ pub(crate) fn open_command<K: LibraryKind>(app: &mut VectorcraftApp, p: &Value) 
     Ok(json!({"open": id, "panel": panel, "name": name, "count": count}))
 }
 
+/// Load the library `params` give with `K`'s load command, then open it in its panel and show the
+/// notes of reading its file ([`show_load_notes`]). → what [`open_command`] answers
+pub(crate) fn load_and_open<K: LibraryKind>(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
+    let r = app.run(K::LOAD, params)?;
+    let opened = open_command::<K>(app, &json!({ "library": r["library"] }))?;
+    show_load_notes(app, &r);
+    Ok(opened)
+}
+
+/// The status bar shows the import notes of the document that a load command (its reply `r`) read
+/// as a library, as it does when File › Open opens one. Without notes it keeps its message.
+pub(crate) fn show_load_notes(app: &mut VectorcraftApp, r: &Value) {
+    crate::io::show_opened(app, None, crate::io::notes_of(r));
+}
+
 /// Float library panel `panel`, as tall as its body in the kind's view, beside the window floated last.
 pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let large = parse(panel).is_some_and(|(k, _)| k.view == View::LargeThumb);
@@ -549,8 +564,15 @@ pub(crate) fn locate(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Strin
 fn located(app: &mut VectorcraftApp, given: &str, params: Value) -> Result<Value, String> {
     let (k, id) = parse(given).ok_or_else(|| format!("`{given}` isn't a library panel (see window.swatchLibrary)"))?;
     let r = app.run(k.load, params)?;
-    let next = r["library"].as_str().unwrap_or_default().to_string();
-    let to = panel_id(k.kind, &next);
+    let shown = show_located(app, given, k, id, r["library"].as_str().unwrap_or_default())?;
+    show_load_notes(app, &r);
+    Ok(shown)
+}
+
+/// Show library `next` of kind `k`, just loaded, for missing library panel `given` (its library
+/// `id`): in that panel, or in the panel `next` has open already, which then stands in for it.
+fn show_located(app: &mut VectorcraftApp, given: &str, k: Kind, id: &str, next: &str) -> Result<Value, String> {
+    let to = panel_id(k.kind, next);
     if to != given && is_open(&app.ui, &to) {
         let persistent = settings(&app.ui, k.kind, id).is_some_and(|s| s.persistent);
         app.run("window.panel.close", json!({ "panel": given }))?;
@@ -678,6 +700,12 @@ thread_local! {
     static BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
+/// A panel's cached library contents, for kinds that build a wrapper around stable library data.
+/// The caller verifies that the current underlying library still matches.
+pub(crate) fn cached_library<K: LibraryKind>(panel: &str) -> Option<K::Lib> {
+    BUILT_ROWS.with(|cache| cache.borrow().get(panel).and_then(|b| b.downcast_ref::<BuiltRows<K::Lib>>()).map(|b| b.lib.clone()))
+}
+
 /// How many times the panels have built browser rows on this thread.
 #[cfg(test)]
 pub(crate) fn row_builds() -> u64 {
@@ -749,7 +777,8 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let panel = panel_id(K::KIND, id);
     let (view, hide_find) = settings(&app.ui, K::KIND, id).map_or((K::VIEW, false), |s| (s.view.unwrap_or(K::VIEW), s.hide_find));
     let Built { build, rows, items, context_items } = built_rows::<K>(&app.ui, &panel, id, &lib);
-    let fns = PresetFns::new(|shown: &Shown<'_, K>, _| shown.rows.to_vec()).thumb(|shown, cx, rect, info| {
+    // A library is read-only here: its items keep their names.
+    let fns = PresetFns::new(|shown: &Shown<'_, K>, _| shown.rows.to_vec()).can_rename(|_, _| false).thumb(|shown, cx, rect, info| {
         if let Some(item) = shown.items.get(info.key.name.as_str()).and_then(|&index| K::item_at(shown.lib, index)) {
             K::thumb(&shown.thumbs, cx, rect, item);
         }
@@ -803,12 +832,14 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     if picked != view {
         set(app, &panel, json!({ "view": picked }));
     }
-    let names: Vec<String> = chosen.items.iter().map(|k| k.name.clone()).collect();
+    let footer_out = footer_out.into_inner();
+    let names =
+        if footer_out.as_ref().is_some_and(|out| out.picked == Some(3)) { chosen.items.iter().map(|k| k.name.clone()).collect() } else { Vec::new() };
     app.ui.library_selection.insert(panel.clone(), chosen);
     if let Some(name) = clicked {
         K::click(app, ui, id, &name);
     }
-    if let Some(out) = footer_out.into_inner() {
+    if let Some(out) = footer_out {
         footer::<K>(app, ui, id, names, out);
     }
 }

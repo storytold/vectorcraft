@@ -98,10 +98,12 @@ fn fills(paths: &[TracedPath], size: (u32, u32)) -> Option<SeamFills> {
     // One fill per color (per path, for a gradient), in the order of the first path it lies under.
     let mut out: Vec<TracedPath> = vec![];
     let mut by_color: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut marks = Vec::new();
     for (i, p) in paths.iter().enumerate().filter(|(_, p)| filled(p)) {
         let mut runs: Vec<SubPath> = vec![];
         for sp in &p.path.subpaths {
-            let marks: Vec<bool> = segments(sp).map(|(a, b)| a.p != b.p && owner.get(&key(a, b)) == Some(&(i, true))).collect();
+            marks.clear();
+            marks.extend(segments(sp).map(|(a, b)| a.p != b.p && owner.get(&key(a, b)) == Some(&(i, true))));
             let n = sp.anchors.len();
             if marks.is_empty() {
                 continue;
@@ -145,6 +147,7 @@ fn fills(paths: &[TracedPath], size: (u32, u32)) -> Option<SeamFills> {
                     color: p.color,
                     pixels: 0,
                     stroke: Some(SEAM_WIDTH),
+                    widths: vec![],
                     shape: None,
                     gradient: p.gradient.clone(),
                     square_caps: false,
@@ -175,7 +178,8 @@ mod tests {
 
     fn polygon(rings: &[&[(f64, f64)]], color: u8) -> TracedPath {
         let subpaths = rings.iter().map(|r| SubPath::polyline(&r.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)).collect();
-        TracedPath { path: PathData::new(subpaths), color: [color; 3], pixels: 1, stroke: None, shape: None, gradient: None, square_caps: false }
+        let path = PathData::new(subpaths);
+        TracedPath { path, color: [color; 3], pixels: 1, stroke: None, widths: vec![], shape: None, gradient: None, square_caps: false }
     }
 
     /// The strokes of [`fills`] for `paths` in a box that no test path reaches the border of.

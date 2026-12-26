@@ -1,0 +1,1 @@
+The exact bounds of an unclipped Template Repeater measure the artwork each copy draws. A source turned in the copy, such as a triangle in a Template at an angle, no longer reports the box of its fitted rectangle.

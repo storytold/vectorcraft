@@ -1,0 +1,1 @@
+When redrawing the edited part of the canvas takes over 8 ms, the edits that follow are drawn by the render worker, instead of every second one being drawn on the window's thread. One edit is measured on that thread again after a zoom, a pan, or once the document's whole frames take 8 ms or less.

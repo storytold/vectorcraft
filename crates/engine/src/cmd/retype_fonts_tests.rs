@@ -5,11 +5,7 @@ use vectorcraft_text::FontDb;
 
 use crate::Session;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    s
-}
+include!("../tests/support/cmd/retype/fonts/tests.rs");
 
 /// The bundled fonts alone: other tests add copies of them to the global database, and a copy
 /// ties with its original, so the ranking is read against a database of its own.
@@ -21,13 +17,6 @@ fn bundled() -> &'static FontDb {
 /// `type.retypeFonts` with `params`, comparing the fonts of `db`.
 fn query(s: &mut Session, params: Value, db: &FontDb) -> Value {
     super::retype_fonts_in(s, &params, db).unwrap()
-}
-
-/// Point text, outlined: the id of the outlines' group.
-fn outlined(s: &mut Session, p: Value) -> u64 {
-    let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap()
 }
 
 fn names(r: &Value) -> Vec<(String, String, u64)> {
@@ -68,6 +57,31 @@ fn matching_fonts_rank_by_how_many_shapes_each_matches() {
 }
 
 #[test]
+fn outlined_shapes_without_exact_matches_can_rank_a_loaded_font() {
+    let db = bundled();
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let glyph = |ch| {
+        let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
+        db.outline(&face, gid)
+    };
+    let exact = glyph('A');
+    let curved = glyph('q');
+    let mut flattened = kurbo::BezPath::new();
+    kurbo::flatten(curved.iter(), 0.5, |el| flattened.push(el));
+    let shapes = [&*exact, &flattened];
+    let keys = shapes.iter().filter_map(|s| vectorcraft_text::retype::shape_key(s)).collect();
+    let index = vectorcraft_text::retype::RetypeIndex::build(db, [face.clone()], &keys);
+    assert!(!index.all_matches(&exact).is_empty());
+    assert!(index.all_matches(&flattened).is_empty(), "flattened outline has no exact match");
+
+    let (ranked, found) = super::rank_fonts(db, vec![face], &shapes, &[], None, false, None).unwrap();
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].matched, 2, "both the exact and near glyph count");
+    assert!(ranked[0].residual > 0.0);
+    assert_eq!((found.read, found.skipped), (0, 0));
+}
+
+#[test]
 fn count_lists_the_first_fonts_and_more_says_others_match() {
     let mut s = session();
     let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Aa", "size": 30, "font": "Source Sans 3", "style": "Regular"}));
@@ -83,14 +97,66 @@ fn count_lists_the_first_fonts_and_more_says_others_match() {
 }
 
 #[test]
-fn a_count_that_is_not_a_whole_number_from_1_to_96_is_an_error() {
+fn a_script_limits_the_fonts_and_the_characters_compared() {
+    use vectorcraft_text::test_fonts::{IDEOGRAPH_OPTICAL_FAMILY, TWO_SCRIPT_FAMILY, ideograph_optical_font, two_script_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    // Kana and ideographs alone, 日 drawn as an A and 本 as a V.
+    assert!(db.add_font(ideograph_optical_font().unwrap()) > 0);
+    // A Latin A drawn as one, and 日 as a V.
+    assert!(db.add_font(two_script_font().unwrap()) > 0);
     let mut s = session();
-    let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "A", "size": 30}));
-    s.execute("select.set", &json!({"ids": [a]})).unwrap();
-    for bad in [json!(0), json!(97), json!(-1), json!(2.5), json!("10"), json!(true)] {
-        let e = s.execute("type.retypeFonts", &json!({"count": bad})).unwrap_err().to_string();
-        assert!(e.contains("`count` must be a whole number from 1 to 96"), "{bad}: {e}");
+    // Live type in both families puts them among the fonts compared first: added last, they can
+    // fall past the fonts Retype compares (`MAX_FACES`) when craft-fonts supplies many faces.
+    for (y, family) in [(200, IDEOGRAPH_OPTICAL_FAMILY), (300, TWO_SCRIPT_FAMILY)] {
+        s.execute("text.create", &json!({"x": 40, "y": y, "text": "live", "size": 30, "font": family, "style": "Regular"})).unwrap();
     }
+    let families = |s: &mut Session, params: Value| -> Vec<String> { names(&query(s, params, &db)).into_iter().map(|f| f.0).collect() };
+    for (text, two_scripts_roman) in [("A", true), ("V", false)] {
+        let id = outlined(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 30, "font": "Source Sans 3", "style": "Regular"}));
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let has = |list: &[String], family: &str| list.iter().any(|f| f == family);
+        let all = families(&mut s, json!({"count": 96}));
+        for family in ["Source Sans 3", IDEOGRAPH_OPTICAL_FAMILY, TWO_SCRIPT_FAMILY] {
+            assert!(has(&all, family), "{text} without a script: {all:?}");
+        }
+        for script in [json!("all"), json!(null)] {
+            assert_eq!(families(&mut s, json!({"count": 96, "script": script})), all, "{text} {script}");
+        }
+        let roman = families(&mut s, json!({"count": 96, "script": "roman"}));
+        assert!(has(&roman, "Source Sans 3") && !has(&roman, IDEOGRAPH_OPTICAL_FAMILY), "{text}: {roman:?}");
+        assert_eq!(has(&roman, TWO_SCRIPT_FAMILY), two_scripts_roman, "{text}: {roman:?}");
+        // The fonts craft-fonts supplies for Japanese are compared too, so each font is looked for.
+        let japanese = families(&mut s, json!({"count": 96, "script": "japanese"}));
+        assert!(has(&japanese, IDEOGRAPH_OPTICAL_FAMILY) && !has(&japanese, "Source Sans 3"), "{text}: {japanese:?}");
+        assert_eq!(has(&japanese, TWO_SCRIPT_FAMILY), !two_scripts_roman, "{text}: {japanese:?}");
+    }
+}
+
+/// The families named first are one Latin family of as many styles as Retype compares faces, then a
+/// Japanese family. The fonts craft-fonts supplies for Japanese can follow it.
+#[test]
+fn faces_of_another_script_do_not_take_the_places_of_a_script_s() {
+    use vectorcraft_text::{
+        retype::Script,
+        test_fonts::{TWO_SCRIPT_FAMILY, named_copy, two_script_font},
+    };
+    let db = FontDb::with_font_dirs(vec![]);
+    for i in 0..super::MAX_COUNT {
+        let (style, postscript) = (format!("S{i}"), format!("RetypeCrowd-S{i}"));
+        assert!(db.add_font(named_copy(false, ("Retype Crowd", &style, "Version 1.000", &postscript)).unwrap()) > 0);
+    }
+    assert!(db.add_font(two_script_font().unwrap()) > 0);
+    let s = session();
+    let named = ["Retype Crowd".to_string(), TWO_SCRIPT_FAMILY.to_string()];
+    let families = |script: Option<Script>| -> Vec<String> {
+        super::super::candidate_faces(&db, &s.doc().unwrap().doc, &named, script).iter().map(|f| f.family.clone()).collect()
+    };
+    let all = families(None);
+    assert_eq!(all.len(), super::MAX_COUNT);
+    assert!(!all.iter().any(|f| f == TWO_SCRIPT_FAMILY), "{all:?}");
+    let japanese = families(Some(Script::Japanese));
+    assert_eq!(japanese.first().map(String::as_str), Some(TWO_SCRIPT_FAMILY), "{japanese:?}");
+    assert!(!japanese.iter().any(|f| f == "Retype Crowd"), "{japanese:?}");
 }
 
 #[test]

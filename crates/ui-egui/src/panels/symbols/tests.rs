@@ -1,6 +1,6 @@
 use craft::ui::dialog::{DialogId, PromptChoice};
 use craft::ui::menu::PanelMenu;
-use egui::{Modifiers, vec2};
+use egui::{Key, Modifiers, vec2};
 use vectorcraft_engine::Session;
 
 use super::*;
@@ -71,6 +71,22 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
         let (painted, red) = painted(&img);
         assert!(painted > 0 && red * 10 >= painted * 9, "the nested Dot paints it: {painted} painted, {red} red");
     }
+}
+
+/// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
+/// the preview of a 3D object's surface that draws it.
+#[test]
+fn a_variant_has_a_picture_key() {
+    use vectorcraft_doc::{Appearance, Symbol, SymbolVariant};
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    for name in ["Card", "Card [0: Star]"] {
+        let art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+    }
+    d.set_symbol_variant("Card [0: Star]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+    assert_eq!(d.listed_symbols().count(), 1);
+    assert!(Thumbs::of(&d).key("Card [0: Star]").is_some());
 }
 
 /// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
@@ -1707,6 +1723,48 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
 }
 
+/// While a symbol nested in a dynamic instance's art is selected, the Control bar's Replace shows
+/// it and replaces it for that instance alone, as the panel menu's Replace Symbol does. The changed
+/// instance counts as one of its own symbol: the panel and the Replace menu list no other symbol,
+/// and Reset Symbol Instance is enabled.
+#[test]
+fn replace_acts_on_a_nested_symbol_selected_in_a_dynamic_instance() {
+    use craft::ui::contract::Role;
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
+    let instance = NodeId(card.as_u64().unwrap());
+    app.run("symbol.instance.selectPart", json!({"id": card, "path": [0]})).unwrap();
+    assert!(!menu_row(&app, "symbol.instance.reset", None).1, "nothing to reset yet");
+    let mut p = harness(app, symbol_bar);
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Leaf"), "the nested symbol");
+    p.click("Replace:");
+    p.click("Dot");
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Dot"), "the replacement");
+    let nested = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = doc.node(instance).map(|n| &n.kind) else { panic!("the Card instance") };
+        let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+        let nested = match &art.children().unwrap()[0].kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+            _ => panic!("a nested instance"),
+        };
+        (doc.base_symbol(symbol).to_string(), nested)
+    };
+    assert_eq!(nested(&p.app()), ("Card".to_string(), "Dot".to_string()));
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot", "Card"]);
+    assert_eq!(linked_symbols(&mut app), ["Card"]);
+    app.run("symbol.setCurrent", json!({"name": "Leaf"})).unwrap();
+    fire_menu_row(&mut app, "symbol.replace", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "the menu's Replace Symbol");
+    app.run("symbol.replace", json!({"name": "Dot"})).unwrap();
+    app.run("select.set", json!({"ids": [card]})).unwrap();
+    fire_menu_row(&mut app, "symbol.instance.reset", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "Reset brings the nested symbol back");
+}
+
 /// The current symbol as `symbol.list` answers it, read by running the command.
 fn listed_current(app: &mut VectorcraftApp) -> Option<String> {
     app.run("symbol.list", json!({})).ok().and_then(|v| v["current"].as_str().map(str::to_string))
@@ -1794,6 +1852,130 @@ fn alt_drop_doc(view: &str) -> (VectorcraftApp, NodeId, NodeId) {
     let placed = instance_of(&app, "Leaf").expect("a Leaf instance");
     name_object(&mut app, placed, "Placed");
     (app, shape, placed)
+}
+
+/// The panel in `view` on a document with the symbols A, B and C, of which B is clicked.
+fn clicked_b(view: &str) -> Panel {
+    let mut app = abc_doc();
+    app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+    let mut p = panel(app);
+    p.click("B");
+    p
+}
+
+/// In a list F2 renames a symbol in its row as one undo step; its instance follows, and it stays the current symbol.
+#[test]
+fn f2_in_a_list_renames_the_symbol_in_its_row() {
+    for view in ["smallList", "largeList"] {
+        let mut p = clicked_b(view);
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        p.type_text("Leaf");
+        assert!(p.shows_value("Leaf"), "{view}: the rename field is open in the row");
+        p.key(Key::Enter, Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["A", "Leaf", "C"], "{view}");
+        assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
+        assert_eq!(current(&app).as_deref(), Some("Leaf"), "{view}");
+        assert!(instance_of(&app, "Leaf").is_some(), "{view}: the instance follows the name");
+        assert_eq!(dialog_kind(&app), None, "{view}: no dialog opens");
+    }
+}
+
+/// A click on the footer's Symbol Options while a name is being typed in a row renames the symbol and opens the dialog on
+/// its new name.
+#[test]
+fn a_footer_click_that_ends_a_rename_acts_on_the_new_name() {
+    let mut p = clicked_b("smallList");
+    p.key(Key::F2, Modifiers::NONE);
+    p.type_text("Leaf");
+    p.click("Symbol Options");
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["A", "Leaf", "C"]);
+    assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
+    assert_eq!(field(&app, "name"), json!("Leaf"));
+}
+
+/// Renaming one of several picked symbols, in its row or in Symbol Options, keeps them all picked, the renamed one by its
+/// new name. The picks of another document stay as they are.
+#[test]
+fn a_renamed_symbol_stays_picked() {
+    for view in VIEWS {
+        let mut app = picked_doc();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let mut p = panel(app);
+        p.click_with("B", Modifiers::COMMAND);
+        assert_eq!(marked(&p.app()), ["A", "C", "B"], "{view}");
+        p.key(Key::F2, Modifiers::NONE);
+        if view == "thumbnail" {
+            set_field(&p.app(), "name", json!("Leaf"));
+            ok(&mut p.app());
+        } else {
+            p.type_text("Leaf");
+            p.key(Key::Enter, Modifiers::NONE);
+        }
+        assert_eq!(marked(&p.app()), ["A", "C", "Leaf"], "{view}");
+    }
+
+    let mut app = picked_doc();
+    let picks = app.ui.symbol_picks.clone();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    renamed(&mut app, "A", "Leaf");
+    assert_eq!(app.ui.symbol_picks, picks, "the picks belong to the first document");
+}
+
+/// An empty name, the symbol's own name and Escape keep the name and record no undo step. A name another symbol has is
+/// refused with a message.
+#[test]
+fn a_rename_in_the_row_that_gives_no_new_name_changes_nothing() {
+    for (typed, key, refused) in [(" ", Key::Enter, false), ("B", Key::Enter, false), ("Leaf", Key::Escape, false), ("C", Key::Enter, true)] {
+        let mut p = clicked_b("smallList");
+        let undo = undo_len(&p.app());
+        p.app().ui.status.clear();
+        p.key(Key::F2, Modifiers::NONE);
+        p.type_text(typed);
+        assert!(p.shows_value(typed), "{typed:?}: the rename field is open");
+        p.key(key, Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["A", "B", "C"], "{typed:?}");
+        assert_eq!(undo_len(&app), undo, "{typed:?}");
+        assert_eq!(app.ui.status.contains("already exists"), refused, "{typed:?}: {}", app.ui.status);
+    }
+}
+
+/// In Thumbnail View F2 opens the Symbol Options of the symbol with the keyboard cursor, and no field in the tile. Its
+/// OK renames the symbol.
+#[test]
+fn f2_in_thumbnail_view_opens_the_symbol_options_of_the_symbol_at_the_cursor() {
+    for (arrow, at_cursor, renamed) in [(false, "B", ["A", "Leaf", "C"]), (true, "C", ["A", "B", "Leaf"])] {
+        let mut p = clicked_b("thumbnail");
+        if arrow {
+            p.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        assert!(!p.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
+        let mut app = p.app();
+        assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
+        assert_eq!(field(&app, "name"), json!(at_cursor));
+        assert_eq!(undo_len(&app), undo, "opening the dialog records no undo step");
+        set_field(&app, "name", json!("Leaf"));
+        ok(&mut app);
+        assert_eq!(symbols(&mut app), renamed);
+        assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    }
+}
+
+/// A rename open in a row does not move into the symbol's tile when the view changes to Thumbnail View.
+#[test]
+fn a_rename_open_in_a_row_does_not_move_into_a_tile() {
+    let mut p = clicked_b("smallList");
+    p.key(Key::F2, Modifiers::NONE);
+    p.type_text("Draft");
+    assert!(p.shows_value("Draft"), "the rename field is open in the row");
+    p.app().run("ui.panelView", json!({"panel": "symbols", "view": "thumbnail"})).unwrap();
+    p.frame();
+    assert!(p.shows("B") && !p.shows_value("Draft"), "the tile holds no field");
 }
 
 /// Art dragged from a Layers row and released with Alt (Option on macOS) held on a symbol's tile

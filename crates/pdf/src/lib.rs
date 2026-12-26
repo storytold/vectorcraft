@@ -56,9 +56,13 @@ mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
+mod import_profile;
+pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
+mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;
@@ -70,18 +74,21 @@ mod pdfx;
 mod piece_info;
 mod post;
 mod print;
+mod rgb_spot;
 mod settings;
 mod streams;
 mod surface;
 mod syntax;
+mod tags;
+mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
-    page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
+    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
+    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -89,8 +96,9 @@ pub use import::{form_content_of, function_evaluations_of, imports_of};
 pub use import_scan::form_content_limit;
 #[cfg(any(test, feature = "read-count"))]
 pub use import_shading::function_evaluation_limit;
+pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::ActiveProfiles;
+pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
@@ -102,6 +110,7 @@ pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;
 pub use settings::*;
+pub use tags::check_tagged;
 
 use vectorcraft_doc::Document;
 
@@ -118,6 +127,10 @@ pub struct PdfOptions {
     pub title: Option<String>,
     /// Ask PDF viewers to display the document title instead of the file name.
     pub display_doc_title: bool,
+    /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
+    /// content in reading order, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// ([`check_tagged`]).
+    pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,
     /// Modification date as Unix seconds (UTC); `None` = the creation date.
@@ -166,6 +179,16 @@ pub struct ImportOptions {
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
     pub embedded_fonts: bool,
+    /// A stroke that the file draws wider in one direction than in another, as no stroke of one
+    /// weight is, becomes a filled path of its outline (default); off, it is a stroke of its mean
+    /// weight, so the bounds of the art are those of its paths.
+    pub line_outlines: bool,
+    /// The weights and dashes of the strokes of paths are kept within the ranges a document takes
+    /// ([`vectorcraft_doc::StrokeLayer::keep_in_range`]) (default); off, they are as the file sets
+    /// them, for a caller that scales the art and then keeps them in range itself
+    /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
+    /// numbers gives a solid stroke either way.
+    pub strokes_in_range: bool,
 }
 
 impl Default for ImportOptions {
@@ -180,6 +203,8 @@ impl Default for ImportOptions {
             layers: true,
             uncalibrated_rgb: false,
             embedded_fonts: true,
+            line_outlines: true,
+            strokes_in_range: true,
         }
     }
 }

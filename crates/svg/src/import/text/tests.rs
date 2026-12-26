@@ -11,6 +11,46 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
+/// A list of names full of hyphens is read a few times over, not once for each hyphen.
+#[test]
+fn names_full_of_hyphens_are_read_a_few_times() {
+    let name = "a-".repeat(2_000);
+    let list = format!("{name}, {name}b, {name}c");
+    let before = LETTERS_READ.get();
+    assert_eq!(listed_family(&list, None), Some((name, None)));
+    let read = LETTERS_READ.get() - before;
+    assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
+}
+
+/// The face a font name gives is looked up once for each weight, however many elements ask for it,
+/// those a `<use>` shows in another font size, which makes a text of its own, included.
+#[test]
+fn a_font_name_is_looked_up_once_for_each_weight() {
+    let lines: String = (1..=20).map(|i| format!(r#"<tspan x="0" y="{}" font-weight="{}">A</tspan>"#, i * 20, 400 + i % 2 * 300)).collect();
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="30"/>"##;
+    let before = NAMED_FACE_LOOKUPS.get();
+    let (texts, _, warnings) = prepared(&format!(r#"<text id="t" font-family="Lookuptest-Bold">{lines}</text>{uses}"#));
+    assert_eq!(texts, 3, "the text and one per <use>: {warnings:?}");
+    assert_eq!(NAMED_FACE_LOOKUPS.get() - before, 2);
+}
+
+/// The style of a PostScript name follows the family, whose own name can hold hyphens.
+#[test]
+fn a_postscript_name_gives_the_style_after_the_family() {
+    for (postscript, family, style) in [
+        ("SourceSans3-Inline", "Source Sans 3", Some("Inline")),
+        ("Two-Part-Skinny", "Two-Part", Some("Skinny")),
+        ("Two-Part-Skinny-Slant", "two part", Some("Skinny-Slant")),
+        ("Two-Part", "Two-Part", None),
+        ("Two-", "Two", None),
+        ("TwoMore-Skinny", "Two", None),
+        ("-Skinny", "", None),
+        ("Other-Skinny", "Two", None),
+    ] {
+        assert_eq!(postscript_style(postscript, family), style, "{postscript} {family}");
+    }
+}
+
 /// Every `<use>` of a text on a path follows the path the text's own build read.
 #[test]
 fn uses_of_a_text_on_a_path_read_the_path_once() {
@@ -27,6 +67,43 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
         r##"<defs><path id="p" d="M0 20L150 20" pathLength="10"/><text id="t"><textPath href="#p" startOffset="5">Path</textPath></text></defs>{uses}"##
     ));
     assert_eq!((texts, reads), (51, 1));
+}
+
+/// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language
+/// tags it read.
+fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let before = LANGUAGE_READS.get();
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    let runs = slots.texts.iter().map(|t| t.obj.runs.iter().map(|r| r.style.language.clone()).collect()).collect();
+    (runs, LANGUAGE_READS.get() - before)
+}
+
+/// A language tag is read once for all the text that inherits it, also one that names no language.
+#[test]
+fn an_inherited_language_is_read_once() {
+    let german = Some("de-CH".to_string());
+    let blank = " ".repeat(100);
+    for (tag, language) in [(" de-CH ", german.clone()), (blank.as_str(), None)] {
+        // The spans of a text.
+        let spans = "<tspan>a</tspan>".repeat(20);
+        assert_eq!(languages(&format!(r#"<g xml:lang="{tag}"><text>{spans}</text></g>"#)), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The text nodes of flowed text, split by elements that hold no text.
+        let nodes = "a<flowSpan/>".repeat(20);
+        let region = r#"<flowRegion><rect width="100" height="50"/></flowRegion>"#;
+        let flow = format!(r#"<flowRoot xml:lang="{tag}">{region}<flowPara>{nodes}</flowPara></flowRoot>"#);
+        assert_eq!(languages(&flow), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The `<use>` elements that show a text.
+        let uses: String = (101..=120).map(|i| format!(r##"<use href="#t" font-size="{i}"/>"##)).collect();
+        let (runs, reads) = languages(&format!(r#"<g xml:lang="{tag}"><defs><text id="t">a</text></defs>{uses}</g>"#));
+        assert_eq!((runs, reads), (vec![vec![language]; 21], 1), "{tag:?}");
+    }
+    // Each element that sets a language is read by itself, and a `<use>` passes on its own.
+    let (runs, reads) = languages(
+        r##"<g xml:lang="de-CH"><defs><text id="t">a</text></defs><use href="#t" font-size="20" xml:lang="fr"/><use href="#t" font-size="30"/></g>"##,
+    );
+    assert_eq!((runs, reads), (vec![vec![german.clone()], vec![Some("fr".to_string())], vec![german]], 2));
 }
 
 /// How many times [`prepare`] walked the document's elements to find the element a

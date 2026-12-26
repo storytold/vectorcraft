@@ -1,21 +1,146 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
+use vectorcraft_doc::{AnchorRef, SymbolBoxes};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling_options, transform_node, transforms_objects,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in, rebuild_extent_outlines,
+    repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects, transforms_ruler_guides, trial_scaling,
 };
 use super::{
-    Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
-    effects, f64_or, json, point_param, selected_roots_to_transform, snaps_after_edit,
+    Affine, Document, EngineError, Node, NodeId, NodeKind, OrientedBox, PathData, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, bool_or,
+    check_numbers, check_switches, effects, f64_or, json, outermost, point_param, selected_roots_to_transform, snaps_after_edit,
 };
+use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
-    apply_bounds_transform(s, fit.ids, fit.xf, p, fit.anchors, warns_on_snap(p))
+    // Replaying a size that scales nothing here can scale objects of another size.
+    if fit.sizing.is_some() {
+        scaling(s, p);
+        // Replay keeps the copy count choice even when this size needs no scale.
+        if repeater_extent(s, p) {
+            s.note_journal("repeaterExtent", json!(true));
+        }
+    }
+    let apply_params = bounds_apply_params(s, p, fit.sizing.as_ref());
+    let warning = fit.sizing.as_ref().and_then(BoundsSize::flat_warning);
+    let mut reply = apply_bounds_transform(s, fit.ids, fit.xf, &apply_params, fit.anchors, warns_on_snap(p))?;
+    add_flat_warning(&mut reply, warning);
+    Ok(reply)
+}
+
+/// The width or height, in points, that a size of 0 leaves art that has one. A side scaled to 0 keeps
+/// no proportions to scale back from. This is the last decimal a length in points shows.
+const LEAST_SIDE: f64 = 0.001;
+
+/// A size that would leave a side shorter than this, in points, counts as 0. The pixel grid counts
+/// two edges this near as one.
+const COLLAPSED: f64 = 1e-6;
+
+/// A side of the measured box this short, in points, has no length to scale.
+const FLAT: f64 = 1e-9;
+
+const SIDES: [&str; 2] = ["width", "height"];
+
+/// A proportional size of 0 stops at this length, in points, for the shorter side.
+const LEAST_LINKED_SIDE: f64 = 1e-5;
+
+/// The scale that replaces one too small to scale back from.
+#[derive(Clone, Copy)]
+struct ScaleFloor {
+    /// A scale of a smaller magnitude is replaced.
+    below: f64,
+    /// The magnitude it gets.
+    least: f64,
+}
+
+impl ScaleFloor {
+    /// `scale`, or this floor with its sign. A replaced 0 gives a positive scale.
+    fn keep(self, scale: f64) -> f64 {
+        // Adding 0 turns -0 into 0.
+        if scale.abs() < self.below { self.least.copysign(scale + 0.0) } else { scale }
+    }
+}
+
+/// The floors of the scales along each axis for art whose sides are `extent` long: a scale that leaves
+/// a side shorter than [`COLLAPSED`] becomes the one that leaves [`LEAST_SIDE`], or 1 for a side
+/// already as short. A flat side has none (0). The length of a side in `strokes` is a stroke's, which
+/// scales by the square root of the two scales' product.
+///
+/// With `linked`, both axes take the floor of the longer side, so the art keeps its proportions. A
+/// scale below it becomes one that also leaves the shorter side [`LEAST_LINKED_SIDE`].
+fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFloor; 2] {
+    // Art already shorter than `COLLAPSED` still scales down, until it is flat.
+    let below = |side: f64| match side {
+        side if side <= FLAT => 0.0,
+        side if side <= COLLAPSED => FLAT / side,
+        side => COLLAPSED / side,
+    };
+    // A side sized to its least length earlier can measure a rounding error more or less.
+    const ERROR: f64 = 1e-6;
+    let floor = |side: f64, length: f64| match side {
+        side if side <= FLAT => 0.0,
+        side if side <= length * (1.0 + ERROR) => 1.0,
+        side => length / side,
+    };
+    if linked {
+        let (longer, shorter) = (extent[0].max(extent[1]), extent[0].min(extent[1]));
+        // Art that is thinner still counts as flat.
+        let thin = if shorter < LEAST_LINKED_SIDE * (1.0 - ERROR) { 0.0 } else { floor(shorter, LEAST_LINKED_SIDE) };
+        [ScaleFloor { below: below(longer), least: floor(longer, LEAST_SIDE).max(thin) }; 2]
+    } else {
+        std::array::from_fn(|axis| {
+            let (below, least) = (below(extent[axis]), floor(extent[axis], LEAST_SIDE));
+            if strokes[axis] { ScaleFloor { below: below * below, least: least * least } } else { ScaleFloor { below, least } }
+        })
+    }
+}
+
+/// `floors`, with lower ones for the sides in `lowered`, where a stroke that scales adds `margins`. The
+/// stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of the
+/// art inside it. A side of the art itself (`geometric`) that has a length stays longer than [`FLAT`],
+/// so a smaller size narrows the stroke as far as that allows. It also stays longer than the rounding
+/// errors of its ends at the scales fitted to the size asked for (`sized`). A side that is only a
+/// rounding error long as it is (`stored`) counts as flat.
+fn floors_with_strokes(
+    floors: [ScaleFloor; 2],
+    geometric: [f64; 2],
+    margins: [f64; 2],
+    lowered: [bool; 2],
+    stored: [f64; 2],
+    sized: [f64; 2],
+) -> [ScaleFloor; 2] {
+    std::array::from_fn(|axis| {
+        let ScaleFloor { below, least } = floors[axis];
+        if !lowered[axis] || margins[axis] <= FLAT {
+            return floors[axis];
+        }
+        let (flat, shortest) = (FLAT.max(2.0 * stored[axis]), (2.0 * FLAT).max(8.0 * sized[axis]));
+        let thin = (COLLAPSED / margins[axis]).powi(2);
+        let unflat = if geometric[axis] > flat { (shortest / geometric[axis]).min(1.0) } else { 0.0 };
+        if unflat > thin { ScaleFloor { below: unflat, least: unflat } } else { ScaleFloor { below: below.min(thin), least } }
+    })
+}
+
+/// The sides `p` gives a new length that cannot change, as they have nothing to scale.
+fn flat_sides(p: &Value, requested: [f64; 2], current: [f64; 2], scalable: [bool; 2]) -> [bool; 2] {
+    std::array::from_fn(|axis| given(p, SIDES[axis]) && !scalable[axis] && (requested[axis] - current[axis]).abs() > FLAT)
+}
+
+/// Add `warning` ([`BoundsSize::flat_warning`]) to a command's reply, after the warning it holds.
+pub(crate) fn add_flat_warning(reply: &mut Value, warning: Option<&str>) {
+    let Some(warning) = warning else { return };
+    reply["warning"] = match reply.get("warning").and_then(Value::as_str) {
+        Some(first) => json!(format!("{first} {warning}")),
+        None => json!(warning),
+    };
 }
 
 /// What `object.setBounds` does with its values ([`bounds_transform`]).
@@ -28,18 +153,38 @@ struct Bounds {
 
 /// The sizes used by the fit, before pixel snapping.
 struct BoundsSize {
+    /// The measured box in the sizing basis used to resolve the request.
     frame: Rect,
     requested: [f64; 2],
     target: [f64; 2],
     /// Fixed visual margins that offset the Page geometry's grid of whole-point sizes.
     grid_offset: [f64; 2],
+    /// The sides given a new length that stay as they are ([`flat_sides`]).
+    flat: [bool; 2],
+    /// The lengths of the sides without their preview margins.
+    geometric: [f64; 2],
 }
 
 impl BoundsSize {
     fn unadjusted(frame: Rect, requested: [f64; 2]) -> Self {
-        Self { frame, requested, target: requested, grid_offset: [0.0; 2] }
+        let geometric = [frame.width(), frame.height()];
+        Self { frame, requested, target: requested, grid_offset: [0.0; 2], flat: [false; 2], geometric }
+    }
+
+    /// The warning for the sides that could not take the length given.
+    fn flat_warning(&self) -> Option<&'static str> {
+        match self.flat {
+            [true, true] => Some("The selection has no width or height to scale, so its size stays the same."),
+            [true, false] => Some("The selection has no width to scale, so its width stays the same."),
+            [false, true] => Some("The selection has no height to scale, so its height stays the same."),
+            [false, false] => None,
+        }
     }
 }
+
+/// The command and params a previewed `object.setBounds` runs as, whether it reports pixel
+/// alignment, and its [`BoundsSize::flat_warning`].
+pub(crate) type BoundsRewrite = (String, Value, bool, Option<&'static str>);
 
 /// A previewed `object.setBounds` that transforms objects runs as `object.transform` with the
 /// transform [`bounds_transform`] finds for it, so the interaction commits that transform (Transform
@@ -49,8 +194,11 @@ impl BoundsSize {
 /// a minimum scale of 1e-4, as with [`vectorcraft_tools::bbox::scale_for_drag`]. The box basis
 /// applies that minimum only to nonnegative scales. `None` with anchors selected with
 /// Direct Selection. An invalid fit is an error, so the preview cannot retry with a smaller
-/// minimum. The rewrite keeps whether the preview should report pixel alignment.
-pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<(String, Value, bool)>> {
+/// minimum. The rewrite keeps whether the preview should report pixel alignment and, when
+/// `clampPreview` is false, the warning for a side with nothing to scale.
+/// A request for a size of 0 on a measured side, after resolving proportional sizing, scales the whole
+/// Repeater even though the fit clamps the scale.
+pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<BoundsRewrite>> {
     if cmd != "object.setBounds" {
         return Ok(None);
     }
@@ -70,25 +218,36 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     if fit.anchors {
         return Ok(None);
     }
-    let mut p = params.as_object().cloned().unwrap_or_default();
+    let mut p = match bounds_apply_params(s, params, fit.sizing.as_ref()).into_owned() {
+        Value::Object(p) => p,
+        _ => Default::default(),
+    };
     for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin", "clampPreview"] {
         p.remove(k);
     }
     p.insert("matrix".into(), json!(fit.xf.as_coeffs()));
-    Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params))))
+    // A handle drag, which clamps its preview, changes both sides without asking for a length of either.
+    let warning = fit.sizing.as_ref().filter(|_| least == 0.0).and_then(BoundsSize::flat_warning);
+    Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params), warning)))
 }
 
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`, `basis`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.
+/// The fit scales Grid Repeaters whole, as the arrange commands that apply it do.
 pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Result<Affine> {
     object_bounds_transform_keeping(s, p, id, 1e-4)
 }
 
 /// [`object_bounds_transform`] with the art keeping at least `least` of its width and height
 /// (0: any scale the values ask for).
+/// The fit scales Grid Repeaters whole, as the arrange commands that apply it do.
 pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
-    bounds_transform(s, p, vec![id], least, false).map(|fit| fit.xf)
+    let mut p = p.clone();
+    if let Some(options) = p.as_object_mut() {
+        options.insert("repeaterExtent".into(), json!(false));
+    }
+    bounds_transform(s, &p, vec![id], least, false).map(|fit| fit.xf)
 }
 
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
@@ -103,24 +262,74 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 /// and keep the reflection.
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
-    let Some(BoundsSize { frame, requested, target, grid_offset }) = first.sizing else { return Ok(first) };
+    let Some(sizing) = first.sizing.as_ref() else { return Ok(first) };
+    let BoundsSize { frame, requested, target, grid_offset, geometric, .. } = *sizing;
     if !transforms_objects(p) {
         return Ok(first);
     }
     let st = s.doc()?;
+    // The pixel grid holds objects where they are stored, which says nothing of a size on the canvas.
+    if matches!(measured_doc(st, p, &first.ids), Cow::Owned(_)) {
+        return Ok(first);
+    }
     let paths = st.doc.index_paths(first.ids.iter().copied());
     let (aligned, aligned_members) = pixel_aligned_art(st, &paths);
     if !aligned && aligned_members.is_empty() {
         return Ok(first);
     }
     let page = page_basis(p)?;
+    let snap_params = bounds_apply_params(s, p, Some(sizing));
     let snapped = |xf, required_partners| {
         if first.anchors {
-            snapped_anchor_box(s, p, xf, required_partners)
+            snapped_anchor_box(s, &snap_params, xf, required_partners)
         } else {
-            snapped_box(s, p, &first.ids, &paths, xf, page, required_partners)
+            snapped_box(s, &snap_params, &first.ids, &paths, xf, page, required_partners)
         }
     };
+    // The grid keeps straight edges apart. When it already holds the art at its least size, a size of 0,
+    // or a page size inside fixed margins, is no edit.
+    let least_asked = |axis: usize| {
+        let (size, now) = (requested[axis], [frame.width(), frame.height()][axis]);
+        !given(p, SIDES[axis]) || size == now || (0.0..=grid_offset[axis].max(0.0)).contains(&size)
+    };
+    let art_alone = !bool_or(p, "copy", false) && st.global_edit.is_none() && (st.selection.guides.is_empty() || !transforms_ruler_guides(p));
+    let moves = given(p, "x") || given(p, "y");
+    if aligned && art_alone && !moves && least_asked(0) && least_asked(1) {
+        let after = if first.anchors {
+            snapped_anchors(s, &snap_params, first.xf, None).and_then(|(after, selection)| {
+                let b = effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()?;
+                Some((after, b))
+            })
+        } else {
+            snapped_art(s, &snap_params, &first.ids, &paths, first.xf, None).and_then(|(after, ids)| {
+                let b = basis_box(&after, &ids, s.bounds_measure(), page).ok().flatten()?;
+                Some((after, b.rect))
+            })
+        };
+        // Margins that scale, such as a stroke's, can still take length off a side whose edges the grid holds.
+        // Margins under 1 pt do not count, so that repeating the request is no edit, unless they are all the length
+        // the side has.
+        let shorter = |b: Rect| {
+            (0..2).any(|axis| {
+                let (now, after) = ([frame.width(), frame.height()][axis], [b.width(), b.height()][axis]);
+                let margins = now - geometric[axis];
+                let least = if geometric[axis] <= FLAT { COLLAPSED } else { 0.5 };
+                given(p, SIDES[axis]) && now - after > least && (geometric[axis] <= FLAT || margins > 1.0 - COLLAPSED)
+            })
+        };
+        let mut offset = None;
+        let same = after.is_some_and(|(after, b)| {
+            !shorter(b)
+                && first.ids.iter().all(|&id| match (st.doc.node(id), after.node(id)) {
+                    (Some(was), Some(now)) => same_shape(was, now, &mut offset),
+                    _ => false,
+                })
+        });
+        // Without an origin to move toward, the art stays where it is, though the snap could move it.
+        if same && (point_param(p, "origin").is_none() || offset.is_none_or(|by: Vec2| by.hypot() <= COLLAPSED)) {
+            return Ok(Bounds { xf: Affine::IDENTITY, ..first });
+        }
+    }
     let Some(b) = snapped(first.xf, (!aligned).then_some(&aligned_members)) else { return Ok(first) };
     let target = if page { target.map(f64::abs) } else { requested };
     let Some((size, counts)) = rounded_size(p, frame, b, requested, target, grid_offset, page) else { return Ok(first) };
@@ -187,23 +396,56 @@ fn rounded_size(
     (size != [w, h]).then_some((size, counts))
 }
 
+/// Whether `now` has the shape of `was`, moved by the `offset` that every part compared so far moved by.
+/// Art other than paths and their groups is compared by its bounds.
+fn same_shape(was: &Node, now: &Node, offset: &mut Option<Vec2>) -> bool {
+    if let (Some(from), Some(to)) = (was.children(), now.children()) {
+        return matches!(was.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })
+            && from.len() == to.len()
+            && from.iter().zip(to).all(|(was, now)| same_shape(was, now, offset));
+    }
+    let points = |n: &Node| -> Option<Vec<Point>> {
+        match n.path_data() {
+            Some(path) => Some(path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).collect()),
+            None => n.geometric_bounds().map(|b| vec![Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]),
+        }
+    };
+    let (Some(from), Some(to)) = (points(was), points(now)) else { return false };
+    from.len() == to.len()
+        && from.into_iter().zip(to).all(|(was, now)| {
+            let by = now - was;
+            (by - *offset.get_or_insert(by)).hypot() <= COLLAPSED
+        })
+}
+
 /// Measure the selected anchors and whole objects after the edit, pixel snapping and attachment placement.
 fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Option<&HashSet<NodeId>>) -> Option<Rect> {
+    let (after, selection) = snapped_anchors(s, p, xf, required_partners)?;
+    effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()
+}
+
+/// The document and selection that [`snapped_anchor_box`] measures.
+fn snapped_anchors(
+    s: &Session,
+    p: &Value,
+    xf: Affine,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Option<(Arc<Document>, vectorcraft_doc::Selection)> {
     let st = s.doc().ok()?;
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
-    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let sc = trial_scaling(s, p, xf);
     let interpolate = xf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] && bool_or(p, "interpolate", s.prefs.interpolate_control_points && !s.replaying());
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
             .ok()?;
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
         return None;
     }
-    effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()
+    Some((after, selection))
 }
 
 /// Whether the resized art can snap, and which Global Edit members could snap if reached by the trial.
@@ -227,6 +469,93 @@ fn pixel_aligned_art(st: &crate::DocState, paths: &HashMap<NodeId, Vec<usize>>) 
     (false, members)
 }
 
+impl Session {
+    /// Whether the pixel grid would hold pixel-aligned art of the selection back when an arrow nudge moves it by
+    /// `delta` on the canvas: the snap after the move leaves an anchor or a symbol instance no farther along than it
+    /// was. The nudge is tried on a copy of the document, and only when the selection can snap.
+    pub fn pixel_grid_holds_nudge(&self, delta: Vec2) -> bool {
+        self.nudge_held(delta).unwrap_or(false)
+    }
+
+    fn nudge_held(&self, delta: Vec2) -> Option<bool> {
+        let st = self.active()?;
+        let ids = outermost(&st.doc, st.selection.objects.clone());
+        let paths = st.doc.index_paths(ids.iter().copied());
+        if !pixel_aligned_art(st, &paths).0 {
+            return Some(false);
+        }
+        let mut after = st.doc.clone();
+        let mut selection = st.selection.clone();
+        crate::cmd::path::move_drawn(Arc::make_mut(&mut after), &mut selection, delta, self.prefs.interpolate_control_points).ok()?;
+        let keys = HeldKeys::of(&st.doc, ids.iter().copied());
+        finish_snap_candidate(st, &mut after, &mut selection, None, Some(&keys)).ok()?;
+        let symbols = aligned_symbols(&st.doc);
+        let editing = st.doc.symbol_edit.as_ref().filter(|edit| st.doc.symbol_pixel_aligned(&edit.symbol)).map(|edit| edit.layer);
+        // The points are compared where the canvas draws them: a blend can draw a key turned or away from where it is stored.
+        let frames = |doc: &Document| drawn_transforms(doc, ids.iter().copied()).into_iter().collect::<HashMap<_, _>>();
+        let (drawn_from, drawn_to) = (frames(&st.doc), frames(&after));
+        Some(ids.iter().any(|id| {
+            let Some(path) = paths.get(id) else { return false };
+            let (Some(was), Some(now)) = (st.doc.node_at(path), after.node_at(path)) else { return false };
+            let frame = |frames: &HashMap<NodeId, Affine>| frames.get(id).copied().unwrap_or(Affine::IDENTITY);
+            let in_symbol = editing.is_some_and(|layer| st.doc.layer_of(*id) == Some(layer));
+            let trial = Trial { from: frame(&drawn_from), to: frame(&drawn_to), by: delta, in_symbol };
+            if let Some(anchors) = st.selection.anchors.get(id) {
+                let (Some(from), Some(to), Some(moved)) = (was.path_data(), now.path_data(), selection.anchors.get(id)) else { return false };
+                let points = |path: &PathData, at: &BTreeSet<AnchorRef>| -> Vec<Point> {
+                    at.iter().filter_map(|&(si, ai)| Some(path.subpaths.get(si)?.anchors.get(ai)?.p)).collect()
+                };
+                return trial.held_back(&points(from, anchors), &points(to, moved));
+            }
+            trial.art_held_back(was, now, in_aligned_compound(&st.doc, path), &symbols)
+        }))
+    }
+}
+
+/// A move by `by` on the canvas tried on an object, with what draws the object's stored points before and after it.
+struct Trial {
+    from: Affine,
+    to: Affine,
+    by: Vec2,
+    /// The object is art of a pixel-aligned symbol being edited, whose paths and masks all snap.
+    in_symbol: bool,
+}
+
+impl Trial {
+    /// Whether the move that took `was` to `now` left pixel-aligned art in it behind ([`Trial::held_back`]): an anchor
+    /// of a pixel-aligned path, or of any path when `aligned`, or an instance of one of `symbols`. The art of linked
+    /// opacity masks moves with the object, so it counts too.
+    fn art_held_back(&self, was: &Node, now: &Node, aligned: bool, symbols: &HashMap<String, Affine>) -> bool {
+        let aligned = aligned || self.in_symbol || was.extras().pixel_aligned;
+        if let (Some(from), Some(to)) = (&was.extras().mask, &now.extras().mask)
+            && from.linked
+            && self.art_held_back(&from.art, &to.art, false, symbols)
+        {
+            return true;
+        }
+        match (&was.kind, &now.kind) {
+            (NodeKind::Path { path: from, .. }, NodeKind::Path { path: to, .. }) => {
+                let points = |path: &PathData| path.anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+                aligned && self.held_back(&points(from), &points(to))
+            }
+            (NodeKind::SymbolInstance { symbol, xf: from, .. }, NodeKind::SymbolInstance { xf: to, .. }) => {
+                symbols.contains_key(symbol) && self.held_back(&[from.translation().to_point()], &[to.translation().to_point()])
+            }
+            _ => {
+                let (from, to) = (was.children().map_or(&[][..], Vec::as_slice), now.children().map_or(&[][..], Vec::as_slice));
+                from.len() == to.len() && from.iter().zip(to).any(|(was, now)| self.art_held_back(was, now, aligned, symbols))
+            }
+        }
+    }
+
+    /// Whether a point of `from` got nowhere along the move on its way to its counterpart in `to`, within a millionth of
+    /// a point. The pixel grid either puts a coordinate back or takes it to a pixel.
+    fn held_back(&self, from: &[Point], to: &[Point]) -> bool {
+        let gone = |a: &Point, b: &Point| (self.to * *b - self.from * *a).dot(self.by);
+        from.len() == to.len() && from.iter().zip(to).any(|(a, b)| gone(a, b) <= 1e-6 * self.by.hypot())
+    }
+}
+
 /// A requested page reference or explicit origin is used before snapping. The actual edit
 /// reports whether alignment changed the art, including art the edit re-placed on a path.
 fn warns_on_snap(p: &Value) -> bool {
@@ -245,8 +574,21 @@ fn snapped_box(
     page: bool,
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<Rect> {
+    let (after, ids) = snapped_art(s, p, ids, paths, xf, required_partners)?;
+    basis_box(&after, &ids, s.bounds_measure(), page).ok().flatten().map(|b| b.rect)
+}
+
+/// The document that [`snapped_box`] measures and its objects there, which are the copies with `copy`.
+fn snapped_art(
+    s: &Session,
+    p: &Value,
+    ids: &[NodeId],
+    paths: &HashMap<NodeId, Vec<usize>>,
+    xf: Affine,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Option<(Arc<Document>, Vec<NodeId>)> {
     let st = s.doc().ok()?;
-    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let sc = trial_scaling(s, p, xf);
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
     let copy = bool_or(p, "copy", false);
@@ -263,20 +605,21 @@ fn snapped_box(
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
         transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
         return None;
     }
-    basis_box(&after, ids, s.bounds_measure(), page).ok().flatten().map(|b| b.rect)
+    let ids = ids.to_vec();
+    Some((after, ids))
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
 fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
-            && !(areas && resize_type_area(n, xf, sc.patterns))
+            && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
             transform_node(n, xf, sc, true);
         }
@@ -301,33 +644,43 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     }
     let how = s.bounds_measure();
     let sizing = given(p, "width") || given(p, "height");
-    let d = &st.doc;
-    let anchor_bounds = || {
-        if sizing && origin.is_none() {
-            effects::preview::checked_anchor_bounds_with(&st.selection, d, how).map_err(|_| symbol_geometry_limit())
-        } else {
-            Ok(effects::preview::anchor_page_readout_with(&st.selection, d, how).map(|readout| readout.rect))
+    let shown = measured_doc(st, p, &ids);
+    let d = &*shown;
+    let anchor_bounds = || -> Result<_> {
+        if st.selection.anchors.is_empty() {
+            return Ok(None);
         }
+        let drawn = is_drawn(p);
+        let whole = st.selection.whole();
+        let whole = if drawn { crate::cmd::outermost(&st.doc, whole) } else { whole };
+        let objects = if sizing && origin.is_none() {
+            effects::preview::checked_bounds_of_with(d, &whole, how).map_err(|_| symbol_geometry_limit())?
+        } else {
+            effects::preview::page_bounds_readout_with(d, &whole, how).map(|readout| readout.rect)
+        };
+        let anchors = if drawn { st.selection.drawn_anchors_box(&st.doc) } else { st.selection.anchors_box(d) };
+        Ok(craft_geom::union_opt(objects, anchors).map(|bounds| (bounds, anchors, whole)))
     };
     if anchors
         && transforms_objects(p)
         && !bool_or(p, "copy", false)
-        && let Some(bounds) = anchor_bounds()?
+        && let Some((bounds, anchors, whole)) = anchor_bounds()?
     {
         if origin.is_some() {
             return Err(bad("object.setBounds", "origin cannot be given with anchor points selected"));
         }
-        let whole = st.selection.whole();
         let (xf, fit) = if page
             && sizing
             && !whole.is_empty()
-            && let Some(anchors) = st.selection.anchors_box(d)
+            && let Some(anchors) = anchors
         {
             fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?
         } else {
             let requested = size.unwrap_or_else(|| wanted_size(p, bounds));
             let xf = anchor_bounds_transform(p, refi, bounds, requested);
-            (xf, BoundsSize::unadjusted(bounds, requested))
+            let current = [bounds.width(), bounds.height()];
+            let flat = flat_sides(p, requested, current, current.map(|side| side > FLAT));
+            (xf, BoundsSize { flat, ..BoundsSize::unadjusted(bounds, requested) })
         };
         return Ok(Bounds { ids, xf, anchors: true, sizing: sizing.then_some(fit) });
     }
@@ -348,7 +701,21 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     Ok(Bounds { ids, xf, anchors: false, sizing: Some(fit) })
 }
 
+/// The flat registration point for a singular size transform, when the requested origin is the
+/// drawn registration of one projected symbol. Arbitrary origins retain their ordinary meaning.
+fn singular_registration_origin(d: &Document, ids: &[NodeId], point: Point) -> Option<Point> {
+    let [id] = ids else { return None };
+    let node = d.node(*id)?;
+    if !matches!(node.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || node.projection().is_none() {
+        return None;
+    }
+    let (flat, projected) = d.instance_registration_points(node, &d.symbol_boxes())?;
+    (projected == Some(point)).then_some(flat)
+}
+
 /// Fit whole objects and, for a mixed Page selection, the selected anchor coordinates.
+/// For a whole-copy fit, keep a larger boundary if its layout fits and both it and its double
+/// draw the same oversized box. Use the original size as the limit for doubling.
 fn fitted_size(
     s: &Session,
     p: &Value,
@@ -358,7 +725,9 @@ fn fitted_size(
     size: Option<[f64; 2]>,
     anchors: Option<Rect>,
 ) -> Result<(Affine, BoundsSize)> {
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let shown = measured_doc(st, p, ids);
+    let d = &*shown;
     let how = s.bounds_measure();
     let refi = reference_index(p)?;
     let origin = point_param(p, "origin");
@@ -394,14 +763,26 @@ fn fitted_size(
     // With Use Preview Bounds the values measure the visual box as drawn, whose margins around the
     // geometric box (left, top, right, bottom) scale with the strokes or stay. The margins of
     // `vs`, the visual box without the strokes in symbols' art, scale; those strokes keep their
-    // weight when an instance scales, so the rest of the margins stay. Type measured by its glyphs
-    // is measured as drawn after each scale tried instead (below).
+    // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
+    // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
+    // each scale tried instead (below).
+    let options = Scaling { repeater_extent: !collapses_side(v, requested) && repeater_extent(s, p), ..scaling_options(s, p) };
+    // An unclipped Grid Repeater that resizes only its boundary changes drawn size in whole-copy
+    // steps. Both fits can keep a larger boundary that draws the same oversized box. Only a
+    // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
+    let whole_copies = options.repeater_extent && roots().any(|n| holds_extent_grid(n, true));
+    let extent_grids = whole_copies || options.repeater_extent && roots().any(|n| holds_extent_grid(n, false));
+    let placements: HashMap<_, _> = if options.repeater_extent && matches!(shown, Cow::Owned(_)) {
+        drawn_transforms(&st.doc, ids.iter().copied()).into_iter().collect()
+    } else {
+        HashMap::new()
+    };
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
         v
     } else {
-        with_anchors(scaling_box(d, ids, &frame)?).unwrap_or(g)
+        with_anchors(scaling_box(d, ids, &frame, options.symbol_art_strokes)?).unwrap_or(g)
     };
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
@@ -409,14 +790,23 @@ fn fitted_size(
     let fixed_margins = [all[0] - m[0] + (all[2] - m[2]), all[1] - m[1] + (all[3] - m[3])];
     let to = frame.to_local(target);
     let to_local = frame.to_doc().inverse();
-    let options = scaling_options(s, p);
     // Only directly transformed area type outside perspective can reflow in apply_transform.
     // A normal transform models every other root, including groups containing area type.
     let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
     let areas = || roots().filter_map(area_text);
     let reflows_area = resize_areas && areas().next().is_some();
-    let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
+    // A singular affine leaves a perspective attachment's projection in place. When the
+    // origin is the selected symbol's drawn registration point, keep its flat point instead.
+    // The decision uses the fitted transform, since even a zero request can fit a nonzero scale.
+    let singular_registration =
+        origin.filter(|_| s.prefs.use_registration_point_for_symbol).and_then(|point| singular_registration_origin(d, ids, point));
+    let keep_origin = |xf: Affine| {
+        let origin = singular_registration.filter(|_| !craft_geom::Homography::affine_is_invertible(xf)).or(origin);
+        origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf)
+    };
     let recuts_corners = |keep| keep && roots().any(has_live_corners) || roots().any(|n| symbols.has_legacy_corners(n));
+    // A blend places its keys along its path again after a scale, which can turn them further.
+    let places_keys = roots().any(|n| placed_within(n).is_some());
     let rebuilds_uniformly = |k| roots().any(|n| symbols.rebuilds_at_uniform_scale(n, k));
     let rebuilds_geometry = |sx: f64, sy: f64| {
         if sx == sy { rebuilds_uniformly(sx) } else { roots().any(|n| symbols.rebuilds_when_scaled(n)) }
@@ -435,11 +825,22 @@ fn fitted_size(
             })
             .is_break()
         });
+    // Spans keep the strokes in symbol art at the weight the symbol gives them. Measure resized art
+    // when this scale or an earlier one scales them: a different object of the art, or of an
+    // instance nested in it, can set an edge at each scale.
+    let scales_art_strokes = || {
+        use std::ops::ControlFlow::{Break, Continue};
+        use vectorcraft_doc::{Node, NodeKind::SymbolInstance};
+        let has_instance =
+            |n: &Node| n.try_walk(&mut |part| if matches!(part.kind, SymbolInstance { .. }) { Break(()) } else { Continue(()) }).is_break();
+        roots().any(|n| options.symbol_art_strokes && has_instance(n) || symbols.scales_art_strokes(n))
+    };
     // A scale can also tighten or open up a curve enough to change whether its stroke loses an
     // inner lobe, so such art is measured as drawn after each scale tried.
     let drawn = || {
         by_glyphs
             || preview_rebuilds_symbol
+            || scales_art_strokes()
             || roots().any(|n| {
                 effects::preview::draws_geometry_for_resize(&symbols, n)
                     || symbols.draws_sliced_symbols(n)
@@ -447,34 +848,73 @@ fn fitted_size(
                     || page && has_lone_anchors(n)
             })
     };
+    let trial_transform = |sx, sy| {
+        let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
+        // A scale that keeps the area resizes a Grid Repeater's boundary alone too, as the edit does.
+        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
+        Some((xf, Scaling { repeater_extent: options.repeater_extent && can_resize_repeater_extent(xf), ..sc }))
+    };
+    let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
+        // Evaluate direction-dependent boundary effects in the stored frame.
+        // When the resize reflows area text, measure the reflowed text because a Repeater
+        // in its linked mask does not affect the measured box.
+        if sc.repeater_extent
+            && let Some(&placement) = placements.get(&root.id)
+            && extent_repeaters_in(root).next().is_some()
+            && !(resize_areas && area_text(root).is_some())
+        {
+            let mut n = st.doc.node(root.id)?.clone();
+            let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
+            rebuild_extent_outlines(&mut n);
+            return Some((n, placement));
+        }
+        let mut n = root.clone();
+        if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
+            if origin.is_some() && resize_areas && area_text(root).is_some() {
+                return None;
+            }
+            n.transform(xf, sc);
+        }
+        if sc.repeater_extent {
+            rebuild_extent_outlines(&mut n);
+        }
+        Some((n, Affine::IDENTITY))
+    };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
-    let measure = |sx: f64, sy: f64| {
+    let measure_trial = |symbols: &SymbolBoxes<'_>, sx, sy| {
         if symbols.bounds_work_limit_hit() {
             return None;
         }
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
-        let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
-        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
+        let (xf, sc) = trial_transform(sx, sy)?;
         let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
-            let mut n = root.clone();
-            if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns)) {
-                if origin.is_some() && resize_areas && area_text(root).is_some() {
-                    return None;
-                }
-                n.transform(xf, sc);
+            let (mut n, placement) = transform_root(root, xf, sc)?;
+            if placement != Affine::IDENTITY {
+                n.transform(placement, false);
             }
-            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(&symbols, &n, to_local, how));
+            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(symbols, &n, to_local, how));
             if symbols.bounds_work_limit_hit() {
                 return None;
             }
         }
         bounds
     };
+    let measure = |sx, sy| measure_trial(&symbols, sx, sy);
+    let probe_symbols = std::cell::OnceCell::new();
+    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), sx, sy);
+    let validate = |sx, sy| {
+        let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
+        !sc.repeater_extent
+            || roots().all(|root| {
+                transform_root(root, xf, sc).is_some_and(|(n, _)| extent_repeaters_in(&n).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
+            })
+    };
     let proportional = bool_or(p, "proportional", false);
-    let keys = ["width", "height"];
+    let keys = SIDES;
     let current = [v.width(), v.height()];
     // Leave the text frame's height scale at one for a width-only edit. The sizing axes can
     // be swapped relative to the text axes. Compare the original request even on a pixel-snap retry.
@@ -508,6 +948,18 @@ fn fitted_size(
     let geometric_size = [g.width(), g.height()];
     let stroke_axes = std::array::from_fn::<_, 2, _>(|axis| page && strokes && geometric_size[axis] <= 1e-9 && scaling_margins[axis] > 1e-9);
     let scalable_axis = |axis: usize| geometric_size[axis] > 1e-9 || stroke_axes[axis];
+    let flat = flat_sides(p, requested, current, [scalable_axis(0), scalable_axis(1)]);
+    // The scales that keep a side from collapsing, for a request of 0 or one inside fixed margins.
+    let extent = std::array::from_fn(|axis| if stroke_axes[axis] { scaling_margins[axis] } else { geometric_size[axis] });
+    let floors = scale_floors(extent, stroke_axes, proportional);
+    // The pixel grid would merge edges closer than `COLLAPSED`, so art that snaps keeps its floors.
+    let snaps = || {
+        let with_anchors = st.selection.anchors.keys().copied().filter(|_| anchors.is_some());
+        let (own, partners) = pixel_aligned_art(st, &st.doc.index_paths(ids.iter().copied().chain(with_anchors)));
+        own || !partners.is_empty()
+    };
+    let scales_strokes = strokes && !proportional && how.preview && !snaps();
+    let past_fixed = |axis: usize| requested[axis] < 0.0 || requested[axis] > fixed_margins[axis].max(0.0);
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {
@@ -521,7 +973,7 @@ fn fitted_size(
             && !scalable_axis(axis)
         {
             if !has_size(axis) {
-                return Ok((Affine::translate(target - at), BoundsSize::unadjusted(v, requested)));
+                return Ok((Affine::translate(target - at), BoundsSize { flat, ..BoundsSize::unadjusted(v, requested) }));
             }
             return Err(bad("object.setBounds", format!("the linked {} cannot change with the current scaling options", keys[axis])));
         }
@@ -566,6 +1018,7 @@ fn fitted_size(
             let closed = closed_fit(sx, sy);
             let preview = s.prefs.use_preview_bounds;
             measure_art = reflows_area
+                || places_keys
                 || k < 0.0
                 || recuts_corners(options.keep_corners)
                 || rebuilds_geometry(sx, sy)
@@ -577,16 +1030,35 @@ fn fitted_size(
             if measure_art || uniform_spans.is_some() {
                 let target = drawn_target[axis].abs();
                 let sign = size.signum();
-                let start = if auto_height && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
-                let sample = |magnitude| {
+                // A size of 0 collapses the art, so it takes neither the whole-copy fit nor the retry.
+                let keeps_copies = sign > 0.0 && target > 0.0;
+                let step_fit = whole_copies && keeps_copies;
+                let retry_empty = extent_grids && keeps_copies;
+                let start = if (auto_height || step_fit) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
+                let sample_with = |magnitude, measure: BoundsMeasure<'_>| {
                     let [sx, sy] = scales(sign * magnitude);
                     uniform_spans.as_ref().map_or_else(|| measure(sx, sy), |spans| spans.visual(rp, sx, sy))
                 };
-                refit_uniform(sample, axis, target, start)
+                let sample = &|magnitude| sample_with(magnitude, &measure);
+                refit_uniform(sample, axis, target, start, step_fit)
+                    .or_else(|| {
+                        if !retry_empty || start == 1.0 {
+                            return None;
+                        }
+                        let at = |t| start + t * (1.0 - start);
+                        let retry = if step_fit { 1.0 } else { at(nearest_drawn_step(&|t| sample(at(t)).is_some())?) };
+                        refit_uniform(sample, axis, target, retry, step_fit)
+                    })
                     .map(|(mut magnitude, mut b)| {
                         let side = |b: Rect| [b.width(), b.height()][axis];
                         let tolerance = 1e-9 * target.max(1.0);
-                        if sign > 0.0
+                        if step_fit {
+                            let larger = larger_scale_on_plateau(|scale| sample_with(scale, &probe), axis, target, (magnitude, b));
+                            let [sx, sy] = scales(sign * larger.0);
+                            if larger.0 != magnitude && validate(sx, sy) {
+                                (magnitude, b) = larger;
+                            }
+                        } else if sign > 0.0
                             && magnitude > least
                             && side(b) - target > tolerance
                             && let Some(floor) = sample(least)
@@ -608,7 +1080,13 @@ fn fitted_size(
             let closed = closed_fit(sx, sy);
             // Different margins can require a fit per object. Measure the art after each scale
             // when the drawn geometry or the stroke margins can change.
-            let preview_fit = s.prefs.use_preview_bounds && w >= 0.0 && h >= 0.0;
+            let preview_fit = s.prefs.use_preview_bounds;
+            let mirrors = std::array::from_fn::<_, 2, _>(|axis| requested[axis] < 0.0 && scalable_axis(axis));
+            // A size of 0 collapses the art, so it takes neither the whole-copy fit nor the retry.
+            let keeps_copies = !mirrors.contains(&true) && (0..2).all(|axis| drawn_target[axis] != 0.0 || !scalable_axis(axis));
+            let step_fit = whole_copies && keeps_copies;
+            // An axis with nothing to scale has nothing to turn over.
+            let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
                 // Page sizing adds a drawn fit for fixed strokes whose margins can change.
                 page && !strokes
@@ -620,33 +1098,87 @@ fn fitted_size(
             };
             // Reflection exchanges the two edges on an axis. Live layout and corners can
             // also rebuild after an unlinked resize, including inside placed symbols.
-            let rebuild_fit = rebuilds_geometry(sx, sy) || recuts_corners(page || options.keep_corners) || page && (w < 0.0 || h < 0.0);
+            let rebuild_fit =
+                places_keys || rebuilds_geometry(sx, sy) || recuts_corners(page || options.keep_corners) || page && (w < 0.0 || h < 0.0);
             // The drawn fit can change the stroke on a zero-width or zero-height path by
             // scaling that axis. The geometric span solver leaves such an axis fixed.
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
-            if measure_art {
+            let fitted = if measure_art {
                 let free = std::array::from_fn(scalable_axis);
-                fit_drawn_size(measure, refi, drawn_target, v, free, least, closed).unwrap_or(closed)
+                let oversized = if step_fit {
+                    OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
+                } else {
+                    OversizedSide::TryMinimum { scale: least, kept: floors.map(|floor| floor.least), retry_empty: extent_grids && keeps_copies }
+                };
+                fit_drawn_size(measure, refi, size, v, free, oversized, closed)
             } else if preview_fit {
-                spans()?.refit(rp, refi, requested, closed).unwrap_or(closed)
+                spans()?.refit(rp, refi, size, closed)
             } else {
-                closed
+                None
+            };
+            match fitted {
+                // Box sizing turns art that keeps its layout over about the geometric reference, as the
+                // closed form places it. Art that no scale makes as small as asked keeps the closed
+                // scales, so it turns over instead of collapsing.
+                Some((sx, sy, at)) if !page && !reflows_area && !rebuild_fit && mirrors.contains(&true) => {
+                    if mirrors[0] && sx == 0.0 || mirrors[1] && sy == 0.0 {
+                        closed
+                    } else {
+                        let turned = closed_fit(sx, sy).2;
+                        (sx, sy, Point::new(if mirrors[0] { turned.x } else { at.x }, if mirrors[1] { turned.y } else { at.y }))
+                    }
+                }
+                Some(fit) => fit,
+                None => closed,
             }
         }
     };
-    // Apply the preview minimum to both axes of a linked scale, even if one has no geometry.
-    let keep = |s: f64, axis| {
-        let magnitude = if page { s.abs() } else { s };
-        if (linked_axis.is_some() || scalable_axis(axis)) && (0.0..least).contains(&magnitude) {
-            if page { least.copysign(s) } else { least }
+    // The rounding error, along each sizing axis, of the coordinates `xf` gives the art. It grows with
+    // the terms that add up to a coordinate, which can be longer than the coordinate itself. In a turned
+    // frame the coefficients of `xf` are such sums too, so a small one can carry the error of the largest.
+    let rounding = |xf: Affine| {
+        let drawn_at = frame.to_doc().transform_rect_bbox(g);
+        let (x, y) = (drawn_at.x0.abs().max(drawn_at.x1.abs()), drawn_at.y0.abs().max(drawn_at.y1.abs()));
+        let [a, b, c, d, e, f] = xf.as_coeffs().map(f64::abs);
+        let (across, down) = if frame.angle == 0.0 {
+            (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f))
         } else {
-            s
-        }
+            let either = f64::EPSILON * (a.max(b).max(c).max(d) * (x + y) + e.max(f));
+            (either, either)
+        };
+        let [a, b, c, d, ..] = to_local.as_coeffs().map(f64::abs);
+        [a * across + c * down, b * across + d * down]
     };
-    let kept = [keep(sx, 0), keep(sy, 1)];
-    let refit = if page && (measure_art || how.preview) && fit_axis.is_none() && least > 0.0 {
-        refit_preview_floor(measure, drawn_target, kept, [scalable_axis(0), scalable_axis(1)], least)
+    let fitted = keep_origin(frame.conjugate(Affine::translate(to - new_rp) * about(rp, Affine::scale_non_uniform(sx, sy))));
+    let lowered = std::array::from_fn(|axis| scales_strokes && past_fixed(axis));
+    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, lowered, rounding(Affine::IDENTITY), rounding(fitted));
+    // Apply the minimum scales to both axes of a linked scale, even if one has no geometry.
+    let keep = |s: f64, axis: usize| {
+        if linked_axis.is_none() && !scalable_axis(axis) {
+            return s;
+        }
+        let magnitude = if page { s.abs() } else { s };
+        let s = if (0.0..least).contains(&magnitude) { if page { least.copysign(s) } else { least } } else { s };
+        floors[axis].keep(s)
+    };
+    let mut kept = [keep(sx, 0), keep(sy, 1)];
+    let raised = [kept[0] != sx, kept[1] != sy];
+    // Scaled strokes can give the side not asked for a scale of its own, fitted to the smaller scale.
+    for axis in 0..2 {
+        if raised[axis] && kept[axis] == 1.0 && !given(p, SIDES[1 - axis]) {
+            kept[1 - axis] = 1.0;
+        }
+    }
+    // Art already at its least size stays as it is, so a repeated request of 0 is no edit.
+    if kept == [1.0; 2] && raised.contains(&true) {
+        return Ok((
+            Affine::translate(target - at),
+            BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat, geometric: geometric_size },
+        ));
+    }
+    let refit = if page && (measure_art || how.preview) && fit_axis.is_none() {
+        refit_above_floors(measure, drawn_target, kept, raised, [scalable_axis(0), scalable_axis(1)], floors.map(|floor| floor.below.max(least)))
     } else {
         None
     };
@@ -658,8 +1190,11 @@ fn fitted_size(
             let b = uniform_spans.as_ref().map_or_else(|| measure(kx, ky), |spans| spans.visual(rp, kx, ky));
             b.map(|b| craft_geom::reference_point(b, refi))
         };
-        let point =
-            if kept == [sx, sy] { new_rp } else { (measure_art || page).then(measured).flatten().unwrap_or_else(|| closed_fit(kept[0], kept[1]).2) };
+        let point = if kept == [sx, sy] {
+            new_rp
+        } else {
+            (measure_art || page || s.prefs.use_preview_bounds).then(measured).flatten().unwrap_or_else(|| closed_fit(kept[0], kept[1]).2)
+        };
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
@@ -671,11 +1206,11 @@ fn fitted_size(
     let xf = finite_bounds_transform(keep_origin(xf))?;
     if origin.is_some()
         && resize_areas
-        && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns))
+        && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns.then_some(xf)))
     {
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
-    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset }))
+    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat, geometric: geometric_size }))
 }
 
 fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
@@ -695,6 +1230,20 @@ fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObjec
 fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
     matches!(&node.kind, vectorcraft_doc::NodeKind::Path { path, .. } if path.subpaths.iter().any(|sp| sp.anchors.len() == 1))
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
+}
+
+/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone. A graph
+/// scales its art whole.
+fn holds_extent_grid(n: &vectorcraft_doc::Node, unclipped_only: bool) -> bool {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    if !n.visible || n.extras().graph.is_some() {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Repeat(spec) => spec.is_extent_grid() && matches!(&spec.kind, RepeatKind::Repeater(grid) if !unclipped_only || !grid.clipped),
+        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child, unclipped_only))),
+    }
 }
 
 /// Paths with scaling strokes can reuse their margins under a uniform scale. Containers and
@@ -720,16 +1269,27 @@ fn fixed_stroke_span_fits(n: &vectorcraft_doc::Node, to_local: Affine) -> bool {
 }
 
 /// The initial scale along each axis, accounting for stroke margins and margins that stay fixed.
+/// A negative size gives a negative scale whose magnitude fits the size [`drawn_size`] gives.
 fn unlinked_scales(size: [f64; 2], g: Rect, vs: Rect, scaling: [f64; 2], fixed: [f64; 2], strokes: bool) -> [f64; 2] {
     let geo = [g.width(), g.height()];
     let span = [vs.width(), vs.height()];
     let ratio = |size, now: f64| if now > 1e-9 { size / now } else { 1.0 };
-    let [x, y] = std::array::from_fn(|i| if geo[i] > 1e-9 { ratio(size[i] - fixed[i], span[i]) } else { 1.0 });
+    let drawn: [f64; 2] = std::array::from_fn(|i| drawn_size(size[i], scaling[i], fixed[i], strokes));
+    // Margins reach past both ends of the geometry, whichever way round it is.
+    let inside = |i: usize, margin: f64| if size[i] < 0.0 { drawn[i] + margin } else { size[i] - margin };
+    let [x, y] = std::array::from_fn(|i| if geo[i] > 1e-9 { ratio(inside(i, fixed[i]), span[i]) } else { 1.0 });
     let stroke_scale = if strokes { (x * y).abs().sqrt() } else { 1.0 };
     std::array::from_fn(|i| {
-        let scale = ratio(size[i] - (scaling[i] * stroke_scale + fixed[i]), geo[i]);
+        let scale = ratio(inside(i, scaling[i] * stroke_scale + fixed[i]), geo[i]);
         let stays = if strokes { fixed[i] } else { scaling[i] + fixed[i] };
-        if scale < 0.0 && size[i] >= 0.0 && stays > 0.0 { 0.0 } else { scale }
+        if size[i] < 0.0 && geo[i] > 1e-9 && scale >= 0.0 {
+            // The margins at this stroke scale are wider than the size: scale the whole box to it.
+            ratio(drawn[i], span[i])
+        } else if scale < 0.0 && size[i] >= 0.0 && stays > 0.0 {
+            0.0
+        } else {
+            scale
+        }
     })
 }
 
@@ -755,15 +1315,18 @@ fn drawn_size(size: f64, scaling: f64, kept: f64, strokes: bool) -> f64 {
     }
 }
 
-/// Keep a floored axis fixed and fit the remaining dimension above its own floor.
-fn refit_preview_floor(
+/// Keep a side at its minimum scale (`floors`) fixed and fit the remaining dimension above its own.
+/// `raised` marks the scales that the minimum replaced.
+fn refit_above_floors(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     size: [f64; 2],
     scales: [f64; 2],
+    raised: [bool; 2],
     free: [bool; 2],
-    least: f64,
+    floors: [f64; 2],
 ) -> Option<([f64; 2], Rect)> {
-    let at_floor = scales.map(|k| k.abs() == least);
+    // A side already at the least length has a floor of 1, which is also the scale of an unchanged side.
+    let at_floor: [bool; 2] = std::array::from_fn(|i| free[i] && (raised[i] || floors[i] < 1.0 && scales[i].abs() == floors[i]));
     let axis = match at_floor {
         [true, false] if free[1] => 1,
         [false, true] if free[0] => 0,
@@ -771,25 +1334,73 @@ fn refit_preview_floor(
     };
     let with_scale = |extra| {
         let mut scales = scales;
-        scales[axis] = f64::copysign(least + extra, scales[axis]);
+        scales[axis] = f64::copysign(floors[axis] + extra, scales[axis]);
         scales
     };
     let at = |extra| {
         let [sx, sy] = with_scale(extra);
         measure(sx, sy)
     };
-    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - least).map(|(extra, b)| (with_scale(extra), b))
+    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - floors[axis], false).map(|(extra, b)| (with_scale(extra), b))
 }
 
-/// Fit magnitudes while measuring the signed transform. A collapsed seed can miss growing
-/// effects, so try a positive seed and keep the minimum if fixed margins prevent a closer fit.
+type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
+
+/// Choose how to fit a side that stays too large.
+enum OversizedSide<'a> {
+    /// `kept` holds the scales that replace a `scale` too small to scale back from.
+    TryMinimum {
+        scale: f64,
+        kept: [f64; 2],
+        retry_empty: bool,
+    },
+    ProbeLarger {
+        measure: BoundsMeasure<'a>,
+        validate: &'a dyn Fn(f64, f64) -> bool,
+    },
+}
+
+/// Starting from an empty sample at zero, bracket the first drawing sample by doubling the
+/// step from 1/256 through one, then bisect that bracket eight times.
+fn nearest_drawn_step(draws: &dyn Fn(f64) -> bool) -> Option<f64> {
+    let mut lower = 0.0;
+    let mut upper = 1.0 / 256.0;
+    while !draws(upper) {
+        if upper == 1.0 {
+            return None;
+        }
+        lower = upper;
+        upper *= 2.0;
+    }
+    for _ in 0..8 {
+        let mid = (lower + upper) / 2.0;
+        if draws(mid) {
+            upper = mid;
+        } else {
+            lower = mid;
+        }
+    }
+    Some(upper)
+}
+
+/// Fit magnitudes while measuring the signed transform. Try a positive seed when the starting
+/// scale collapses a side with a positive target and nonzero visual size.
+/// With `TryMinimum`, try the given minimum scale when a side stays too large. A path without a width
+/// can lose the ends of its stroke's corners, which changes its height, so the scale that replaces
+/// the minimum is measured too. If a retry is requested and the starting scales draw nothing, search
+/// toward the unchanged size for a drawing sample.
+/// With `ProbeLarger`, retry an empty start at the unchanged size and sample once at half the
+/// current scale when a side is too large and locally flat. After the search, probe each free
+/// axis for a larger scale that still draws the same oversized box when doubled, up to the
+/// unchanged size. Validate the final scale pair for that axis only if the scale grew.
+/// Keep the prior fit on refusal.
 fn fit_drawn_size(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
     size: [f64; 2],
     visual: Rect,
     free: [bool; 2],
-    least: f64,
+    oversized: OversizedSide<'_>,
     (sx, sy, _): (f64, f64, Point),
 ) -> Option<(f64, f64, Point)> {
     let signs = size.map(|side| 1.0_f64.copysign(side));
@@ -797,22 +1408,63 @@ fn fit_drawn_size(
     let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
     let start = (seed(signs[0] * sx, size[0], visual.width()), seed(signs[1] * sy, size[1], visual.height()));
     let measure = |x, y| measure(signs[0] * x, signs[1] * y);
-    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None)?;
-    let mut scales = [x, y];
-    let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
-    let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
-    for axis in 0..2 {
-        let tolerance = 1e-9 * size[axis].max(1.0);
-        if !free[axis] || signs[axis] < 0.0 || scales[axis] <= least || side(b, axis) - size[axis] <= tolerance {
-            continue;
+    let step_fit = matches!(oversized, OversizedSide::ProbeLarger { .. });
+    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None, step_fit).or_else(|| {
+        if start == (1.0, 1.0) {
+            return None;
         }
-        let mut minimum = scales;
-        minimum[axis] = least;
-        if let Some(floor) = measure(minimum[0], minimum[1])
-            && side(floor, axis) - size[axis] > tolerance
-            && miss(floor) <= miss(b) + tolerance
-        {
-            (scales, b) = (minimum, floor);
+        let retry = match oversized {
+            OversizedSide::ProbeLarger { .. } => (1.0, 1.0),
+            OversizedSide::TryMinimum { retry_empty: true, .. } => {
+                let at = |t| (start.0 + t * (1.0 - start.0), start.1 + t * (1.0 - start.1));
+                at(nearest_drawn_step(&|t| {
+                    let (x, y) = at(t);
+                    measure(x, y).is_some()
+                })?)
+            }
+            OversizedSide::TryMinimum { .. } => return None,
+        };
+        refit_drawn_box(&measure, size, retry, free, None, step_fit)
+    })?;
+    let mut scales = [x, y];
+    if let OversizedSide::TryMinimum { scale: least, kept, .. } = oversized {
+        let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
+        let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
+        for axis in 0..2 {
+            let tolerance = 1e-9 * size[axis].max(1.0);
+            if !free[axis] || signs[axis] < 0.0 || scales[axis] <= least || side(b, axis) - size[axis] <= tolerance {
+                continue;
+            }
+            for drawn in [least, kept[axis].max(least)] {
+                let mut minimum = scales;
+                minimum[axis] = drawn;
+                // A side already shorter than the length it keeps gets that length back.
+                let slack = if scales[axis] < drawn { LEAST_SIDE } else { tolerance };
+                if let Some(floor) = measure(minimum[0], minimum[1])
+                    && side(floor, axis) - size[axis] > tolerance
+                    && miss(floor) <= miss(b) + slack
+                {
+                    (scales[axis], b) = (least, floor);
+                    break;
+                }
+            }
+        }
+    } else if let OversizedSide::ProbeLarger { measure: probe, validate } = oversized {
+        for (axis, _) in free.into_iter().enumerate().filter(|&(_, free)| free) {
+            let signed_scales = |scale| {
+                let mut trial = scales;
+                trial[axis] = scale;
+                [signs[0] * trial[0], signs[1] * trial[1]]
+            };
+            let sample = |scale| {
+                let [sx, sy] = signed_scales(scale);
+                probe(sx, sy)
+            };
+            let larger = larger_scale_on_plateau(sample, axis, size[axis], (scales[axis], b));
+            let [sx, sy] = signed_scales(larger.0);
+            if larger.0 != scales[axis] && validate(sx, sy) {
+                (scales[axis], b) = larger;
+            }
         }
     }
     Some((signs[0] * scales[0], signs[1] * scales[1], craft_geom::reference_point(b, refi)))
@@ -838,15 +1490,20 @@ pub(crate) fn refit_drawn(
     free: [bool; 2],
     tolerances: Option<[f64; 2]>,
 ) -> Option<(f64, f64, Point)> {
-    refit_drawn_box(&measure, size, start, free, tolerances).map(|(sx, sy, b)| (sx, sy, craft_geom::reference_point(b, refi)))
+    refit_drawn_box(&measure, size, start, free, tolerances, false).map(|(sx, sy, b)| (sx, sy, craft_geom::reference_point(b, refi)))
 }
 
+/// The search of [`refit_drawn`], returning the box measured for the scales it picks in place of a
+/// point of that box. With `probe_smaller`, a side that is too large and does not change at the
+/// current scale is also sampled once at half that scale, and that sample is kept when it comes
+/// nearer.
 fn refit_drawn_box(
     measure: &impl Fn(f64, f64) -> Option<Rect>,
     size: [f64; 2],
     start: (f64, f64),
     free: [bool; 2],
     tolerances: Option<[f64; 2]>,
+    probe_smaller: bool,
 ) -> Option<(f64, f64, Rect)> {
     let [w, h] = size;
     let tolerance = 1e-9 * w.max(h).max(1.0);
@@ -862,14 +1519,21 @@ fn refit_drawn_box(
         }
         let f = [b.width() - w, b.height() - h];
         // How the width and the height change with the x scale (`a`) and the y scale (`c`).
-        let change = |axis: usize| -> Option<[f64; 2]> {
+        let change = |axis: usize| -> Option<([f64; 2], Option<Sample>)> {
             if !free[axis] {
-                return Some([0.0, 0.0]);
+                return Some(([0.0, 0.0], None));
             }
             let along_axis = |k| if axis == 0 { measure(k, sy) } else { measure(sx, k) };
-            size_slope(along_axis, b, axis, [sx, sy][axis], f[axis] < -tolerances[axis])
+            size_slope(along_axis, b, axis, [sx, sy][axis], f[axis] < -tolerances[axis], probe_smaller && f[axis] > tolerances[axis])
         };
-        let (Some(a), Some(c)) = (change(0), change(1)) else { break };
+        let (x, y) = (change(0), change(1));
+        // The step from a half-scale sample can land where nothing is drawn.
+        let probes = [x.and_then(|(_, p)| p).map(|(k, p)| (k, sy, p)), y.and_then(|(_, p)| p).map(|(k, p)| (sx, k, p))];
+        best = nearer_sample(best, probes, met, miss);
+        let (Some((a, _)), Some((c, _))) = (x, y) else { break };
+        if met(best.2) {
+            break;
+        }
         let dot = |u: [f64; 2], v: [f64; 2]| u[0] * v[0] + u[1] * v[1];
         let (aa, ac, cc, af, cf) = (dot(a, a), dot(a, c), dot(c, c), dot(a, f), dot(c, f));
         let det = aa * cc - ac * ac;
@@ -896,19 +1560,45 @@ fn refit_drawn_box(
     Some(best)
 }
 
+/// `best`, or, while `best` misses a tolerance (`met`), a sample of `probes` that meets both
+/// tolerances or misses by less (`miss`).
+fn nearer_sample(
+    best: (f64, f64, Rect),
+    probes: [Option<(f64, f64, Rect)>; 2],
+    met: impl Fn(Rect) -> bool,
+    miss: impl Fn(Rect) -> f64,
+) -> (f64, f64, Rect) {
+    probes.into_iter().flatten().fold(best, |best, probe| if !met(best.2) && (met(probe.2) || miss(probe.2) < miss(best.2)) { probe } else { best })
+}
+
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
-/// with `proportional` follows the one given.
+/// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
+/// of a level line, gives no proportion to follow.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
     let mut w = f64_or(p, "width", b.width());
     let mut h = f64_or(p, "height", b.height());
     if bool_or(p, "proportional", false) {
-        if given(p, "width") && b.width() > 0.0 {
+        if given(p, "width") && b.width() > 1e-9 {
             h = b.height() * (w / b.width());
-        } else if given(p, "height") && b.height() > 0.0 {
+        } else if given(p, "height") && b.height() > 1e-9 {
             w = b.width() * (h / b.height());
         }
     }
     [w, h]
+}
+
+/// Whether the requested size reduces a nonzero measured side to zero.
+fn collapses_side(frame: Rect, [width, height]: [f64; 2]) -> bool {
+    (width == 0.0 && frame.width() != 0.0) || (height == 0.0 && frame.height() != 0.0)
+}
+
+/// Use the requested size because rounding or preview clamping can make a collapse look like a stretch.
+fn bounds_apply_params<'a>(s: &Session, p: &'a Value, sizing: Option<&BoundsSize>) -> Cow<'a, Value> {
+    let mut params = Cow::Borrowed(p);
+    if sizing.is_some_and(|size| collapses_side(size.frame, size.requested)) && repeater_extent(s, p) {
+        params.to_mut()["repeaterExtent"] = json!(false);
+    }
+    params
 }
 
 /// Whether `object.setBounds` params `p` give a number for `key`. A missing key and null are omitted.
@@ -921,9 +1611,10 @@ fn given(p: &Value, key: &str) -> bool {
 /// the anchors, their handles with them, and those objects move or scale.
 fn anchor_bounds_transform(p: &Value, refi: usize, b: Rect, [w, h]: [f64; 2]) -> Affine {
     let rp = craft_geom::reference_point(b, refi);
+    let floors = scale_floors([b.width(), b.height()], [false; 2], bool_or(p, "proportional", false));
     // A single anchor, or anchors in a line, have no size to scale on that side.
-    let ratio = |size: f64, now: f64| if now > 1e-9 { size / now } else { 1.0 };
-    let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width()), ratio(h, b.height())));
+    let ratio = |size: f64, now: f64, floor: ScaleFloor| if now > FLAT { floor.keep(size / now) } else { 1.0 };
+    let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width(), floors[0]), ratio(h, b.height(), floors[1])));
     let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
     Affine::translate(to - rp) * scale
 }
@@ -946,7 +1637,13 @@ fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page:
 }
 
 fn symbol_geometry_limit() -> EngineError {
-    bad("object.setBounds", "the exact bounds exceed the work limit for transformed art or preview effects")
+    bounds_work_limit("object.setBounds")
+}
+
+/// The error of command `cmd` when a size it needs can only be estimated
+/// ([`effects::preview::BoundsWorkLimit`]).
+pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
+    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -961,30 +1658,83 @@ fn fit_uniform(size: f64, geo: f64, scaling: f64, kept: f64, strokes: bool) -> f
     if size < 0.0 { (size - stays.max(0.0)) / span } else { ((size - stays) / span).max(0.0) }
 }
 
+/// A scale along one axis and the box measured at it.
+type Sample = (f64, Rect);
+
+/// Probe up to 16 larger scales by doubling a positive scale up to one when the side exceeds
+/// its target by more than 1e-9 of the larger of one and the target. A probe matches when each
+/// side differs from its original length by at most 1e-9 of the larger of one and that length.
+/// Return a matching probe at one. Otherwise, stop at a missing or changed box or at the probe
+/// limit and keep the sample before the last match, or the original sample if fewer than two
+/// probes matched.
+fn larger_scale_on_plateau(measure: impl Fn(f64) -> Option<Rect>, axis: usize, target: f64, result: Sample) -> Sample {
+    let (scale, bounds) = result;
+    let sides = [bounds.width(), bounds.height()];
+    if !(scale > 0.0 && scale < 1.0 && sides[axis] - target > 1e-9 * target.max(1.0)) {
+        return result;
+    }
+    let [width_tolerance, height_tolerance] = sides.map(|side| 1e-9 * side.max(1.0));
+    let mut kept = result;
+    let mut previous = result;
+    for _ in 0..16 {
+        let scale = (2.0 * previous.0).min(1.0);
+        let Some(next) = measure(scale) else { break };
+        if !((next.width() - sides[0]).abs() <= width_tolerance && (next.height() - sides[1]).abs() <= height_tolerance) {
+            break;
+        }
+        if scale == 1.0 {
+            return (scale, next);
+        }
+        kept = previous;
+        previous = (scale, next);
+    }
+    kept
+}
+
 /// Estimate how the measured box changes with scale. When the requested side needs to grow but
 /// is locally flat, sample farther out. A fixed stroke can set both edges until other art grows
-/// wide enough to extend past it.
-fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale: f64, needs_growth: bool) -> Option<[f64; 2]> {
-    let sample = |step| measure(scale + step).map(|next| [(next.width() - b.width()) / step, (next.height() - b.height()) / step]);
+/// wide enough to extend past it. With `probe_smaller`, sample once at half the current positive
+/// scale on a locally flat side that needs to shrink; when that sample changes the side, it comes
+/// back with the slopes.
+fn size_slope(
+    measure: impl Fn(f64) -> Option<Rect>,
+    b: Rect,
+    axis: usize,
+    scale: f64,
+    needs_growth: bool,
+    probe_smaller: bool,
+) -> Option<([f64; 2], Option<Sample>)> {
+    let slopes = |next: Rect, step: f64| [(next.width() - b.width()) / step, (next.height() - b.height()) / step];
+    let sample = |step| measure(scale + step).map(|next| slopes(next, step));
     let local = sample((scale * 1e-4).max(1e-6))?;
     if needs_growth && local[axis].abs() < 1e-12 {
         let mut step = scale.max(1.0);
         for _ in 0..16 {
             let Some(slope) = sample(step) else { break };
             if slope[axis] > 1e-12 {
-                return Some(slope);
+                return Some((slope, None));
             }
             step *= 2.0;
         }
     }
-    Some(local)
+    if probe_smaller
+        && local[axis].abs() < 1e-12
+        && scale > 0.0
+        && let Some(half) = measure(scale / 2.0)
+        && slopes(half, -scale / 2.0)[axis] > 1e-12
+    {
+        return Some((slopes(half, -scale / 2.0), Some((scale / 2.0, half))));
+    }
+    Some((local, None))
 }
 
 /// The scale `k`, at least 0, whose measured box has length `size` on `axis`, with that box.
 /// The search returns the nearest sample when its miss is within 1e-9 of the larger of 1 and
 /// `size`, the scale stops moving, a measurement fails, or 16 steps have run. Returns `None`
-/// when the starting scale has no box.
-fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, start: f64) -> Option<(f64, Rect)> {
+/// when the starting scale has no box. With `probe_smaller`, also sample once at half the current
+/// scale when the measured side is too large and the local slope is flat, and keep that sample
+/// when it comes nearer.
+fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, start: f64, probe_smaller: bool) -> Option<(f64, Rect)> {
     let tolerance = 1e-9 * size.max(1.0);
     let side = |b: Rect| [b.width(), b.height()][axis];
     let mut k = start.max(0.0);
@@ -996,8 +1746,16 @@ fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, 
             break;
         }
         let got = side(b);
-        let Some(slope) = size_slope(&measure, b, axis, k, got < size).map(|slopes| slopes[axis]) else { break };
-        if slope.abs() < 1e-12 {
+        let Some((slopes, probe)) = size_slope(&measure, b, axis, k, got < size, probe_smaller && got > size) else { break };
+        // The step from a half-scale sample can land where nothing is drawn.
+        if let Some((at, probed)) = probe
+            && (side(probed) - size).abs() < best_miss
+        {
+            best = (at, probed);
+            best_miss = (side(probed) - size).abs();
+        }
+        let slope = slopes[axis];
+        if best_miss <= tolerance || slope.abs() < 1e-12 {
             break;
         }
         let next = (k - (got - size) / slope).max(0.0);
@@ -1024,14 +1782,17 @@ fn reference_index(p: &Value) -> Result<usize> {
     Ok(reference.min(8.0) as usize)
 }
 
-/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
-/// symbol instances measured without the strokes in their art
-/// ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]).
-fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Result<Option<Rect>> {
-    let symbols = d.symbol_boxes().with_exact_geometry().without_art_strokes();
+/// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
+/// part of it that scales with the strokes. Symbol instances are measured without the strokes in
+/// their art ([`vectorcraft_doc::SymbolBoxes::without_art_strokes`]) unless `art_strokes`, when
+/// the scale scales those strokes too.
+fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: bool) -> Result<Option<Rect>> {
+    let symbols = d.symbol_boxes().with_exact_geometry();
+    let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).try_fold(None, |acc, n| {
-        let b = n.transform_bounds_in(&symbols, to_local, true);
+        let placed = placed_within(n);
+        let b = placed.as_ref().unwrap_or(n).transform_bounds_in(&symbols, to_local, true);
         if symbols.bounds_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(craft_geom::union_opt(acc, b)) }
     })
 }
@@ -1044,7 +1805,36 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAWN_SIZE_SAMPLES, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, json, refit_drawn, refit_uniform};
+    use super::{
+        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, holds_extent_grid, json,
+        larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+    };
+
+    #[test]
+    fn retry_step_finds_the_edge_of_a_drawing_interval() {
+        let draws = |t| (0.4..=0.6).contains(&t);
+        let step = nearest_drawn_step(&draws).unwrap();
+        assert!(draws(step));
+        assert!(step - 0.4 <= (0.5 - 0.25) / 256.0, "{step}");
+        assert_eq!(nearest_drawn_step(&|_| false), None);
+    }
+
+    #[test]
+    fn hidden_repeater_does_not_trigger_step_fit_for_its_group() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let boundary = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [shape, boundary]})).unwrap();
+        let repeater = s.execute("object.repeater.make", &json!({"clipped": false})).unwrap()["id"].clone();
+        let rect = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap()["id"].clone();
+        s.execute("object.group", &json!({"ids": [repeater, rect]})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0];
+        assert!(holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
+
+        s.execute("object.hide", &json!({"ids": [repeater]})).unwrap();
+        assert!(!holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
+    }
 
     #[test]
     fn linked_page_previews_fit_fixed_strokes_without_trial_transforms() {
@@ -1117,11 +1907,71 @@ mod tests {
     #[test]
     fn refit_uniform_reaches_the_size_of_a_side_that_does_not_scale_in_proportion() {
         // A side whose length grows with the square of the scale: 90 needs a scale of 3.
-        let Some((k, b)) = refit_uniform(|k| Some(Rect::new(0.0, 0.0, 10.0 * k * k, k)), 0, 90.0, 1.0) else { panic!("no box") };
+        let Some((k, b)) = refit_uniform(|k| Some(Rect::new(0.0, 0.0, 10.0 * k * k, k)), 0, 90.0, 1.0, false) else { panic!("no box") };
         assert!((k - 3.0).abs() < 1e-9, "{k}");
         assert!((b.width() - 90.0).abs() < 1e-7 && (b.height() - k).abs() < 1e-9, "{b:?}");
         // No box for the start scale gives None.
-        assert_eq!(refit_uniform(|_| None, 0, 50.0, 1.0), None);
+        assert_eq!(refit_uniform(|_| None, 0, 50.0, 1.0, false), None);
+    }
+
+    #[test]
+    fn refit_uniform_limits_measurements_on_an_oversized_plateau() {
+        let calls = std::cell::Cell::new(0);
+        let sampled_half = std::cell::Cell::new(false);
+        let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let measure = |scale| {
+            calls.set(calls.get() + 1);
+            sampled_half.set(sampled_half.get() || scale == 0.5);
+            Some(copy)
+        };
+        let start = 1.0;
+        let (scale, _) = refit_uniform(measure, 0, 5.0, start, true).unwrap();
+        assert_eq!(scale, start);
+        assert!(sampled_half.get(), "The fit did not measure at half scale.");
+        assert!(calls.get() <= 3, "the fit measured {} times", calls.get());
+    }
+
+    #[test]
+    fn larger_scale_on_plateau_keeps_a_scale_confirmed_by_the_next_probe() {
+        let calls = std::cell::Cell::new(0);
+        let measure = |scale: f64| {
+            calls.set(calls.get() + 1);
+            let width = if scale < 0.3 {
+                10.0
+            } else if scale < 0.6 {
+                40.0
+            } else {
+                70.0
+            };
+            Some(Rect::new(scale, 0.0, scale + width, 10.0))
+        };
+        let start = (0.001, measure(0.001).unwrap());
+        let unchanged = (1.0, measure(1.0).unwrap());
+        let tolerance = 1e-8;
+        calls.set(0);
+
+        let (scale, bounds) = larger_scale_on_plateau(measure, 0, 5.0, start);
+        assert!((scale - 0.128).abs() < tolerance && (bounds.width() - 10.0).abs() <= tolerance, "{scale}: {bounds:?}");
+        assert!(calls.get() <= 16);
+
+        calls.set(0);
+        assert_eq!(larger_scale_on_plateau(measure, 0, 5.0, unchanged), unchanged);
+        assert_eq!(larger_scale_on_plateau(measure, 0, 10.0, start), start);
+        assert_eq!(calls.get(), 0);
+
+        let same_box = |_| Some(start.1);
+        assert_eq!(larger_scale_on_plateau(same_box, 0, 5.0, (0.75, start.1)), (1.0, start.1));
+        assert_eq!(larger_scale_on_plateau(same_box, 0, 5.0, (2.0_f64.powi(-20), start.1)).0, 2.0_f64.powi(-5));
+        assert_eq!(larger_scale_on_plateau(|k| (k < 0.003).then_some(start.1), 0, 5.0, start), start);
+    }
+
+    #[test]
+    fn refit_uniform_keeps_a_nearer_half_scale_sample_when_its_step_finds_no_box() {
+        // 100 wide from a scale of 1, 50 wide from 0.4 and nothing below: from the half-scale
+        // sample, the step toward 30 lands at 0.3.
+        let measure = |k: f64| (k >= 0.4).then_some(Rect::new(0.0, 0.0, if k >= 1.0 { 100.0 } else { 50.0 }, 10.0));
+        let Some((k, b)) = refit_uniform(measure, 0, 30.0, 1.0, true) else { panic!("no box") };
+        assert_eq!((k, b.width()), (0.5, 50.0));
     }
 
     #[test]
@@ -1141,7 +1991,172 @@ mod tests {
     #[test]
     fn a_signed_drawn_fit_returns_no_result_when_the_art_has_no_bounds() {
         let rect = Rect::new(0.0, 0.0, 10.0, 20.0);
-        assert_eq!(fit_drawn_size(|_, _| None, 0, [-20.0, 20.0], rect, [true; 2], 0.0, (-2.0, 1.0, Point::ORIGIN)), None);
+        assert_eq!(
+            fit_drawn_size(
+                |_, _| None,
+                0,
+                [-20.0, 20.0],
+                rect,
+                [true; 2],
+                OversizedSide::TryMinimum { scale: 0.0, kept: [0.0; 2], retry_empty: false },
+                (-2.0, 1.0, Point::ORIGIN),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_returns_to_unchanged_scale_on_a_whole_copy_plateau() {
+        let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let start = (0.05, 1.0, Point::ORIGIN);
+        let measure = |_, _| Some(copy);
+        let (sx, _, _) = fit_drawn_size(
+            measure,
+            4,
+            [5.0, 10.0],
+            copy,
+            [true, false],
+            OversizedSide::ProbeLarger { measure: &measure, validate: &|_, _| true },
+            start,
+        )
+        .unwrap();
+        assert_eq!(sx, 1.0);
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_rejects_width_growth_beside_a_tall_box() {
+        let measure = |x, _| Some(Rect::new(0.0, 0.0, if x < 0.5 { 2.0 } else { 2.05 }, 1e8));
+        let start = (0.25, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, _, _) =
+            fit_drawn_size(measure, 4, [1.0, 1e8], seed, [true; 2], OversizedSide::ProbeLarger { measure: &measure, validate: &|_, _| true }, start)
+                .unwrap();
+        assert_eq!(sx, start.0);
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_probes_larger_scales_with_a_separate_measure() {
+        let draw = |x: f64, y: f64| {
+            assert!(x < 0.0 && y < 0.0);
+            Rect::new(0.0, 0.0, if x.abs() < 0.4 { 10.0 } else { 40.0 }, 10.0)
+        };
+        let start = (-0.0625, -1.0, Point::ORIGIN);
+        let seed = draw(start.0, start.1);
+        let calls = std::cell::Cell::new(0);
+        let limit = std::cell::Cell::new(usize::MAX);
+        let measure = |x, y| {
+            calls.set(calls.get() + 1);
+            (calls.get() <= limit.get()).then(|| draw(x, y))
+        };
+        let fit = |probe: BoundsMeasure<'_>| {
+            fit_drawn_size(
+                measure,
+                4,
+                [-5.0, -10.0],
+                seed,
+                [true, false],
+                OversizedSide::ProbeLarger { measure: probe, validate: &|_, _| true },
+                start,
+            )
+            .unwrap()
+        };
+
+        let base = fit(&|_, _| None);
+        assert_eq!(base, (start.0, start.1, craft_geom::reference_point(seed, 4)));
+        limit.set(calls.replace(0));
+
+        let (sx, sy, _) = fit(&|x, y| Some(draw(x, y)));
+        assert!(sx < base.0);
+        assert_eq!(draw(sx, sy), seed);
+        assert_eq!(calls.get(), limit.get());
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_the_prior_box_when_larger_scales_are_refused() {
+        let measure = |x, y| Some(Rect::new(x, y, x + 10.0, y + 10.0));
+        let start = (0.125, 0.25, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let calls = std::cell::Cell::new([0, 0]);
+        let validate = |x, y| {
+            let mut count = calls.get();
+            assert!((x > start.0 && y == start.1) || (x == start.0 && y > start.1));
+            count[usize::from(y > start.1)] += 1;
+            calls.set(count);
+            false
+        };
+
+        for (size, expected) in [([5.0, 5.0], [1, 1]), ([5.0, 10.0], [1, 0]), ([10.0, 10.0], [0, 0])] {
+            let fit = fit_drawn_size(measure, 4, size, seed, [true; 2], OversizedSide::ProbeLarger { measure: &measure, validate: &validate }, start);
+            assert_eq!(fit, Some((start.0, start.1, craft_geom::reference_point(seed, 4))));
+            assert_eq!(calls.replace([0, 0]), expected);
+        }
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_shrinks_an_oversized_whole_copy_plateau() {
+        let measure = |x: f64, _| Some(Rect::new(0.0, 0.0, 10.0 + 25.0 * (90.0 * x / 25.0).floor(), 10.0));
+        let start = (1.16, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(
+            measure,
+            4,
+            [85.0, 10.0],
+            seed,
+            [true, false],
+            OversizedSide::ProbeLarger { measure: &measure, validate: &|_, _| true },
+            start,
+        )
+        .unwrap();
+        assert_eq!(measure(sx, sy).unwrap().width(), 85.0);
+    }
+
+    #[test]
+    fn a_sample_that_meets_both_tolerances_stays_ahead_of_a_nearer_sum() {
+        let t = 1e-3;
+        let miss = |b: Rect| (b.width() - 10.0).abs() + (b.height() - 10.0).abs();
+        let met = |b: Rect| (b.width() - 10.0).abs() <= t && (b.height() - 10.0).abs() <= t;
+        let start = (1.0, 1.0, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let meets = (0.5, 1.0, Rect::new(0.0, 0.0, 10.0 + 0.9 * t, 10.0 + 0.9 * t));
+        let nearer_sum = (1.0, 0.5, Rect::new(0.0, 0.0, 10.0 + 1.1 * t, 10.0));
+        assert_eq!(nearer_sample(start, [Some(meets), Some(nearer_sum)], met, miss), meets);
+        assert_eq!(nearer_sample(start, [None, Some(nearer_sum)], met, miss), nearer_sum);
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_a_nearer_half_scale_sample_when_its_step_finds_no_box() {
+        let measure = |x: f64, y: f64| (x >= 0.4).then_some(Rect::new(0.0, 0.0, if x >= 1.0 { 100.0 } else { 50.0 }, 10.0 * y));
+        let start = (1.0, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(
+            measure,
+            4,
+            [30.0, 10.0],
+            seed,
+            [true, false],
+            OversizedSide::ProbeLarger { measure: &measure, validate: &|_, _| true },
+            start,
+        )
+        .unwrap();
+        assert_eq!((sx, sy), (0.5, 1.0));
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_a_half_scale_sample_when_the_other_scale_has_no_box() {
+        // No box for a y scale above 1, so the slope along y cannot be measured.
+        let measure = |x: f64, y: f64| (x >= 0.4 && y <= 1.0).then_some(Rect::new(0.0, 0.0, if x >= 1.0 { 100.0 } else { 50.0 }, 10.0 * y));
+        let start = (1.0, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(
+            measure,
+            4,
+            [30.0, 10.0],
+            seed,
+            [true, true],
+            OversizedSide::ProbeLarger { measure: &measure, validate: &|_, _| true },
+            start,
+        )
+        .unwrap();
+        assert_eq!((sx, sy), (0.5, 1.0));
     }
 
     #[test]

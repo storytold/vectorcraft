@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
+use vectorcraft_doc::pattern::place_art;
 use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -78,15 +80,60 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
 /// pixel grid, the art of linked opacity masks included. Objects that are not pixel-aligned stay as
 /// they are. Reports whether snapping moves geometry or rounds a painted stroke.
 pub(crate) fn keep_pixel_aligned(n: &mut Node, sc: Scaling) -> bool {
+    keep_pixel_aligned_drawn(n, sc, Affine::IDENTITY)
+}
+
+/// [`keep_pixel_aligned`] of art that the canvas draws through `frame` (a blend's placement of a
+/// key, [`vectorcraft_doc::hit::drawn_transform`]) while it draws the pattern tiles where they are
+/// stored: when `sc` transforms patterns, the tiles of each object that snaps move as the canvas
+/// shows its art move.
+pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine) -> bool {
     let mut found = vec![];
     aligned_within(n, &mut vec![], &mut found);
     let mut snapped = false;
     for at in found {
+        // The source art of a Repeat and the art of a graph scale whole, so a snap in them does too.
+        let repeater_extent = sc.repeater_extent && !in_art_scaled_whole(n, &at);
         if let Some(a) = node_at(n, &at) {
-            snapped |= snap_object(a, sc);
+            snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
         }
     }
     snapped
+}
+
+/// Whether `steps` from `n` go into the source art of a Repeat, or into the art or mask of a graph.
+fn in_art_scaled_whole(n: &Node, steps: &[Step]) -> bool {
+    let mut cur = n;
+    for step in steps {
+        if cur.extras().graph.is_some() {
+            return true;
+        }
+        let next = match step {
+            Step::Child(_) if matches!(cur.kind, NodeKind::Repeat(_)) => return true,
+            Step::Child(i) => cur.children().and_then(|children| children.get(*i)),
+            Step::Mask => cur.extras().mask.as_ref().map(|mask| &mask.art),
+        };
+        let Some(next) = next else { return false };
+        cur = next;
+    }
+    false
+}
+
+/// The move on the canvas of art that `frame` draws when its stored art moves by `m`.
+fn framed(frame: Affine, m: Affine) -> Affine {
+    if frame == Affine::IDENTITY { m } else { frame * m * frame.inverse() }
+}
+
+/// Transform `n` by `m` with `sc`, with its pattern tiles moved as [`framed`] says for `frame`.
+fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
+    if frame == Affine::IDENTITY || !sc.patterns {
+        n.transform(m, sc);
+    } else if sc.repeater_extent {
+        n.transform(m, Scaling { pattern_frame: Some(frame), ..sc });
+    } else {
+        n.transform(m, Scaling { patterns: false, ..sc });
+        vectorcraft_doc::pattern::transform_patterns_only(n, framed(frame, m));
+    }
 }
 
 /// One step from an object down to an object it holds: its child at an index, or the art of its
@@ -135,9 +182,15 @@ fn node_at<'a>(n: &'a mut Node, steps: &[Step]) -> Option<&'a mut Node> {
 /// (moved on its own, as with Group Selection), snap that compound path to the pixel grid again.
 /// The compound path holds the property, so [`keep_pixel_aligned`] on the path alone does nothing.
 pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) -> bool {
+    keep_compound_aligned_drawn(d, id, sc, Affine::IDENTITY)
+}
+
+/// [`keep_compound_aligned`] with the pattern tiles moved as [`keep_pixel_aligned_drawn`] moves
+/// them for `frame`.
+pub(crate) fn keep_compound_aligned_drawn(d: &mut Document, id: NodeId, sc: Scaling, frame: Affine) -> bool {
     d.parent_of(id)
         .and_then(|parent| d.node_mut(parent))
-        .is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned && snap_object(n, sc))
+        .is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned && snap_object_in(n, sc, frame))
 }
 
 /// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
@@ -168,6 +221,15 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {
     for id in ids {
         if let Some(n) = doc.node_mut(id) {
             snapped |= keep_pixel_aligned(n, Scaling::default());
+        }
+    }
+    // An anchor edit that left a path as it was, or that the snap took back, is no edit of its
+    // stored shape.
+    let mut unedited = vec![];
+    unedited_shapes(&before.layers, &doc.layers, &mut unedited);
+    for id in unedited {
+        if let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) {
+            CustomShape::restore_unchanged(was, n);
         }
     }
     snapped | refresh_symbols(before, doc)
@@ -302,47 +364,14 @@ pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     // Instances draw the art's strokes at their stored width, and the art of unlinked opacity
     // masks, which `Node::transform` leaves alone, at the natural size too.
     let mut art = (*sym.art).clone();
-    art.transform(natural, false);
-    transform_unlinked_masks(&mut art, natural);
+    place_art(&mut art, natural, false);
     let mut snapped = false;
     if !snap_art(&mut art, &mut snapped) {
         return (false, false);
     }
-    let inverse = natural.inverse();
-    art.transform(inverse, false);
-    transform_unlinked_masks(&mut art, inverse);
+    place_art(&mut art, natural.inverse(), false);
     sym.art = Arc::new(art);
     (true, snapped)
-}
-
-/// Transform the art of every unlinked opacity mask in `n` by `xf`, in the art of other masks
-/// too. Only what holds such a mask is copied for editing.
-fn transform_unlinked_masks(n: &mut Node, xf: Affine) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && holds_unlinked_mask(&m.art, !m.linked)
-    {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
-            art.transform(xf, false);
-        }
-        transform_unlinked_masks(art, xf);
-    }
-    if let Some(children) = n.children_mut() {
-        for c in children.iter_mut() {
-            if holds_unlinked_mask(c, false) {
-                transform_unlinked_masks(Arc::make_mut(c), xf);
-            }
-        }
-    }
-}
-
-/// Whether `n` is the art of an unlinked mask (`unlinked`), or it or an object in it, in the art of
-/// its masks too, has an unlinked opacity mask.
-fn holds_unlinked_mask(n: &Node, unlinked: bool) -> bool {
-    unlinked
-        || n.extras().mask.as_ref().is_some_and(|m| holds_unlinked_mask(&m.art, !m.linked))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_unlinked_mask(c, false)))
 }
 
 /// Snap every path and compound path in `n` ([`can_align`]) with [`snap_object`], the art of
@@ -481,6 +510,19 @@ fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<Node
     }
 }
 
+/// The paths of `after` noted as edited whose outline is the one of their counterparts in `before`
+/// ([`CustomShape::left_unchanged`]).
+fn unedited_shapes(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
+    // Only a node with a counterpart can be one, so a new object is not walked.
+    for (a, b) in changed_nodes(before, after).filter_map(|(_, a, b)| Some((a, b?))) {
+        if CustomShape::left_unchanged(b, a) {
+            out.push(a.id);
+        } else if let (Some(was), Some(children)) = (b.children(), a.children()) {
+            unedited_shapes(was, children, out);
+        }
+    }
+}
+
 /// After an edit that replaces object `id`'s geometry: snap it, or the pixel-aligned compound path
 /// that holds it, to the pixel grid again when it is pixel-aligned.
 pub(crate) fn resnap(d: &mut Document, id: NodeId) {
@@ -531,6 +573,12 @@ fn holds_aligned(n: &Node) -> bool {
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
 /// whose anchors moved follow it ([`follow_snap`]). Reports whether geometry or a painted stroke changed.
 fn snap_object(n: &mut Node, sc: Scaling) -> bool {
+    snap_object_in(n, sc, Affine::IDENTITY)
+}
+
+/// [`snap_object`] with the pattern tiles moved as [`keep_pixel_aligned_drawn`] moves them for
+/// `frame`.
+fn snap_object_in(n: &mut Node, sc: Scaling, frame: Affine) -> bool {
     let (half, rounded) = round_strokes(n);
     let before = n.geometric_bounds();
     let mut moved = false;
@@ -541,22 +589,22 @@ fn snap_object(n: &mut Node, sc: Scaling) -> bool {
                 let was = c.geometric_bounds();
                 let anchors = snaps_anchors(c);
                 let snapped = Arc::make_mut(c);
-                if snap_path_node(snapped, half, sc) {
+                if snap_path_node(snapped, half, sc, frame) {
                     if anchors {
-                        follow_snap(snapped, was, sc);
+                        follow_snap(snapped, was, sc, frame);
                     }
                     moved = true;
                 }
             }
         }
     } else if snaps_anchors(n) {
-        moved = snap_path_node(n, half, sc);
+        moved = snap_path_node(n, half, sc, frame);
     } else {
         // A live shape is moved with `Node::transform`, which carries its gradients and mask along.
-        return snap_path_node(n, half, sc) || rounded;
+        return snap_path_node(n, half, sc, frame) || rounded;
     }
     if moved {
-        follow_snap(n, before, sc);
+        follow_snap(n, before, sc, frame);
     }
     moved || rounded
 }
@@ -570,22 +618,22 @@ fn snaps_anchors(n: &Node) -> bool {
 /// After the anchors of `n` moved in a snap, from bounds `before`: its placed gradients are fitted
 /// to its new bounds, its patterns move and scale with those bounds when `sc` transforms patterns,
 /// and the art of its linked opacity mask moves and scales with them (and snaps when it is
-/// pixel-aligned itself).
-fn follow_snap(n: &mut Node, before: Option<Rect>, sc: Scaling) {
+/// pixel-aligned itself). The patterns move as [`keep_pixel_aligned_drawn`] moves them for `frame`.
+fn follow_snap(n: &mut Node, before: Option<Rect>, sc: Scaling, frame: Affine) {
     let (Some(f), Some(t)) = (before, n.geometric_bounds()) else { return };
     if f == t {
         return;
     }
     n.appearance.rebase_gradients(f, t);
     if sc.patterns {
-        vectorcraft_doc::pattern::transform_pattern_paints(n, rect_to_rect(f, t));
+        vectorcraft_doc::pattern::transform_pattern_paints(n, framed(frame, rect_to_rect(f, t)));
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && m.linked
     {
         let art = Arc::make_mut(&mut m.art);
-        art.transform(rect_to_rect(f, t), sc);
-        keep_pixel_aligned(art, sc);
+        transform_framed(art, rect_to_rect(f, t), sc, frame);
+        keep_pixel_aligned_drawn(art, sc, frame);
     }
 }
 
@@ -619,10 +667,18 @@ fn round_strokes(n: &mut Node) -> (bool, bool) {
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
 /// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
-/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
-fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). A shape with stored
+/// settings keeps them ([`CustomShape::outline_snapped`]). Its patterns move as
+/// [`keep_pixel_aligned_drawn`] moves them for `frame`. Returns whether it changed.
+fn snap_path_node(n: &mut Node, half: bool, sc: Scaling, frame: Affine) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
-    let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
+    let Some(shape) = live.as_deref_mut() else {
+        let changed = snap_segments(path, half);
+        if changed {
+            CustomShape::outline_snapped(n);
+        }
+        return changed;
+    };
     if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
         let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
@@ -632,6 +688,7 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
             vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
+        CustomShape::outline_snapped(n);
         return true;
     }
     let mut snapped = path.clone();
@@ -647,7 +704,8 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     if xf == Affine::IDENTITY {
         return false;
     }
-    n.transform(xf, Scaling { keep_corners: true, patterns: sc.patterns, ..Scaling::default() });
+    let snap = Scaling { keep_corners: true, patterns: sc.patterns, repeater_extent: sc.repeater_extent, ..Scaling::default() };
+    transform_framed(n, xf, snap, frame);
     true
 }
 
@@ -741,6 +799,12 @@ fn snapped_values(values: impl Iterator<Item = f64>, half: bool) -> Vec<(f64, f6
 /// whole point below it, so that switching between the two returns a coordinate to where it was.
 fn nearest(v: f64, half: bool) -> f64 {
     if half { (v + EPS).floor() + 0.5 } else { (v - 0.5 - EPS).ceil() }
+}
+
+/// The coordinate where [`nearest`] changes at the given half-point index. Even indices are
+/// crossings for half-point snapping and odd indices are crossings for whole-point snapping.
+pub(super) fn snap_crossing(half: f64) -> f64 {
+    half / 2.0 + if half % 2.0 == 0.0 { -EPS } else { EPS }
 }
 
 /// Where coordinate `v` snaps to, from [`snapped_values`] (`v` itself when it is not listed). A

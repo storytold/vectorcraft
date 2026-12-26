@@ -1,4 +1,4 @@
-use super::{Range, ToolKey};
+use super::{Range, SurroundingUnit, ToolKey};
 
 /// Map Alt+arrows to one type step. Horizontal ←/→ changes kerning at a caret or
 /// tracking on a range, ↑/↓ changes leading, and Shift+↑/↓ changes baseline shift.
@@ -142,4 +142,24 @@ pub(super) fn plain_chars_after(segments: &[&str], at: usize, n: usize) -> usize
         acc = end;
     }
     len
+}
+
+/// Byte ranges before and after the selection or marked text in the concatenated runs.
+/// Byte counts round inward to UTF-8 boundaries and character counts stop at the text ends.
+pub fn surrounding_byte_ranges(
+    segments: &[&str],
+    protected: Range<usize>,
+    before: usize,
+    after: usize,
+    unit: SurroundingUnit,
+) -> [(usize, usize); 2] {
+    let start = plain_floor_boundary(segments, protected.start);
+    let end = plain_ceil_boundary(segments, protected.end);
+    let (before_start, after_end) = match unit {
+        SurroundingUnit::Bytes => {
+            (plain_ceil_boundary(segments, start.saturating_sub(before)), plain_floor_boundary(segments, end.saturating_add(after)))
+        }
+        SurroundingUnit::Chars => (plain_chars_before(segments, start, before), plain_chars_after(segments, end, after)),
+    };
+    [(before_start, start), (end, after_end)]
 }

@@ -63,7 +63,7 @@ pub(super) fn document_context(st: &DocState, sections: &[ContextSection], c: &s
         let value = match s {
             ContextSection::Settings => {
                 let board = active.and_then(|i| d.artboards.get(i));
-                row(json!({
+                let mut settings = json!({
                     "name": st.title(),
                     "colorMode": match d.color_mode {
                         ColorMode::Rgb => "rgb",
@@ -75,7 +75,15 @@ pub(super) fn document_context(st: &DocState, sections: &[ContextSection], c: &s
                     "bleed": d.setup.bleed,
                     "rasterEffectsPpi": d.raster_ppi(),
                     "activeArtboard": board.map(|a| a.id),
-                }))?
+                });
+                let (rgb, cmyk) = crate::cmd::colormgmt::doc_profiles(d);
+                // Imported documents can carry unknown profile labels. Leave path-like labels out.
+                let label = |name: Option<String>| name.filter(|name| !name.contains(['/', '\\', ':']));
+                let (rgb, cmyk) = (label(rgb), label(cmyk));
+                if rgb.is_some() || cmyk.is_some() {
+                    settings["colorProfiles"] = json!({"rgb": rgb, "cmyk": cmyk});
+                }
+                row(settings)?
             }
             ContextSection::Artboards => {
                 let rows = d.artboards.iter().enumerate().map(|(i, a)| {

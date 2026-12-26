@@ -301,13 +301,13 @@ impl StackDialog for DxfImportDialog {
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
             Some((revision, image)) => (*revision, Some(image.clone())),
             None => (Revision::default(), None),
         };
         let picture = || image.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |i| ColorImage::clone(i));
-        let declared = format!("DXF {} · {}", self.version, self.units);
+        let declared = format!("DXF {} · {}", self.version, tl!(&self.units));
         let (token, scale_range) = (self.file.token, *vectorcraft_cad::SCALE_RANGE.start()..=*vectorcraft_cad::SCALE_RANGE.end());
         let shown = craft::ui::patterns::form_dialogs::FormDialog::new(title, Bind::bound(&mut self.choices))
             .opening(self.opening.clone())
@@ -317,7 +317,7 @@ impl StackDialog for DxfImportDialog {
             .show(ui, |ui, form, c| {
                 Row::new().show(ui, |ui, _| {
                     Stack::new().show(ui, |ui, _| {
-                        Picture::new(tl!("Preview"), token, &picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                        Picture::new(tl!("Preview"), token, picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
                         Text::new(declared.clone()).show(ui);
                     });
                     Stack::new().show(ui, |ui, _| {
@@ -515,6 +515,8 @@ impl StackDialog for DxfImportDialog {
         }))
     }
 
+    super::batch::sets_all_or_none!(choices);
+
     /// The layout is kept as typed: a layout the file lacks is refused when OK imports, with the
     /// dialog still open.
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -629,11 +631,19 @@ pub(crate) fn is_dwg_ext(ext: &str) -> bool {
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
 /// are a DXF or DWG drawing; false when they aren't (or can't be read: the loader then says why).
 pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if fileio::detect(name, bytes).is_none_or(|f| !is_drawing_ext(f.id)) {
-        return false;
-    }
-    let Ok(info) = vectorcraft_cad::info(bytes) else { return false };
+    let Some(info) = drawing_info(name, bytes) else { return false };
     show(app, name, bytes, path, place, &info, None)
+}
+
+/// Whether [`offer`] asks about `bytes`: a drawing that can be read.
+pub(super) fn asks(name: &str, bytes: &[u8]) -> bool {
+    drawing_info(name, bytes).is_some()
+}
+
+/// What `bytes` holds when it is a DXF or DWG drawing that can be read.
+fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
+    fileio::detect(name, bytes).filter(|f| is_drawing_ext(f.id))?;
+    vectorcraft_cad::info(bytes).ok()
 }
 
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
@@ -676,7 +686,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
 
 /// A DWG drawing converted off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
-/// then goes on the recent files); a drawing that can't be read is reported.
+/// goes on the recent files once it opens); a drawing that can't be read is reported.
 pub(crate) fn converted(
     app: &mut VectorcraftApp,
     name: &str,
@@ -688,12 +698,9 @@ pub(crate) fn converted(
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let opens = place.is_none();
-            if show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }))
-                && opens
-                && let Some(path) = &path
-            {
-                io::note_recent(app, path);
+            let asked = show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }));
+            if asked && place.is_none() {
+                super::import_opens::note_asked(app, path.as_deref());
             }
         }
         Err(e) if place.is_some() => app.status(e),
@@ -730,9 +737,10 @@ fn show(
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
     let dialog = DxfImportDialog::new(place.is_some(), file.clone(), info, choices, path.clone(), can_pick);
     let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file, converted };
-    // OK reads the references in the file access scope the previews read them in.
+    // OK reads the references in the file access scope the previews read them in, narrowed to that of the caller that
+    // gives it.
     let scope = dialog.scope.clone();
-    open_held(app, dialog, move |app, choices| scope.clone().run(|| confirm(app, &source, choices))).is_some()
+    open_held(app, dialog, move |app, choices| scope.clone().within_current().run(|| confirm(app, &source, choices))).is_some()
 }
 
 /// `file.place` with params `p` asks first (true) when they name a `.dxf`, `.dwg`, `.dws` or `.dwt`
@@ -955,7 +963,7 @@ fn empty_preview() -> Arc<ColorImage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
@@ -965,7 +973,7 @@ mod tests {
     use super::*;
 
     /// A millimetre drawing: a line in model space and a circle on a paper layout.
-    fn drawing() -> Vec<u8> {
+    pub(in crate::dialogs) fn drawing() -> Vec<u8> {
         let pairs: &[(i32, &str)] = &[
             (0, "SECTION"),
             (2, "HEADER"),
@@ -1046,6 +1054,28 @@ mod tests {
     #[test]
     fn actual_unit_popup_escape_restores_the_import_unit() {
         canceled_choice_keeps_the_original_import("Unit");
+    }
+
+    /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
+    /// language, and the field keeps the English name. The caption keeps the drawing's unit when another is chosen.
+    #[test]
+    fn the_unit_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [millimeters, centimeters] = ["Millimeters", "Centimeters"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([millimeters, centimeters], ["Millimeters", "Centimeters"], "pt-br translates both units");
+        crate::i18n::set_current(pt);
+        let mut panel = actual_dialog();
+        let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+        set(&panel.app(), "unit", json!("Centimeters"));
+        panel.frame();
+        let picked = (panel.shows_value(centimeters), panel.shows_value("Centimeters"));
+        let texts: Vec<String> = panel.texts().into_iter().map(|(t, _)| t).collect();
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!([shown, picked], [(true, false); 2], "{:?}", panel.values());
+        let declared: Vec<&String> = texts.iter().filter(|t| t.starts_with("DXF ") && t.contains(" · ")).collect();
+        assert!(matches!(declared[..], [d] if d.ends_with(&format!("· {millimeters}"))), "{texts:?}");
+        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Centimeters");
     }
 
     #[test]
@@ -1184,8 +1214,10 @@ mod tests {
             converted(&mut app);
             assert!(app.opening.converting.is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
             assert_eq!(host::fields(&app, KIND)["mode"], "open");
-            assert_eq!(app.ui.recent_files.first(), Some(&plan));
+            // It goes on the recent files once it opens, not while its options are asked.
+            assert!(app.ui.recent_files.is_empty());
             host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.ui.recent_files, std::slice::from_ref(&plan));
             let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
             assert!((w - 100.0 * Unit::Millimeters.points()).abs() < 1e-6, "the model space line at 1:1: {w}");
             // Placed by the user, it is converted first too.
@@ -1349,6 +1381,56 @@ mod tests {
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.opening.converting.len(), 2);
             finish_conversions(&mut app);
+        });
+    }
+
+    /// Import PDF's Cancel Opening drops a DWG drawing being converted to open, which has not asked
+    /// for its options yet, and leaves one being placed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn dropping_the_unanswered_files_keeps_a_dwg_drawing_being_placed() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-unanswered");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            crate::io::open_file(&mut app, &plan, true).unwrap();
+            assert!(crate::opening::files_wait(&app), "Import PDF shows Cancel Opening for the drawing being opened");
+            assert_eq!(crate::opening::cancel_unanswered(&mut app), 1);
+            assert!(!crate::opening::files_wait(&app), "but not for the one being placed");
+            let opens: Vec<bool> = app.opening.converting.iter().map(crate::opening::Converting::opens).collect();
+            assert_eq!(opens, [false], "only the drawing being placed is left");
+            finish_conversions(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+        });
+    }
+
+    /// A DWG drawing whose conversion ends while DXF Import Options asks about another file leaves
+    /// that dialog open, and asks after the files that wait for it.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_converted_drawing_asks_after_the_files_that_wait() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-waits");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            for path in ["/art/first.dxf", "/art/second.dxf"] {
+                io::open_bytes(&mut app, path, &drawing(), Some(path.to_string())).unwrap();
+            }
+            io::open_file(&mut app, &plan, true).unwrap();
+            finish_conversions(&mut app);
+            let asked = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().and_then(|d| d.path.clone()));
+            for path in ["/art/first.dxf", "/art/second.dxf", plan.as_str()] {
+                assert_eq!(asked(&app).as_deref(), Some(path));
+                host::cancel(&app, KIND);
+                super::super::import_opens::open_next(&mut app);
+                crate::opening::poll(&mut app);
+            }
+            assert_eq!(asked(&app), None);
+            assert!(!crate::opening::files_wait(&app));
         });
     }
 
@@ -1855,6 +1937,36 @@ mod tests {
         }
     }
 
+    /// A drawing that waited for another one's dialog asks in the file access scope it was opened in.
+    #[test]
+    fn a_drawing_that_waits_keeps_the_scope_it_was_opened_in() {
+        let folder = crate::tests_folder::Folder::new("dxf-waiting-scope");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*folder], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let confined = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().map(|d| d.scope.is_confined()));
+        io::open_bytes(&mut app, "first.dxf", &drawing(), None).unwrap();
+        vectorcraft_engine::file_access::confine(Some(&roots), || io::open_bytes(&mut app, "second.dxf", &drawing(), None)).unwrap();
+        assert_eq!(confined(&app), Some(false), "the first drawing is still asked about");
+        host::cancel(&app, KIND);
+        super::super::import_opens::open_next(&mut app);
+        assert_eq!(confined(&app), Some(true));
+    }
+
+    /// OK given inside automation roots on a dialog the person opened reads no reference outside those roots.
+    #[test]
+    fn ok_reads_references_in_the_scope_of_the_caller_that_gives_it() {
+        let (host_path, moved, _gone) = missing_reference("scope-ok");
+        let allowed = std::path::Path::new(&host_path).parent().unwrap().join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        set(&app, "xrefPaths", json!({"Plan": moved}));
+        vectorcraft_engine::file_access::confine(Some(&roots), || host::confirm(&mut app, KIND)).unwrap();
+        assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out the reference outside the roots");
+    }
+
     #[test]
     fn a_request_confined_to_fewer_files_than_the_dialog_cannot_locate_references() {
         for threaded in [false, true] {
@@ -1889,6 +2001,24 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK does not read it either");
         }
+    }
+
+    /// A refused batch keeps the located references, also for a request that may not locate them itself.
+    #[test]
+    fn a_refused_batch_from_a_narrower_request_keeps_located_references() {
+        let (host_path, moved, _gone) = missing_reference("refused-batch");
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        host::set(&app, KIND, "xrefPaths", json!({"Plan": moved}));
+        let located = host::fields(&app, KIND)["xrefPaths"].clone();
+        assert!(located.get("Plan").is_some(), "{located}");
+        let allowed = std::path::Path::new(&host_path).with_file_name("moved");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        vectorcraft_engine::file_access::confine(Some(&roots), || {
+            crate::dialogs::batch::refused_in::<DxfImportDialog>(&app, &[("xrefPaths", json!({})), ("fit", json!("yes"))]);
+        });
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], located);
     }
 
     #[test]

@@ -2,21 +2,30 @@
 //! angle and offsets (Shift: 45° steps), which stay shown until the next drag; hover a path to
 //! read it there: open or closed and its anchor count, the segment's and the path's length, the
 //! area it encloses, the radius of curvature and the direction it runs at the pointer, and over an
-//! anchor its angle and handles. Readouts are in the document's units; nothing is drawn into the
+//! anchor its angle and handles. Over a curve, Shift shows normals at equal steps of the segment
+//! and Alt the one at the pointer. Readouts are in the document's units; nothing is drawn into the
 //! document (`addon.pathtools.inspect` gives agents the same readouts).
 
-use craft_geom::{Point, Vec2};
+use craft_geom::Point;
 use craft_pathops::addons::pathtools::{Inspection, inspect};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::{NodeId, Unit};
 
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::xform::measure;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
+mod curve_normals;
+
 /// The tool's id.
 pub const ID: &str = "measureInspect";
+/// How many equal steps of a segment's Bézier parameter Shift's normals start with
+/// ([`ToolContext::measure_curve_normal_divisions`]).
+pub const DIVISIONS: u32 = 20;
+/// The fewest and the most of those steps.
+pub const DIVISIONS_RANGE: (u32, u32) = (2, 1000);
 const CYAN: [u8; 3] = [0x00, 0xa8, 0xff];
 const ORANGE: [u8; 3] = [0xff, 0x8a, 0x00];
 
@@ -26,8 +35,11 @@ pub struct MeasureInspectTool {
     dragging: bool,
     /// The line measured before the drag under way, which Escape puts back.
     before: Option<(Point, Point)>,
+    /// Where the pointer is during a drag, which snapping and Shift can move the end away from.
+    raw: Point,
     /// The path under the pointer and what it reads there.
     hover: Option<(NodeId, Inspection)>,
+    hover_mods: Mods,
     /// Snapping for both ends of a measurement.
     snap: DrawSnap,
 }
@@ -92,7 +104,10 @@ impl Tool for MeasureInspectTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
-            PointerKind::Move => self.hover = Self::inspect_at(cx, ev.pos),
+            PointerKind::Move => {
+                self.hover_mods = ev.mods;
+                self.hover = Self::inspect_at(cx, ev.pos);
+            }
             PointerKind::Down => {
                 let p = self.snap.measure(cx, ev.pos, None);
                 self.before = self.line;
@@ -101,6 +116,7 @@ impl Tool for MeasureInspectTool {
                 self.hover = None;
             }
             PointerKind::Drag | PointerKind::Up if self.dragging => {
+                self.raw = ev.pos;
                 if let Some((a, _)) = self.line {
                     self.line = Some((a, crate::xform::measure_end_point(cx, &mut self.snap, a, ev.pos, ev.mods.shift)));
                 }
@@ -125,17 +141,19 @@ impl Tool for MeasureInspectTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
-        let off = Vec2::new(cx.tol(14.0), cx.tol(14.0));
         if let Some((a, b)) = self.line.filter(|(a, b)| a != b) {
             let (dist, ang, dx, dy) = measure(a, b);
             out.push(Overlay::Line { a, b, color: CYAN, dashed: false });
-            out.push(Overlay::Measure { p: b + off, text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
+            // By the pointer during the drag, by the end of the line after it.
+            let at = if self.dragging { self.raw } else { b };
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         if let Some((id, i)) = self.hover.as_ref().filter(|_| !self.dragging) {
             if let Some(sp) =
                 cx.doc.node(*id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(i.subpath)).filter(|sp| i.segment < sp.segment_count())
             {
                 let c = sp.segment(i.segment);
+                curve_normals::draw(&mut out, c, i.t, self.hover_mods, cx.measure_curve_normal_divisions);
                 let mut bp = craft_geom::BezPath::new();
                 bp.move_to(c.p0);
                 bp.curve_to(c.p1, c.p2, c.p3);
@@ -143,7 +161,7 @@ impl Tool for MeasureInspectTool {
             }
             let at = i.anchor.as_ref().map_or(i.point, |a| a.p);
             out.push(Overlay::Anchor { p: at, color: ORANGE, filled: i.anchor.is_some(), size: 6.0 });
-            out.push(Overlay::Measure { p: at + off, text: readout(cx, i) });
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: readout(cx, i) });
         }
         out.extend(self.snap.guides().iter().filter(|_| self.dragging).cloned());
         out
@@ -169,6 +187,7 @@ impl Tool for MeasureInspectTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::Vec2;
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, Selection, TextObject};
     use vectorcraft_text::{FontDb, layout as layout_text};
 
@@ -201,6 +220,54 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 150.0, 150.0));
         assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Segment"))));
         assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::MeasureInspect);
+    }
+
+    #[test]
+    fn hover_modifiers_show_finite_curve_normals_without_editing() {
+        use craft_geom::kurbo::ParamCurve;
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::Appearance;
+
+        let (mut doc, _) = doc_with_rect();
+        let path = shapes::ellipse(Rect::new(250.0, 250.0, 450.0, 450.0));
+        let at = path.subpaths[0].segment(0).eval(0.37);
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let four = ToolContext { measure_curve_normal_divisions: 4, ..cx(&doc, &selection, &paint) };
+        let mut tool = MeasureInspectTool::default();
+
+        let mut hover = |context: &ToolContext, point: Point, shift, alt| {
+            let move_event = PointerEvent::new(PointerKind::Move, point.x, point.y).with_mods(Mods { shift, alt, ..Mods::default() });
+            assert!(tool.pointer(context, &move_event).is_empty());
+            tool.overlays(context)
+                .into_iter()
+                .filter_map(|overlay| match overlay {
+                    Overlay::Line { a, b, color, .. } => Some((a, b, color)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(hover(&four, at, false, false).is_empty());
+        let cursor = hover(&four, at, false, true);
+        assert_eq!(cursor.len(), 1);
+        assert!(cursor[0].0.distance(at) < 0.1);
+        assert!(cursor[0].1.distance(Point::new(350.0, 350.0)) < 3.0, "the radius points toward the circle's center");
+        let sampled = hover(&four, at, true, false);
+        assert_eq!(sampled.len(), 5);
+        assert!(sampled.iter().all(|(_, _, color)| *color != cursor[0].2));
+        assert_eq!(hover(&four, at, true, true).len(), sampled.len() + cursor.len());
+        assert!(hover(&four, Point::new(150.0, 100.0), true, true).is_empty(), "straight segments have no finite radius");
+        assert!(hover(&four, Point::new(350.0, 350.0), true, true).is_empty(), "moving off the outline clears the normals");
+
+        // A drag along the curve with Shift held draws its measurement alone.
+        assert_eq!(hover(&four, at, true, false).len(), 5);
+        for (kind, x) in [(PointerKind::Down, at.x), (PointerKind::Drag, at.x + 40.0)] {
+            tool.pointer(&four, &PointerEvent::new(kind, x, at.y).with_mods(Mods { shift: true, ..Mods::default() }));
+        }
+        let lines = tool.overlays(&four).iter().filter(|o| matches!(o, Overlay::Line { color, .. } if *color == ORANGE)).count();
+        assert_eq!(lines, 0, "no normals during a drag");
     }
 
     #[test]

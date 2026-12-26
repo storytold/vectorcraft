@@ -9,6 +9,7 @@ pub mod cutting;
 pub(crate) mod dialogs;
 pub mod document;
 pub mod image;
+pub(crate) mod options_focus;
 pub mod packaging;
 pub mod pathtools;
 pub mod pen;
@@ -34,12 +35,14 @@ pub(crate) struct Panels {
     pub fold_view: packaging::preview::View,
     /// The Anchor Inspector panel's settings.
     pub inspector: pathtools::Inspector,
+    /// The first option of a tool that is to take the keyboard focus once its panel shows.
+    pub options_focus: Option<options_focus::OptionsFocus>,
     /// The Unit Converter panel's values.
     pub units: units::Converter,
 }
 
 /// The add-ons' submenus, then a separator: the head of Object › Plug-ins.
-pub fn plugin_menu() -> Vec<Node> {
+pub fn plugin_menu(show_centerline: bool) -> Vec<Node> {
     vec![
         sub("3D Box", shapes::menu()),
         sub("Arrange Tools", arrange::menu()),
@@ -51,7 +54,7 @@ pub fn plugin_menu() -> Vec<Node> {
         sub("Document Tools", document::menu()),
         sub("Image Tools", image::menu()),
         sub("Packaging Tools", packaging::menu()),
-        sub("Path Precision Tools", pathtools::menu()),
+        sub("Path Precision Tools", pathtools::menu(show_centerline)),
         sub("Selection Tools", select::menu()),
         sub("Smart Pen", pen::menu()),
         sub("Type Tools", typetools::menu()),

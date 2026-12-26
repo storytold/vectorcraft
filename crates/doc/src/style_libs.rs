@@ -1,6 +1,6 @@
 //! Graphic style libraries: named, read-only sets of graphic styles (Window → Graphic Style
 //! Libraries). The built-in ones are generated here in code ([`STYLE_LIBRARIES`]); user libraries
-//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern
+//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern and brush
 //! definitions they paint with.
 //!
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
@@ -13,12 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
+use crate::swatches::walk_with_masks;
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, PatternDef, StrokeAlign,
-    StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
+    StrokeAlign, StrokeLayer, WidthProfile,
 };
 
-/// A graphic style library: its name, its styles and the patterns they paint with.
+/// A graphic style library: its name, its styles and the patterns and brushes they paint with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleLibrary {
     pub name: String,
@@ -27,6 +28,10 @@ pub struct StyleLibrary {
     /// The pattern swatches the styles' fills and strokes paint with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternDef>,
+    /// The definitions of the brushes the styles' strokes name, as a document stores its brush
+    /// library (its `brushes` value). Files written before libraries held brushes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brushes: Vec<Value>,
 }
 
 impl StyleLibrary {
@@ -41,7 +46,8 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with.
+    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
+    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
@@ -56,7 +62,7 @@ impl StyleLibrary {
                 patterns.push(def.clone());
             }
         }
-        Ok(Self { name, styles, patterns })
+        Ok(Self { name, styles, patterns, brushes: vec![] })
     }
 }
 
@@ -71,17 +77,17 @@ impl GraphicStyle {
     pub fn standalone(&self) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            match it.paint_mut() {
-                // The colour shown stays, unlinked.
-                Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
-                Paint::Gradient(gp) => {
-                    gp.swatch = None;
-                    gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
-                }
-                Paint::None | Paint::Pattern { .. } => {}
-            }
+            unlink_paint(it.paint_mut());
         }
         g
+    }
+
+    /// The names of the document's brushes the style's strokes use.
+    pub fn brushes(&self) -> impl Iterator<Item = &str> {
+        self.appearance.items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(s) if s.brush_placement.is_none() => s.brush.as_deref(),
+            _ => None,
+        })
     }
 
     /// The names of the patterns the style's fills and strokes paint with.
@@ -91,6 +97,59 @@ impl GraphicStyle {
             _ => None,
         })
     }
+
+    /// The names of the brushes the style draws with, each once: those its strokes use
+    /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
+    /// with, looked up in `patterns` ([`art_brushes`]).
+    pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
+        let mut out: Vec<&str> = vec![];
+        let mut add = |b: &'a str| {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        };
+        self.brushes().for_each(&mut add);
+        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+            for art in &p.art {
+                art_brushes(art, false, &mut add);
+            }
+        }
+        out
+    }
+}
+
+/// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
+/// paths, opacity masks and Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
+/// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
+/// unless `undrawn` adds the others: a face draws no stroke.
+pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks(n, &mut |m| {
+        let type_path = match &m.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        let recipes = m.extras().shaper.iter().flat_map(|spec| if undrawn { spec.looks().collect::<Vec<_>>() } else { spec.edge_looks() });
+        for it in std::iter::once(&*m.appearance).chain(type_path).chain(recipes).flat_map(|a| &a.items) {
+            if let AppearanceItem::Stroke(s) = it
+                && s.brush_placement.is_none()
+                && let Some(b) = s.brush.as_deref()
+            {
+                f(b);
+            }
+        }
+    });
+}
+
+/// Unlink `paint` from the swatches it names: the color or gradient it shows stays.
+pub fn unlink_paint(paint: &mut Paint) {
+    match paint {
+        Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
+        Paint::Gradient(gp) => {
+            gp.swatch = None;
+            gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
+        }
+        Paint::None | Paint::Pattern { .. } => {}
+    }
 }
 
 // ---------- .vcstyles files ----------
@@ -99,8 +158,9 @@ impl GraphicStyle {
 pub const STYLES_EXT: &str = "vcstyles";
 
 /// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
-/// clockwise ([`crate::twist`]).
-const STYLES_VERSION: u32 = crate::twist::TWIST_CLOCKWISE_SINCE;
+/// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
+/// way to the center ([`crate::pucker_bloat`]).
+const STYLES_VERSION: u32 = 3;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -117,16 +177,58 @@ pub fn write(lib: &StyleLibrary) -> String {
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
+/// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
+fn rarity_tiers() -> Vec<GraphicStyle> {
+    vec![
+        style("Common Fill", vec![F(fill("#95a5a6")), S(stroke("#5d6d7e", 1.0))], vec![]),
+        style(
+            "Rare Glow",
+            vec![F(fill("#3498db"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 80.0, "blur": 6.0, "color": "#5dade2"}))],
+        ),
+        style(
+            "Epic Edge",
+            vec![F(fill("#9b59b6")), S(stroke("#6c3483", 2.0))],
+            vec![fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 70.0, "blur": 5.0, "color": "#d2b4de", "source": "edge"}))],
+        ),
+        style(
+            "Legendary Aura",
+            vec![F(fill("#f39c12"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 85.0, "blur": 8.0, "color": "#f7dc6f"}))],
+        ),
+        style(
+            "Mythic Pulse",
+            vec![F(fill("#e74c3c")), S(round("#922b21", 2.0))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 75.0, "blur": 7.0, "color": "#f1948a"}))],
+        ),
+        style(
+            "Unique Shine",
+            vec![F(fill("#1abc9c")), S(stroke("#0e6655", 1.5))],
+            vec![fx("stylize.dropShadow", json!({"mode": "multiply", "opacity": 45.0, "x": 2.0, "y": 3.0, "blur": 4.0, "color": "#1d1b2a"}))],
+        ),
+    ]
+}
+
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
-/// an app that turned Twist counterclockwise: its Twist angles are negated.
+/// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
+/// has its Pucker & Bloat amounts halved. The values of the pattern tiles' art are kept within their
+/// ranges ([`Node::keep_values_in_range`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
-    if f.version < STYLES_VERSION {
+    if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
+    }
+    if f.version < STYLES_VERSION {
+        crate::pucker_bloat::halve_library(&mut lib);
+    }
+    // Untrusted: the values of the type and graphs in the pattern tiles, as a document's are. The
+    // walk recurses no deeper than the JSON reader's nesting limit.
+    for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        Arc::make_mut(art).keep_values_in_range();
     }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
@@ -134,11 +236,21 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     Ok(lib)
 }
 
-/// Does `text` look like a `.vcstyles` file (its header names the format)?
+/// Does `text` look like a `.vcstyles` file? It must be a JSON object (after a BOM and leading
+/// whitespace) that has `"vcstyles"` in its first 256 characters, where [`write`] puts the
+/// header, or whose top-level `format` is `"vcstyles"`, as in a file saved with its keys sorted.
 pub fn sniff(text: &str) -> bool {
+    /// The top-level `format` of a JSON object; every other value is skipped.
+    #[derive(Deserialize)]
+    struct Header {
+        format: Option<String>,
+    }
     let t = text.trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('{') {
+        return false;
+    }
     let head = t.char_indices().nth(256).map_or(t, |(i, _)| &t[..i]);
-    t.starts_with('{') && head.contains(&format!("\"{STYLES_EXT}\""))
+    head.contains(&format!("\"{STYLES_EXT}\"")) || serde_json::from_str::<Header>(t).is_ok_and(|h| h.format.as_deref() == Some(STYLES_EXT))
 }
 
 // ---------- built-in libraries ----------
@@ -164,13 +276,14 @@ pub const STYLE_LIBRARIES: &[BuiltinStyleLibrary] = &[
     BuiltinStyleLibrary { id: "game-hud", name: "Game HUD", make: game_hud },
     BuiltinStyleLibrary { id: "status-effects", name: "Status Effects", make: status_effects },
     BuiltinStyleLibrary { id: "neon-glow", name: "Neon & Glow", make: neon_glow },
+    BuiltinStyleLibrary { id: "rarity-tiers", name: "Rarity Tiers", make: rarity_tiers },
 ];
 
 /// Built-in library `id`, made once.
 pub fn builtin_style_library(id: &str) -> Option<Arc<StyleLibrary>> {
     static LIBS: OnceLock<Vec<Arc<StyleLibrary>>> = OnceLock::new();
     let libs = LIBS.get_or_init(|| {
-        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), patterns: vec![] })).collect()
+        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), ..Default::default() })).collect()
     });
     STYLE_LIBRARIES.iter().position(|b| b.id == id).map(|i| libs[i].clone())
 }
@@ -327,24 +440,20 @@ fn hand_drawn() -> Vec<GraphicStyle> {
             vec![F(fill("#bde0fe")), S(round("#3a5a9b", 1.5))],
             vec![fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 5, "points": "smooth"}))],
         ),
-        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 25.0}))]),
-        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -40.0}))]),
+        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 12.5}))]),
+        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -20.0}))]),
     ]
 }
 
 /// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
-/// repaints the fill and the stroke together (watercolor, dry brush, pastels, charcoal and ink).
+/// repaints the fill and the stroke together (sponge, bristles, pastels, charcoal and ink).
 fn painted_sketched() -> Vec<GraphicStyle> {
     vec![
-        style(
-            "Washed Blue",
-            vec![F(fill("#8ab9c9"))],
-            vec![fx("artistic.watercolor", json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0}))],
-        ),
+        style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
         style(
             "Bristle Ochre",
-            vec![F(fill("#c4975a")), S(stroke("#76533d", 1.0))],
-            vec![fx("artistic.dryBrush", json!({"brushSize": 4.0, "brushDetail": 7.0, "texture": 2.0}))],
+            vec![F(fill("#c4975a"))],
+            vec![fx("artistic.paintDaubs", json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "lightRough"}))],
         ),
         style(
             "Pastel Heather",
@@ -356,7 +465,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
                     "strokeDetail": 9.0,
                     "texture": "canvas",
                     "scaling": 100.0,
-                    "relief": 5.0,
+                    "relief": 45.0,
                     "lightDirection": "topLeft",
                     "invert": false
                 }),
@@ -364,22 +473,22 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666"))],
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
             vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
         ),
         style(
             "Ink Contour",
-            vec![F(fill("#d9e2df")), S(stroke("#26323b", 1.0))],
-            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 24.0, "lightIntensity": 8.0}))],
+            vec![F(fill("#d9e2df")), S(stroke("#26323b", 2.0))],
+            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 0.0, "lightIntensity": 0.0}))],
         ),
         style(
             "Wet Ink",
-            vec![F(fill("#637b85"))],
-            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 20.0}))],
+            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
+            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
         ),
         style(
             "Fine Pen",
-            vec![F(fill("#d8d4c6"))],
+            vec![F(fill("#8f8b80"))],
             vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
         ),
     ]
@@ -436,8 +545,8 @@ fn textures() -> Vec<GraphicStyle> {
         ),
         style(
             "Damp Paper",
-            vec![F(fill("#4895ef")), S(stroke("#3f37c9", 1.0))],
-            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 55.0, "contrast": 60.0}))],
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
         ),
     ]
 }
@@ -769,12 +878,13 @@ mod tests {
         assert_eq!(lib.name, "Painted and Sketched");
         let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["Washed Blue", "Bristle Ochre", "Pastel Heather", "Charcoal Shade", "Ink Contour", "Wet Ink", "Fine Pen"]);
-        let effects: Vec<&str> = lib.styles.iter().flat_map(|g| g.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+        // The effects of each style, in the order of `names`.
+        let effects: Vec<Vec<&str>> = lib.styles.iter().map(|g| g.appearance.effects.iter().map(|e| e.id.as_str()).collect()).collect();
         assert_eq!(
-            effects,
+            effects.iter().map(|e| e.join("+")).collect::<Vec<_>>(),
             [
-                "artistic.watercolor",
-                "artistic.dryBrush",
+                "artistic.sponge",
+                "artistic.paintDaubs",
                 "artistic.roughPastels",
                 "sketch.charcoal",
                 "brushStrokes.inkOutlines",
@@ -782,7 +892,8 @@ mod tests {
                 "sketch.graphicPen"
             ]
         );
-        assert!(lib.styles.iter().all(|g| g.appearance.items.iter().all(|i| i.effects().is_empty())), "no effects on a fill or stroke");
+        let on_items = lib.styles.iter().flat_map(|g| &g.appearance.items).filter(|i| !i.effects().is_empty()).count();
+        assert_eq!(on_items, 0, "no effects on a fill or stroke");
         // No other built-in library holds a style of the same name.
         for b in STYLE_LIBRARIES.iter().filter(|b| b.id != "painted-sketched") {
             let other = builtin_style_library(b.id).unwrap();
@@ -801,6 +912,41 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    /// The type in a library file's pattern tiles is read with its values within their ranges, and
+    /// values within them stay exact.
+    #[test]
+    fn type_in_a_librarys_pattern_tiles_is_kept_within_its_ranges() {
+        use crate::{CharStyle, NodeId, TextObject};
+
+        let read_style = |style: CharStyle| {
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "abc", style))));
+            let tile = Arc::new(Node::group(NodeId(2), vec![Arc::new(text)]));
+            let lib = StyleLibrary { name: "Tiles".into(), patterns: vec![PatternDef::new("Letters", vec![tile])], ..Default::default() };
+            let read = read(&write(&lib), "x").unwrap();
+            let NodeKind::Text(t) = &read.patterns[0].art[0].children().unwrap()[0].kind else { panic!("type") };
+            t.runs[0].style.clone()
+        };
+        let damaged = CharStyle { size: -4.0, h_scale: 1e9, small_caps: Some(500.0), ..Default::default() };
+        let kept = read_style(damaged);
+        assert_eq!((kept.size, kept.h_scale, kept.small_caps), (CharStyle::default().size, crate::MAX_COORD, Some(200.0)));
+        let fine = CharStyle { size: 12.345, h_scale: 87.5, small_caps: Some(71.25), ..Default::default() };
+        assert_eq!(read_style(fine.clone()), fine);
+    }
+
+    #[test]
+    fn a_library_saved_with_sorted_keys_is_still_a_library() {
+        let lib = (*builtin_style_library("gradient-finishes").unwrap()).clone();
+        // serde_json's Value sorts keys, so `brushes` and `name` come before `format`.
+        let mut v: Value = serde_json::from_str(&write(&lib)).unwrap();
+        v["brushes"] = json!([{"name": "x".repeat(300)}]);
+        let text = v.to_string();
+        assert!(text.find("\"vcstyles\"").unwrap() > 256);
+        assert!(sniff(&text));
+        // Outside the prefix, a nested format cannot override the top-level format.
+        let nested = json!({"brushes": [{"name": "x".repeat(300)}], "inner": {"format": "vcstyles"}, "format": "vectorcraft"});
+        assert!(!sniff(&nested.to_string()));
     }
 
     #[test]

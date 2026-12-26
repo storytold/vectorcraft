@@ -175,7 +175,7 @@ impl Component for ProminentBar<'_> {
             length: tokens.size.length.track,
             grab: tokens.size.hit.target,
             edge: cx.color(tokens.color.line.control_edge),
-            accent: cx.color(tokens.color.accent.solid),
+            accent: cx.color(tokens.color.accent.indicator),
         }
     }
 

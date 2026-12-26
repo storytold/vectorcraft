@@ -92,10 +92,17 @@ pub(super) fn has_mesh(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// Wrap `roots` (paint order) into a new node built by `make`, placed where the topmost root was.
-pub(super) fn wrap(d: &mut Document, sel: &mut Selection, roots: &[NodeId], make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node) -> Result<NodeId> {
+pub(super) fn wrap(
+    d: &mut Document,
+    sel: &mut Selection,
+    roots: &[NodeId],
+    cmd: &str,
+    make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node,
+) -> Result<NodeId> {
     if roots.is_empty() {
         return Err(EngineError::Other("nothing to wrap".into()));
     }
+    crate::cmd::intertwine::check_joining(d, roots, cmd)?;
     let id = d.alloc_id();
     d.wrap(roots, |nodes| make(id, nodes))?;
     sel.set([id]);
@@ -114,16 +121,36 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
     Ok(out)
 }
 
-/// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids.
+/// Give `g`, the group live object `n` expands into ([`live::expanded_group_with_children`]), the
+/// object effects, object attributes (text wrap and perspective plane included) and bounding box
+/// angle of `n`. Effects that `g` has already apply before those of `n`. A visible Pathfinder effect
+/// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
+/// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
+/// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
+/// fills or strokes of its own, so the group gets none.
+pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
+    g.extras = n.extras.clone();
+    g.bbox_angle = n.bbox_angle;
+    if !n.appearance.effects.is_empty() {
+        let first = std::mem::take(&mut g.appearance.effects);
+        g.take_effects_as_group(n);
+        g.appearance.effects.splice(0..0, first);
+    }
+}
+
+/// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids. A Transform effect with
+/// Random on takes its shares by the id, so that of a generated node gets the values it draws with
+/// under id 0 first.
 pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
     if n.id == NodeId(0) {
-        n.id = d.alloc_id();
+        vectorcraft_doc::random_transform::settle_own(n);
+        d.set_fresh_id(n);
     }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(c));
         }
-    }
+    });
 }
 
 // ---------- Blend ----------

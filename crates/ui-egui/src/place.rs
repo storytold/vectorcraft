@@ -96,6 +96,9 @@ pub struct PlaceState {
     /// The Place dialog's lines about its files while they are read off the UI thread: the
     /// dialog's files, and the lines once they are read.
     reading_lines: Option<(Value, std::sync::mpsc::Receiver<Vec<String>>)>,
+    /// The destination canvas limit used for the current dialog's dimensions, even after the
+    /// worker completed.
+    line_limit: Option<f64>,
     /// The files of the loaded place cursor ask for their import options when clicked or dragged
     /// (the Place dialog loaded it with Show Import Options on).
     queue_asks: bool,
@@ -476,6 +479,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         Some(_) => {
             app.place.reading_lines = None;
+            app.place.line_limit = None;
             app.place.picked.clear();
         }
         None => {}
@@ -538,6 +542,9 @@ fn source(app: &VectorcraftApp, file: &Value) -> Option<Value> {
 /// are read off the UI thread ([`crate::placing::available`]) on a thread of its own: the lines are
 /// then empty until [`fill_lines`] shows them.
 fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit) -> Vec<String> {
+    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
+    app.place.line_limit = Some(limit);
+    app.place.reading_lines = None;
     if crate::placing::available(app) {
         let sources: Vec<Option<Value>> = files.iter().map(|f| source(app, f)).collect();
         let (tx, read) = std::sync::mpsc::channel();
@@ -550,8 +557,10 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
                     .map(|p| match p {
                         None => "not found".to_string(),
                         Some(p) => line(
-                            vectorcraft_engine::guard::catch_panic(|| vectorcraft_engine::cmd::place::read_info(p).map_err(|e| e.to_string()))
-                                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
+                            vectorcraft_engine::guard::catch_panic(|| {
+                                vectorcraft_engine::cmd::place::read_info_with_limit(p, limit).map_err(|e| e.to_string())
+                            })
+                            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
                             units,
                         ),
                     })
@@ -571,6 +580,11 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
 /// The open Place dialog's lines `info` about its `files` once they have been read off the UI
 /// thread ([`lines`]) → whether they are still being read.
 pub(crate) fn fill_lines(app: &mut VectorcraftApp, files: &[Value], info: &mut Vec<String>) -> bool {
+    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
+    if app.place.line_limit.is_some_and(|previous| previous != limit) {
+        let units = app.session.active().map(|st| st.doc.units).unwrap_or_default();
+        *info = lines(app, files, units);
+    }
     let Some((read_files, read)) = &app.place.reading_lines else { return false };
     if *read_files != json!(files) {
         return false;
@@ -645,6 +659,7 @@ pub fn confirm(app: &mut VectorcraftApp, files: Vec<Value>, options: PlaceOption
     app.ui.place_link = link;
     app.ui.place_import_options = ask;
     app.place.reading_lines = None;
+    app.place.line_limit = None;
     let r = match &sources[..] {
         [one] => {
             let mut p = one.clone();
@@ -830,8 +845,10 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
 }
 
 /// The cursor's thumbnails and its files' sizes from `file.place.queue`'s reply `r` once the cursor
-/// is loaded; `asks`: its files ask for their import options when placed.
+/// is loaded; `asks`: its files ask for their import options when placed. The cursor places into the active document,
+/// so a Home screen that covers it closes.
 pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
+    app.ui.home = None;
     app.place.queue_load = app.session.place_queue_loads();
     app.place.queue_asks = asks;
     app.place.asked = None;
@@ -897,7 +914,7 @@ fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Optio
         Some((key, image)) => {
             let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
             let [w, h] = image.size;
-            Picture::new(name.to_string(), key as u64, &|| image.clone())
+            Picture::new(name.to_string(), key as u64, || image.clone())
                 .revision(revision)
                 .aspect(ThumbAspect::new(side(w), side(h)))
                 .extent(PictureSize::Thumb(ThumbSize::Medium))
@@ -953,6 +970,7 @@ impl VectorcraftApp {
 pub struct CanvasDrop {
     files: Vec<OsFile>,
     at: Point,
+    doc: Option<u64>,
 }
 
 /// The canvas accepts a file drop when [`VectorcraftApp::drop_target`] would place any member and
@@ -962,12 +980,14 @@ pub struct CanvasFiles<'a> {
     app: &'a VectorcraftApp,
     rect: egui::Rect,
     view: &'a CanvasView,
+    doc: Option<u64>,
 }
 
 impl<'a> CanvasFiles<'a> {
-    /// The target over `rect`, showing the document through `view`.
-    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView) -> Self {
-        CanvasFiles { app, rect, view }
+    /// The target over `rect`, showing the document through `view` (`doc` names a non-active pane
+    /// or floating document window's document; `None` targets the active canvas).
+    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView, doc: Option<u64>) -> Self {
+        CanvasFiles { app, rect, view, doc }
     }
 }
 
@@ -977,11 +997,13 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
     fn accept(&self, payload: &OsFiles, at: egui::Pos2, _op: DropOperation) -> Option<CanvasDrop> {
         let doc = self.view.to_doc(at);
         let at = Point::new(doc.x, doc.y);
-        let accepts = payload
-            .files
-            .iter()
-            .any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, DropSpot::Canvas(at), false), DropTarget::Place(_)));
-        accepts.then(|| CanvasDrop { files: payload.files.clone(), at })
+        let spot = match self.doc {
+            Some(uid) => DropSpot::TiledCanvas { doc: uid, at },
+            None => DropSpot::Canvas(at),
+        };
+        let accepts =
+            payload.files.iter().any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, spot, false), DropTarget::Place(_)));
+        accepts.then(|| CanvasDrop { files: payload.files.clone(), at, doc: self.doc })
     }
 
     fn mark(&self, _: &CanvasDrop) -> DropMark {
@@ -998,7 +1020,11 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
 // PLAN: `DropOperation` has no Shift, so the held modifiers of the drop's frame are read here.
 pub fn canvas_drop(app: &mut VectorcraftApp, ctx: &egui::Context, dropped: CanvasDrop) {
     let shift = ctx.input(|i| i.modifiers.shift);
-    os_drop(app, dropped.files, DropSpot::Canvas(dropped.at), shift);
+    let spot = match dropped.doc {
+        Some(doc) => DropSpot::TiledCanvas { doc, at: dropped.at },
+        None => DropSpot::Canvas(dropped.at),
+    };
+    os_drop(app, dropped.files, spot, shift);
 }
 
 /// Files the OS dropped at `spot`, each placed or opened as [`VectorcraftApp::drop_target`] says for it, Shift held
@@ -1098,12 +1124,30 @@ impl WindowDropTarget<OsFiles> for UnderAlerts {
     }
 }
 
+/// Records which viewport last saw OS hovered or dropped files and reports whether the running
+/// viewport should register its `OsFiles` target this pass. A viewport with raw OS files always
+/// claims ownership immediately (so real drops on `ROOT` are never skipped), while a viewport
+/// without raw OS files yields when another viewport owns the active OS drop.
+pub(crate) fn os_drop_for_viewport(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    let vp = ctx.viewport_id();
+    let has_raw = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+    if has_raw {
+        app.canvas.windows.os_drop_viewport = Some(vp);
+        return true;
+    }
+    app.canvas.windows.os_drop_viewport.is_none_or(|owner| owner == vp)
+}
+
 /// Opens the files dropped on the window off every canvas, as a drop on a panel or the tab bar does
 /// ([`DropSpot::Elsewhere`]); a canvas's own target takes the files it places.
 pub(crate) fn window_files(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    if !os_drop_for_viewport(app, ui.ctx()) {
+        return;
+    }
     let out = RefCell::new(None);
     WindowFiles { common: Common::new(), out: &out }.id_salt("window-files").show_at(ui, ui.max_rect());
     if let Some(dropped) = out.take() {
+        app.canvas.windows.os_drop_viewport = None;
         let shift = ui.ctx().input(|i| i.modifiers.shift);
         os_drop(app, dropped.files, DropSpot::Elsewhere, shift);
     }
@@ -1133,9 +1177,8 @@ pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile
             }
             DropTarget::Open => match path.as_deref() {
                 Some(path) if app.services.read.is_some() => io::open_path(app, path).map(|_| ()),
-                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|r| {
-                    // A document that asks a question first goes on the recent files once it opens.
-                    if let Some(path) = path.as_ref().filter(|_| !io::asks_first(&r)) {
+                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|_| {
+                    if let Some(path) = path.as_ref().filter(|_| io::caller_notes_recent(&name)) {
                         io::note_recent(app, path);
                     }
                 }),
@@ -1229,6 +1272,33 @@ impl SelectedFile {
     }
 }
 
+pub(crate) fn object_link(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::LinkInfo> {
+    match &node.kind {
+        NodeKind::Image(im) => im.link.as_ref(),
+        NodeKind::PlacedDocument(doc) => Some(&doc.link),
+        _ => None,
+    }
+}
+
+pub(crate) fn can_edit_original(app: &VectorcraftApp, id: u64) -> bool {
+    app.session
+        .active()
+        .and_then(|st| st.doc.node(vectorcraft_doc::NodeId(id)))
+        .and_then(object_link)
+        .is_some_and(|link| crate::addons::select::link_status::available(app, link))
+}
+
+pub(crate) fn selection_can_edit_original(app: &VectorcraftApp) -> bool {
+    crate::addons::select::link_status::selection_original_available(app)
+}
+
+pub(crate) fn selected_original_link(st: &vectorcraft_engine::DocState) -> Option<&vectorcraft_doc::LinkInfo> {
+    let mut links = st.selection.objects.iter().copied().filter_map(|id| Some((id, object_link(st.doc.node(id)?)?)));
+    let first = links.next()?;
+    let Some(second) = links.next() else { return Some(first.1) };
+    [first, second].into_iter().chain(links).max_by_key(|(id, _)| st.doc.index_path(*id)).map(|(_, link)| link)
+}
+
 /// The one selected image or placed document ([`selected_image_info`], [`selected_placed_info`]).
 pub(crate) fn selected_file(app: &mut VectorcraftApp) -> Option<SelectedFile> {
     if let Some(i) = selected_image_info(app) {
@@ -1260,6 +1330,10 @@ pub(crate) enum LinkAction {
 }
 
 impl LinkAction {
+    pub(crate) fn enabled(self, app: &VectorcraftApp, id: u64) -> bool {
+        self != Self::EditOriginal || can_edit_original(app, id)
+    }
+
     /// The actions that apply to an image or a placed document, `linked` or embedded. An image
     /// placed from a DCS file (`dcs`) stays linked, as `links.embed` refuses it, so it has no Embed.
     pub(crate) fn shown(linked: bool, dcs: bool) -> &'static [LinkAction] {
@@ -1284,7 +1358,10 @@ impl LinkAction {
         match self {
             LinkAction::Embed => crate::panels::links::embed_images(app, vec![id]),
             LinkAction::EditOriginal => crate::menus::invoke(app, "links.editOriginal", json!({ "id": id })),
-            LinkAction::Unembed => crate::panels::links::unembed(app, id, name),
+            LinkAction::Unembed => {
+                let done = crate::panels::links::unembed(app, id, name);
+                crate::panels::links::say_failure(app, done);
+            }
         }
     }
 }
@@ -1359,9 +1436,13 @@ impl SeveralImages {
             (LinkAction::Unembed, [one]) => {
                 let info = app.session.execute("image.info", &json!({ "id": one })).unwrap_or_default();
                 let (name, _) = image_summary(&info);
-                crate::panels::links::unembed(app, *one, &name);
+                let done = crate::panels::links::unembed(app, *one, &name);
+                crate::panels::links::say_failure(app, done);
             }
-            (LinkAction::Unembed, ids) => crate::panels::links::unembed_several(app, ids.to_vec()),
+            (LinkAction::Unembed, ids) => {
+                let done = crate::panels::links::unembed_several(app, ids.to_vec());
+                crate::panels::links::say_failure(app, done);
+            }
         }
     }
 }
@@ -1404,10 +1485,12 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             if (!document || can_replace) && MenuItem::new(tl!("Replace…").to_string()).enabled(can_replace).show(ui).ran {
                 crate::panels::links::replace(app, vec![id]);
             }
-            if MenuItem::new(tl!("Go To Link").to_string()).show(ui).ran {
+            // While the Home screen covers the document, its selection and view are not shown.
+            let shown = !crate::menus::home_covers_document(app);
+            if MenuItem::new(tl!("Go To Link").to_string()).enabled(shown).show(ui).ran {
                 crate::panels::links::go_to(app, id);
             }
-            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(linked).show(ui).ran {
+            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(shown && can_edit_original(app, id)).show(ui).ran {
                 LinkAction::EditOriginal.run(app, id, &name);
             }
             if MenuItem::new(tl!("Update Link").to_string()).enabled(linked).show(ui).ran {
@@ -1431,7 +1514,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
     for action in actions {
         let at = if *action == LinkAction::EditOriginal { rank::DETAIL } else { rank::GROUP };
         Row::new().fit_rank(at).show(ui, |ui, _| {
-            if clicked(&Button::new(action.label().to_string()).show(ui)) {
+            if clicked(&Button::new(action.label().to_string()).enabled(action.enabled(app, id)).show(ui)) {
                 action.run(app, id, &name);
             }
         });
@@ -1448,7 +1531,8 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
         (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND),
     ] {
         Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
-            if clicked(&Button::new(label.to_string()).show(ui)) {
+            let enabled = cmd != crate::addons::image::REMOVE_BACKGROUND || crate::menus::enabled(app, cmd);
+            if clicked(&Button::new(label.to_string()).enabled(enabled).show(ui)) {
                 crate::menus::invoke(app, cmd, json!({}));
             }
         });

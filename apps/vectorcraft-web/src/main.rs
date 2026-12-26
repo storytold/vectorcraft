@@ -27,6 +27,10 @@
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod file_drops;
+#[cfg(any(target_arch = "wasm32", test))]
+mod font_manifest;
+#[cfg(any(target_arch = "wasm32", test))]
+mod font_timeout;
 #[cfg(target_arch = "wasm32")]
 mod fonts;
 #[cfg(any(target_arch = "wasm32", test))]

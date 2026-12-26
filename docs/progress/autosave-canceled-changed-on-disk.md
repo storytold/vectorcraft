@@ -1,0 +1,1 @@
+Save Changes to File Automatically (`saveToFileAutomatically`) no longer asks again every interval about a file another app changed once that question was canceled, for an automatic save or for File › Save: the document is not saved automatically while the file stays the version it was asked about, and a newer change to the file is asked about again.

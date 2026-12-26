@@ -1,0 +1,98 @@
+name: Packed hyphenation
+on:
+  pull_request:
+    paths:
+      - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/packed-hyphenation.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/packed-hyphenation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: packed-hyphenation-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  # Runs through the suite's shared gate for its dependency cache. Without a cache, every run
+  # compiled vectorcraft-text's and vectorcraft-pdf's test binaries and the workspace crates under
+  # them (vectorcraft-engine and vectorcraft-testkit included) from source: 18 minutes on a fast
+  # runner and more than 30 on a slow one, where the job was canceled at its time limit.
+  # A push to main saves a rolling entry with the compiled workspace crates, and pull requests
+  # restore it and rebuild only the crates their changes reach.
+  packed:
+    name: Test hyphenation with Language data
+    # `cache-replace` below needs `actions: write` to delete the entry a new one replaced.
+    permissions:
+      contents: read
+      actions: write
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # A run that restores no entry (the first push to main, a new toolchain or cache-version)
+      # builds everything from source, which took 29 minutes on a slow runner; main must finish
+      # that run to save the entry pull requests restore.
+      timeout-minutes: 45
+      # As before, every matching push to main runs at once and to the end.
+      main-ci-interval-minutes: 0
+      # As before: no craft-fonts, wasm target or nextest.
+      craft-fonts-ref: ""
+      targets: ""
+      tools: ""
+      # Test binaries without debug info or symbols, and workspace crates without line tables, as
+      # in ci.yml. A panic still names its file and line.
+      dev-strip: true
+      dev-debug: "0"
+      # Its own cache, apart from ci.yml's gate.
+      cache-version: v1-hyphenation
+      cache-workspace-crates: true
+      cache-replace: true
+      packages: pkg-config libfontconfig1-dev libfreetype6-dev fonts-dejavu-core
+      env: |
+        CRAFT_I18N_REQUIRED=1
+        VECTORCRAFT_EXPECT_PROOF_PATTERNS=1
+      # Validation only. This doesn't pin data in VectorCraft's release builds.
+      # The data goes in `craft-i18n`, whose commit the gate records with the cache entry. The gate
+      # resets source mtimes before this command runs, so when the restored entry recorded the same
+      # commit, this gives the fresh checkout the old mtime the gate gives its own external
+      # checkouts. Otherwise the build script that reads the Language data and every crate above it
+      # would rebuild on each run.
+      setup-command: |
+        pin=217f4130d7d3dbb21a160f23f6b0021918906cc0
+        git init -q craft-i18n
+        git -C craft-i18n fetch -q --depth 1 https://github.com/storytold/craft-i18n "$pin"
+        git -C craft-i18n checkout -q --detach FETCH_HEAD
+        if [ -f .ci-cache-meta/pins ] && grep -qx "craft-i18n=$pin" .ci-cache-meta/pins; then
+          find craft-i18n -path craft-i18n/.git -prune -o -exec touch -h -d @978307200 {} +
+          echo "Language data at the cached commit: old mtimes set"
+        fi
+        echo "CRAFT_I18N_DIR=$PWD/craft-i18n" >> "$GITHUB_ENV"
+      command: |
+        set -euo pipefail
+        test "$(git -C "$CRAFT_I18N_DIR" rev-parse HEAD)" = 217f4130d7d3dbb21a160f23f6b0021918906cc0
+        unset CRAFT_PROOF_EMBED
+        # In a leg that saves the cache, record the build units of each test build in
+        # CRAFT_CACHE_UNITS, so the gate's cache-trim keeps only those in the entry. The same
+        # arguments with --no-run build what the test command then runs.
+        record_units() {
+          if [ -n "${CRAFT_CACHE_UNITS:-}" ]; then
+            cargo test --locked "$@" --no-run --message-format json-render-diagnostics | grep '^{"reason":' >> "$CRAFT_CACHE_UNITS"
+          fi
+        }
+        record_units -p vectorcraft-text --lib
+        cargo test --locked -p vectorcraft-text --lib hyphen
+        record_units -p vectorcraft-pdf --lib
+        cargo test --locked -p vectorcraft-pdf --lib realtext::line_break_hyphens -- --nocapture
+        cargo test --locked -p vectorcraft-pdf --lib realtext::rfc93_packed_regional_pdf_de_ch -- --ignored --nocapture

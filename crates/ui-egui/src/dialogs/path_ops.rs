@@ -18,7 +18,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
-use craft::ui::text::{NumberField, NumberOutput};
+use craft::ui::text::{NumberField, NumberOutput, StepArrows};
 use craft::ui::value_drag::SliderScale;
 use craft_geom::PathData;
 use serde_json::{Map, Value, json};
@@ -42,6 +42,9 @@ const AXES: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// Simplify's tolerance when the dialog opens from the menu, in points.
 const DEFAULT_TOLERANCE: f64 = 1.0;
+
+/// Offset Path's Miter Limit range: the command clamps a limit to it.
+const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 // PLAN: the save-key prefix is assumed.
 /// The Simplify settings kept by "Open this dialog with these settings next time" (`None` when unticked).
@@ -235,18 +238,31 @@ pub(crate) fn split_fields(width: f64, height: f64) -> DialogFields {
     f
 }
 
-/// One cell of Split Into Grid's grid: a labelled number field. A count (`lengths` is `None`) is a whole number;
-/// the others are lengths. A cell whose visible label repeats another's carries its axis in its name, so the visible
-/// label only describes it. Returns the value typed this pass, or the value a canceled typing gives back.
-fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, lengths: Option<LengthUnits>) -> Option<f64> {
+/// What one of Split Into Grid's fields holds.
+#[derive(Clone, Copy)]
+enum CellKind {
+    /// A number of rows or columns: a whole number from 1 to 500.
+    Count,
+    /// A row's height or a column's width, in these units. A size of 0 or less makes OK show the command's error.
+    Size(LengthUnits),
+    /// A gutter or a total, in these units: never negative.
+    Distance(LengthUnits),
+}
+
+/// One cell of Split Into Grid's grid: a labelled number field with step arrows. A plain or Alt click on a count's
+/// arrow steps it by 1. A cell whose visible label repeats another's carries its axis in its name, so the visible
+/// label only describes it. Returns the value typed or stepped this pass, or the value a canceled typing gives back.
+fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, kind: CellKind) -> Option<f64> {
     let role = if describes { FieldLabelRole::Describes } else { FieldLabelRole::Names };
     let mut edited = None;
     Field::new(label).side(SideLabel::new().role(role)).id_salt(name.as_str()).show(ui, |ui, _| {
         let bind = Bind::given(Some(value));
-        let out: NumberOutput = match lengths {
-            Some(l) => NumberField::length(name.clone(), bind, l).show(ui),
-            None => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).show(ui),
+        let field = match kind {
+            CellKind::Count => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).step(1.0).whole_steps(),
+            CellKind::Size(l) => NumberField::length(name.clone(), bind, l),
+            CellKind::Distance(l) => NumberField::length(name.clone(), bind, l).range(0.0..=f64::MAX),
         };
+        let out: NumberOutput = field.step_arrows(StepArrows::Leading).show(ui);
         edited = out.edit.events.landed().copied().flatten();
     });
     edited
@@ -254,7 +270,7 @@ fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, v
 
 /// Split Into Grid's fields: the rows on the left and the columns on the right, each with its number, size, gutter
 /// and total. The size of a row or column is what the total leaves each of them after the gutters, so it follows the
-/// other three; typing it sets the total.
+/// other three; typing or stepping it sets the total.
 fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> egui::Response {
     let axes = [
         ("rows", tl!("Rows:"), tl!("Height:"), "rowGutter", "totalHeight", 2.0),
@@ -267,7 +283,7 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
         let mut f = before.clone();
         for (number, label, _, _, _, default) in axes {
             let n = f.number(number).unwrap_or(default);
-            if let Some(v) = cell(ui, label, label.to_string(), false, n, None) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, n, CellKind::Count) {
                 f.set(number, v);
             }
         }
@@ -275,19 +291,19 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
             let n = f.number(number).unwrap_or(default).max(1.0);
             let gaps = f.number(gutter).unwrap_or(0.0) * (n - 1.0);
             let size = (f.number(total).unwrap_or(0.0) - gaps) / n;
-            if let Some(v) = cell(ui, label, label.to_string(), false, size, Some(lengths)) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, size, CellKind::Size(lengths)) {
                 f.set(total, n * v + gaps);
             }
         }
         for (_, axis, _, gutter, _, _) in axes {
             let label = tl!("Gutter:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(gutter).unwrap_or(0.0), Some(lengths)) {
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(gutter).unwrap_or(0.0), CellKind::Distance(lengths)) {
                 f.set(gutter, v);
             }
         }
         for (_, axis, _, _, total, _) in axes {
             let label = tl!("Total:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(total).unwrap_or(0.0), Some(lengths)) {
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(total).unwrap_or(0.0), CellKind::Distance(lengths)) {
                 f.set(total, v);
             }
         }
@@ -317,7 +333,7 @@ fn split_rows(lengths: LengthUnits) -> Vec<Param> {
 fn simplify_rows(lengths: LengthUnits, tolerance: f64) -> Vec<Param> {
     let check = |key: &str, label: &'static str| Param::new(key, label, ParamKind::bool(false));
     vec![
-        Param::number("tolerance", tl!("Tolerance:"), tolerance, 0.1, 3).bounds(Some(0.0), None).length(lengths),
+        Param::number("tolerance", tl!("Tolerance:"), tolerance, 0.1, 3).bounds(Some(0.0), None).length(lengths).step_arrows(StepArrows::Leading),
         Param::new("angleThreshold", tl!("Corner Point Angle Threshold:"), ParamKind::range(0.0, 180.0, ANGLE_THRESHOLD, SliderScale::Linear))
             .unit(UnitKind::Degrees),
         check("straightLines", tl!("Convert to Straight Lines")),
@@ -337,7 +353,15 @@ fn rows(op: PathOp, opening: &Map<String, Value>, lengths: LengthUnits) -> Vec<P
     match op {
         PathOp::Average => form::grid_params("average", opening, lengths),
         PathOp::AverageJoin => join_rows(),
-        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths),
+        // Offset and Miter Limit get step arrows; the Joins dropdown ignores them. Miter Limit stays in 1 to 500, the
+        // range the command reads.
+        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths)
+            .into_iter()
+            .map(|row| {
+                let row = row.step_arrows(StepArrows::Leading);
+                if row.key == "miterLimit" { row.bounds(Some(MITER_LIMITS.0), Some(MITER_LIMITS.1)) } else { row }
+            })
+            .collect(),
         PathOp::Simplify => simplify_rows(lengths, DEFAULT_TOLERANCE),
     }
 }
@@ -1063,5 +1087,228 @@ mod preview_document_tests {
         app.run("document.activate", json!({"index": 0})).unwrap();
         assert!(confirm(&mut app));
         assert_eq!(app.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod step_arrow_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use craft::ui::contract::Role;
+    use craft::ui::text::NumberField;
+    use egui::{Key, Modifiers};
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::*;
+    use crate::tests::{panel_harness::Panel, picks::dialogs};
+
+    /// A panel drawing the dialogs over a document with one rectangle selected.
+    fn panel() -> Panel {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 112, "height": 62})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        panel
+    }
+
+    fn split_fields(panel: &Panel) -> DialogFields {
+        let app = panel.app();
+        let id = app.object_dialogs.split.as_ref().map(|s| s.id).unwrap_or_else(|| panic!("Split Into Grid is open"));
+        dialog_state(&app, id).map(|(_, f)| f).unwrap_or_else(|| panic!("Split Into Grid has fields"))
+    }
+
+    fn path_fields(panel: &Panel, op: PathOp) -> DialogFields {
+        let app = panel.app();
+        let id = app.object_dialogs.path.iter().find(|r| r.op == op).map(|r| r.id).unwrap_or_else(|| panic!("the dialog is open"));
+        dialog_state(&app, id).map(|(_, f)| f).unwrap_or_else(|| panic!("the dialog has fields"))
+    }
+
+    #[test]
+    fn split_into_grid_rows_and_columns_step_by_whole_numbers() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::NONE);
+        let f = split_fields(&panel);
+        assert_eq!(f.number("rows"), Some(3.0));
+        assert_eq!(f.number("totalHeight"), Some(62.0), "stepping Rows keeps the total");
+
+        panel.click_part("Columns:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("columns"), Some(1.0));
+        panel.click_part("Columns:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("columns"), Some(1.0), "Columns stops at 1");
+
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::ALT);
+        assert_eq!(split_fields(&panel).number("rows"), Some(4.0), "Alt steps a count by a whole row");
+
+        crate::dialogs::tests::set(&mut panel.app(), "rows", json!(500.0));
+        panel.frame();
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("rows"), Some(500.0), "Rows stops at 500");
+    }
+
+    #[test]
+    fn split_into_grid_gutter_and_total_arrows_stop_at_zero() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        crate::dialogs::tests::set(&mut panel.app(), "columnGutter", json!(0.0));
+        crate::dialogs::tests::set(&mut panel.app(), "totalHeight", json!(0.0));
+        panel.frame();
+        assert_eq!(split_fields(&panel).number("columnGutter"), Some(0.0));
+
+        panel.click_part("Columns: Gutter:", NumberField::STEP_DOWN, Modifiers::NONE);
+        panel.click_part("Rows: Total:", NumberField::STEP_DOWN, Modifiers::NONE);
+
+        let f = split_fields(&panel);
+        assert_eq!(f.number("columnGutter"), Some(0.0), "a gutter is never negative");
+        assert_eq!(f.number("totalHeight"), Some(0.0), "a total is never negative");
+    }
+
+    #[test]
+    fn split_into_grid_ok_refuses_a_height_stepped_to_zero() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        // Two rows 1 pt high with the 12 pt gutter between them.
+        crate::dialogs::tests::set(&mut panel.app(), "totalHeight", json!(14.0));
+        panel.frame();
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+
+        panel.click_part("Height:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("totalHeight"), Some(12.0), "the step leaves the rows no height");
+        panel.click("OK");
+
+        let app = panel.app();
+        assert!(app.object_dialogs.split.is_some(), "the dialog stays open with the error");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the selection is not split");
+    }
+
+    #[test]
+    fn canceling_split_into_grid_height_restores_a_nonpositive_size() {
+        let before = super::split_fields(112.0, 10.0);
+        let gaps = before.number("rowGutter").unwrap() * (before.number("rows").unwrap() - 1.0);
+        let total = before.number("totalHeight").unwrap();
+        assert!(total < gaps, "the initial height is negative");
+
+        // Draw the grid directly so Escape reaches the field without closing the hosted dialog.
+        let fields = Rc::new(RefCell::new(before));
+        let shown = Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = Panel::showing(app, move |app, ui| {
+            split_grid(ui, &mut shown.borrow_mut(), crate::canvas::general_lengths(app));
+        });
+        panel.click_role("Height:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("4 pt");
+        assert!(fields.borrow().number("totalHeight").unwrap() > gaps, "typing gives the rows a positive height");
+
+        panel.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(fields.borrow().number("totalHeight"), Some(total));
+    }
+
+    #[test]
+    fn offset_path_miter_limit_arrow_stops_at_one() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.offsetPath", json!({}));
+        panel.frame();
+        crate::dialogs::tests::set(&mut panel.app(), "miterLimit", json!(1.0));
+        panel.frame();
+
+        panel.click_part("Miter Limit", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(1.0));
+
+        crate::dialogs::tests::set(&mut panel.app(), "miterLimit", json!(500.0));
+        panel.frame();
+        panel.click_part("Miter Limit", NumberField::STEP_UP, Modifiers::NONE);
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(500.0));
+    }
+
+    #[test]
+    fn split_into_grid_column_width_row_gutter_and_column_total_have_arrows() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+
+        panel.click_part("Width:", NumberField::STEP_UP, Modifiers::NONE);
+        let widened = split_fields(&panel);
+        assert!(widened.number("totalWidth").unwrap() > before.number("totalWidth").unwrap());
+        assert_eq!(widened.number("totalHeight"), before.number("totalHeight"));
+
+        panel.click_part("Rows: Gutter:", NumberField::STEP_UP, Modifiers::NONE);
+        panel.click_part("Columns: Total:", NumberField::STEP_DOWN, Modifiers::NONE);
+        let after = split_fields(&panel);
+        assert!(after.number("rowGutter").unwrap() > before.number("rowGutter").unwrap());
+        assert_eq!(after.number("columnGutter"), before.number("columnGutter"));
+        assert!(after.number("totalWidth").unwrap() < widened.number("totalWidth").unwrap());
+        assert_eq!(after.number("totalHeight"), before.number("totalHeight"));
+    }
+
+    #[test]
+    fn split_into_grid_size_arrow_sets_the_total() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+        let (rows, gutter, total) = (before.number("rows").unwrap(), before.number("rowGutter").unwrap(), before.number("totalHeight").unwrap());
+        let size = (total - gutter * (rows - 1.0)) / rows;
+
+        panel.click_part("Height:", NumberField::STEP_UP, Modifiers::NONE);
+
+        let after = split_fields(&panel);
+        let new_total = after.number("totalHeight").unwrap();
+        let new_size = (new_total - gutter * (rows - 1.0)) / rows;
+        assert!(new_size > size, "the row height grew from {size} to {new_size}");
+        assert_eq!(after.number("rows"), Some(rows));
+        assert_eq!(after.number("rowGutter"), Some(gutter));
+    }
+
+    #[test]
+    fn split_into_grid_gutter_and_total_have_arrows() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+
+        panel.click_part("Columns: Gutter:", NumberField::STEP_DOWN, Modifiers::NONE);
+        panel.click_part("Rows: Total:", NumberField::STEP_UP, Modifiers::NONE);
+
+        let after = split_fields(&panel);
+        assert!(after.number("columnGutter").unwrap() < before.number("columnGutter").unwrap());
+        assert!(after.number("totalHeight").unwrap() > before.number("totalHeight").unwrap());
+        assert_eq!(after.number("totalWidth"), before.number("totalWidth"));
+    }
+
+    #[test]
+    fn simplify_tolerance_has_step_arrows() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.simplify", json!({}));
+        crate::dialogs::simplify_slider::more_options(&mut panel.app()).unwrap();
+        panel.frame();
+        let before = path_fields(&panel, PathOp::Simplify).number("tolerance").unwrap();
+
+        panel.click_part("Tolerance", NumberField::STEP_UP, Modifiers::NONE);
+
+        assert!(path_fields(&panel, PathOp::Simplify).number("tolerance").unwrap() > before);
+    }
+
+    #[test]
+    fn offset_path_offset_and_miter_limit_have_step_arrows() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.offsetPath", json!({}));
+        panel.frame();
+        let before = path_fields(&panel, PathOp::OffsetPath);
+
+        panel.click_part("Offset", NumberField::STEP_UP, Modifiers::NONE);
+        panel.click_part("Miter Limit", NumberField::STEP_DOWN, Modifiers::NONE);
+
+        let after = path_fields(&panel, PathOp::OffsetPath);
+        assert!(after.number("offset").unwrap() > before.number("offset").unwrap());
+        assert!(after.number("miterLimit").unwrap() < before.number("miterLimit").unwrap());
     }
 }

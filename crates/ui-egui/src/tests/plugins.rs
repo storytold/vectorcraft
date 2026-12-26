@@ -647,6 +647,8 @@ fn placed_commands_of_a_live_effect_and_a_clashing_label() {
 /// Every menu a manifest's `menu` may name is a built-in menu of the menu bar, so a command placed
 /// there is never left in its plug-in's submenu while Keyboard Shortcuts lists it under that menu.
 #[test]
+// test-lint: allow census a place the menu bar lacks is the fault this looks for, whichever place it is
+// test-lint: allow only-weak the search walks the menu bar by each segment's title, so a found menu is the named one
 fn every_menu_a_plugin_may_name_is_in_the_menu_bar() {
     fn find<'a>(items: &'a [menus::Node], label: &str) -> Option<&'a [menus::Node]> {
         items.iter().find_map(|it| match it {
@@ -678,12 +680,10 @@ fn engine_commands_with_two_labels_are_known_to_the_engine() {
     }
 }
 
-/// Every item of a menu a plug-in command may be placed in, other than an engine command of that
-/// menu, is in the engine's `DESKTOP_MENU_ITEMS` with both of its labels, so a placed plug-in
-/// command that reads like it stays in its plug-in's submenu without the desktop app too.
+/// Check that the engine reserves the labels of built-in items in menus that accept plug-in commands.
 #[test]
 fn desktop_items_of_placeable_menus_are_known_to_the_engine() {
-    use vectorcraft_engine::cmd::plugin::{DESKTOP_MENU_ITEMS, SWITCHING_LABELS, other_state};
+    use vectorcraft_engine::cmd::plugin::{DESKTOP_MENU_ITEMS, SWITCHING_LABELS, WEB_MENU_ITEMS, other_state};
     let key = |l: &str| l.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let tree = menus::menu_tree();
     let mut missing = Vec::new();
@@ -707,9 +707,12 @@ fn desktop_items_of_placeable_menus_are_known_to_the_engine() {
             })
         };
         for it in items {
-            let label = match it {
-                menus::Node::Item(i) if !menus::lists_plugin(&i.command.id, &i.command.params) => i.label.as_str(),
-                menus::Node::Submenu { label, children, .. } if !menus::holds_plugin_commands(children) => label.as_str(),
+            let (label, reserved) = match it {
+                menus::Node::Item(i) if !menus::lists_plugin(&i.command.id, &i.command.params) => {
+                    let reserved = if i.platforms == craft::menu::Platforms::WEB { WEB_MENU_ITEMS } else { DESKTOP_MENU_ITEMS };
+                    (i.label.as_str(), reserved)
+                }
+                menus::Node::Submenu { label, children, .. } if !menus::holds_plugin_commands(children) => (label.as_str(), DESKTOP_MENU_ITEMS),
                 _ => continue,
             };
             let mut labels = vec![label.to_string()];
@@ -717,7 +720,7 @@ fn desktop_items_of_placeable_menus_are_known_to_the_engine() {
                 labels.extend(other_state(label));
             }
             for l in labels {
-                let known = DESKTOP_MENU_ITEMS.iter().any(|(path, d)| path == place && key(d) == key(&l));
+                let known = reserved.iter().any(|(path, d)| path == place && key(d) == key(&l));
                 if !engine_reads(&l) && !known && !missing.contains(&(place, l.clone())) {
                     missing.push((place, l));
                 }
@@ -725,7 +728,7 @@ fn desktop_items_of_placeable_menus_are_known_to_the_engine() {
         }
     }
     let rows: Vec<String> = missing.iter().map(|(place, l)| format!("    (&{place:?}, {l:?}),")).collect();
-    assert!(missing.is_empty(), "missing from DESKTOP_MENU_ITEMS:\n{}", rows.join("\n"));
+    assert!(missing.is_empty(), "missing from the engine's reserved menu labels:\n{}", rows.join("\n"));
 }
 
 /// A filter at API level 2 named Ctx whose commands are `commands` (a JSON list): each adds a

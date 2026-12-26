@@ -1,0 +1,1 @@
+Type > Create Font reports a thin contour whose direction reverses when a variable OTF export rounds its points to whole font units. TTF, WOFF and WOFF2 exports report a weight master whose rounded contour winds the other way from the regular glyph's.

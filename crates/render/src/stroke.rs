@@ -4,7 +4,8 @@
 use crate::effects;
 use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Vec2};
 use craft_geom::BezPath;
-use vectorcraft_doc::StrokeLayer;
+use craft_geom::bez::has_length;
+use vectorcraft_doc::{StrokeAlign, StrokeLayer};
 
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
 /// For strokes narrower than four times the raster tolerance, fit and preflatten the
@@ -20,11 +21,11 @@ pub(crate) fn outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) ->
     }
     // Closed endpoint rounding must not consume a substantial part of a subpixel band.
     let fine = (tol / 8.0).min(width / 32.0).max(1e-4);
-    if let Some(lines) = thin_line(line, st, width)
+    if let Some((lines, starts)) = thin_line(line, st, width)
         && (!effects::stroke::trims_inner_lobes()
             || !effects::stroke::may_have_inner_lobe(line, st, width)
             || !effects::stroke::has_inner_lobe(line, st, width, fine))
-        && let Some(band) = thin_band(&lines, &corners(line), st, width, fine)
+        && let Some(band) = thin_band(&lines, &corners(line, &starts, st, width), st, width, fine)
     {
         return band;
     }
@@ -44,22 +45,29 @@ const THIN_CHORD: f64 = 1.0 / 6.0;
 const THIN_SMOOTH: f64 = 0.8;
 
 /// `line` with all its curves drawn as lines within about [`THIN_CHORD`] of `width` of them, for a
-/// stroke `st` narrower than four raster tolerances ([`outline`]). `None` for a stroke with a width
-/// profile or dashes, for a line with no curves, and when a curve can't be drawn as lines
-/// ([`lines`]).
-fn thin_line(line: &BezPath, st: &StrokeLayer, width: f64) -> Option<BezPath> {
+/// stroke `st` narrower than four raster tolerances ([`outline`]), and the element that each of its
+/// segments starts at. `None` for a stroke with a width profile or dashes, for a line with no curves,
+/// and when a curve can't be drawn as lines ([`lines`]).
+fn thin_line(line: &BezPath, st: &StrokeLayer, width: f64) -> Option<(BezPath, Vec<usize>)> {
     if st.profile.is_some() || st.dash.is_some() || !(width > 0.0 && width.is_finite()) {
         return None;
     }
-    let lines = lines(line, 0.0, width * THIN_CHORD)?;
-    lines.elements().iter().all(|el| !matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).then_some(lines)
+    let (lines, starts) = lines(line, 0.0, width * THIN_CHORD)?;
+    lines.elements().iter().all(|el| !matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).then_some((lines, starts))
 }
 
-/// The points where `line` has a corner: where two of its segments meet with tangents that are not
-/// in line ([`SMOOTH`]), or where a segment has no direction there. One list for each subpath, in
-/// order, each sorted by [`point_order`]. [`draw_sub`] leaves these points where they are, so the
-/// lines a curve is drawn with have each corner at the same point, and draws one subpath for each.
-fn corners(line: &BezPath) -> Vec<Vec<Point>> {
+/// A corner of a path drawn as lines: which element of the lines ([`corners`]) or which point of a
+/// subpath ([`band_sub`]) it is at, and the tip of the stroke's miter there. The tip is `None` when
+/// the stroke has another join, or the miter limit bevels the corner.
+type Corner = (usize, Option<Point>);
+
+/// The corners of `line` for stroke `st` drawn at `width`, in order: where two of its segments with
+/// length meet with tangents that are not in line ([`SMOOTH`]). `starts` holds the element of the
+/// lines `line` is drawn with that each of its segments starts at ([`lines`]). The miter tips follow
+/// the segments' tangents, as those of a wider stroke and of the stroke's bounds do
+/// ([`StrokeLayer::miter_tip`]). The lines a curve is drawn with can meet at a sharper angle, and
+/// their miter would reach past those bounds.
+fn corners(line: &BezPath, starts: &[usize], st: &StrokeLayer, width: f64) -> Vec<Corner> {
     let tangents = |seg: PathSeg| {
         let c = match seg {
             PathSeg::Line(l) => CubicBez::new(l.p0, l.p0, l.p1, l.p1),
@@ -67,53 +75,46 @@ fn corners(line: &BezPath) -> Vec<Vec<Point>> {
         };
         Some((start_tangent(&c)?, end_tangent(&c)?))
     };
+    let drawn = StrokeLayer { width, align: StrokeAlign::Center, ..st.clone() };
     let mut out = Vec::new();
+    let mut starts = starts.iter();
     // A span of `f64::INFINITY` gives every segment no steps: only the segments are wanted.
     for sub in subpaths(line.elements(), f64::INFINITY, 1.0).unwrap_or_default() {
-        let mut here = Vec::new();
-        let n = sub.segs.len();
-        let first = if sub.closed { 0 } else { 1 };
-        for i in first..n {
-            let before = if i == 0 { n - 1 } else { i - 1 };
-            let (Some((a, _)), Some((b, _))) = (sub.segs.get(before), sub.segs.get(i)) else { continue };
-            let smooth = match (tangents(*a).map(|t| t.1), tangents(*b).map(|t| t.0)) {
+        let segs: Vec<(PathSeg, usize)> = sub.segs.iter().zip(starts.by_ref()).map(|((s, _), &at)| (*s, at)).filter(|(s, _)| has_length(s)).collect();
+        let mut before = if sub.closed { segs.last().map(|(s, _)| *s) } else { None };
+        for (b, at) in segs {
+            let Some(a) = before.replace(b) else { continue };
+            let smooth = match (tangents(a).map(|t| t.1), tangents(b).map(|t| t.0)) {
                 (Some(u), Some(v)) => u.dot(v) > 0.0 && u.cross(v).abs() <= SMOOTH * u.hypot() * v.hypot(),
                 _ => false,
             };
             if !smooth {
-                here.push(b.start());
+                out.push((at, drawn.miter_tip(false, &a, &b)));
             }
         }
-        here.sort_by(point_order);
-        out.push(here);
     }
     out
-}
-
-/// Points in order of `x`, then `y` ([`corners`]).
-fn point_order(a: &Point, b: &Point) -> std::cmp::Ordering {
-    a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y))
 }
 
 /// The outline of stroke `st` at `width` along `lines`, a path of lines only ([`thin_line`]), to fill
 /// with the non-zero rule. Each side of each line is offset by half the width. Where two lines meet
 /// at a small angle ([`THIN_SMOOTH`]) both sides go to where the offsets cross. Elsewhere the
-/// stroke's join is drawn at the corners of the same subpath of the path (`corners`, one list for
-/// each subpath of `lines`, [`corners`]) and a round join where the lines a
-/// curve is drawn with meet. An open subpath ends in the stroke's caps, with round parts drawn as
-/// lines within `fine` of their arcs. `None` when a subpath has fewer than two distinct points or a
-/// point that isn't finite, or is closed and no wider or taller than the stroke: those take
-/// [`effects::stroke::line_outline`].
-fn thin_band(lines: &BezPath, corners: &[Vec<Point>], st: &StrokeLayer, width: f64, fine: f64) -> Option<BezPath> {
+/// stroke's join is drawn at the path's corners (`corners`, by the elements of `lines`, [`corners`])
+/// and a round join where the lines a curve is drawn with meet. An open subpath ends in the stroke's
+/// caps, with round parts drawn as lines within `fine` of their arcs. `None` when a subpath has fewer
+/// than two distinct points or a point that isn't finite, or is closed and no wider or taller than
+/// the stroke: those take [`effects::stroke::line_outline`].
+fn thin_band(lines: &BezPath, corners: &[Corner], st: &StrokeLayer, width: f64, fine: f64) -> Option<BezPath> {
     let h = width / 2.0;
     // The angle between two points of an arc of radius `h` drawn as lines within `fine` of it.
     let step = 2.0 * (1.0 - (fine / h).min(1.0)).acos().max(1e-3);
     let mut out = BezPath::new();
     let mut pts: Vec<Point> = Vec::new();
     let mut closed = false;
-    // The subpath being read; `None` before the first move.
-    let mut sub: Option<usize> = None;
-    let flush = |pts: &mut Vec<Point>, closed: bool, sub: Option<usize>, out: &mut BezPath| -> Option<()> {
+    // The corners not reached yet, and those of the subpath being read, by the points in `pts`.
+    let mut ahead = corners.iter().peekable();
+    let mut here: Vec<Corner> = Vec::new();
+    let flush = |pts: &mut Vec<Point>, here: &mut Vec<Corner>, closed: bool, out: &mut BezPath| -> Option<()> {
         if pts.is_empty() {
             return Some(());
         }
@@ -130,15 +131,15 @@ fn thin_band(lines: &BezPath, corners: &[Vec<Point>], st: &StrokeLayer, width: f
                 return None;
             }
         }
-        band_sub(out, pts, corners.get(sub?)?, closed, st, h, step);
+        band_sub(out, pts, here, closed, st, h, step);
         pts.clear();
+        here.clear();
         Some(())
     };
-    for el in lines.elements() {
+    for (i, el) in lines.elements().iter().enumerate() {
         match *el {
             PathEl::MoveTo(p) => {
-                flush(&mut pts, closed, sub, &mut out)?;
-                sub = Some(sub.map_or(0, |s| s + 1));
+                flush(&mut pts, &mut here, closed, &mut out)?;
                 closed = false;
                 pts.push(p);
             }
@@ -150,8 +151,11 @@ fn thin_band(lines: &BezPath, corners: &[Vec<Point>], st: &StrokeLayer, width: f
             PathEl::ClosePath => closed = true,
             PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
         }
+        while let Some(&(_, tip)) = ahead.next_if(|(at, _)| *at <= i) {
+            here.push((pts.len().saturating_sub(1), tip));
+        }
     }
-    flush(&mut pts, closed, sub, &mut out)?;
+    flush(&mut pts, &mut here, closed, &mut out)?;
     Some(out)
 }
 
@@ -160,8 +164,8 @@ fn thin_band(lines: &BezPath, corners: &[Vec<Point>], st: &StrokeLayer, width: f
 /// the end cap, its right side backward and the start cap; for a closed one its left side and its
 /// right side backward, as two contours. `h` is half the width and `step` the angle between the
 /// points of a round join or cap. A sharp turn takes the stroke's join at one of this subpath's
-/// `corners` (sorted by [`point_order`]) and a round join elsewhere.
-fn band_sub(out: &mut BezPath, pts: &[Point], corners: &[Point], closed: bool, st: &StrokeLayer, h: f64, step: f64) {
+/// `corners`, in the order of `pts`, and a round join elsewhere.
+fn band_sub(out: &mut BezPath, pts: &[Point], corners: &[Corner], closed: bool, st: &StrokeLayer, h: f64, step: f64) {
     use vectorcraft_doc::{LineCap, LineJoin};
     let n = pts.len();
     let chords = if closed { n } else { n - 1 };
@@ -179,7 +183,16 @@ fn band_sub(out: &mut BezPath, pts: &[Point], corners: &[Point], closed: bool, s
         }
     };
     let (mut left, mut right) = (Vec::with_capacity(n + 2), Vec::with_capacity(n + 2));
-    let join = |left: &mut Vec<Point>, right: &mut Vec<Point>, p: Point, ua: Vec2, ub: Vec2| {
+    // The corner at point `i`, asked for in order.
+    let mut ahead = corners.iter().peekable();
+    let mut corner = |i: usize| {
+        let mut found = None;
+        while let Some(&(_, tip)) = ahead.next_if(|(at, _)| *at <= i) {
+            found = Some(tip);
+        }
+        found
+    };
+    let join = |left: &mut Vec<Point>, right: &mut Vec<Point>, p: Point, corner: Option<Option<Point>>, ua: Vec2, ub: Vec2| {
         let (na, nb) = (norm(ua) * h, norm(ub) * h);
         let (cross, dot) = (ua.cross(ub), ua.dot(ub));
         // Where the offsets of the two lines cross, on the right side; the left one is opposite.
@@ -197,17 +210,20 @@ fn band_sub(out: &mut BezPath, pts: &[Point], corners: &[Point], closed: bool, s
         outer.push(p + na * sign);
         // Only the path's corners take the stroke's join; where the lines of a curve turn sharply
         // the stroke along the curve is round.
-        let kind = if corners.binary_search_by(|c| point_order(c, &p)).is_ok() { st.join } else { LineJoin::Round };
-        match kind {
-            LineJoin::Miter if 2.0 < (1.0 + dot) * st.miter_limit.powi(2) => outer.push(p + miter * sign),
-            LineJoin::Round => arc(outer, p, na * sign, cross.atan2(dot)),
-            LineJoin::Miter | LineJoin::Bevel => {}
+        match corner {
+            // The tip lies ahead of the lines' turn. One that very tight curves put to its side or
+            // behind it would cut a hole into the band.
+            Some(tip) if st.join != LineJoin::Round => {
+                let ahead = ua - ub;
+                outer.extend(tip.filter(|&tip| (tip - p).dot(ahead) > h * ahead.hypot()));
+            }
+            _ => arc(outer, p, na * sign, cross.atan2(dot)),
         }
         outer.push(p + nb * sign);
     };
     if closed {
         for (i, &p) in pts.iter().enumerate() {
-            join(&mut left, &mut right, p, dir(i + n - 1), dir(i));
+            join(&mut left, &mut right, p, corner(i), dir(i + n - 1), dir(i));
         }
         contour(out, left.iter().copied());
         contour(out, right.iter().rev().copied());
@@ -218,7 +234,7 @@ fn band_sub(out: &mut BezPath, pts: &[Point], corners: &[Point], closed: bool, s
     left.push(pts[0] - norm(first) * h - square(first));
     right.push(pts[0] + norm(first) * h - square(first));
     for (i, &p) in pts.iter().enumerate().take(chords).skip(1) {
-        join(&mut left, &mut right, p, dir(i - 1), dir(i));
+        join(&mut left, &mut right, p, corner(i), dir(i - 1), dir(i));
     }
     let end = pts[n - 1];
     left.push(end - norm(last) * h + square(last));
@@ -288,7 +304,7 @@ pub(crate) fn wide(outline: BezPath, width: f64, tol: f64) -> BezPath {
     if !(tol > 0.0 && tol.is_finite() && width >= tol * WIDE) {
         return outline;
     }
-    lines(&outline, tol * SPAN, tol * CHORD).unwrap_or(outline)
+    lines(&outline, tol * SPAN, tol * CHORD).map_or(outline, |(lines, _)| lines)
 }
 
 /// One subpath: where it starts, its segments, each with the most steps it is drawn with as lines
@@ -300,9 +316,11 @@ struct Sub {
 }
 
 /// `path` with its curves whose control points span at least `span` across or down drawn as lines
-/// within about `chord` of them ([`wide`], [`thin_line`]); `None` when it has no such curve, would
-/// take more than [`MAX_LINES`] lines, or does not start each subpath with a move.
-fn lines(path: &BezPath, span: f64, chord: f64) -> Option<BezPath> {
+/// within about `chord` of them ([`wide`], [`thin_line`]), and the element of the result that ends
+/// where each segment of `path` starts ([`subpaths`], every subpath's in one list); `None` when it
+/// has no such curve, would take more than [`MAX_LINES`] lines, or does not start each subpath with a
+/// move.
+fn lines(path: &BezPath, span: f64, chord: f64) -> Option<(BezPath, Vec<usize>)> {
     let subs = subpaths(path.elements(), span, chord)?;
     let mut total = 0usize;
     for (_, steps) in subs.iter().flat_map(|s| &s.segs) {
@@ -313,11 +331,11 @@ fn lines(path: &BezPath, span: f64, chord: f64) -> Option<BezPath> {
     if total == 0 || total > MAX_LINES {
         return None;
     }
-    let mut out = BezPath::new();
+    let (mut out, mut starts) = (BezPath::new(), Vec::new());
     for sub in &subs {
-        draw_sub(&mut out, sub, chord);
+        draw_sub(&mut out, &mut starts, sub, chord);
     }
-    Some(out)
+    Some((out, starts))
 }
 
 /// The subpaths of `els`, each segment with its steps ([`steps`]). A close adds a line back to the
@@ -545,8 +563,9 @@ struct Drawn {
 }
 
 /// Draws `sub` into `out`, its curves with steps as lines ([`wide`]) with chords within about
-/// `chord` of them, and its other segments as they are.
-fn draw_sub(out: &mut BezPath, sub: &Sub, chord: f64) {
+/// `chord` of them, and its other segments as they are. Adds the element of `out` that each segment
+/// starts at to `starts`. A curve whose points all coincide draws nothing.
+fn draw_sub(out: &mut BezPath, starts: &mut Vec<usize>, sub: &Sub, chord: f64) {
     let n = sub.segs.len();
     let curve = |i: usize| sub.segs.get(i).filter(|(_, steps)| *steps > 0).and_then(|(s, _)| cubic(*s));
     // Whether segment `i` starts where the one before it ends, both drawn as lines and meeting
@@ -589,8 +608,11 @@ fn draw_sub(out: &mut BezPath, sub: &Sub, chord: f64) {
     };
     out.move_to(sub.start + moved(0));
     for (i, (seg, _)) in sub.segs.iter().enumerate() {
+        starts.push(out.elements().len().saturating_sub(1));
         let end = seg.end() + moved((i + 1) % n);
         match (drawn.get(i).and_then(Option::as_ref), seg) {
+            // The points on it would differ from its ends by rounding, and turn there.
+            (Some(_), seg) if !has_length(seg) => {}
             (Some(d), _) => draw_lines(out, d, end),
             (None, PathSeg::Line(_)) => out.line_to(end),
             (None, PathSeg::Quad(q)) => out.quad_to(q.p1, end),

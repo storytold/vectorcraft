@@ -191,9 +191,7 @@ fn by_link_status(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.select(|_, sel| {
         if add {
-            for id in &picked {
-                sel.add(*id);
-            }
+            sel.add_all(picked.iter().copied());
         } else {
             sel.set(picked.iter().copied());
         }

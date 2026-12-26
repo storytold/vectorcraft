@@ -6,7 +6,7 @@ use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, export};
+use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
     Document::new(400.0, 300.0)
@@ -96,6 +96,29 @@ fn position_is_from_the_artboard_whose_edge_holds_the_center() {
     }
 }
 
+/// A rule written as a picture is positioned from the artboard that holds the center of the art
+/// without brush art, also when the center of the picture is on another one.
+#[test]
+fn a_picture_is_positioned_from_the_artboard_of_its_object() {
+    let mut d = doc();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(400.0, 0.0, 800.0, 300.0);
+    d.artboards.push(second);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(370.0, 100.0), Point::new(370.0, 140.0)), look);
+    let id = add(&mut d, line);
+
+    let opts = CssOptions { position: true, rasterize: true, ..CssOptions::default() };
+    let picture = Rect::new(340.0, 100.0, 480.0, 140.0);
+    // The second art is moved to the other artboard by an effect.
+    for (art, left) in [(Rect::new(369.0, 100.0, 371.0, 140.0), "340px"), (Rect::new(469.0, 100.0, 471.0, 140.0), "-60px")] {
+        let sheet = css_rules_with(&d, &[id], &opts, &|_| Some((picture, art)));
+        let r = &sheet.rules[0];
+        assert!(r.image.is_some(), "{r:?}");
+        assert_eq!(prop(r, "left"), Some(left), "{art:?}");
+    }
+}
+
 #[test]
 fn live_corners_give_per_corner_radii_and_only_round_ones() {
     let mut d = doc();
@@ -125,7 +148,7 @@ fn ellipses_round_fully_and_options_change_units_and_names() {
     let mut e =
         Node::path(d.alloc_id(), shapes::ellipse(Rect::new(0.0, 0.0, 72.0, 36.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     if let NodeKind::Path { live, .. } = &mut e.kind {
-        *live = Some(Box::new(LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY }));
+        *live = Some(Box::new(LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 }));
     }
     let e = add(&mut d, e);
     let a = rect(&mut d, (0.0, 0.0, 10.0, 10.0), 0.0);
@@ -146,6 +169,23 @@ fn ellipses_round_fully_and_options_change_units_and_names() {
     // No dimensions: no width or height.
     let r = one(&d, a, &CssOptions { dimensions: false, ..CssOptions::default() });
     assert!(prop(&r, "width").is_none() && prop(&r, "height").is_none());
+}
+
+/// A live ellipse of more than 4 anchors is a border radius of 50%, as one of 4 is. The curves of 3
+/// anchors stray from the ellipse that draws, so it is art CSS can't draw.
+#[test]
+fn a_live_ellipse_of_few_anchors_is_no_border_radius() {
+    for (anchors, round) in [(3, false), (8, true)] {
+        let mut d = doc();
+        let shape = LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors };
+        let mut e = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { live, .. } = &mut e.kind {
+            *live = Some(Box::new(shape));
+        }
+        let e = add(&mut d, e);
+        let r = one(&d, e, &CssOptions::default());
+        assert_eq!((prop(&r, "border-radius"), r.unsupported.is_none()), (round.then_some("50%"), round), "{anchors}: {r:?}");
+    }
 }
 
 /// Type whose font size measures the cap height gives the em size it is drawn at: 14 pt measuring
@@ -433,6 +473,21 @@ fn shadows_and_unsupported_art() {
     assert_eq!(r.image.as_deref(), Some("path.png"));
     assert_eq!(prop(&r, "background-image"), Some("url(path.png)"));
     assert!(prop(&r, "background-color").is_none());
+}
+
+/// The rule of a rasterized symbol instance has the box of its symbol's art.
+#[test]
+fn a_rasterized_symbol_instance_has_the_box_of_its_art() {
+    let mut d = doc();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), look);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let id = add(&mut d, instance);
+    let r = one(&d, id, &CssOptions { position: true, rasterize: true, ..CssOptions::default() });
+    assert!(r.image.is_some(), "{r:?}");
+    let shown = ["left", "top", "width", "height"].map(|k| prop(&r, k));
+    assert_eq!(shown, [Some("100px"), Some("50px"), Some("60px"), Some("40px")]);
 }
 
 #[test]

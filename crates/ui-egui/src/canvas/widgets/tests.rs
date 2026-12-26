@@ -109,15 +109,20 @@ fn direct_selection_groups_corner_targets_by_transform_on_the_same_layer() {
     let a = make(&mut app, "path.create", json!({"d": "M20 20 H100 V100 H20 Z"}));
     let b = make(&mut app, "path.create", json!({"d": "M120 20 H200 V100 H120 Z"}));
     let rect = make(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
-    let shear = [1.0, 0.0, 0.5, 1.0, 220.0, 35.0];
-    app.session.execute("object.transform", &json!({"ids": [rect], "matrix": shear})).unwrap();
+    // A quarter-turned rectangle's corners are measured in its own space; a sheared one's are
+    // measured on its outline in the document (#12608).
+    let turn = [0.0, 1.0, -1.0, 0.0, 320.0, 35.0];
+    app.session.execute("object.transform", &json!({"ids": [rect], "matrix": turn})).unwrap();
+    let sheared = make(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    app.session.execute("object.transform", &json!({"ids": [sheared], "matrix": [1.0, 0.0, 0.5, 1.0, 340.0, 35.0]})).unwrap();
     app.select_tool("directSelection");
-    app.session.execute("select.set", &json!({"ids": [a, b, rect]})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [a, b, rect, sheared]})).unwrap();
 
     let doc = &app.session.active().unwrap().doc;
     let layer_id = doc.layer_of(NodeId(a)).unwrap();
     assert_eq!(doc.layer_of(NodeId(b)), Some(layer_id));
     assert_eq!(doc.layer_of(NodeId(rect)), Some(layer_id));
+    assert_eq!(doc.layer_of(NodeId(sheared)), Some(layer_id));
     let color = layer(&app, a);
     let groups = corners(&app, app.session.tool_id(), 1.0).unwrap();
     assert_eq!(groups.len(), 2);
@@ -128,8 +133,10 @@ fn direct_selection_groups_corner_targets_by_transform_on_the_same_layer() {
         keys.sort_unstable();
         keys
     };
-    assert_eq!(keys(Affine::IDENTITY), [a.min(b), a.max(b)]);
-    assert_eq!(keys(Affine::new(shear)), [rect]);
+    let mut in_document = [a, b, sheared];
+    in_document.sort_unstable();
+    assert_eq!(keys(Affine::IDENTITY), in_document);
+    assert_eq!(keys(Affine::new(turn)), [rect]);
 }
 
 /// The tools hit-test corner widgets at the inset the canvas draws them at.
@@ -386,6 +393,7 @@ fn a_selected_ellipse_shows_its_pie_widgets() {
     app.select_tool("selection");
     let pies = marks(&mut app);
     assert_eq!(count(&pies, Form::Disc, pie::RADIUS_PX), 2);
+    // test-lint: allow all-unguarded the count above finds two marks of this radius
     assert!(pies.iter().filter(|m| m.radius == pie::RADIUS_PX).all(|m| m.join.is_some()), "each joined to its outline point");
     app.select_tool("directSelection");
     assert_eq!(count(&marks(&mut app), Form::Disc, pie::RADIUS_PX), 0);

@@ -1,0 +1,1 @@
+PDF, print and SVG export skip the raster effects on the art of a disabled opacity mask, as they skip the mask itself: that art keeps its live effects and makes no image, so SVG export no longer adds the Rasterize fallback warning for those effects.

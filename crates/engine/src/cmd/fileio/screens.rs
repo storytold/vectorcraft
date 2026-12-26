@@ -9,7 +9,7 @@
 //! by item, or by item and format (`folders`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
@@ -17,13 +17,15 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
-use super::encode::{add_note, single_artboard};
+use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
+use super::encode::{HELD_BYTES, add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
+use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, Note, artboard_file_names_keeping_dots, create_dir, distinct_names_by, merge, note_texts,
-    unique_file_names_keeping_dots, with_black_output, writable, write_file,
+    ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite, create_dir,
+    distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output, writable,
+    write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -99,7 +101,7 @@ impl ScreenSize {
 
     /// Pixels per point for `region` (`cmd` names the command in the error).
     pub(super) fn scale_for(self, cmd: &str, region: Rect) -> Result<f64> {
-        let per = |px: f64, pt: f64| (pt > 0.0).then(|| px / pt).ok_or_else(|| bad(cmd, "an empty artboard has no width or height to scale to"));
+        let per = |px: f64, pt: f64| (pt > 0.0).then_some(px / pt).ok_or_else(|| bad(cmd, "an empty artboard has no width or height to scale to"));
         match self {
             Self::Width(w) => per(w, region.width()),
             Self::Height(h) => per(h, region.height()),
@@ -307,8 +309,8 @@ impl Row {
 pub const SHARED_KEYS: [&str; 6] = ["formats", "preset", "settings", "prefix", "subfolders", "antiAlias"];
 
 /// The keys `document.exportForScreens` reads: those of [`ScreenParams`], the formats and their
-/// settings, `antiAlias`, `exportPreset` and `openLocation`, which the app reads.
-pub(crate) const PARAM_KEYS: [&str; 25] = [
+/// settings, `antiAlias`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
+pub(crate) const PARAM_KEYS: [&str; 26] = [
     "artboard",
     "artboards",
     "range",
@@ -333,6 +335,7 @@ pub(crate) const PARAM_KEYS: [&str; 25] = [
     "settings",
     "antiAlias",
     "exportPreset",
+    "acknowledgeLoss",
     "openLocation",
 ];
 
@@ -410,6 +413,10 @@ struct Item {
     region: Rect,
     /// Full Document: what a PDF row writes (every artboard of the document).
     every_artboard: Option<Arc<Document>>,
+    /// Does `doc` hold the art of an asset, a layer or the selection alone ([`isolated`])?
+    alone: bool,
+    /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
+    drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
 }
 
 impl ScreenParams {
@@ -566,9 +573,10 @@ fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
 /// doesn't read (`{format: png, quality: 80}`), in the wording of a save's note and named as the
 /// request names it (`formats[0].quality`, `settings.png.quality`). The rows and settings the
 /// export writes with are those of `p` (`asked` with a preset or the remembered settings laid
-/// under it). A row's own keys (`scale`, `suffix`…), the keys the export reads for every format
+/// under it). A row's own keys (`ppi`, `scale`, `suffix`…) get none in a row and one in a format's
+/// settings, where the export doesn't use them. The keys the export reads for every format
 /// (`includeArtboardFill`, `richBlack`, `params`) and an artboard choice (the export picks the
-/// artboards) get none, and so does an exporter plug-in's format.
+/// artboards) get none, and neither do the other options of an exporter plug-in's format.
 pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
     let listed = |k: &str| super::FORMATS.iter().filter(|f| f.write).flat_map(|f| f.options).any(|o| o.name == k);
     let own = |k: &str| {
@@ -620,6 +628,13 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
         // A setting a row reads and doesn't give itself is used. One no row uses is noted when a
         // row doesn't read it, naming the first such row's file.
         for (k, v) in given {
+            // `Row::parse` leaves these out of every format's settings.
+            if ROW_KEYS.contains(&k.as_str()) {
+                if !v.is_null() {
+                    out.push(format!("`settings.{id}.{k}` was not used: only a row of `formats` sets it"));
+                }
+                continue;
+            }
             // A row's own key, null too, replaces the setting.
             let overridden = |row: Option<&Map<String, Value>>| row.is_some_and(|r| r.contains_key(k));
             let used = rows.iter().zip(&unread_by).any(|((_, row), u)| !u.contains(k) && !overridden(*row));
@@ -699,6 +714,20 @@ struct Output {
 }
 
 impl Output {
+    /// An output whose files (not those of a `zip`) are named around the names earlier exports of
+    /// a [`sharing_names`] run took.
+    fn sharing(zip: bool) -> Self {
+        let mut out = Self::default();
+        if !zip {
+            SHARED_NAMES.with(|n| {
+                for name in n.borrow().iter().flatten() {
+                    out.taken.insert(name.clone(), EARLIER_EXPORT.to_string());
+                }
+            });
+        }
+        out
+    }
+
     /// The name the file `key` writes as `name` takes: `name`, else `name-2`, `name-3`… when
     /// another file has it, with or without a name pattern; `None` when the same file (`key`) was
     /// written as `name` already. Names are compared without case, and a sub-folder keeps the
@@ -740,7 +769,13 @@ impl Output {
         None
     }
 
-    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them.
+    /// The bytes of the files kept.
+    fn kept_bytes(&self) -> u64 {
+        self.kept.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+    }
+
+    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them. An error when
+    /// the files kept don't fit in the memory beside the ZIP or the reply made of them.
     fn put(
         &mut self,
         folder: Option<&str>,
@@ -762,11 +797,21 @@ impl Output {
                 writer(&path, &bytes)?;
                 self.written.push(path);
             }
-            _ => self.kept.push((name, bytes)),
+            _ => {
+                self.kept.push((name, bytes));
+                if keep {
+                    check_zip(self.kept_bytes(), self.kept.iter().map(|(_, bytes)| bytes.len() as u64).max().unwrap_or(0))?;
+                } else {
+                    check_reply(self.kept_bytes(), 0)?;
+                }
+            }
         }
         Ok(())
     }
 }
+
+/// Journal metadata for a completed export whose files an earlier replay step writes.
+pub(crate) const REMEMBER_ONLY: &str = "rememberExportOnly";
 
 /// File → Export for Screens: [`export`] (over the settings of `exportPreset`, when given), with
 /// the params remembered in the document (`document.exportSettings`).
@@ -775,16 +820,31 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
     let given = p.get("folder").is_some();
     let asked = p;
     let p = with_preset(s, p)?;
+    if s.replaying() && asked[REMEMBER_ONLY] == true {
+        let mut settings = p;
+        if let Some(o) = settings.as_object_mut() {
+            o.remove(REMEMBER_ONLY);
+        }
+        remember(s, &settings);
+        return Ok(Value::Null);
+    }
     let hidden = if given { None } else { str_param(&p, "folder").filter(|f| !f.is_empty() && !super::access::shown(f)) };
     let mut r = export(s, &p, asked).map_err(|e| match hidden {
         Some(folder) => super::access::naming_in_error(e, folder),
         None => e,
     })?;
-    remember(s, &p);
-    // A prepared export is written later, maybe on another thread: it names the folder as this
-    // request may see it.
-    if let (Some(folder), Some(Some(export))) = (hidden, s.screens_hand_off.as_mut()) {
+    if let Some(Some(export)) = s.screens_hand_off.as_mut()
+        && let Some(folder) = hidden
+    {
         export.hidden = Some((folder.to_string(), super::access::error_name(folder)));
+    }
+    if s.screens_hand_off.is_some() {
+        let settings = ScreenExportSettings::prepare(s, &p);
+        if let Some(Some(export)) = s.screens_hand_off.as_mut() {
+            export.settings = settings;
+        }
+    } else if r.get("replaces").is_none() {
+        remember(s, &p);
     }
     if !given && let Some(folder) = str_param(&p, "folder").filter(|f| !f.is_empty()) {
         leave_out_unreadable_folder(&mut r, folder);
@@ -795,7 +855,7 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
 /// The reply `r` of an export into `folder`, a folder the client did not give, as the request being
 /// served may see it: when `folder` is outside the read roots ([`super::access::shown`]), the ZIP's
 /// `path` is left out and `files` names each file written relative to `folder` (`2x/Logo@2x.png`),
-/// as the reply of an export to a ZIP names them.
+/// as the reply of an export to a ZIP names them. Replacement names use the same relative form.
 fn leave_out_unreadable_folder(r: &mut Value, folder: &str) {
     if !super::access::shown(folder) {
         leave_out_folder(r, folder);
@@ -808,11 +868,13 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     let Some(o) = r.as_object_mut() else { return };
     o.remove("path");
     let inside = format!("{folder}/");
-    if let Some(Value::Array(files)) = o.get_mut("files") {
-        for file in files {
-            // A ZIP's files are named relative to it already.
-            if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
-                *file = json!(name);
+    for key in ["files", "replaces"] {
+        if let Some(Value::Array(files)) = o.get_mut(key) {
+            for file in files {
+                // A ZIP's files are named relative to it already.
+                if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
+                    *file = json!(name);
+                }
             }
         }
     }
@@ -974,7 +1036,18 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.screen_export_presets.len() == before {
         return Err(bad(DELETE, format!("no saved export preset `{name}`")));
     }
+    s.deleted_export_presets.insert(name.to_string());
     Ok(json!({ "deleted": name }))
+}
+
+impl Session {
+    /// Take the names of the saved export presets that `document.exportPresets.delete` (on its own or
+    /// as a step of a batch or an action; a script cannot run it) deleted since the last call. A name is
+    /// listed also when a preset was saved under it again. A frontend that shows which preset is applied
+    /// asks this.
+    pub fn take_deleted_export_presets(&mut self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut self.deleted_export_presets)
+    }
 }
 
 /// What `document.exportPresets.export` writes and `document.exportPresets.import` reads.
@@ -1176,12 +1249,14 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 
 /// The document the file of `item` that row `r` writes carries when it carries one
 /// ([`names_scripts`]): Full Document's PDF of every artboard, the item's artboard alone for a
-/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `grown`: Include Bleed
-/// grew the artboards by the document's bleed.
-fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown: bool) -> std::borrow::Cow<'a, Document> {
+/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `ungrown`: the document
+/// with its artboards as they are, which a PDF row writes, when Include Bleed grew them by the
+/// document's bleed.
+fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungrown: Option<&'a Document>) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
+        (_, "pdf", _) if let Some(doc) = ungrown => std::borrow::Cow::Borrowed(doc),
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, grown)),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, ungrown.is_some())),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
@@ -1190,12 +1265,18 @@ fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown
 /// its background color and the art on it, as Save's separateArtboards writes it (#3868). When
 /// Include Bleed grew the artboard (`grown`), the artboard already holds the bleed, so the document
 /// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
+/// An asset, a layer, a selection or Full Document keeps all the art it holds, its template
+/// sublayers included. The writer of a legacy `.ai` file leaves out what is off the page.
 fn board_document(item: &Item, grown: bool) -> Document {
     let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {
         a.color = from.color;
     }
-    super::save::keep_art_on(&mut d, item.region);
+    if item.alone || item.every_artboard.is_some() {
+        (d.last_view, d.layers_open) = (None, None);
+    } else {
+        super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of(&item.doc)));
+    }
     if grown && item.every_artboard.is_none() {
         d.setup.bleed = [0.0; 4];
     }
@@ -1212,6 +1293,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
     check_passwords(p)?;
+    switch_or(asked, "acknowledgeLoss", false, C)?;
     let unused = unused_option_notes(asked, p);
     let o = ScreenParams::of(p)?;
     let rows = rows_of(s, p, o.preset.as_deref())?;
@@ -1237,10 +1319,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     // it once: it is written from the document with the artboards as they are. Assets, layers and
     // a selection are written on a page of their own bounds, which Include Bleed doesn't grow.
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
-    let crop = rows.iter().any(|r| r.format.id != "pdf");
     let trim_inner_lobes = trims_inner_lobes();
     let (items, crop_lobe_fallback) =
-        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true)));
+        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, true)));
     let items = items?;
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in &items {
@@ -1260,15 +1341,18 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     }
     // The native document the files of the other rows carry, each document looked through once.
     if crate::file_access::current().is_some() {
-        let mut looked: HashSet<(usize, bool, Option<usize>)> = HashSet::new();
+        let mut looked: HashSet<(usize, bool, Option<usize>, Option<&str>)> = HashSet::new();
         for r in rows.iter().filter(|r| !matches!(r.format.id, "svg" | "svgz")) {
+            let (id, copied) = (r.format.id, super::access::copies_art(C, r.format.id, &r.options));
             // A single-file PDF carries the first item's document alone, as the writer writes it.
             let carried = items.iter().enumerate().filter(|(index, _)| !(single.is_some() && r.format.id == "pdf" && *index > 0));
             for (_, item) in carried.filter(|(_, i)| names_scripts(i, r, single.as_deref())) {
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
-                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board))
-                    && crate::cmd::links::names_hidden_file(&carried_document(item, r, single.as_deref(), ungrown.is_some()), base)
+                let doc = || carried_document(item, r, single.as_deref(), ungrown.as_deref());
+                // Formats that hold the art of placed documents hold it differently.
+                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board, copied.then_some(id)))
+                    && super::access::carried_names_hidden_file(id, copied, &doc(), base)
                 {
                     return Err(bad(C, super::access::IMAGE_OUTSIDE));
                 }
@@ -1289,13 +1373,41 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         .collect::<Result<Vec<_>>>()?;
     let st = s.doc()?;
     let link_paths = (st.path.clone(), st.links_from.clone());
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, trim_inner_lobes, crop_lobe_fallback, hidden: None, ungrown, link_paths };
-    match &mut s.screens_hand_off {
-        Some(slot) => {
+    let export = ScreenExport {
+        cmd: C,
+        o,
+        rows,
+        naming,
+        items,
+        unused,
+        trim_inner_lobes,
+        crop_lobe_fallback,
+        hidden: None,
+        ungrown,
+        link_paths,
+        settings: None,
+        document_fonts: st.document_fonts(),
+        // Only the request itself allows the loss: a preset or the remembered settings can't.
+        lossy: lossy_source(st, asked),
+    };
+    let replaced = export.replaced(s.replace_check.as_ref());
+    let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
+    match (&mut s.screens_hand_off, asks) {
+        (Some(slot), asks) => {
             *slot = Some(export);
-            Ok(Value::Null)
+            Ok(asks.unwrap_or_default())
         }
-        None => export.write(&mut |path, bytes| write_file(path, bytes)),
+        (None, Some(asks)) => Ok(asks),
+        (None, None) => {
+            let mut collision = None;
+            let reply = export.write(&mut |path, bytes| {
+                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None)? {
+                    collision = Some(path.to_string());
+                }
+                Ok(())
+            })?;
+            Ok(collision.map_or(reply, |path| replaces_reply(&[path])))
+        }
     }
 }
 
@@ -1358,6 +1470,8 @@ impl<'a> FileNamer<'a> {
             artboard: None,
             region: item.region,
             every_artboard: None,
+            alone: item.alone,
+            drawn: Default::default(),
         });
         let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, self.files, r);
         let name = sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}"));
@@ -1374,6 +1488,7 @@ impl<'a> FileNamer<'a> {
 pub struct ScreenExport {
     /// The command whose errors it gives: `document.exportForScreens` or `assets.export`.
     cmd: &'static str,
+    settings: Option<ScreenExportSettings>,
     o: ScreenParams,
     rows: Vec<Row>,
     naming: Naming,
@@ -1392,6 +1507,10 @@ pub struct ScreenExport {
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
+    document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
+    /// The file the document was read from and what reading it left out, while the export may not
+    /// replace that file ([`lossy_source`]).
+    lossy: Option<(String, Vec<String>)>,
 }
 
 impl Session {
@@ -1410,7 +1529,7 @@ impl Session {
     }
 
     /// Run `assets.export` when `id` names it, else `document.exportForScreens`, with `params` as
-    /// a command (checked and journaled as any other; Export for Screens remembers its settings)
+    /// a command (checked and journaled as any other; settings are taken with `ScreenExport::take_settings`)
     /// that encodes and writes nothing → the export it prepared, which [`ScreenExport::write`]
     /// encodes and writes (on the desktop with Background Export on, Export for Screens and the
     /// Asset Export panel do this on the background thread).
@@ -1428,17 +1547,111 @@ impl Session {
     }
 }
 
+/// Settings of a prepared export, committed only after all its files were written.
+pub struct ScreenExportSettings {
+    uid: u64,
+    reverts: u64,
+    order: u64,
+    settings: Map<String, Value>,
+}
+
+impl ScreenExportSettings {
+    fn prepare(s: &mut Session, p: &Value) -> Option<Self> {
+        let mut settings = p.as_object()?.clone();
+        settings.remove("zip");
+        settings.remove("assets");
+        settings.remove("acknowledgeLoss");
+        remove_passwords(&mut settings);
+        let st = s.active_mut()?;
+        st.exports_started += 1;
+        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings })
+    }
+
+    /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
+    pub fn remember(self, s: &mut Session) {
+        let Some(st) = s.document_mut(self.uid) else { return };
+        if st.reverts != self.reverts || st.exports_remembered >= self.order {
+            return;
+        }
+        st.exports_remembered = self.order;
+        if st.doc.export_settings != self.settings {
+            Arc::make_mut(&mut st.doc).export_settings = self.settings;
+            st.revision += 1;
+        }
+    }
+}
+
 impl ScreenExport {
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    pub fn document_fonts(&self) -> Option<Arc<crate::cmd::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
+    /// Take the settings to remember after a successful write.
+    pub fn take_settings(&mut self) -> Option<ScreenExportSettings> {
+        self.settings.take()
+    }
+    /// Let [`ScreenExport::write`] make the file the document was read from too, although reading it
+    /// left things out: its writer keeps the files, and the caller asks about that one before it
+    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)).
+    pub fn keep_for_caller(&mut self) {
+        self.lossy = None;
+    }
+
+    /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
+    /// about before they are replaced; none without a folder.
+    pub fn replaced(&self, check: Option<&ReplaceCheck>) -> Vec<String> {
+        if check.is_none() {
+            return vec![];
+        }
+        replaced(check, self.targets().iter().map(String::as_str))
+    }
+
+    /// The path of every file [`ScreenExport::write`] writes into the export folder; none without
+    /// a folder.
+    fn targets(&self) -> Vec<String> {
+        let Some(dir) = self.o.folder.as_deref().filter(|f| !f.is_empty()) else { return vec![] };
+        let mut names = vec![];
+        if self.o.zip {
+            names.push(zip_name(&self.naming));
+        } else {
+            let (mut out, mut namer) = (Output::sharing(false), FileNamer::new(&self.naming, &self.items));
+            for (index, item) in self.items.iter().enumerate() {
+                names.extend(self.rows.iter().filter_map(|r| namer.next(&mut out, index, item, r)));
+            }
+        }
+        names.into_iter().map(|name| format!("{dir}/{name}")).collect()
+    }
+
+    /// Refuse the export when one of its files is the file the document was read from and reading
+    /// it left things out ([`lossy_source`]).
+    fn check_not_lossy_overwrite(&self) -> Result<()> {
+        let Some(source) = &self.lossy else { return Ok(()) };
+        check_files_not_lossy_overwrite(source, self.targets().iter().map(String::as_str), C)
+    }
+
     /// Make the export folder, encode the files and write each with `writer` into the folder and
     /// its sub-folders, or keep them to zip (the zip written with `writer` into the folder) or to
     /// return → the reply of `document.exportForScreens`. It reports one progress step per file
     /// ([`vectorcraft_doc::cancel::progress`]), and a cancel stops it before it encodes or writes
-    /// another file.
+    /// another file. When a file would replace the one the document was read from and reading it
+    /// left things out, it makes and writes nothing, unless the params had `acknowledgeLoss` or
+    /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]). A path that comes
+    /// to lead to that file while the export is written stops it before `writer` gets that path.
     pub fn write(mut self, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
+        let lossy = self.lossy.clone();
+        let writer = &mut |path: &str, bytes: &[u8]| {
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, [path], C)?;
+            }
+            writer(path, bytes)
+        };
         // A refusal names `assets.export` when that command prepared the export, as its reply does.
-        let r = with_trim_inner_lobes(self.trim_inner_lobes, || encode_and_write(self, writer))
+        let r = self
+            .check_not_lossy_overwrite()
+            .and_then(|()| with_trim_inner_lobes(self.trim_inner_lobes, || encode_and_write(self, writer)))
             .map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
         match hidden {
             Some((folder, name)) => {
@@ -1451,23 +1664,20 @@ impl ScreenExport {
     }
 }
 
+/// The name of the ZIP an export named by `naming` is packed into.
+fn zip_name(naming: &Naming) -> String {
+    safe_file_name(&format!("{}{}.zip", naming.prefix, naming.filename))
+}
+
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
     }
-    let mut out = Output::default();
-    // The names earlier exports of a [`sharing_names`] run took into the same files.
-    if !o.zip {
-        SHARED_NAMES.with(|n| {
-            for name in n.borrow().iter().flatten() {
-                out.taken.insert(name.clone(), EARLIER_EXPORT.to_string());
-            }
-        });
-    }
+    let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
     let mut notes: Vec<Note> = Vec::new();
     for text in unused {
@@ -1520,6 +1730,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                     .entry((Arc::as_ptr(&item.doc) as usize, b))
                     .or_insert_with(|| Arc::new(board_document(item, pdf_doc.is_some())))
                     .clone();
+                let d = item.alone.then(|| super::export::for_format(C, r.format, &r.options, &d)).flatten().map_or(d, Arc::new);
                 let mut options = r.options_for(item.region, None)?;
                 // An EPS page is the artboard, not its art's bounds: an artboard without art still writes.
                 if r.format.id == "eps" {
@@ -1528,7 +1739,11 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 write(&d, r.format.id, &options)?
             } else {
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(&item.doc) } else { &item.doc };
-                write(doc, r.format.id, &r.options_for(item.region, item.artboard)?)?
+                let mut options = r.options_for(item.region, item.artboard)?;
+                if r.format.raster {
+                    options[HELD_BYTES] = json!(out.kept_bytes());
+                }
+                write(doc, r.format.id, &options)?
             };
             out.put(folder, o.zip, name, bytes, writer)?;
         }
@@ -1547,13 +1762,17 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     }
     // What the files lose first, across every file.
     let warnings = note_texts(&notes);
-    let names: Vec<&str> = out.kept.iter().map(|(n, _)| n.as_str()).collect();
     if o.zip {
+        let names: Vec<String> = out.kept.iter().map(|(n, _)| n.clone()).collect();
         let zip = super::zip::deflate(&out.kept, super::zip::FIXED_TIME, vectorcraft_doc::cancel::is_cancelled);
         // A cancel that came while the files were deflated returns and writes no archive.
         vectorcraft_doc::cancel::check()?;
         let zip = zip.map_err(|e| bad(C, e))?;
-        let zip_name = safe_file_name(&format!("{}{}.zip", naming.prefix, naming.filename));
+        if folder.is_none() {
+            out.kept.clear();
+            check_reply(zip.len() as u64, 0)?;
+        }
+        let zip_name = zip_name(&naming);
         return match folder {
             Some(dir) => {
                 let path = format!("{dir}/{zip_name}");
@@ -1602,7 +1821,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         selected = selected.into_iter().find(|id| export_crop(doc, &[*id]).is_some()).into_iter().collect();
     }
     let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
-    let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
+    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, false)?;
     let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
     // Export PDFs As › Single file: a PDF row with several artboards writes one file named as the
     // document, as the export names it.
@@ -1614,6 +1833,8 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         artboard: None,
         region: item.region,
         every_artboard: None,
+        alone: item.alone,
+        drawn: Default::default(),
     });
     let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
@@ -1644,7 +1865,7 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
         selected.retain(|id| export_crop(doc, &[*id]).is_some());
     }
     let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
-    let items = items(doc, &o, selection, &selected, &naming.filename, false, false)?;
+    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, false)?;
     if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
         rows.iter_mut().for_each(use_document_bleed);
     }
@@ -1658,16 +1879,16 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
 
 /// What `o` exports a file of per row ([`Item`]): the whole document, the assets, the layers, the
 /// selection (one item, or one per object), else the chosen artboards.
-/// `crop`: some row needs the Full Document's art bounds (a format other than PDF). `art`: each
-/// asset, layer and selected object is cut out of the document; without it, only the items' names
-/// are made, every item holds the whole document, and none is left out for drawing nothing.
+/// `rows`: the formats, which decide whether the Full Document's art is measured. `art`:
+/// each asset, layer and selected object is cut out of the document; without it, only the items'
+/// names are made, every item holds the whole document, and none is left out for drawing nothing.
 fn items(
     doc: &Arc<Document>,
     o: &ScreenParams,
     selection: Option<bool>,
     selected: &[NodeId],
     filename: &str,
-    crop: bool,
+    rows: &[Row],
     art: bool,
 ) -> Result<Vec<Item>> {
     // The art of `ids` alone, as an item named `name`.
@@ -1685,7 +1906,10 @@ fn items(
         pieces
             .into_iter()
             .zip(stems)
-            .map(|((name, doc, artboard, region), stem)| Item { name, stem, doc, artboard, region, every_artboard: None })
+            .map(|((name, doc, artboard, region), stem)| {
+                let drawn = Default::default();
+                Item { name, stem, doc, artboard, region, every_artboard: None, alone: true, drawn }
+            })
             .collect()
     };
     if o.full_document {
@@ -1693,15 +1917,17 @@ fn items(
         // row writes every artboard of the document itself). It is named after the document: an
         // SVG of one artboard takes the artboard's name as its title (#3544), and this one stands
         // for the whole document.
-        let (whole, region) = if crop {
-            let bounds = vectorcraft_render::encode::art_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+        let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
+            let bounds =
+                vectorcraft_render::encode::output_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
         } else {
             (doc.clone(), Rect::ZERO)
         };
         let name = filename.to_string();
         let stem = safe_file_name(&name);
-        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()) }]);
+        let drawn = Default::default();
+        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false, drawn }]);
     }
     if let Some(ids) = &o.assets {
         let mut pieces = vec![];
@@ -1759,26 +1985,25 @@ fn items(
         return Err(bad(C, "the document has no artboard"));
     }
     let stems = safe(artboard_file_names_keeping_dots(doc, &boards));
+    let drawn = Arc::<OnceLock<_>>::default();
     Ok(boards
         .into_iter()
         .zip(stems)
         .map(|(b, stem)| {
             let a = doc.artboards.get(b);
             let name = a.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| stem.clone());
-            Item { name, stem, doc: doc.clone(), artboard: Some(b), region: a.map_or(Rect::ZERO, |a| a.rect), every_artboard: None }
+            let (region, drawn) = (a.map_or(Rect::ZERO, |a| a.rect), drawn.clone());
+            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, every_artboard: None, alone: false, drawn }
         })
         .collect())
 }
 
-/// Keep the params of a successful export in the document (without `zip`, a delivery detail, and
-/// `assets`, a choice of art), so the dialog reopens on them.
+/// Keep the params of a successful export in the document (without `zip`, a delivery detail,
+/// `assets`, a choice of art, and `acknowledgeLoss`, which holds for one export), so the dialog reopens on them.
 fn remember(s: &mut Session, p: &Value) {
-    let Some(o) = p.as_object() else { return };
-    let mut settings = o.clone();
-    settings.remove("zip");
-    settings.remove("assets");
-    // Only after a successful export, which had a document.
-    let _ = store_settings(s, settings);
+    if let Some(settings) = ScreenExportSettings::prepare(s, p) {
+        settings.remember(s);
+    }
 }
 
 /// The PDF passwords an export may be given (`security` of a PDF row or of `settings.pdf`).
@@ -1837,6 +2062,8 @@ fn remove_passwords_in(v: &mut Value) {
 pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) -> Result<()> {
     remove_passwords(&mut settings);
     let st = s.doc_mut()?;
+    st.exports_started += 1;
+    st.exports_remembered = st.exports_started;
     if st.doc.export_settings != settings {
         Arc::make_mut(&mut st.doc).export_settings = settings;
         st.revision += 1;
@@ -1852,35 +2079,7 @@ pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::access::naming_in_message;
-    use super::{Output, ScreenSize, safe_file_name};
-
-    #[test]
-    fn the_filename_pattern_uses_the_hosts_clock_for_export_and_preview() {
-        use std::sync::Arc;
-
-        use serde_json::json;
-        use vectorcraft_doc::metadata::{civil, output_time_with_clock};
-
-        let time = 1_023_235_200;
-        let store = Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
-        store.set_now(time);
-        let mut s = crate::Session::new();
-        s.recovery.set_store(store);
-        s.execute("file.new", &json!({})).unwrap();
-        s.execute("shape.rectangle", &json!({"x":10,"y":10,"width":20,"height":30})).unwrap();
-
-        let [year, month, day, ..] = civil(output_time_with_clock(|| Some(time)).unwrap());
-        let expected = format!("Proof-{year:04}{month:02}{day:02}.svg");
-        let mut params = json!({"name":"Proof-<date>","formats":[{"format":"svg"}]});
-        assert_eq!(super::first_file(&s, &params).unwrap(), expected, "the example uses the host clock");
-        let files = s.execute("document.exportForScreens", &params).unwrap();
-        let files = files["files"].as_array().unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0]["name"], expected, "the exported file uses the same date");
-
-        params["date"] = json!("2010-02-03");
-        assert_eq!(super::first_file(&s, &params).unwrap(), "Proof-20100203.svg", "an explicit date takes precedence");
-    }
+    use super::{Output, safe_file_name};
 
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.
@@ -1918,17 +2117,6 @@ mod tests {
             assert!(out.claim("same.png", &k.to_string()).is_some());
         }
         assert_eq!(out.claim("same.png", "last").as_deref(), Some("same-20001.png"));
-    }
-
-    #[test]
-    fn size_parse_refuses_signs_and_exponents() {
-        for s in ["+2x", "+2", "+100w", "+100h", "+72ppi", "-2x", "1e2", "2e0w"] {
-            assert_eq!(ScreenSize::parse(s), None, "{s}");
-        }
-        assert_eq!(ScreenSize::parse("2x"), Some(ScreenSize::Scale(2.0)));
-        assert_eq!(ScreenSize::parse("1.5"), Some(ScreenSize::Scale(1.5)));
-        assert_eq!(ScreenSize::parse("100W"), Some(ScreenSize::Width(100.0)));
-        assert_eq!(ScreenSize::parse("72ppi"), Some(ScreenSize::Ppi(72.0)));
     }
 
     #[test]

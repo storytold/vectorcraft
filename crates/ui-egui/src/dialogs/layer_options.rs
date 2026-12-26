@@ -33,7 +33,7 @@ use vectorcraft_doc::{LAYER_COLORS, LayerColor, Node, NodeId, NodeKind};
 use crate::VectorcraftApp;
 
 /// The key of the Layer Options dialog.
-const KEY: &str = "ui.layerOptions";
+pub(super) const KEY: &str = "ui.layerOptions";
 
 /// The preset a layer without a colour of its own shows.
 const FALLBACK_COLOR: &str = "Light Blue";
@@ -440,7 +440,7 @@ pub(crate) struct LayerOptionsDialog {
     /// The value the held OK was refused for: the reason shows until it changes.
     refused_at: Option<LayerOptionsValue>,
     /// The Custom… press, until the app takes it.
-    color_request: Option<ColorRequest>,
+    pub(super) color_request: Option<ColorRequest>,
 }
 
 impl LayerOptionsDialog {
@@ -562,6 +562,8 @@ impl StackDialog for LayerOptionsDialog {
         f.insert("layer".into(), json!(v.layer));
         Some(Value::Object(f))
     }
+
+    super::batch::sets_all_or_none!(value);
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if matches!(field, "ids" | "mode" | "layer") {
@@ -691,6 +693,16 @@ mod tests {
         dialogs.with(|host| host.confirm_by_id(&ctx, id));
         crate::dialogs::host::pump(app, &ctx);
         dialogs.with(|host| host.confirm_by_id(&ctx, id));
+    }
+
+    /// A refused batch marks no field as set, so OK writes none.
+    #[test]
+    fn a_refused_batch_marks_no_field_as_set() {
+        let mut app = app();
+        app.run("ui.layerOptions", json!({})).unwrap();
+        crate::dialogs::batch::refused_in::<LayerOptionsDialog>(&app, &[("name", json!("Sky")), ("color", json!(5))]);
+        let set = app.dialogs().unwrap().with(|host| host.get::<LayerOptionsDialog>().map(|d| d.value.set.clone()));
+        assert_eq!(set, Some(Vec::new()));
     }
 
     /// Accepting displayed labels must not turn generated object names into stored names, or

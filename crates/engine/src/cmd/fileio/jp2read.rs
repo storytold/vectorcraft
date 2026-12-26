@@ -31,15 +31,17 @@ pub(super) fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// Decode `bytes` to RGBA, checking memory limits and converting embedded ICC/CMYK color spaces
-/// to sRGB via `vectorcraft_color`.
-pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
+/// Decode `bytes` to RGBA, checking memory limits. RGB samples keep their own numbers, with the
+/// ICC profile the file embeds beside them ([`vectorcraft_doc::source_icc::carries_rgb`]). Gray and
+/// CMYK samples, and RGB ones whose profile can't be stored with them, are converted to sRGB via
+/// `vectorcraft_color`, and come without a profile.
+pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
     if !is_jpeg2000(bytes) {
         return Err("the JPEG 2000 file can't be read".into());
     }
     let limits = Limits { max_alloc, max_pixels: max_alloc / 4, ..Limits::default() };
     let opts = craft_image_codecs::DecodeOptions { limits, ..craft_image_codecs::DecodeOptions::default() };
-    let image = craft_image_codecs::decode_as_with(Format::Jp2, bytes, &opts).map_err(|e| match e {
+    let mut image = craft_image_codecs::decode_as_with(Format::Jp2, bytes, &opts).map_err(|e| match e {
         CodecError::LimitExceeded(_) => "an image is too large to draw".to_string(),
         CodecError::Unsupported { .. } => "the JPEG 2000 file has an unsupported color space or JPX content".to_string(),
         _ => "the JPEG 2000 file can't be read".to_string(),
@@ -66,31 +68,41 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
         Some(icc) => Some(IccProfile::from_bytes(None, icc).map_err(|_| "the JPEG 2000 file has an unsupported color space or JPX content")?),
         None => None,
     };
-    let cms = vectorcraft_color::cms::active();
+    let carried = matches!(layout, ChannelLayout::Rgb | ChannelLayout::Rgba)
+        && image.icc.as_deref().zip(profile.as_ref()).is_some_and(|(icc, profile)| vectorcraft_doc::source_icc::carries_rgb(icc, profile));
+    // Used for inks without a profile only.
+    let cms = std::cell::LazyCell::new(|| vectorcraft_doc::source_icc::cmyk_source(None));
     let mut rgba = Vec::with_capacity(usize::try_from(rgba_size).map_err(|_| too_large())?);
-    for sample in image.data().chunks_exact(stride) {
-        let at = |i: usize| sample.get(i).copied().unwrap_or(0);
-        let rgb = if let Some(profile) = profile.as_ref() {
-            let mut values = [0.0f32; 4];
-            for (dst, src) in values.iter_mut().zip(sample.iter().take(channels)) {
-                *dst = f32::from(*src) / 255.0;
-            }
+    if let Some(profile) = profile.as_ref().filter(|_| !carried) {
+        // Many pixels at a time, which is faster, in buffers that don't grow with the image.
+        const RUN: usize = 1 << 14;
+        let (mut device, mut srgb) = (Vec::with_capacity(RUN * channels), vec![0.0f32; RUN * 3]);
+        for run in image.data().chunks(RUN * stride) {
+            device.clear();
+            device.extend(run.chunks_exact(stride).flat_map(|sample| sample.iter().take(channels)).map(|v| f32::from(*v) / 255.0));
+            let srgb = srgb.get_mut(..device.len() / channels * 3).unwrap_or_default();
             profile
-                .to_srgb_into(&values[..channels], Intent::RelativeColorimetric)
-                .ok_or("the JPEG 2000 file has an unsupported color space or JPX content")?
-                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-        } else {
-            match layout {
+                .to_srgb_pixels(&device, srgb, Intent::RelativeColorimetric)
+                .ok_or("the JPEG 2000 file has an unsupported color space or JPX content")?;
+            for (sample, rgb) in run.chunks_exact(stride).zip(srgb.as_chunks::<3>().0) {
+                rgba.extend(rgb.iter().map(|v| (v * 255.0).round() as u8));
+                rgba.push(if has_alpha { sample.get(channels).copied().unwrap_or(0) } else { 255 });
+            }
+        }
+    } else {
+        for sample in image.data().chunks_exact(stride) {
+            let at = |i: usize| sample.get(i).copied().unwrap_or(0);
+            let [r, g, b] = match layout {
                 ChannelLayout::Gray | ChannelLayout::GrayA => [at(0); 3],
                 ChannelLayout::Rgb | ChannelLayout::Rgba => [at(0), at(1), at(2)],
                 ChannelLayout::Cmyk | ChannelLayout::CmykA => cms
                     .cmyk_to_srgb([at(0), at(1), at(2), at(3)].map(|v| f32::from(v) / 255.0), false)
                     .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
                 _ => return Err("the JPEG 2000 file has an unsupported color space or JPX content".into()),
-            }
-        };
-        let [r, g, b] = rgb;
-        rgba.extend_from_slice(&[r, g, b, if has_alpha { at(channels) } else { 255 }]);
+            };
+            rgba.extend_from_slice(&[r, g, b, if has_alpha { at(channels) } else { 255 }]);
+        }
     }
-    image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "the JPEG 2000 file can't be read".into())
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("the JPEG 2000 file can't be read")?;
+    Ok((img, image.icc.take().filter(|_| carried)))
 }

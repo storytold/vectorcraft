@@ -35,6 +35,12 @@ web-time = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "fs"] }
 
+# The real path of a plug-in file once it is open (`registry::opened_path`), through
+# `GetFinalPathNameByHandleW`. Already in Cargo.lock through cap-primitives, so this adds no new
+# crate.
+[target.'cfg(windows)'.dependencies]
+winx = "0.36"
+
 [dev-dependencies]
 wat = { workspace = true }
 # The `steady` gate vectorcraft-engine's tests turn on, also when this crate is tested without
