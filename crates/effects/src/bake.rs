@@ -1176,14 +1176,14 @@ impl Placing {
     }
 
     /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not. The
-    /// root of a mask's art is drawn even when it is hidden.
+    /// root of a mask's art is drawn even when it is hidden, by an export that writes masks.
     fn bakes_mask(&self, n: &Node) -> bool {
         let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide()) else { return false };
         let key = Arc::as_ptr(&m.art) as usize;
         if let Some((_, baked)) = self.live_masks.borrow().get(&key) {
             return *baked;
         }
-        let art = symbol_overrides::root_shown(&m.art);
+        let art = if self.layers.masks { symbol_overrides::root_shown(&m.art) } else { m.art.clone() };
         let baked = with_blend(false, || (self.layers.masks && !unwritten(&art) && needs_bake(&art)) || self.bakes_in(&art, true));
         self.live_masks.borrow_mut().insert(key, (m.art.clone(), baked));
         baked
@@ -1267,7 +1267,8 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
 /// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. Tiles nested
-/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. `masks`:
+/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. A pattern in
+/// a symbol's art counts as used also when its instances replace the paint. `masks`:
 /// whether the art of enabled opacity masks is written. The art of brushes is stored outside the
 /// document's trees, as `brushes` in [`Document::unknown`], where any text can be such a name:
 /// those count as used [`vectorcraft_doc::depth::MAX_DEPTH`] deep.

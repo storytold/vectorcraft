@@ -414,6 +414,23 @@ fn shadows_of_live_art_in_a_tile_and_a_mask_follow_it() {
     }
 }
 
+/// Making images of the shadows bakes the live art of the tiles that something paints with, and leaves
+/// that of a pattern that nothing uses live.
+#[test]
+fn flattening_bakes_the_live_tiles_that_are_painted() {
+    let mut d = Document::new(200.0, 200.0);
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 60}), visible: true };
+    for name in ["Used", "Unused"] {
+        let art = with(with(rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK), moved.clone()), shadow());
+        d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]));
+    }
+    let mut square = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+    square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Used"));
+    add(&mut d, square);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!([0, 1].map(|i| effects::needs_bake(&flat.patterns[i].art[0])), [false, true]);
+}
+
 /// An opacity mask draws the root of its art even when that is hidden, so the root's shadow becomes an
 /// image too. The root stays hidden.
 #[test]
