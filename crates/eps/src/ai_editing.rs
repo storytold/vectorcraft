@@ -186,8 +186,8 @@
 //!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
 //!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
 //!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
-//!   on a group is its operation's `Command` number with the default Pathfinder Options; with other
-//!   options, the group is written as its drawn look. That look has the group's hidden members
+//!   on a group is its operation's `Command` number with its Pathfinder Options; one that the reader
+//!   doesn't read, such as Trap, is written as its drawn look. That look has the group's hidden members
 //!   beside the pieces the operation makes, hidden ([`bake_keeping_hidden`]), and a style of the
 //!   group's other effects when the reader reads them back
 //!   (`writer::styles::Writer::applied_style`). A style is written only when the reader reads

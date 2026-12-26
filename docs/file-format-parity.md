@@ -221,9 +221,9 @@ private editing data. VectorCraft:
   with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
-  other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
-  other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
-  stroke and no fill, or where one of these two follows an Outline. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
+  other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
+  Outline also keep Divide and Outline Will Remove Unpainted Artwork; the other operations don't use it, and the file doesn't
+  keep it for them. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
   live on the pieces, whatever members the operation cuts. They are left out with a warning when the group or an object in it
   is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an

@@ -13945,7 +13945,12 @@ fn each_pathfinder_operation_on_a_group_draws_as_vectorcraft_draws_it() {
         assert_eq!(members.len(), 2, "{command}: the squares, not the look: {a:#?}");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{command}: {:?}", a[0].appearance) };
         assert_eq!((e.id.as_str(), e.visible), (id, true), "{command}");
-        let params = if command == 11 { serde_json::json!({"mixingRate": 30.0}) } else { serde_json::json!({}) };
+        let params = match command {
+            // `ExtractUnpainted` is on.
+            5 | 6 => serde_json::json!({"removeUnpainted": true}),
+            11 => serde_json::json!({"mixingRate": 30.0}),
+            _ => serde_json::json!({}),
+        };
         assert_eq!(e.params, params, "{command}");
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{command}: {:?}", r.warnings);
         // The same squares in a group made in VectorCraft, with the effect of that operation.
@@ -13978,11 +13983,32 @@ fn each_pathfinder_operation_on_a_group_draws_as_vectorcraft_draws_it() {
 }
 
 #[test]
+fn a_group_with_other_pathfinder_options_keeps_its_members_and_the_options() {
+    // GUARDS: any option at another value brought the group in as its drawn look, one path with no effect.
+    let styles = pathfinder_styles(5, 0.5).replace("10 /Real (Precision)", "352.7778 /Real (Precision)");
+    let points = styles.replace("0 /Bool (RemovePoints)", "1 /Bool (RemovePoints)");
+    let kept = points.replace("1 /Bool (ExtractUnpainted)", "0 /Bool (ExtractUnpainted)");
+    for (styles, params) in [
+        (styles, serde_json::json!({"precision": 1.0, "removeUnpainted": true})),
+        (points, serde_json::json!({"precision": 1.0, "removeRedundantPoints": true, "removeUnpainted": true})),
+        (kept, serde_json::json!({"precision": 1.0, "removeRedundantPoints": true})),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&pathfinder_group())));
+        let a = art(&r.doc);
+        let [g] = a.as_slice() else { panic!("{params}: {a:#?}") };
+        assert_eq!(g.children().map(Vec::len), Some(2), "{params}: the squares, not the look: {g:#?}");
+        let [e] = g.appearance.effects.as_slice() else { panic!("{params}: {:?}", g.appearance) };
+        assert_eq!((e.id.as_str(), &e.params), ("pathfinder.divide", &params));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{params}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn a_pathfinder_style_this_does_not_read_keeps_the_drawn_look() {
-    // Trap, and a Precision other than the one read.
-    let other = pathfinder_styles(0, 0.5).replace("10 /Real (Precision)", "5 /Real (Precision)");
-    let intersect = pathfinder_styles(1, 0.5).replace("10 /Real (Precision)", "5 /Real (Precision)");
-    for styles in [pathfinder_styles(12, 0.5), other, intersect] {
+    // Trap, a Precision past the effect's range, and another trap tint.
+    let precision = pathfinder_styles(0, 0.5).replace("10 /Real (Precision)", "3528 /Real (Precision)");
+    let tint = pathfinder_styles(1, 0.5).replace("0.4 /Real (TrapTint)", "0.25 /Real (TrapTint)");
+    for styles in [pathfinder_styles(12, 0.5), precision, tint] {
         let r = read_ok(&format!("{styles}{}", layer(&pathfinder_group())));
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{a:#?}");
