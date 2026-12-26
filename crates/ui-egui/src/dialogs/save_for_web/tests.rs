@@ -672,6 +672,98 @@ fn html_output_with_slices_saves_the_page_and_images() {
     assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
 }
 
+/// The dialog's image and slices hold the brush art of a placed file that has not been read when the
+/// dialog opens, as the files Save writes do.
+#[test]
+fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
+    use vectorcraft_color::{Color, Paint};
+    // The file: a line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+    let mut file = Document::new(100.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&file);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 20.0;
+    vectorcraft_brush::store(&mut file, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = craft_geom::shapes::line(craft_geom::Point::new(50.0, 40.0), craft_geom::Point::new(50.0, 60.0));
+    let (id, layer) = (file.alloc_id(), file.layers[0].id);
+    file.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, line, look)).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("sfw-placed-nib");
+    let path = dir.join("nib.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
+
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("file.place", json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    app.run("object.slice.create", json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    // Placing the file read it. Preparing the document with previews only lets the read go.
+    let doc = app.session.active().unwrap().doc.clone();
+    drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+    assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
+
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let (render, slices) = opening(&mut app, &natural);
+    let (_, image) = render.unwrap();
+    // The nib paints 10 pt to each side of the line, from 130 to 170 pt down.
+    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
+    let covered = slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let nib = egui::Rect::from_min_max(egui::pos2(190.0, 130.0), egui::pos2(210.0, 170.0));
+    assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
+}
+
+/// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
+/// for its second point, both are made from the type laid out in the fonts now, and the open document
+/// stays.
+#[test]
+fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+    use vectorcraft_doc::{NodeId, NodeKind, TextKind};
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slices-fonts");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+    let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+    app.run("object.slice.create", json!({"x": 20, "y": 20, "width": 30, "height": 20})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let (render, slices) = opening(&mut app, &natural);
+    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+
+    let view = ViewInfo::default();
+    app.session.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    // A frame as other fonts sized it.
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+        && let TextKind::Area { frame } = &mut text.kind
+    {
+        let b = frame.bounds().unwrap();
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
+        text.cached_bounds = Some(sized);
+    }
+    doc.type_measured.set(0);
+    let open = app.session.doc().unwrap().doc.clone();
+    let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
+    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+
+    let (render, slices) = opening(&mut app, &natural);
+    let drawn = render.unwrap().1;
+    assert_eq!((drawn.width, drawn.height), (image.width, image.height));
+    let now = covered(&slices);
+    assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
+    assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
+}
+
 /// A page's image that is there already, which the save panel did not ask about, is asked about
 /// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
 /// explicit path is also checked before replacement.

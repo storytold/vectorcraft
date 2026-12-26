@@ -331,7 +331,7 @@ fn document_setup_scrolls_to_the_last_general_option_above_its_footer() {
         step(&mut h);
     }
     let end = seen(&h, screen);
-    assert!(end.iter().any(|(text, _)| text == "Highlight Substituted Glyphs"), "the last option scrolls into view");
+    assert!(end.iter().any(|(text, _)| text == "Don't Fill Open Paths"), "the last option scrolls into view");
     assert!(end.iter().any(|(text, _)| text == "OK"), "the footer stays in reach");
 }
 

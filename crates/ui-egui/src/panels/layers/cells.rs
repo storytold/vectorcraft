@@ -13,11 +13,10 @@
 //! blend is selected.
 
 use craft::behavior::{DropOperation, Metrics, PointerButton, PressPhase, Sense};
-use craft::keymap::Mods;
 use craft::layers::ui::panel::LayerPosition;
 use craft::layers::ui::tree::LayerInfo;
 use craft::ui::contract::{
-    Common, Component, Cx, DragPreview, DropMark, DropTarget, MeasureCx, NoValue, Outcome, PaintUi, Pointer as _, Props, Role,
+    Activation, Common, Component, Cx, DragPreview, DropMark, DropTarget, MeasureCx, NoValue, Outcome, PaintUi, Pointer as _, Props, Role,
 };
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
@@ -44,11 +43,11 @@ pub(super) struct ArtDrag {
 /// What a cell reports.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellPick {
-    /// The circle was clicked with these modifiers.
-    Target(Mods),
-    /// The square was clicked with these modifiers: select the row's art, by the rules of
+    /// The circle was clicked.
+    Target(Activation),
+    /// The square was clicked: select the row's art, by the rules of
     /// [`rows::art_click`](super::rows::art_click).
-    SelectArt(Mods),
+    SelectArt(Activation),
     /// Another row's appearance was dropped on the circle (Alt copies it).
     TakeAppearance { source: NodeId, copy: bool },
 }
@@ -71,6 +70,12 @@ fn cell_style(cx: &StyleCx<'_>) -> CellStyle {
         ink: cx.color(cx.tokens.color.text.normal),
         accent: cx.color(cx.tokens.color.accent.indicator),
     }
+}
+
+/// What a cell senses: with `leaves_keys` a press on it gives the rows no key focus.
+fn cell_sense(leaves_keys: bool) -> Sense {
+    let press = Sense::CLICK | Sense::DRAG;
+    if leaves_keys { press | Sense::KEEP_FOCUS } else { press }
 }
 
 /// What a cell gives back: its response and what it reports this pass.
@@ -102,6 +107,8 @@ pub(super) struct TargetCircle {
     styled: bool,
     /// Another row's appearance is held over the circle.
     held: bool,
+    /// A press leaves the keys where they are ([`cell_sense`]).
+    leaves_keys: bool,
     pick: Option<CellPick>,
 }
 
@@ -113,7 +120,10 @@ impl TargetCircle {
             (false, true) => tl!("Target appearance: not targeted, additional appearance or transparency"),
             (false, false) => tl!("Target appearance: not targeted, basic appearance"),
         };
-        Self { common: Common::new(), document, id, targeted, styled, held: false, pick: None }.tooltip(state).description(state).selected(targeted)
+        Self { common: Common::new(), document, id, targeted, styled, held: false, leaves_keys: false, pick: None }
+            .tooltip(state)
+            .description(state)
+            .selected(targeted)
     }
 
     /// A targeted circle with an appearance, for the suite.
@@ -168,12 +178,12 @@ impl Component for TargetCircle {
     }
 
     fn sense(&self) -> Sense {
-        Sense::CLICK | Sense::DRAG
+        cell_sense(self.leaves_keys)
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         if let Some(activation) = cx.activation() {
-            self.pick = Some(CellPick::Target(activation.mods));
+            self.pick = Some(CellPick::Target(activation));
         }
         if primary_drag_start(cx) {
             let (document, reverts) = self.document;
@@ -223,12 +233,14 @@ pub(super) struct SelectionSquare {
     color: DataColor,
     /// What a drag of the square carries: the selected objects.
     art: Vec<NodeId>,
+    /// A press leaves the keys where they are ([`cell_sense`]).
+    leaves_keys: bool,
     pick: Option<CellPick>,
 }
 
 impl SelectionSquare {
     fn new(document: (u64, u64), id: Option<NodeId>, selected: bool, holds: bool, color: DataColor, art: Vec<NodeId>) -> Self {
-        Self { common: Common::new(), document, id, selected, holds, color, art, pick: None }
+        Self { common: Common::new(), document, id, selected, holds, color, art, leaves_keys: false, pick: None }
     }
 
     /// A selected row's square, for the suite.
@@ -255,7 +267,7 @@ impl Component for SelectionSquare {
     }
 
     fn sense(&self) -> Sense {
-        if self.id.is_some() { Sense::CLICK | Sense::DRAG } else { Sense::empty() }
+        if self.id.is_some() { cell_sense(self.leaves_keys) } else { Sense::empty() }
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
@@ -263,7 +275,7 @@ impl Component for SelectionSquare {
             return;
         }
         if let Some(activation) = cx.activation() {
-            self.pick = Some(CellPick::SelectArt(activation.mods));
+            self.pick = Some(CellPick::SelectArt(activation));
         }
         if (self.selected || self.holds) && !self.art.is_empty() && primary_drag_start(cx) {
             cx.start_drag(ArtDrag { document: self.document, ids: self.art.clone() }, DragPreview::None);
@@ -371,8 +383,10 @@ pub(super) fn square_marks(tree: &DocLayers<'_>, n: &Node) -> (bool, bool) {
     (full, !full && tree.holds_selected(n.id))
 }
 
-/// The cells of row `row` (shown as `info`) of the panel over `tree`.
-pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cells {
+/// The cells of row `row` (shown as `info`) of the panel over `tree`. With `leaves_keys`, while the last
+/// click in the rows left the keys with the canvas, a press on a cell gives the rows no key focus, so a click that finds
+/// no art to select leaves the keys there.
+pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo, leaves_keys: bool) -> Cells {
     let st = tree.state();
     let document = (st.uid, st.reverts);
     let color = info.color.unwrap_or_else(|| DataColor::new(Color32::TRANSPARENT));
@@ -383,10 +397,12 @@ pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cell
             let is_sel = selected(id);
             let (full, holds) = square_marks(tree, n);
             let art = if full || holds { st.selection.objects.clone() } else { vec![] };
-            let circle = TargetCircle::new((st.uid, st.reverts), id, shows_targeted(tree, n, is_sel), has_styled_target(n))
+            let mut circle = TargetCircle::new((st.uid, st.reverts), id, shows_targeted(tree, n, is_sel), has_styled_target(n))
                 .label(crate::i18n::fmt(tl!("Target {row}"), &[("row", info.name.as_str())]));
-            let square = SelectionSquare::new(document, Some(id), full, holds, color, art)
+            let mut square = SelectionSquare::new(document, Some(id), full, holds, color, art)
                 .label(crate::i18n::fmt(tl!("Select art of {row}"), &[("row", info.name.as_str())]));
+            circle.leaves_keys = leaves_keys;
+            square.leaves_keys = leaves_keys;
             Cells::new(Some(circle), square)
         }
         RowId::Guide(i) => Cells::new(None, SelectionSquare::new(document, None, tree.guides().contains(&i), false, color, vec![])),
@@ -395,20 +411,19 @@ pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cell
 }
 
 /// What row `row`'s cells reported: the command `appearance.transfer` on the row's node, added to `out`, and a click on
-/// its target circle (`target`) or its selection square (`art`) with its modifiers, which the panel resolves once it
-/// knows its rows.
+/// its target circle (`target`) or its selection square (`art`), which the panel resolves once it knows its rows.
 pub(super) fn output(
     out: &mut Vec<(String, Value)>,
-    target: &mut Option<(NodeId, Mods)>,
-    art: &mut Option<(NodeId, Mods)>,
+    target: &mut Option<(NodeId, Activation)>,
+    art: &mut Option<(NodeId, Activation)>,
     row: &RowId,
     shown: CellsOutput,
 ) {
     let RowId::Node(id) = *row else { return };
     for pick in shown.picks {
         match pick {
-            CellPick::Target(mods) => *target = Some((id, mods)),
-            CellPick::SelectArt(mods) => *art = Some((id, mods)),
+            CellPick::Target(click) => *target = Some((id, click)),
+            CellPick::SelectArt(click) => *art = Some((id, click)),
             CellPick::TakeAppearance { source, copy } => {
                 out.push(("appearance.transfer".to_string(), json!({"source": source.0, "target": id.0, "copy": copy})));
             }

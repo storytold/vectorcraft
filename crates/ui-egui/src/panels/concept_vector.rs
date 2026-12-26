@@ -30,6 +30,7 @@ use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::text::TextField;
 use egui::{Color32, Pos2, Rect, Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::cancel::CancelToken;
 use vectorcraft_engine::cmd::conceptvector::{ConceptRun, PartRun, provider_error};
 use vectorcraft_engine::concept_vector::{MAX_STYLES, ProviderError, Variation, offline};
@@ -351,6 +352,7 @@ fn finish(app: &mut VectorcraftApp, token: &CancelToken, done: Option<Done>) {
 fn show_job(app: &mut VectorcraftApp, job: &Value) {
     let Some(id) = job["job"].as_u64() else { return };
     let Some(doc) = app.session.concept_job_doc(id) else { return };
+    let Some(made_in) = app.session.concept_job_cms(id) else { return };
     let Some((variations, (w, h))) = app.session.concept_variations(id) else { return };
     let listed = job["variations"].as_array().map(Vec::as_slice).unwrap_or_default();
     let label_of = |style: &str| listed.iter().find(|v| v["style"] == style).and_then(|v| v["label"].as_str());
@@ -358,7 +360,8 @@ fn show_job(app: &mut VectorcraftApp, job: &Value) {
         .iter()
         .map(|v| {
             let label = label_of(&v.style).map_or_else(|| v.style.clone(), str::to_string);
-            Preview { key: preview_key(id, &v.style), ..preview(v, label, (w, h)) }
+            let drawn = cms::with_active(Arc::clone(&made_in), || preview(v, label, (w, h)));
+            Preview { key: preview_key(id, &v.style), ..drawn }
         })
         .collect();
     let picked = previews.iter().map(|p| p.style.clone()).collect();
@@ -528,14 +531,22 @@ fn element_count(path: &craft_geom::PathData) -> usize {
 
 /// Variation `v` of an image `size` pixels big: its paths painted in order, each path's fill and
 /// then its stroke, stopping after [`PREVIEW_POINTS`] points in all, and whether that left part of
-/// it out ([`Preview::cut`]).
+/// it out ([`Preview::cut`]). Working RGB colors ([`Variation::working_rgb`]) are shown through the
+/// active color settings.
 fn preview(v: &Variation, label: String, size: (u32, u32)) -> Preview {
     let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
     let aspect = (w / h) as f32;
     let mut image = egui::ColorImage::filled(image_size(aspect), PAPER);
     let left = std::cell::Cell::new(PREVIEW_POINTS);
     let at = |q: craft_geom::Point| Pos2::new((q.x / w) as f32, (q.y / h) as f32);
-    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let working = v.working_rgb.then(cms::active);
+    let rgb = |c: [u8; 3]| {
+        let [r, g, b] = working.as_ref().map_or(c, |cms| {
+            let shown = cms.rgb_to_srgb(c.map(|v| f32::from(v) / 255.0));
+            shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        });
+        Color32::from_rgb(r, g, b)
+    };
     let cut = std::cell::Cell::new(false);
     for p in &v.paths {
         if left.get() == 0 {

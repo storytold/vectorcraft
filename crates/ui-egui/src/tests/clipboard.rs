@@ -460,6 +460,7 @@ fn paste_without_formatting_takes_surrounding_style() {
     let t2 = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id2)).unwrap();
     let vectorcraft_doc::NodeKind::Text(t2) = &t2.kind else { panic!() };
     assert_eq!(t2.plain_text(), "Small: Big Red");
+    assert!(!t2.runs.is_empty());
     assert!(t2.runs.iter().all(|r| r.style.size == 10.0), "all runs take 10 pt size: {:?}", t2.runs);
 }
 
@@ -1085,6 +1086,61 @@ fn copy_and_cut_take_the_formatting_of_a_same_text_paste() {
             assert_eq!(fragment.ruby, expected.ruby, "{command}, selection command {select_command}");
         }
     }
+}
+
+/// Paste in the Type tool brings the symbol and the character style of characters copied from
+/// another document as an undo step of its own between the typing before and after it, and Paste
+/// without Formatting brings neither.
+#[test]
+fn a_type_paste_from_another_document_brings_its_symbol_and_character_style() {
+    let (mut app, _board) = super::sysclip::app();
+    let mark = rect(&mut app);
+    run(&mut app, "symbol.new", json!({"name": "Mark", "ids": [mark.0]}));
+    let source = new_type(&mut app, "Hi");
+    run(&mut app, "charStyle.new", json!({"name": "Accent", "attrs": {"kerning": 40}}));
+    run(&mut app, "charStyle.apply", json!({"name": "Accent", "id": source}));
+    run(&mut app, "text.insertInline", json!({"id": source, "at": 1, "symbol": "Mark"}));
+    let copied = type_at(&app, source).plain_text();
+    edit_type(&mut app, source, 0, copied.len());
+    type_command(&mut app, "edit.copy");
+
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let held = |app: &VectorcraftApp| {
+        let d = &app.session.active().unwrap().doc;
+        (d.symbols.iter().any(|s| s.name == "Mark"), d.char_styles.iter().any(|s| s.name == "Accent"))
+    };
+    let caret = |app: &VectorcraftApp| app.session.tool_options()["caret"].as_u64().unwrap() as usize;
+    let into = new_type(&mut app, "ab");
+    edit_type(&mut app, into, 2, 2);
+    type_command(&mut app, "edit.pasteWithoutFormatting");
+    assert_eq!(held(&app), (false, false), "Paste without Formatting brings nothing");
+    app.session.keep_typing().unwrap();
+    run(&mut app, "edit.undo", json!({}));
+    assert_eq!(type_at(&app, into).plain_text(), "ab");
+
+    edit_type(&mut app, into, 1, 1);
+    let view = app.view_info();
+    app.session.tool_text("!", view).unwrap();
+    type_command(&mut app, "edit.paste");
+    let pasted = type_at(&app, into);
+    assert_eq!(pasted.plain_text(), format!("a!{copied}b"));
+    assert_eq!(held(&app), (true, true));
+    assert_eq!(caret(&app), 2 + copied.len(), "the caret is after the pasted text");
+    let graphic = pasted.runs.iter().find_map(|r| r.inline.as_ref()).unwrap();
+    assert_eq!((graphic.symbol.as_str(), graphic.bounds.is_some()), ("Mark", true));
+    assert_eq!(pasted.runs[1].style.style_name.as_deref(), Some("Accent"));
+    app.session.tool_text("?", view).unwrap();
+    app.session.keep_typing().unwrap();
+    run(&mut app, "edit.undo", json!({}));
+    assert_eq!(type_at(&app, into).plain_text(), format!("a!{copied}b"), "typing after the paste is a step of its own");
+    run(&mut app, "edit.undo", json!({}));
+    assert_eq!(type_at(&app, into).plain_text(), "a!b");
+    assert_eq!(held(&app), (false, false), "Undo takes the symbol and the style back with the text");
+    assert_eq!(caret(&app), 2);
+    run(&mut app, "edit.redo", json!({}));
+    assert_eq!(type_at(&app, into).plain_text(), format!("a!{copied}b"));
+    assert_eq!(held(&app), (true, true));
+    assert_eq!(caret(&app), 2 + copied.len());
 }
 
 #[test]

@@ -647,6 +647,8 @@ fn placed_commands_of_a_live_effect_and_a_clashing_label() {
 /// Every menu a manifest's `menu` may name is a built-in menu of the menu bar, so a command placed
 /// there is never left in its plug-in's submenu while Keyboard Shortcuts lists it under that menu.
 #[test]
+// test-lint: allow census a place the menu bar lacks is the fault this looks for, whichever place it is
+// test-lint: allow only-weak the search walks the menu bar by each segment's title, so a found menu is the named one
 fn every_menu_a_plugin_may_name_is_in_the_menu_bar() {
     fn find<'a>(items: &'a [menus::Node], label: &str) -> Option<&'a [menus::Node]> {
         items.iter().find_map(|it| match it {

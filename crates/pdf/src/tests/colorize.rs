@@ -172,6 +172,60 @@ fn registration_writes_the_image_in_every_ink() {
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
 }
 
+/// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an
+/// image in a spot color, in Registration or in an overprinting color is written in process colors,
+/// looks as on the canvas and comes with a warning when it loses an ink or its overprint.
+#[test]
+fn colorized_images_export_to_pdf_a_in_process_colors() {
+    use vectorcraft_testkit::raster::render_artboard;
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let ink = Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 };
+    let half = Paint::Solid { color: Color::cmyk(0.0, 0.5, 0.5, 0.0), swatch: Some("Ink".into()), tint: 0.5 };
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let green = Color::rgb(0.0, 0.7, 0.2);
+    let rgb_ink = Paint::Solid { color: green, swatch: Some("Green Ink".into()), tint: 1.0 };
+    let set = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for (what, paint, overprint, lost) in [
+            ("a spot color", &ink, false, Some("spot ink")),
+            ("a tint", &half, false, Some("spot ink")),
+            ("a spot color defined in RGB", &rgb_ink, false, Some("spot ink")),
+            ("an overprinting spot color defined in RGB", &rgb_ink, true, Some("knock out")),
+            ("Registration", &all, false, Some("spot ink")),
+            ("an overprinting process color", &Paint::solid(red), true, Some("knock out")),
+            ("a process color", &Paint::solid(red), false, None),
+        ] {
+            for opaque in [false, true] {
+                let mut d = doc(mode, Some(paint.clone()));
+                d.swatches.push(Swatch { name: "Green Ink".into(), paint: Paint::solid(green), global: true, spot: true });
+                // The color and nothing, or for an opaque image a tint of the color and paper.
+                d.images.insert("pic".into(), ImageBlob::png(gray_png(2, 1, vec![if opaque { 128 } else { 0 }, 255])));
+                let id = d.layers[0].children().unwrap()[0].id;
+                {
+                    let mut extras = d.node_mut(id).unwrap().extras_mut();
+                    extras.colorize_overprint = overprint;
+                    extras.colorize_opaque = opaque;
+                }
+                let case = format!("{what} in {mode:?}, opaque {opaque}");
+                let out = export_with_report(&d, &PdfOptions { settings: set.clone(), created: Some(1_700_000_000), ..Default::default() })
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                let text = String::from_utf8_lossy(&out.bytes);
+                assert!(text.contains("pdfaid") && !text.contains("/DeviceN") && !text.contains("/FunctionType 4"), "{case}");
+                assert!(!text.contains("/OP true"), "{case}: no overprint in the graphics state");
+                match lost {
+                    Some(lost) => assert!(out.warnings.iter().any(|w| w.contains(lost) && w.contains("PDF/A")), "{case}: {:?}", out.warnings),
+                    None => assert!(!out.warnings.iter().any(|w| w.contains("PDF/A")), "{case}: {:?}", out.warnings),
+                }
+                let (canvas, back) = (render_artboard(&d), render_artboard(&import(&out.bytes).unwrap()));
+                for x in [8, 32] {
+                    let (a, b) = (canvas.over_white(x, 10), back.over_white(x, 10));
+                    assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 6), "{case} at {x}: {b:?}, not {a:?}");
+                }
+            }
+        }
+    }
+}
+
 /// The Compression settings resample a colorized image as they do a grayscale one.
 #[test]
 fn colorized_images_are_downsampled() {
@@ -1020,6 +1074,61 @@ fn an_opaque_colorized_image_writes_paper_for_its_white_pixels() {
         assert_eq!(images(&out), [(want.0.to_string(), vec![], false)], "{mode:?}");
         assert_eq!(image_samples(&out), [(want.0.to_string(), want.1)], "{mode:?}");
     }
+}
+
+/// Rich black in an sRGB print job leaves the pixels of a colorized image alone, as it does other
+/// images: its full black would be darker than the tints beside it.
+#[test]
+fn rich_black_leaves_a_colorized_image_in_an_srgb_print_alone() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |rich_black| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, rich_black, created: Some(0), ..Default::default() };
+            image_samples(&print(&d, &opts).unwrap().bytes)
+        };
+        let plain = samples(false);
+        assert!(plain.len() == 1 && plain[0].0 == "DeviceRGB" && plain[0].1[0] > 10, "the profile's black: {plain:?}");
+        assert_eq!(samples(true), plain, "opaque: {opaque}");
+    }
+}
+
+/// The pixels of a colorized image in an sRGB print are the converted color itself: a working RGB
+/// space other than sRGB doesn't change them.
+#[test]
+fn a_colorized_image_in_an_srgb_print_is_converted_once() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.6, 0.8, 0.1))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let narrow = Arc::new(Cms::new(&ColorSettings { rgb: cms::SRGB.into(), ..Default::default() }).unwrap());
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |space: &Arc<Cms>| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+            image_samples(&cms::with_active(space.clone(), || print(&d, &opts)).unwrap().bytes)
+        };
+        let want = samples(&narrow);
+        assert!(want.len() == 1 && want[0].0 == "DeviceRGB", "{want:?}");
+        assert_eq!(samples(&wide), want, "opaque: {opaque}");
+    }
+}
+
+/// A colorized image on the page prints as black ink, and the same one in an opacity mask stays the
+/// black that hides.
+#[test]
+fn a_colorized_image_in_an_opacity_mask_keeps_its_own_color_in_print() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::gray(1.0))));
+    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let magenta = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let masked = Node::path(d.alloc_id(), square, magenta).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false))));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+    let samples: Vec<Vec<u8>> = image_samples(&print(&d, &opts).unwrap().bytes).into_iter().map(|(_, s)| s).collect();
+    let black = |s: &Vec<u8>| s.iter().all(|&v| v == 0);
+    assert!(samples.len() == 2 && samples.iter().any(black) && !samples.iter().all(black), "{samples:?}");
 }
 
 /// An opaque colorized image whose own pixels have alpha (a color mask's, say) keeps that alpha as

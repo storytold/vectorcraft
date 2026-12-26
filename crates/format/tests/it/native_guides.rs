@@ -73,6 +73,7 @@ fn every_version_reads_and_writes_back_the_same_guides() {
             // Each sits at the top of its layer, above the art.
             let kids = opened.node(g.layer.unwrap()).unwrap().children().unwrap();
             let first_guide = kids.iter().position(|c| c.is_ruler_guide()).unwrap();
+            // test-lint: allow all-unguarded the slice starts with the guide found above
             assert!(kids[first_guide..].iter().all(|c| c.is_ruler_guide()), "version {version}");
         }
 
