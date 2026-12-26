@@ -1,7 +1,9 @@
 use super::designs::{bring_in_for, design_names, from_library, libraries_json};
 use super::edit::{regenerate, spec_of, target};
+use super::generate::has_swatch;
+use super::labels::copy_cost;
 use super::series::{picked_series, reselect_series};
-use super::{Affine, Arc, Document, GraphSpec, Node, NodeKind, Rect, Result, Session, Value, bad, json};
+use super::{Affine, Arc, Document, GraphDesign, GraphSpec, Node, Rect, Result, Session, Value, bad, json};
 
 /// Most objects a graph's marker designs may add (each data point and legend swatch draws a copy of its design).
 pub(super) const MARKER_BUDGET: usize = 200_000;
@@ -17,26 +19,19 @@ pub(super) fn marker_designs(d: &Document, g: &GraphSpec) -> Vec<Option<Arc<Node
         .collect()
 }
 
-/// How many objects the marker designs `designs` add to graph `g`: a copy per data point and legend swatch.
+/// How many objects the marker designs `designs` of graph `g`'s series add to it: a copy per row and one for the swatch
+/// of a series the legend shows, each as many as [`copy_cost`] says.
 pub(super) fn marker_cost(g: &GraphSpec, designs: &[Option<Arc<Node>>]) -> usize {
-    let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES) + 1;
-    designs.iter().flatten().map(|a| a.count().saturating_mul(points)).fold(0, usize::saturating_add)
-}
-
-/// The frame graph design `art` is drawn around: its backmost object's bounds (the whole art's when the design is a
-/// single object). `None` for art with no area.
-pub(super) fn design_frame(art: &Node) -> Option<Rect> {
-    let usable = |b: &Rect| b.width() > 1e-9 && b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite();
-    let group = matches!(art.kind, NodeKind::Group { .. });
-    let backmost = art.children().filter(|_| group).and_then(|c| c.first()).and_then(|c| c.geometric_bounds()).filter(usable);
-    backmost.or_else(|| art.geometric_bounds().filter(usable))
+    let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES);
+    let copies = |s: usize| points + usize::from(has_swatch(g, designs.len(), s));
+    designs.iter().enumerate().filter_map(|(s, a)| Some(copy_cost(a.as_ref()?).saturating_mul(copies(s)))).fold(0, usize::saturating_add)
 }
 
 /// Graph design `art` scaled into `cell` (Object › Graph › Marker): its backmost object, the rectangle a design is
 /// drawn around, fills the cell (the whole art does when the design is a single object), strokes scaling with it.
 /// Fresh ids. `None` for art with no area.
 pub(super) fn fit_design(d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-    let a = fit_affine(design_frame(art)?, cell);
+    let a = fit_affine(GraphDesign::frame(art)?, cell);
     // Strokes, effects, pattern tiles and unlinked opacity masks scale with the art.
     let art = crate::cmd::place::placed(art.clone(), a);
     Some(Arc::new(d.reid(&art)))
