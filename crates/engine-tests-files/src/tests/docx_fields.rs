@@ -164,6 +164,27 @@ fn a_field_of_two_deleted_rows_takes_no_end_of_the_fields_around_it() {
     assert_left_out(&read, &gone, &after, ("a", "result after"));
 }
 
+/// The end that a field around a deleted cell gets back is the first one after it, and the fields after that
+/// one are read as they are.
+#[test]
+fn a_field_that_gets_its_end_back_leaves_the_next_field_whole() {
+    let read = paragraph(&[words("a"), begin()].concat());
+    let gone = row(r#"<w:del w:id="1" w:author="A"/>"#, &[("", &paragraph(&begin()))]);
+    let first = [table(&[row("", &[("", &read)]), gone]), paragraph(&[field("end"), words("text")].concat())].concat();
+    let left = paragraph(&[begin(), field("separate")].concat());
+    let merged = row("", &[(r#"<w:hMerge w:val="restart"/>"#, &paragraph(&words("b"))), ("<w:hMerge/>", &left)]);
+    let second = [table(&[merged]), paragraph(&[words("result"), field("end"), words(" more")].concat())].concat();
+    assert_places(&[first, second].concat(), "a\ntext\nb\nresult more");
+}
+
+/// The fields that begin in deleted rows don't count for how deep a field is nested.
+#[test]
+fn a_field_in_many_fields_of_a_deleted_row_has_its_result() {
+    let left = paragraph(&begin().repeat(64));
+    let after = [begin(), result("result"), field("end").repeat(64), words(" after")].concat();
+    assert_deleted(&words("a"), &left, &after, ("a", "result after"));
+}
+
 /// A field without an end is none: its text is placed, without its instructions. A field with an end in it
 /// is still one.
 #[test]

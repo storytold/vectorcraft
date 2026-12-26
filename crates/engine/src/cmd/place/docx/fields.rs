@@ -154,16 +154,20 @@ fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
 }
 
 /// The fields to forget after the row or cell that is left out in which they begin: each one that has the
-/// end of a field that begins in no such place, and would have none.
+/// end of a field that begins in no such place, and would have none. That one gets the first such end after
+/// its `begin`, so the fields after it stay whole.
 fn to_forget(steps: &[Step<'_>]) -> Vec<usize> {
     let (open, mut ended) = pair(steps, &[]);
     let (mut forgotten, mut without_end) = (vec![], vec![]);
+    // Those that end after the field and that no field in it took, the first one last.
+    let mut after = vec![];
     for field in open.iter().rev() {
         if field.left_out.is_some() {
             without_end.push(field.step);
-        } else if ended.len() > field.ended
-            && let Some(step) = ended.pop()
-        {
+            continue;
+        }
+        after.extend(ended.drain(field.ended..).rev());
+        if let Some(step) = after.pop() {
             // The end is that of the fields between the two, too.
             forgotten.push(step);
             forgotten.append(&mut without_end);
@@ -180,6 +184,8 @@ pub(super) struct Fields<'a> {
     open: Vec<Open>,
     /// How many of them hide the text.
     hiding: usize,
+    /// How many of them begin in no deleted row or cell.
+    nested: usize,
     /// The characters that begin the fields without an end and that are not read yet, the last one first.
     unended: Vec<&'a El>,
     /// Those that begin the fields to forget ([`to_forget`]), in the same order.
@@ -190,6 +196,8 @@ pub(super) struct Fields<'a> {
 struct Open {
     /// The text is in its codes.
     hides: bool,
+    /// It begins in a deleted row or cell.
+    deleted: bool,
     /// It is nested deeper than [`MAX_DEPTH`], so its result is not read either.
     deep: bool,
     /// It is no field after the row or cell that it begins in.
@@ -226,8 +234,9 @@ impl<'a> Fields<'a> {
                 }
                 let forgotten = self.forgotten.pop_if(|begin| std::ptr::eq(*begin, c)).is_some();
                 // The text after a deleted row or cell isn't in the codes of a field that begins in it.
-                let field = Open { hides: !deleted, deep: self.open.len() >= MAX_DEPTH, forgotten };
+                let field = Open { hides: !deleted, deleted, deep: self.nested >= MAX_DEPTH, forgotten };
                 self.hiding += usize::from(field.hides);
+                self.nested += usize::from(!deleted);
                 self.open.push(field);
             }
             Some("separate") => {
@@ -238,18 +247,24 @@ impl<'a> Fields<'a> {
             }
             Some("end") => {
                 if let Some(field) = self.open.pop() {
-                    self.hiding -= usize::from(field.hides);
+                    self.closed(&field);
                 }
             }
             _ => {}
         }
     }
 
+    /// Counts `field`, which is open no more.
+    fn closed(&mut self, field: &Open) {
+        self.hiding -= usize::from(field.hides);
+        self.nested -= usize::from(!field.deleted);
+    }
+
     /// Forgets the fields that are to be, of those open after the first `before`.
     fn forget(&mut self, before: usize) {
         for field in self.open.split_off(before) {
             if field.forgotten {
-                self.hiding -= usize::from(field.hides);
+                self.closed(&field);
             } else {
                 self.open.push(field);
             }
