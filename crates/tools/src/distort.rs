@@ -20,7 +20,7 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -115,7 +115,7 @@ fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) 
         missing.push('?');
     }
     let mut n = n.clone();
-    leave_out_art(&mut n, left_out, &missing);
+    leave_out_art(&mut n, left_out, &missing, symbols.document());
     n.geometric_bounds_with(symbols)
 }
 
@@ -125,16 +125,17 @@ fn is_behind(n: &Node, symbols: &SymbolBoxes) -> bool {
 }
 
 /// Makes the symbol instances in `n` that `left_out` holds for instances of the symbol `missing`. They
-/// keep the name that a Repeater's template finds them by.
-fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str) {
+/// keep the name that a Repeater's template in `doc` finds them by, an instance of a symbol's variant
+/// the symbol's.
+fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, doc: &Document) {
     if left_out(n) {
-        n.name = vectorcraft_doc::repeater_template::template_name(n).map(str::to_string);
+        n.name = vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)).map(str::to_string);
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             *symbol = missing.into();
         }
     }
     for c in n.children_mut().into_iter().flatten() {
-        leave_out_art(Arc::make_mut(c), left_out, missing);
+        leave_out_art(Arc::make_mut(c), left_out, missing, doc);
     }
 }
 
@@ -293,7 +294,7 @@ mod tests {
     /// beside it in a group is measured by its art.
     #[test]
     fn an_instance_behind_the_viewer_leaves_the_measure_of_the_others() {
-        use vectorcraft_doc::{Document, Symbol};
+        use vectorcraft_doc::Symbol;
         let mut d = Document::new(800.0, 600.0);
         // The symbol "?" has the name the measurement would give an instance without art.
         for (name, art) in [("Long", Rect::new(-10.0, -10.0, 300.0, 10.0)), ("?", Rect::new(40.0, 50.0, 80.0, 90.0))] {
@@ -314,6 +315,22 @@ mod tests {
         assert_eq!(bounds_in_perspective(&group, &symbols), Some(want));
         let nested = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(group)]);
         assert_eq!(bounds_in_perspective(&nested, &symbols), Some(want));
+    }
+
+    /// An unnamed instance of a symbol's variant that is measured without its art keeps the name of the
+    /// symbol, which a Repeater's template finds it by.
+    #[test]
+    fn an_instance_of_a_variant_left_out_keeps_the_name_of_its_symbol() {
+        use vectorcraft_doc::{SYMBOL_VARIANTS, Symbol};
+        let mut d = Document::new(800.0, 600.0);
+        for name in ["Base", "Changed"] {
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        }
+        d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({"Changed": {"of": "Base", "swaps": []}}));
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+        leave_out_art(&mut n, &|_| true, "?", &d);
+        assert_eq!(n.name.as_deref(), Some("Base"));
     }
 
     #[test]
