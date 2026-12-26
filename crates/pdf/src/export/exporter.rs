@@ -70,9 +70,16 @@ impl<'a> Exporter<'a> {
             flattened: false,
             masked: false,
             translucent_contour: false,
-            sweeps: set.standard != Standard::PdfA2b,
+            calculators: set.standard != Standard::PdfA2b,
+            shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
+            // A DeviceN space holds at most 8 inks in PDF 1.4 (PDF Reference, third edition, table C.1)
+            // and 32 from PDF 1.5 on.
+            most_colorants: match set.compatibility {
+                Compatibility::Pdf13 | Compatibility::Pdf14 => 8,
+                _ => krilla::color::device_n::DeviceNSpace::MAX_COLORANTS,
+            },
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
