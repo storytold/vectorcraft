@@ -13496,8 +13496,9 @@ The list must resolve to at least one paintable object. With `ids` omitted and `
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
 the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
-samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
-The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
+samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
+rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
+the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}
@@ -19995,6 +19996,14 @@ and those in field instructions counted) or runs of
 placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
+Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
+adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
+text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
+that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
+them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,
+and of the rows after 64 MiB of the paragraph, row and cell marks' properties. When a row's
+definitions start some sets of cells merged across with the `horzMerge` value 1 and others with 2 or 3, they merge no
+cells across, so these keep their text; the cells that they merge down are still blank.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets
@@ -22913,6 +22922,23 @@ of all of the object. These limits are VectorCraft's own. The box that the membe
 so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
+The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
+to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
+outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
+the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
+its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
+with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
+whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
+a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
+
 ### Vertical alignment
 
 `text.areaOptions {verticalAlign: top|center|bottom|justify}` (Area Type Options › Align) places the lines of each
@@ -23602,13 +23628,17 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
-  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
-  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  Type tagged with a region reads that region's pack first (`de-AT` reads `de-at`). A word with a letter that its
+  patterns don't have goes on to the pack without the region, which keeps the script of the tag (`sv-FI` reads `sv`
+  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). In German, Polish, Portuguese, Italian, Croatian, Czech,
+  Indonesian, Turkish, Bulgarian and Russian it goes on to the pack for the language alone, whatever script the tag
+  names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
+  VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
+  and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
   Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
   no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
-  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
   An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo

@@ -7,6 +7,7 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+mod doc_merged_cells;
 pub(crate) mod doc_pictures;
 
 fn session() -> Session {
