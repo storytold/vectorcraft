@@ -2861,6 +2861,38 @@ fn placed_documents_in_masks_on_painted_clipping_paths_are_baked() {
     }
 }
 
+#[test]
+fn placed_documents_in_repeater_boundary_masks_are_baked_first_when_drawn() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let key = "repeater-boundary-mask";
+    for (clipped, disabled, no_masks, has_source) in
+        [(true, false, false, true), (false, false, false, true), (true, true, false, true), (true, false, true, true), (true, false, false, false)]
+    {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
+        let mut boundary = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut mask = vectorcraft_doc::OpacityMask::new(placed, true);
+        mask.disabled = disabled;
+        boundary.extras_mut().mask = Some(Box::new(mask));
+        let tile = Node::path(NodeId(703), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(has_source.then(|| Arc::new(tile)).into_iter().collect(), Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        d.insert(Some(d.layers[0].id), 0, Node::new(NodeId(704), NodeKind::Repeat(spec))).unwrap();
+
+        let layers = WrittenLayers { no_masks, ..WrittenLayers::default() };
+        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        let draws = clipped && !disabled && !no_masks && has_source;
+        assert_eq!(
+            out.baked_placed_art(key).is_some(),
+            draws,
+            "clipped: {clipped}, disabled: {disabled}, no masks: {no_masks}, source: {has_source}"
+        );
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), draws);
+    }
+}
+
 /// A placed document in the art of a symbol draws as the instances show it: one that every instance
 /// gives 0% opacity takes the allowance last, and the hidden root of the art is shown.
 #[test]

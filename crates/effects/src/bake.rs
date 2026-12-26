@@ -347,6 +347,11 @@ fn is_distorted_repeater(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
 }
 
+/// The boundary that expansion keeps as an unpainted clip path when there are copies.
+fn clipping_boundary(r: &vectorcraft_doc::RepeatSpec) -> Option<&Node> {
+    r.boundary().filter(|_| matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped)).map(Arc::as_ref)
+}
+
 /// Export warning when a writer expands a distorted Repeater that baking left live
 /// ([`holds_distorted_repeater`]).
 pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without its boundary's distortion and any geometry effects or color \
@@ -613,17 +618,16 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
             let (members, clip) = match &n.kind {
                 NodeKind::Repeat(r) => {
-                    let clipped = matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped);
                     // The paints of the copies matter only where their patterns are bent. A Template draws
                     // no copy of a source that shares no name with an area.
                     let names = within.map_or(self.doc, |(_, read)| read);
                     let repeated = if bent.tiles > 0 { r.repeated_as_painted() } else { r.drawn_art(Some(names)) };
-                    (repeated, r.boundary().filter(|_| clipped))
+                    let clip = clipping_boundary(r).filter(|c| (c.visible || self.written.hidden) && (c.opacity > 0.0 || self.written.clear));
+                    (repeated, clip)
                 }
                 _ => (Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)), None),
             };
-            let mut masks =
-                std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| bent.masks.moves(m) && !m.disabled);
+            let mut masks = std::iter::once(n).chain(clip).filter_map(|n| n.extras().mask.as_ref()).filter(|m| bent.masks.moves(m) && !m.disabled);
             let in_mask = Bent { masks: bent.masks.mask_art(), ..bent };
             of_kind
                 || members.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, inner, within))
@@ -1007,7 +1011,7 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
 /// ([`undrawn`]), those among the original shapes of a Shaper group, those in a Repeater that makes no
 /// copies, those among the sources of a Template Repeater that no area draws, and placements with
 /// an empty frame. `masks`: also those
-/// in enabled opacity masks, including masks on the parts a clipping path paints.
+/// in enabled opacity masks, including a clipped Repeater's boundary and the parts a clipping path paints.
 fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
     /// ([`symbol_overrides::SymbolOverride::path`]), and whether that hides them. Without them where
@@ -1153,8 +1157,15 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
                     }
                     return;
                 }
-                NodeKind::Repeat(r) if !self.clear => r.drawn_art(Some(self.doc)),
-                NodeKind::Repeat(r) => Cow::Borrowed(r.repeated()),
+                NodeKind::Repeat(r) => {
+                    if self.masks
+                        && let Some(boundary) = clipping_boundary(r)
+                        && !self.leaves_out(boundary, false)
+                    {
+                        self.add_mask(boundary, part, level + 1);
+                    }
+                    if self.clear { Cow::Borrowed(r.repeated()) } else { r.drawn_art(Some(self.doc)) }
+                }
                 _ => Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)),
             };
             // A live object draws its members in groups of its own.
