@@ -2526,23 +2526,28 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 }
 
 /// [`outline_art`] for the canvas, which draws the art's members with their own effects. In the art of a
-/// symbol instance that neither reshapes nor recolors it, type whose own effects place an image of it
-/// ([`places_own_image`]) stays live when its painted fills and strokes have no visible geometry or
-/// raster effects. Its Transform effects then move that image, as in a group. Clipping paths are outlined.
+/// symbol instance, blend, repeat or Intertwine group that neither reshapes nor recolors it, type whose
+/// own effects place an image of it ([`places_own_image`]) stays live when its painted fills and strokes
+/// have no visible geometry or raster effects. Its Transform effects then move that image, as in a group.
+/// Clipping paths are outlined, and so is the type that an envelope bends or a Repeater's boundary distorts.
 pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     let to = if keeps_canvas_type(n) { ArtUse::Canvas } else { ArtUse::Plain };
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), to)
 }
 
-/// Does the canvas art of `n` keep type whose own effects place an image of it?
-fn keeps_canvas_type(n: &Node) -> bool {
+/// Does the canvas art of `n` keep type whose own effects place an image of it ([`canvas_art`])? The
+/// members of such a blend, repeat, Intertwine group or symbol instance draw as those of a group do.
+pub fn keeps_canvas_type(n: &Node) -> bool {
     let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && geometry_effects(n).is_empty()
-        && !crate::has_adjustment(n)
-        && n.projection().is_none()
-        && !active_fill(n).is_some_and(|f| passes(&f.effects))
-        && !active_stroke(n).is_some_and(|s| passes(&s.effects))
+    let keeps = match &n.kind {
+        NodeKind::SymbolInstance { .. } => {
+            !active_fill(n).is_some_and(|f| passes(&f.effects)) && !active_stroke(n).is_some_and(|s| passes(&s.effects))
+        }
+        NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => true,
+        NodeKind::Repeat(r) => !r.distorted(),
+        _ => false,
+    };
+    keeps && geometry_effects(n).is_empty() && !crate::has_adjustment(n) && n.projection().is_none()
 }
 
 /// What the art that [`outline_art_with`] makes is for.
@@ -4009,9 +4014,10 @@ pub fn instance_as_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 }
 
 /// The art of a symbol instance with effects, with its outer raster effects and attributes for measurement.
-/// Type that places its own image stays live in [`canvas_art`]; reshaped art outlines it.
+/// Type that places its own image stays live in [`canvas_art`]; reshaped art outlines it. `None` for
+/// other kinds of objects.
 pub fn instance_as_drawn(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    if keeps_canvas_type(n) && !has_transform_art(n) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) && keeps_canvas_type(n) && !has_transform_art(n) {
         canvas_art(doc, n, symbol_art).map(|art| with_attributes(dressed(art, n), n))
     } else {
         instance_as_art(doc, n, symbol_art)

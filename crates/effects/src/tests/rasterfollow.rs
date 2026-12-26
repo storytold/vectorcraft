@@ -1646,6 +1646,66 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     }
 }
 
+/// The canvas keeps type whose own effects place an image of it as type in the art of a blend, a repeat or
+/// an Intertwine group with a raster effect. It outlines the type when the object recolors the art, when a
+/// Repeater's boundary distorts it and when an envelope bends it, and it outlines type without such an image.
+#[test]
+fn the_canvas_keeps_type_with_an_image_of_its_own_in_the_art_of_live_objects() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+
+    if !fonts() {
+        eprintln!("skipped: built without the default font");
+        return;
+    }
+    let turned: fn() -> Vec<Effect> = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let lettered = |id: u64, effects: Vec<Effect>| {
+        let mut n = type_node(id, effects);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        Arc::new(n)
+    };
+    let around = |kind: NodeKind, effects: Vec<Effect>| {
+        let mut n = Node::new(NodeId(1), kind);
+        n.appearance.effects = effects;
+        n
+    };
+    let blend = |effects: fn() -> Vec<Effect>| NodeKind::Blend {
+        children: vec![lettered(2, effects()), lettered(3, effects())],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    let shaded = |kind: NodeKind| around(kind, vec![shadow(1.0, 1.0, 0.0)]);
+    let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+    let mut repeater = RepeatSpec::repeater(vec![lettered(2, turned())], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![transform(json!({"moveH": 20}))] }));
+    let envelope = NodeKind::Envelope {
+        content: vec![lettered(2, turned())],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: EnvelopeOptions::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let recolor = fx("adjust.brightnessContrast", json!({"brightness": 50}));
+    let cases = [
+        ("a blend", shaded(blend(turned)), true),
+        ("a repeat", shaded(NodeKind::Repeat(RepeatSpec::grid(vec![lettered(2, turned())], 20.0, 20.0))), true),
+        ("an Intertwine group", shaded(NodeKind::Intertwine { children: vec![lettered(2, turned()), lettered(3, turned())] }), true),
+        ("a blend of type without an image", shaded(blend(Vec::new)), false),
+        ("a recolored blend", around(blend(turned), vec![recolor]), false),
+        ("a distorted Repeater", shaded(NodeKind::Repeat(repeater)), false),
+        ("an envelope", shaded(envelope), false),
+    ];
+    for (what, n, kept) in cases {
+        let art = crate::canvas_art(None, &n, None).unwrap();
+        let mut live = 0;
+        art.walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Text(_))));
+        assert_eq!((live > 0, paths_in(&art) > 0), (kept, !kept), "{what}: {live} type objects");
+    }
+}
+
 /// Images from a nested instance's fill effects share the draw limit with the outer instance's images.
 #[test]
 fn images_from_a_nested_instances_fill_effects_share_the_outer_image_limit() {

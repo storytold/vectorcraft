@@ -27,9 +27,24 @@ pub(super) struct FlattenReport {
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
+    /// How many more objects staging may make of the blends, repeats and Intertwine groups in the
+    /// document, those inside others included ([`super::live_images_group`]).
+    pub live_left: usize,
+    /// The raster work left for staging members of live objects in this export.
+    pub live_raster: LiveRasterBudget,
+    /// Whether the enclosing group's children knock each other out during staging.
+    pub staged_knockout: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LiveRasterBudget {
+    pub images: usize,
+    pub pixels: u64,
+    /// The remaining placements of staged images in the exported art.
+    pub placements: usize,
 }
 
 #[derive(Default)]
@@ -109,6 +124,13 @@ impl FlattenReport {
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
+            live_left: vectorcraft_doc::live::MAX_GENERATED,
+            live_raster: LiveRasterBudget {
+                images: super::effects::MAX_IMAGE_DRAWS,
+                pixels: super::super::menucmds::MAX_PIXELS as u64,
+                placements: super::effects::MAX_IMAGE_DRAWS,
+            },
+            staged_knockout: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
         }
