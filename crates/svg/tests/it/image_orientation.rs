@@ -290,27 +290,33 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
 }
 
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
-/// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
-/// warning; as a data URL, it is left out with one.
+/// strip each, times 5 planes) or than it is given (3,000,000 rows) is refused without a panic:
+/// linked, it is a placeholder with a warning; as a data URL, it is left out with one. The warning
+/// says it is too large only when its pixels are more than may be decoded.
 #[test]
 fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
-    let mut tif = tiff(3, 1 << 31 | 1, 5, &[0; 30], 6);
-    tif[ROWS_AT..ROWS_AT + 4].copy_from_slice(&1u32.to_le_bytes());
-    tif[PLANAR_AT..PLANAR_AT + 2].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), Some((3, 1 << 31 | 1)));
     let dir = folder("oversized");
-    std::fs::write(dir.join("huge.tif"), &tif).unwrap();
     let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
     let f = dir.to_string_lossy();
-    let (d, w) =
-        import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &ImportOptions { folder: Some(&f), read: Some(&read) }).unwrap();
-    assert!(w.iter().any(|w| w.contains("huge.tif") && w.contains("is not an image VectorCraft reads")), "{w:?}");
-    let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
-    assert!(d.images[&im.key].is_proxy(), "a placeholder");
-    let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
-    let (d, w) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
-    assert!(images(&d).is_empty());
-    assert!(w.iter().any(|w| w.starts_with("images were left out: their data URLs are damaged")), "{w:?}");
+    for (rows, linked, embedded) in [
+        (1 << 31 | 1, "is too large for the available memory", "images were left out: they are too large for the available memory"),
+        (3_000_000, "is not an image VectorCraft reads", "images were left out: their data URLs are damaged"),
+    ] {
+        let mut tif = tiff(3, rows, 5, &[0; 30], 6);
+        tif[ROWS_AT..ROWS_AT + 4].copy_from_slice(&1u32.to_le_bytes());
+        tif[PLANAR_AT..PLANAR_AT + 2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), Some((3, rows)));
+        std::fs::write(dir.join("huge.tif"), &tif).unwrap();
+        let (d, w) =
+            import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &ImportOptions { folder: Some(&f), read: Some(&read) }).unwrap();
+        assert!(w.iter().any(|w| w.contains("huge.tif") && w.contains(linked)), "{rows}: {w:?}");
+        let [(_, im)] = images(&d)[..] else { panic!("{rows}: {} images", images(&d).len()) };
+        assert!(d.images[&im.key].is_proxy(), "{rows}: a placeholder");
+        let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
+        let (d, w) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
+        assert!(images(&d).is_empty(), "{rows}");
+        assert!(w.iter().any(|w| w.starts_with(embedded)), "{rows}: {w:?}");
+    }
 }
 
 /// A TIFF whose header gives more pixels than may be decoded is called too large, not damaged or of a

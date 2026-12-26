@@ -413,9 +413,8 @@ impl Importer {
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
-        // Nothing is left to check pixels with here ([`Self::with_pixels_checked`]): the real
-        // import checks them.
-        let checked = std::mem::replace(&mut self.checked, u64::MAX);
+        // The real import reads the pixels ([`Self::read_blob`]).
+        self.discovering = true;
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -431,7 +430,7 @@ impl Importer {
         self.warnings.truncate(warnings);
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
-        self.checked = checked;
+        self.discovering = false;
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -1244,11 +1243,7 @@ impl Importer {
         let (pw, ph) = pixel_size();
         if !stored {
             let blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: missing.then(|| bytes.clone()), file_font: Default::default() };
-            let blob = match (missing, self.files.converted(i.kind()), link.is_some()) {
-                (false, false, preview) => self.with_pixels_checked(blob, preview, (pw, ph)),
-                (false, true, true) => blob.with_proxy(),
-                _ => blob,
-            };
+            let blob = if missing { blob } else { self.read_blob(blob, self.files.converted(i.kind()), link.is_some(), (pw, ph)) };
             self.doc.images.insert(key.clone(), blob);
         }
         let xf = acc * Affine::scale_non_uniform(size.width() as f64 / pw as f64, size.height() as f64 / ph as f64);
@@ -1283,6 +1278,24 @@ impl Importer {
                 return;
             }
         }
+    }
+
+    /// Reads the pixels of `blob`: to check them, unless the import converted them already, and to
+    /// make the preview of a linked image. The pass that looks for filter clips reads none
+    /// ([`Self::discover_filter_clips`]).
+    fn read_blob(&mut self, blob: ImageBlob, converted: bool, linked: bool, size: (u32, u32)) -> ImageBlob {
+        if self.discovering {
+            return blob;
+        }
+        if !converted {
+            return self.with_pixels_checked(blob, linked, size);
+        }
+        if !linked {
+            return blob;
+        }
+        #[cfg(test)]
+        tests::PREVIEWS.set(tests::PREVIEWS.get() + 1);
+        blob.with_proxy()
     }
 
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
@@ -1440,6 +1453,7 @@ mod tests {
             error: None,
             nested_svg_images: 0,
             checked: 0,
+            discovering: false,
             in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
@@ -1544,6 +1558,8 @@ mod tests {
         pub(super) static IMAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// How many pixel checks this thread performs.
         pub(super) static PIXEL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many previews this thread makes of linked images that were converted.
+        pub(super) static PREVIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// When set, this thread's imports hash the bytes of every image for its key, without
         /// the keys kept for earlier images.
         pub(super) static UNKEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1625,12 +1641,9 @@ mod tests {
         }
     }
 
-    /// An image converted twice, as a guide's layer in a filtered group is, has its pixels checked
-    /// once.
-    #[test]
-    fn filter_clip_discovery_skips_embedded_image_pixel_checks() {
-        let href = data_url("image/png", &png(3, 2, 1)[..33]);
-        let svg = svg_of(&format!(
+    /// An SVG of the image `href` in a guide's layer in a filtered group, which the import goes through twice.
+    fn in_filtered_guide_layer(href: &str) -> String {
+        svg_of(&format!(
             r#"<defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
   <feGaussianBlur stdDeviation="2"/>
 </filter></defs>
@@ -1640,11 +1653,37 @@ mod tests {
 <g id="Parent"><g filter="url(#Blur)"><g id="Destination" data-vc-layer="sublayer">
   <image href="{href}" width="20" height="20"/>
 </g></g></g>"#
-        ));
+        ))
+    }
+
+    /// An image converted twice, as a guide's layer in a filtered group is, has its pixels checked
+    /// once.
+    #[test]
+    fn filter_clip_discovery_skips_embedded_image_pixel_checks() {
+        let svg = in_filtered_guide_layer(&data_url("image/png", &png(3, 2, 1)[..33]));
         let (_, warnings, checks) = import_counting_pixel_checks(&svg, &Default::default());
         assert_eq!(checks, 1);
         let damaged = "images can't be shown: their pixels can't be read, and the files may be damaged";
         assert_eq!(warnings.iter().filter(|w| w.as_str() == damaged).count(), 1, "{warnings:?}");
+    }
+
+    /// A linked image large enough for a preview has its pixels read once there too, whether they are
+    /// checked (a PNG) or were converted (a TIFF), and keeps its preview.
+    #[test]
+    fn filter_clip_discovery_reads_no_linked_previews() {
+        let width = vectorcraft_doc::links::PROXY_SIZE + 1;
+        let mut tiff = Vec::new();
+        image::RgbImage::new(width, 2).write_to(&mut std::io::Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        for (file, bytes, reads) in [("a.png", png(width, 2, 1), (1, 0)), ("a.tiff", tiff, (0, 1))] {
+            let read = |path: &str| path.ends_with(file).then(|| (bytes.clone(), vectorcraft_doc::LinkInfo::new(path)));
+            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            PREVIEWS.set(0);
+            let (doc, _, checks) = import_counting_pixel_checks(&in_filtered_guide_layer(file), &opts);
+            assert_eq!((checks, PREVIEWS.get()), reads, "{file}");
+            let objects = image_objects(&doc);
+            assert_eq!(objects.len(), 1, "{file}");
+            assert!(doc.images[&objects[0].key].proxy.is_some(), "{file}");
+        }
     }
 
     /// A little-endian, uncompressed 1 × 1 CMYK TIFF of the inks `cmyk`.

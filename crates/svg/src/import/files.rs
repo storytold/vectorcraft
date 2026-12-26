@@ -1258,11 +1258,12 @@ fn raster(format: image::ImageFormat) -> Option<RasterKind> {
 /// size in the bytes it would get as they are ([`has_size`]). An error when there isn't enough
 /// memory for the samples of a CMYK image, of a TIFF with extra samples or of a TIFF compressed
 /// with CCITT Group 3, or when the header gives more pixels than [`vectorcraft_doc::MAX_RASTER_ALLOC`]
-/// allows.
+/// allows, whatever strips or tiles it has.
 fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown>, TooLarge> {
     use image::ImageFormat as F;
-    if vectorcraft_doc::cmyk::oversized_tiff(&bytes).is_some() {
-        return Ok(None);
+    if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(&bytes) {
+        let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
+        return if rgba > vectorcraft_doc::MAX_RASTER_ALLOC { Err(TooLarge) } else { Ok(None) };
     }
     let orientation =
         matches!(format, F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();

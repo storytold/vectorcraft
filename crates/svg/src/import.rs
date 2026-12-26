@@ -351,6 +351,7 @@ pub(crate) fn import_finding(
         error: None,
         nested_svg_images: 0,
         checked: 0,
+        discovering: false,
         in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
@@ -638,6 +639,8 @@ struct Importer {
     /// The bytes the images whose pixels were read to check them take as RGBA, all together
     /// ([`Importer::with_pixels_checked`]).
     checked: u64,
+    /// Whether the art is only gone through to find filter clips ([`Importer::discover_filter_clips`]).
+    discovering: bool,
     /// Whether the art being converted is a mask's.
     in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.
