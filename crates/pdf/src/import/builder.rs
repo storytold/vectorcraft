@@ -1724,8 +1724,8 @@ impl<'p> Builder<'p> {
     /// overlap, which one type object can't draw. With text knockout off each composites with those below it
     /// (ISO 32000-1, 9.3.8), but not straight in a knockout group of the file, where each replaces them. The
     /// strokes of an operator that fills too go with its fills: as outlines when those are kept so, else as
-    /// type, with a warning when they overlap, because each would show the fill of its own glyph if they
-    /// came in as outlines alone.
+    /// type, with a warning when they overlap or that can't be told, because each would show the fill of its
+    /// own glyph if they came in as outlines alone. The fills were compared when their own line ended.
     fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool) -> Option<&'static str> {
         let text = glyphs.iter().map(|g| g.text).find(|t| t.knockout != TextKnockout::On)?;
         if self.open_groups.draws_elements() {

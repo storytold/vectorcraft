@@ -17,13 +17,15 @@ pub(super) const MAX_OVERLAP_WORK: usize = 1 << 26;
 /// change order. The samples can miss shared ink shorter than the space between rows.
 const ROWS: usize = 512;
 
-/// How many chords stand for a curve.
-const CHORDS: usize = 16;
-
 /// The fraction of a glyph's larger side used to allow for touching edges and chord approximation.
 const LEAST: f64 = 0.001;
 /// The largest overlap tolerance, in points.
 const LEAST_LIMIT_PT: f64 = 0.02;
+/// How far from a curve its chords may be, as a fraction of the overlap tolerance of the two glyphs compared.
+const CHORD_ERROR: f64 = 0.25;
+/// The fewest chords that stand for a curve. Along a row, a shallow curve can be much farther from its chord
+/// than the shortest way between them.
+const LEAST_CHORDS: usize = 16;
 
 /// Estimated outline elements per dash pattern entry.
 const DASH_ENTRY_STEPS: usize = 8;
@@ -57,7 +59,7 @@ pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work:
     if glyphs.len() < 2 {
         return Some(false);
     }
-    let fills = glyphs.iter().filter(|_| with_fills).map(|g| Ink { path: &g.path, line: None, bounds: g.path.bounding_box(), edges: None });
+    let fills = glyphs.iter().filter(|_| with_fills).map(Ink::of_fill);
     let glyph_inks = glyphs.iter().filter(|g| with_fills || g.opacity != 0.0).map(Ink::of);
     let mut inks: Vec<Ink<'_>> = glyph_inks.chain(fills).filter(|i| i.bounds.is_finite()).collect();
     inks.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
@@ -89,27 +91,37 @@ struct Ink<'a> {
     path: &'a BezPath,
     /// The line of its stroke, and the matrix that it is drawn under.
     line: Option<(&'a StrokeProps, Affine)>,
+    /// The outline of that line, once its edges are made.
+    line_path: Option<BezPath>,
     /// A box round it all, which is no larger than it once its edges are made.
     bounds: Rect,
     /// Its edges, once it is compared to another glyph.
     edges: Option<Vec<Edge>>,
+    /// How far those edges may be from its outline, in points.
+    error: Option<f64>,
 }
 
 impl<'a> Ink<'a> {
     fn of(g: &'a GlyphRun) -> Self {
-        Self { path: &g.path, line: g.stroke.as_ref().map(|p| (p, g.ctm)), bounds: g.reach(), edges: None }
+        Self { line: g.stroke.as_ref().map(|p| (p, g.ctm)), bounds: g.reach(), ..Self::of_fill(g) }
+    }
+
+    /// The fill of the outline of `g`, also when `g` is a stroke.
+    fn of_fill(g: &'a GlyphRun) -> Self {
+        Self { path: &g.path, line: None, line_path: None, bounds: g.path.bounding_box(), edges: None, error: None }
     }
 
     /// Does this paint where `other` does? `None`: the work or memory limits prevent a decision.
     fn overlaps(&mut self, other: &mut Self, work: &mut usize, edges_left: &mut usize) -> Option<bool> {
-        if self.shared_area(other).is_none() {
-            return Some(false);
-        }
+        let Some((_, least)) = self.shared_area(other) else { return Some(false) };
         if self.line.is_some() != other.line.is_some() && self.path == other.path {
             return Some(false);
         }
-        self.make_edges(work, edges_left)?;
-        other.make_edges(work, edges_left)?;
+        // One for both, so that a curve which is a side of both has the same chords in both. A power of two, so
+        // that edges are not made again for each glyph of a slightly different size.
+        let error = (CHORD_ERROR * least).log2().floor().exp2();
+        self.make_edges(error, work, edges_left)?;
+        other.make_edges(error, work, edges_left)?;
         let Some((area, least)) = self.shared_area(other) else { return Some(false) };
         let (mine, others) = (self.rows(area, work)?, other.rows(area, work)?);
         if mine.iter().zip(&others).any(|(a, b)| share(a, b, least)) {
@@ -139,37 +151,42 @@ impl<'a> Ink<'a> {
     /// The area in the boxes of both this and `other`, and the least width that ink of both has to share
     /// in it. `None`: they share none.
     fn shared_area(&self, other: &Self) -> Option<(Rect, f64)> {
-        let (a, b) = (self.bounds, other.bounds);
-        let area = a.intersect(b);
-        let least = (LEAST * a.width().max(a.height()).min(b.width().max(b.height()))).min(LEAST_LIMIT_PT);
+        let area = self.bounds.intersect(other.bounds);
+        let least = self.least().min(other.least());
         (area.width() > least && area.height() > least).then_some((area, least))
     }
 
-    /// Makes its edges, unless they are there. `None`: the work or memory limits prevent expansion.
-    fn make_edges(&mut self, work: &mut usize, edges_left: &mut usize) -> Option<()> {
-        if self.edges.is_some() {
+    /// Its overlap tolerance, in points.
+    fn least(&self) -> f64 {
+        (LEAST * self.bounds.width().max(self.bounds.height())).min(LEAST_LIMIT_PT)
+    }
+
+    /// Makes its edges, at most `error` from its outline, unless it has those. `None`: the work or memory
+    /// limits prevent expansion.
+    fn make_edges(&mut self, error: f64, work: &mut usize, edges_left: &mut usize) -> Option<()> {
+        if self.error == Some(error) {
             return Some(());
         }
-        spend(work, self.path.elements().len())?;
-        let line = if let Some((p, ctm)) = self.line {
+        *edges_left += self.edges.take().map_or(0, |edges| edges.len());
+        if let (Some((p, ctm)), None) = (self.line, &self.line_path) {
+            spend(work, self.path.elements().len())?;
             let own = ctm.inverse() * self.path;
             let steps = dash_steps(&own, p);
             if steps > MAX_DASH_STEPS {
                 return None;
             }
             spend(work, steps)?;
-            Some(line_outline(&own, p, ctm))
-        } else {
-            None
-        };
-        let shape = line.as_ref().unwrap_or(self.path);
-        spend(work, shape.elements().len().saturating_mul(CHORDS))?;
-        let edges = chords(shape, *edges_left)?;
-        *edges_left -= edges.len();
-        if let Some(&(first, _)) = edges.first() {
-            self.bounds = edges.iter().fold(Rect::from_points(first, first), |r, &(_, p)| r.union_pt(p));
+            self.line_path = Some(line_outline(&own, p, ctm));
         }
-        self.edges = Some(edges);
+        let shape = self.line_path.as_ref().unwrap_or(self.path);
+        spend(work, shape.elements().len())?;
+        let edges = chords(shape, error, work, *edges_left)?;
+        *edges_left -= edges.len();
+        // The box of the curves, which their chords can be short of: a glyph can be next to a smaller one.
+        if !edges.is_empty() {
+            self.bounds = shape.bounding_box();
+        }
+        (self.edges, self.error) = (Some(edges), Some(error));
         Some(())
     }
 
@@ -251,14 +268,27 @@ fn add_edge(out: &mut Vec<Edge>, limit: usize, from: Point, to: Point) -> Option
     Some(())
 }
 
-/// The chords of the contours of `path`, each closed as a fill closes it, up to `limit` edges.
-fn chords(path: &BezPath, limit: usize) -> Option<Vec<Edge>> {
+/// How many chords between evenly spaced points of `c` are at most `error` from it, [`LEAST_CHORDS`] or more.
+/// A chord over a step `h` of a curve is at most `h² / 8` times the curve's largest second derivative from
+/// it. That derivative is at most 6 times the larger of `p0 - 2 p1 + p2` and `p1 - 2 p2 + p3`. `None`: there
+/// is no such number.
+fn chord_count(c: CubicBez, error: f64) -> Option<usize> {
+    let bend = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
+    let count = (0.75 * bend(c.p0, c.p1, c.p2).max(bend(c.p1, c.p2, c.p3)) / error).sqrt().ceil();
+    count.is_finite().then_some((count as usize).max(LEAST_CHORDS))
+}
+
+/// The chords of the contours of `path`, each closed as a fill closes it, up to `limit` edges and at most
+/// `error` from the path. Those of its curves are taken from `work` before they are made.
+fn chords(path: &BezPath, error: f64, work: &mut usize, limit: usize) -> Option<Vec<Edge>> {
     let mut out = vec![];
     let (mut start, mut at) = (Point::ZERO, Point::ZERO);
-    let curve = |out: &mut Vec<Edge>, c: CubicBez| -> Option<()> {
+    let mut curve = |out: &mut Vec<Edge>, c: CubicBez| -> Option<()> {
+        let count = chord_count(c, error)?;
+        spend(work, count)?;
         let mut before = c.p0;
-        for i in 1..=CHORDS {
-            let next = if i == CHORDS { c.p3 } else { c.eval(i as f64 / CHORDS as f64) };
+        for i in 1..=count {
+            let next = if i == count { c.p3 } else { c.eval(i as f64 / count as f64) };
             add_edge(out, limit, before, next)?;
             before = next;
         }
@@ -335,7 +365,7 @@ mod tests {
     use smallvec::smallvec;
     use vectorcraft_color::Paint;
 
-    use super::{MAX_OVERLAP_WORK, chords, paint_over_each_other};
+    use super::{LEAST_CHORDS, MAX_OVERLAP_WORK, chords, paint_over_each_other};
     use crate::import::StrokeProps;
     use crate::import::state::{GlyphRun, GlyphText};
 
@@ -449,8 +479,61 @@ mod tests {
     #[test]
     fn chords_limit_counts_the_closing_edge() {
         let triangle = svg("M0 0H2V2");
-        assert!(chords(&triangle, 2).is_none());
-        assert_eq!(chords(&triangle, 3).map(|edges| edges.len()), Some(3));
+        let made = |limit| {
+            let mut work = MAX_OVERLAP_WORK;
+            chords(&triangle, 0.01, &mut work, limit).map(|edges| edges.len())
+        };
+        assert_eq!(made(2), None);
+        assert_eq!(made(3), Some(3));
+    }
+
+    /// The chords of a large curve are close enough to it to tell ink that is shared next to its edge.
+    #[test]
+    fn large_curves_overlap_up_to_their_edge() {
+        let arch = svg("M0 0Q64 128 128 0Z");
+        // At x 67 the arch is 63.86 pt high.
+        assert!(overlap(&arch, &Rect::new(67.0, 63.7, 69.0, 70.0).to_path(0.1)), "under its top");
+        assert!(!overlap(&arch, &Rect::new(67.0, 63.9, 69.0, 70.0).to_path(0.1)), "over it");
+    }
+
+    /// A curve takes as many chords as its size and the distance allowed need, each a step of work.
+    #[test]
+    fn chords_of_a_curve_follow_the_distance_allowed() {
+        // Its middle is a quarter of 256 pt from the straight line between its ends, and a chord of one of n
+        // equal steps is 64 / n² pt from it.
+        let arch = svg("M0 0Q64 128 128 0Z");
+        for (error, count) in [(4.1, LEAST_CHORDS), (0.24, 17), (0.02, 57)] {
+            let mut work = count;
+            assert_eq!(chords(&arch, error, &mut work, 100).map(|edges| edges.len()), Some(count + 1), "{error}");
+            assert_eq!(work, 0, "{error}");
+            work = count - 1;
+            assert!(chords(&arch, error, &mut work, 100).is_none(), "{error}: a step too few");
+        }
+        let mut work = MAX_OVERLAP_WORK;
+        assert!(chords(&arch, 0.0, &mut work, 100).is_none(), "no number of chords is the curve");
+    }
+
+    /// Glyphs of different sizes that share a curved side only touch, also when the chords of one were
+    /// made for a glyph as large as it.
+    #[test]
+    fn glyphs_of_different_sizes_with_one_curved_side_touch() {
+        let (large, small) = (svg("M0 0Q0.5 0.5 0 1L20 20V-20Z"), svg("M0 0Q0.5 0.5 0 1H-1V0Z"));
+        assert!(!overlap(&large, &small));
+        // The large one is in the open side of a corner, and is compared to that first.
+        let corner = svg("M-5 -30H30V-29H-4V30H-5Z");
+        assert!(!overlaps(&[corner, large, small].map(|path| glyph(path, None))));
+    }
+
+    /// A glyph compared to a large one first still reaches the small one that its curve does.
+    #[test]
+    fn a_curve_overlaps_a_small_glyph_after_a_large_one() {
+        // Its curve reaches x 25.6164 at y 50.625. Its chords for the large glyph, 80 of them, have that point
+        // halfway along one and reach x 25.6125.
+        let bow = svg("M0 0Q50.6 50 1.25 100L-20 50Z");
+        let corner = svg("M-25 -5H40V-4H-24V105H-25Z");
+        assert!(!overlap(&bow, &corner));
+        let small = Rect::new(25.6145, 50.5, 25.9, 50.75).to_path(0.1);
+        assert!(overlaps(&[corner, bow, small].map(|path| glyph(path, None))));
     }
 
     /// The dashes of a line count before it is outlined: strokes with more than there are steps left can't
