@@ -28132,8 +28132,11 @@ fn radial_columns(geom: vectorcraft_color::GradientGeom, stroke: bool) -> Docume
     let stops = [(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 1.0, 0.5)];
     let mut doc = sample::inked(GraphKind::Column, &gradient_paint(ramp(GradientKind::Radial, &stops), Some(geom), None), stroke);
     let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
-    let slot = &mut graph.extras_mut().graph.as_mut().unwrap().series_paints[0];
-    (slot.fill_unit_box, slot.stroke_unit_box) = (!stroke, stroke);
+    {
+        let mut extras = graph.extras_mut();
+        let slot = &mut extras.graph.as_mut().unwrap().series_paints[0];
+        (slot.fill_unit_box, slot.stroke_unit_box) = (!stroke, stroke);
+    }
     let series = graph.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
     for mark in Arc::make_mut(series).children_mut().unwrap() {
         let mark = Arc::make_mut(mark);
