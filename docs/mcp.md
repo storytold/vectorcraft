@@ -12447,7 +12447,13 @@ first frame. Anything else, and type without characters, is an error. The object
 path), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
-removing the resolved wrap moves the lines; to keep that flow, add the wrap objects with the text as a graphic.
+removing the resolved wrap moves the lines; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
+objects above it in its own top-level layer, and a placed graphic is in one layer, so a wrap object added from another
+top-level layer can change the flow. So can a clipping path added without its clip group, or one
+that clips a layer, since a graphic doesn't keep layers. With `ids`, name the frames and the wrap objects in the order the
+document stacks them, from the bottom up: a graphic stacks the objects it copies in the order of `ids` (an object inside a
+group that is named too stays in the group).
+A graphic made from the selection keeps the stacking of the document.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
