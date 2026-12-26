@@ -32,7 +32,7 @@ use vectorcraft_doc::{
 };
 
 use crate::live::separate_type_paint;
-use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
+use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_one, is_geometry, merged_params};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
 /// neither a path nor a container)?
@@ -2720,7 +2720,7 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which gives an envelope the art of an object in its contents.
-    fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = self.in_envelope.replace(true);
         let out = f();
         self.in_envelope.set(before);
@@ -4488,12 +4488,27 @@ pub(crate) fn has_item_image(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| images_item(n, i))
 }
 
-/// See [`has_item_image`].
+/// Do the effects of a fill or stroke cut what it draws to the outline of what it paints: Feather,
+/// Inner Glow, and Rasterize with Create Clipping Mask? On an object they cut to the outline of its path,
+/// which is also what a fill paints but not what a stroke does.
+fn clips_to_paint(effects: &[Effect]) -> bool {
+    crate::raster_effects(effects).iter().any(|fx| match fx {
+        RasterFx::Feather { .. } | RasterFx::InnerGlow { .. } => true,
+        RasterFx::Rasterize(r) => r.clipping_mask,
+        _ => false,
+    })
+}
+
+/// See [`has_item_image`]. A stroke whose effects cut to the outline of what it paints
+/// ([`clips_to_paint`]) has none: as effects of a path of its own they would cut it to its path.
 fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     let own = &n.appearance.effects;
     let mut from = item.effects().iter().skip_while(|e| !(e.visible && e.id == crate::RASTERIZE));
     let moves = crate::raster::moves_image;
     if from.next().is_none() || !crate::paints(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
+        return false;
+    }
+    if !item.is_fill() && clips_to_paint(item.effects()) {
         return false;
     }
     let art = crate::raster::moves_art(n);
@@ -4530,7 +4545,8 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 ///
 /// `None` when no image of a fill or stroke moves, within the limits on the images one object draws
 /// ([`crate::raster::ImageRoom`]) and on the anchors its geometry effects make ([`Budget::EFFECTS`]); a
-/// fill or stroke past them stays with the others. Also `None` for an object in perspective or drawn
+/// fill or stroke past them stays with the others, and so does a stroke whose effects cut it to the
+/// outline of what it paints ([`clips_to_paint`]). Also `None` for an object in perspective or drawn
 /// through other art ([`places_no_image`]), and where the pieces would draw something else than the
 /// object: with a plug-in effect, which is told every fill and stroke of the object, with Outline Stroke
 /// on the object or on a fill, which takes the object's stroke, and with several fills and strokes that

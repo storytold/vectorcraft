@@ -11,7 +11,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use super::{Profile, union_bounds};
 use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
-use crate::geometry::{Budget, apply_one, fixes_fit, offsets_first, optimize_geometry_effects};
+use crate::geometry::{Budget, apply_one, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects};
 use crate::reshape::is_similarity;
 use crate::{Carry, GeomContext, is_geometry};
 
@@ -151,11 +151,13 @@ impl Move {
 /// The profile of object `n` with outline `path`, filled under `rule` and painted with `items`.
 pub(super) fn profile_of(n: &Node, path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Profile {
     // The gradients of type's characters are placed on the layout with its outlines.
-    let fit = match &n.kind {
-        NodeKind::Text(t) if items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) => Some(super::mesh_paint::type_box(n, t)),
-        _ => n.extras().gradient_box,
+    let (fit, frame) = match &n.kind {
+        NodeKind::Text(t) if items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) => {
+            (Some(super::mesh_paint::type_box(n, t)), super::mesh_paint::type_frame(n))
+        }
+        _ => (n.extras().gradient_box, None),
     };
-    Profile { one_color: Adrift::of(n), fit, whole: n.extras().gradient_art.clone(), ..Profile::new(path, rule, items) }
+    Profile { one_color: Adrift::of(n), fit, frame, whole: n.extras().gradient_art.clone(), ..Profile::new(path, rule, items) }
 }
 
 /// The shapes Revolve on object `n` itself builds from its outline `path`, filled under `rule` and
@@ -253,6 +255,7 @@ impl Own<'_> {
             adrift: self.shape.adrift,
             one_color: self.shape.one_color,
             fit: self.shape.fit,
+            frame: self.shape.frame.clone(),
             whole: self.shape.whole.clone(),
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
         }];
@@ -269,10 +272,11 @@ impl Own<'_> {
 ///   that an effect moves is [`Adrift`]: its points spread by the size of a box the moved outline
 ///   does not give. So is one on type or on a piece that a clipping path cut ([`Profile::fit`]) after
 ///   any of the effects: flat art then spreads its points by the box of the outlines of the type, or
-///   of the whole shape, as the effect leaves them. A gradient that follows an outline (a contour
-///   gradient, or one along or across a stroke) follows the outline the effects leave, and on a
-///   piece that a clipping path cut the whole art it was cut from, which only a Transform that moves,
-///   turns or scales evenly moves ([`Profile::move_whole`]).
+///   of the whole shape, as the effect leaves them. Any other gradient fitted to the type path that
+///   gives the paint fits that path as the effects leave it ([`Profile::frame`]). A gradient that
+///   follows an outline (a contour gradient, or one along or across a stroke) follows the outline the
+///   effects leave, and on a piece that a clipping path cut the whole art it was cut from, which only
+///   a Transform that moves, turns or scales evenly moves ([`Profile::move_whole`]).
 /// * A pattern follows Transform with Transform Patterns on.
 /// * Each copy a Transform effect makes becomes a shape of its own when gradients or patterns that
 ///   the 3D effect draws move with it, up to `room` shapes in all ([`copies_apart`]). Otherwise the
@@ -291,6 +295,8 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
     let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     let mut ran = Cow::Borrowed(fx);
+    // Did an effect move the gradients or copy the shapes?
+    let mut moved = false;
     for e in order {
         b = union_bounds(shapes).unwrap_or(b);
         let index = fx.iter().position(|x| std::ptr::eq(x, e));
@@ -301,6 +307,7 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
         let step = Move::of(&e.id, &p, b, ctx.seed);
         if let Some(apart) = step.and_then(|step| copies_apart(shapes, step, room)) {
             *shapes = apart;
+            moved = true;
             continue;
         }
         let mut skipped = false;
@@ -311,7 +318,39 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
                 continue;
             };
             s.adrift.freeform |= s.fit.is_some();
-            s.carry(&Carry::of(&e.id, &p, b, s.path.bounds(), next.bounds(), ctx.seed));
+            if let Some(frame) = s.frame.take() {
+                // The gradients with a place follow the box of the whole type. Those fitted to the type
+                // path fit it again as the effect leaves it, unless the effect gives them a place.
+                let from = if Carry::by_bounds(&e.id) { s.path.bounds() } else { frame.bounds() };
+                let carry = Carry::of(&e.id, &p, b, from, next.bounds(), ctx.seed);
+                moved |= !carry.is_empty();
+                let mut fitted = false;
+                s.paints(|ap| {
+                    carry.apply(ap);
+                    fitted = ap.has_unplaced_gradient();
+                });
+                // A live-effect plug-in runs once, on the outline.
+                let after = if !fitted || vectorcraft_plugins::effect::plugin_id(&e.id).is_some() {
+                    None
+                } else if step.is_some_and(|step| step.copies > 0) {
+                    // Copies in one outline leave the gradients without a place ([`Profile::follow`]).
+                    Some(frame)
+                } else {
+                    let limit = Budget::EFFECTS.shared_by(s.share).at_least(Budget::of(&frame));
+                    measuring_effects(|| apply_one(&e.id, &p, &frame, b, &ctx.at(fx, e), limit, false)).or(Some(frame))
+                };
+                let last = s.fit;
+                s.fit_frame(after);
+                if fitted && s.frame.is_none() {
+                    // The next effect that moves the gradients places them on the last box.
+                    s.fit = last;
+                    if moved {
+                        s.pin(last);
+                    }
+                }
+            } else {
+                s.carry(&Carry::of(&e.id, &p, b, s.path.bounds(), next.bounds(), ctx.seed));
+            }
             if let Some(step) = step {
                 s.follow(step);
             }
@@ -329,6 +368,10 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
             crate::raster::leave_out(ran.to_mut(), i);
             left_out.skip(i);
         }
+    }
+    // The faces of a solid take the gradients where they are placed.
+    for s in shapes.iter_mut().filter(|s| moved && s.frame.is_some()) {
+        s.pin(s.fit);
     }
     left_out
 }
@@ -379,12 +422,29 @@ impl Profile {
         }
     }
 
+    /// Place its gradients without a place on box `fit`, if any.
+    fn pin(&mut self, fit: Option<Rect>) {
+        if let Some(fit) = fit {
+            self.paints(|ap| ap.pin_gradients(fit));
+        }
+    }
+
+    /// Its gradients without a place fit the type path `frame` ([`Self::frame`]), or its outline when
+    /// there is none or the effects left nothing of it.
+    fn fit_frame(&mut self, frame: Option<PathData>) {
+        self.fit = frame.as_ref().and_then(PathData::bounds);
+        self.frame = frame.filter(|_| self.fit.is_some());
+    }
+
     /// It with its gradients placed on the box they fit ([`Self::fit`]), where those of its copies are.
+    /// Gradients that fit a type path go on fitting it until the last effect ([`reshape`]).
     fn settled(&self) -> Self {
         let mut s = self.clone();
         if let Some(fit) = s.fit {
             s.adrift.freeform = true;
-            s.paints(|ap| ap.pin_gradients(fit));
+            if s.frame.is_none() {
+                s.paints(|ap| ap.pin_gradients(fit));
+            }
         }
         s
     }
@@ -392,7 +452,11 @@ impl Profile {
     /// The copy of it that `map` places, with its gradients, and with `patterns` its patterns.
     fn copied(&self, map: Affine, patterns: bool) -> Self {
         let mut copy = self.clone();
-        let fit = copy.fit.take().or_else(|| self.path.bounds().filter(|_| fixes_fit(map)));
+        let frame = copy.frame.take().filter(|_| !fixes_fit(map));
+        let fit = copy.fit.take().filter(|_| frame.is_none()).or_else(|| self.path.bounds().filter(|_| fixes_fit(map)));
+        if let Some(frame) = frame {
+            copy.fit_frame(Some(frame.transformed(map)));
+        }
         copy.adrift.freeform = true;
         copy.paints(|ap| {
             if let Some(fit) = fit {
