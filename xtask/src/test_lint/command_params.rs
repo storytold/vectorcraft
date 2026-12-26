@@ -389,12 +389,15 @@ struct Walk<'a> {
     calls: Calls,
     runs: Vec<Run>,
     ready: Vec<Ready>,
+    /// What takes each written key: the call that it is given to, and what that call gives it to. The
+    /// id is `None` when the call does not show it.
+    taken: HashMap<usize, Vec<(usize, Of, Option<String>)>>,
 }
 
 impl<'a> Walk<'a> {
     fn of(file: &'a File<'a>, all: &'a [Callable], brought: &Brought) -> Walk<'a> {
         let m = &file.m;
-        let mut walk = Walk { file, all, calls: Calls::new(), runs: vec![], ready: vec![] };
+        let mut walk = Walk { file, all, calls: Calls::new(), runs: vec![], ready: vec![], taken: HashMap::new() };
         let mut scopes = HashMap::new();
         for (at, name, method) in calls_at(m, 0, m.len()) {
             let direct = method && RUNS.contains(&name.as_str());
@@ -405,7 +408,12 @@ impl<'a> Walk<'a> {
             let args = arguments(m, at);
             if direct {
                 let [id, given] = args[..] else { continue };
-                let Some(id) = walk.id(id) else { continue };
+                let Some(id) = walk.id(id) else {
+                    if let Some(object) = walk.object(given) {
+                        walk.take(&object, at, Of::Command, None);
+                    }
+                    continue;
+                };
                 walk.give(Call { at, panics: false, way: vec![] }, Taker { of: Of::Command, command: None, id }, given);
                 continue;
             }
@@ -487,13 +495,24 @@ impl<'a> Walk<'a> {
             }
         }
         let keys = match self.object(given) {
-            Some(object) => (None, Given::Written(object.fields.into_iter().map(|field| (field.at, field.name)).collect())),
+            Some(object) => {
+                let id = if let Given::Written(id) = &taker.id.1 { Some(id.as_str()) } else { None };
+                self.take(&object, call.at, taker.of, id);
+                (None, Given::Written(object.fields.into_iter().map(|field| (field.at, field.name)).collect()))
+            }
             None => match parameter(&self.file.m, self.all, given) {
                 Some((own, index)) => (Some(own), Given::Param(index)),
                 None => return,
             },
         };
         self.add(call, taker, keys);
+    }
+
+    /// Records that the call at `at` gives the keys of `object` to the command or the effect `id`.
+    fn take(&mut self, object: &Object, at: usize, of: Of, id: Option<&str>) {
+        for field in &object.fields {
+            self.taken.entry(field.at).or_default().push((at, of, id.map(str::to_owned)));
+        }
     }
 
     fn add(&mut self, call: Call, taker: Taker, (of_keys, keys): Held<Keys>) {
@@ -576,8 +595,27 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// The keys of a run that no other run of the functions on its way takes. A function can give the
-    /// parameters to the command that takes them: `match kind { … }`.
+    /// The values of the locals that give the calls at `calls` a command, an effect or parameters.
+    fn locals(&self, calls: impl Iterator<Item = usize>) -> Vec<Span> {
+        let m = &self.file.m;
+        let mut args: Vec<Span> = calls.flat_map(|at| arguments(m, at)).collect();
+        let mut found = vec![];
+        let mut next = 0;
+        while let Some(&arg) = args.get(next) {
+            next += 1;
+            found.extend(local(m, self.all, arg));
+            for field in self.object(arg).into_iter().flat_map(|object| object.fields) {
+                if ["effect", "id", "params"].contains(&field.name.as_str()) && !args.contains(&field.value) {
+                    args.push(field.value);
+                }
+            }
+        }
+        found
+    }
+
+    /// The keys of a run that no other run of the functions on its way takes, and no other call that
+    /// gets the same local. A function can give the parameters to the command that takes them:
+    /// `match kind { … }`.
     fn untaken(&self, known: &Known, ready: &Ready) -> Keys {
         let mut keys = ready.keys.clone();
         for (place, step) in ready.call.way.iter().enumerate() {
@@ -597,6 +635,13 @@ impl<'a> Walk<'a> {
                 keys.retain(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
             }
         }
+        // The call that the keys are written for.
+        let first = ready.call.way.iter().map(|step| &self.runs[step.run]).find(|run| matches!(run.keys, Given::Written(_)));
+        let given = first.map_or(ready.call.at, |run| run.call.at);
+        keys.retain(|(at, key)| {
+            let mut others = self.taken.get(at).into_iter().flatten().filter(|(other, ..)| *other != given);
+            others.all(|(_, of, id)| id.as_ref().and_then(|id| known.keys(*of, id)).is_some_and(|listed| !listed.contains(key)))
+        });
         keys
     }
 }
@@ -614,9 +659,14 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
     for ready in &walk.ready {
         let (id, at) = (&ready.id, ready.call.at);
         let Some(listed) = known.keys(ready.of, id) else { continue };
-        let way = ready.call.way.iter().flat_map(|step| [step.at, walk.runs[step.run].call.at]);
-        let gates: Vec<usize> = way.chain([at]).chain(ready.followed.iter().copied()).flat_map(|at| lines_of(file, at)).collect();
-        for (key_at, key) in walk.untaken(known, ready).into_iter().filter(|(_, key)| !listed.contains(key)) {
+        let unlisted: Keys = walk.untaken(known, ready).into_iter().filter(|(_, key)| !listed.contains(key)).collect();
+        if unlisted.is_empty() {
+            continue;
+        }
+        let way = ready.call.way.iter().flat_map(|step| [step.at, walk.runs[step.run].call.at]).chain([at]);
+        let locals = walk.locals(way.clone()).into_iter().flat_map(|(from, to)| file.lines.of(skip_ws(&file.m, from))..=file.lines.of(to));
+        let gates: Vec<usize> = way.chain(ready.followed.iter().copied()).flat_map(|at| lines_of(file, at)).chain(locals).collect();
+        for (key_at, key) in unlisted {
             if let Some((_, seen)) = hits.iter_mut().find(|(seen, _)| *seen == key_at) {
                 seen.gates.extend(&gates);
                 continue;
@@ -1110,6 +1160,35 @@ pub fn specs() -> Vec<CommandSpec> {
         ] {
             assert_eq!(notes(&body), [""; 0], "{body}");
         }
+    }
+
+    #[test]
+    fn a_key_of_a_local_that_another_call_takes_is_not_reported() {
+        let style = "s.execute(\"text.setStyle\", &p).unwrap()";
+        let format = "s.execute(\"text.setFormat\", &p).unwrap()";
+        let given =
+            |key: &str, other: &str| format!("let p = json!({{\"{key}\": 1}});\nmatch kind {{\n    \"other\" => {other},\n    _ => {format},\n}};");
+        for (key, other, count, what) in [
+            ("tracking", style, 0, "`text.setStyle` takes it"),
+            ("tracking", "s.execute(&id(), &p).unwrap()", 0, "the command is not known"),
+            ("made", style, 1, "neither command takes it"),
+        ] {
+            let body = given(key, other);
+            assert_eq!(notes(&body).len(), count, "{what}: {body}");
+        }
+        let exec = "let exec = |s: &mut Session, id: &str, p: &Value| s.execute(id, p).unwrap();\nlet p = json!({\"tracking\": 1});\n";
+        let body = format!("{exec}exec(&mut s, \"text.setStyle\", &p);\nexec(&mut s, \"text.setFormat\", &p);");
+        assert_eq!(notes(&body), [""; 0], "two calls of one function: {body}");
+    }
+
+    #[test]
+    fn a_change_of_a_local_that_a_run_reads_counts_as_a_change_of_the_run() {
+        let src = "#[test]\nfn t() {\n    let effect = \"threeD.extrude\";\n    let id = \"effect.apply\";\n    let other = \"left\";\n    \
+                   let p = json!({\n        \"bend\": 1,\n    });\n    s.execute(id, &json!({\"effect\": effect, \"params\": p})).unwrap();\n}\n";
+        let found = hits(src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [7], "{src}");
+        let missing: Vec<usize> = [3, 4, 6, 8, 9].into_iter().filter(|line| !found[0].gates.contains(line)).collect();
+        assert_eq!((missing, found[0].gates.contains(&5)), (vec![], false), "{:?}", found[0].gates);
     }
 
     #[test]
