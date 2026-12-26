@@ -618,23 +618,43 @@ fn patched_symbols_and_patterns_have_their_type_laid_out() {
 
 #[test]
 fn an_imported_design_measures_a_symbols_wrap_after_its_inline_graphic() {
-    let bytes = file(|d| {
-        d.symbols.push(bar(4000));
+    let (chart, graph) = bar_graph();
+    for with_graph in [false, true] {
+        let mut source = if with_graph { chart.clone() } else { Document::new(200.0, 200.0) };
+        let mut d = Document::new(200.0, 200.0);
+        if with_graph {
+            d.graph_designs.push(bar_design(2));
+        }
+        source.symbols.push(bar(4000));
         let mut art = wrapped_art(2000);
         let NodeKind::Text(label) = &mut Arc::make_mut(&mut art[1]).kind else { panic!("expected text") };
         **label = showing(type_object(NARROW), "Bar");
-        d.symbols.push(Symbol { name: "Label".into(), art: Arc::new(Node::group(NodeId(1999), art)), dynamic: false });
-        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(3000, showing(type_object("b"), "Label")) });
-    });
-    let source = vectorcraft_format::load(&bytes).unwrap();
-    let mut d = Document::new(200.0, 200.0);
-    cmd::clipboard::resources::import_graph_designs(&source, &mut d, &["Coin".into()]).unwrap();
-    let art = d.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
-    let shape = text_of(&art[0]).wrap[0].path.bounds().unwrap();
-    let sized = cmd::inline::symbols_sized(&d);
-    let label = sized.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
-    let bounds = text_of(&label[1]).bounds().unwrap();
-    assert!((shape.width() - bounds.width()).abs() < 1e-6, "{shape:?} around {bounds:?}");
+        if with_graph {
+            // The area frame shrinks as the wrap shape gets shorter, and extends below the graph.
+            let NodeKind::Text(area) = &mut Arc::make_mut(&mut art[0]).kind else { panic!("expected text") };
+            area.area.fit = AreaFit::AutoHeight;
+            area.wrap[0].path = shapes::rectangle(Rect::new(0.0, -16.0, 180.0, 90.0));
+            for node in &mut art {
+                Arc::make_mut(node).transform(Affine::translate((0.0, 200.0)), true);
+            }
+            art.push(graph.clone());
+        }
+        source.symbols.push(Symbol { name: "Label".into(), art: Arc::new(Node::group(NodeId(1999), art)), dynamic: false });
+        source.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(3100, showing(type_object("b"), "Label")) });
+        let source = vectorcraft_format::load(&vectorcraft_format::save_file(&source)).unwrap();
+        cmd::clipboard::resources::import_graph_designs(&source, &mut d, &["Coin".into()]).unwrap();
+        let art = d.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
+        let shape = text_of(&art[0]).wrap[0].path.bounds().unwrap();
+        let sized = cmd::inline::symbols_sized(&d);
+        let label = sized.symbols.iter().find(|s| s.name == "Label").unwrap().art.children().unwrap();
+        let bounds = text_of(&label[1]).bounds().unwrap();
+        assert!((shape.width() - bounds.width()).abs() < 1e-6, "{shape:?} around {bounds:?}");
+        if with_graph {
+            assert_eq!(column_parts(&art[2]), 2);
+        }
+        let coin = d.graph_designs.iter().find(|g| g.name == "Coin").unwrap();
+        assert_eq!(text_of(&coin.art).runs[1].inline.as_ref().unwrap().bounds, sized.inline_art_bounds("Label"), "{with_graph}");
+    }
 }
 
 #[test]
@@ -820,6 +840,145 @@ fn numbered_pattern_candidates_share_the_incoming_redraw() {
     }
     assert!(counts[0] > 0);
     assert_eq!(counts[0], counts[1], "extra candidates do not measure the incoming graph again");
+}
+
+/// Graph design "Bar" of `parts` rectangles side by side.
+fn bar_design(parts: u8) -> GraphDesign {
+    let part = |i: u8| {
+        let x = 6.0 * f64::from(i);
+        Arc::new(Node::path(NodeId(3001 + u64::from(i)), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 20.0)), Appearance::default_art()))
+    };
+    GraphDesign { name: "Bar".into(), art: Arc::new(Node::group(NodeId(3000), (0..parts).map(part).collect())) }
+}
+
+/// A document that holds [`bar_design`] of one part, and a graph whose columns draw with it.
+fn bar_graph() -> (Document, Arc<Node>) {
+    let mut s = session();
+    let graph = json!({"type": "column", "x": 20, "y": 20, "width": 100, "height": 80, "rows": [[4], [8]]});
+    let id = run(&mut s, "graph.create", graph)["id"].as_u64().unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(1));
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "graph.column", json!({"design": "Bar"}));
+    let mut d = doc(&s).clone();
+    let graph = d.remove(NodeId(id)).unwrap();
+    assert_eq!(column_parts(&graph), 1);
+    (d, graph)
+}
+
+/// The paths in the first column of graph `graph`: the parts of the design it draws with.
+fn column_parts(graph: &Node) -> usize {
+    let mut paths = 0;
+    first_column(graph).walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    paths
+}
+
+/// [`bar_graph`]'s graph as the tile of pattern "Chart tile", and object 9000 painted with it.
+fn chart_tile_document() -> Document {
+    let (mut d, graph) = bar_graph();
+    d.patterns.push(PatternDef::new("Chart tile", vec![graph]));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Chart tile"));
+    let painted = Node::path(NodeId(9000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+    d.insert(Some(d.layers[0].id), 0, painted).unwrap();
+    d
+}
+
+/// The document's patterns by name, with the parts of the design that each tile's graph draws with.
+fn chart_tiles(s: &Session) -> Vec<(String, usize)> {
+    doc(s).patterns.iter().map(|p| (p.name.clone(), column_parts(&p.art[0]))).collect()
+}
+
+/// Bring "Chart tile" of `source` into the active document as a paste or a use of a library pattern.
+fn bring_chart_tile(s: &mut Session, source: &Document, route: &str) {
+    if route == "paste" {
+        s.clipboard = Clipboard::from_document(source);
+        run(s, "edit.pasteInPlace", json!({}));
+    } else {
+        let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(source, false));
+        run(s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Chart tile", "data": data}}));
+    }
+}
+
+/// The document's tile holds the same graph art, drawn with another design than the one the document
+/// has under that name: the tile that comes in draws with the document's, under a name of its own.
+#[test]
+fn a_tile_with_a_graph_is_not_reused_when_its_design_differs_here() {
+    let source = chart_tile_document();
+    for route in ["paste", "library"] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.patterns = source.patterns.clone();
+        d.graph_designs.push(bar_design(2));
+        let own = d.patterns[0].clone();
+        for _ in 0..2 {
+            bring_chart_tile(&mut s, &source, route);
+            assert_eq!(chart_tiles(&s), [("Chart tile".to_string(), 1), ("Chart tile 2".to_string(), 2)], "{route}");
+        }
+        assert_eq!(doc(&s).patterns[0], own, "{route}");
+        assert_eq!(doc(&s).graph_designs, [bar_design(2)], "{route}");
+    }
+}
+
+#[test]
+fn a_tile_with_a_graph_is_reused_when_its_design_is_the_same_here() {
+    let source = chart_tile_document();
+    for route in ["paste", "library"] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.patterns = source.patterns.clone();
+        d.graph_designs.push(bar_design(1));
+        for _ in 0..2 {
+            bring_chart_tile(&mut s, &source, route);
+            assert_eq!(chart_tiles(&s), [("Chart tile".to_string(), 1)], "{route}");
+        }
+    }
+}
+
+/// A paste within one document paints with its tile, also after the design of the tile's graph changed.
+#[test]
+fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {
+    let mut s = session();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = chart_tile_document();
+    run(&mut s, "select.set", json!({"ids": [9000]}));
+    run(&mut s, "edit.copy", json!({}));
+    for parts in [1, 2] {
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs = vec![bar_design(parts)];
+        run(&mut s, "edit.pasteInPlace", json!({}));
+        assert_eq!(chart_tiles(&s), [("Chart tile".to_string(), 1)], "{parts}");
+    }
+}
+
+/// A symbol whose type wraps around a graph comes into a document with another design of that name:
+/// the type wraps around the graph as the document's design draws it, and the symbol comes in once.
+#[test]
+fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design() {
+    let (mut source, mut graph) = bar_graph();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    source.insert(Some(source.layers[0].id), 0, (*node(9000, showing(type_object("Chart"), "Chart"))).clone()).unwrap();
+    for route in ["paste", "library"] {
+        let mut s = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+        let bytes = vectorcraft_format::save_file(&source);
+        let lib = run(&mut s, "symbol.loadLibrary", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Charts.vectorcraft"}));
+        for _ in 0..2 {
+            if route == "paste" {
+                s.clipboard = Clipboard::from_document(&source);
+                run(&mut s, "edit.pasteInPlace", json!({}));
+            } else {
+                run(&mut s, "symbol.addFromLibrary", json!({"library": lib["library"], "name": "Chart"}));
+            }
+            assert_eq!(doc(&s).symbols.len(), 1, "{route}");
+        }
+        let art = doc(&s).symbols[0].art.children().unwrap();
+        assert_eq!(column_parts(&art[1]), 2, "{route}");
+        let mut expected = Document::new(200.0, 200.0);
+        expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+        vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+        assert!(!text_of(&art[0]).wrap.is_empty(), "{route}");
+        assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap, "{route}");
+    }
 }
 
 /// Inline graphs reserve label space in the composite fonts imported with the text.

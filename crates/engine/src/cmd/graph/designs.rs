@@ -60,14 +60,12 @@ pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(
 
 /// Add designs `names` of library `lib` to `d` with the resources their art uses, and redraw the
 /// graphs that already name a design the document lacked: one of `names`, or one their art uses.
-/// The graphs in the art of the symbols that came in are drawn with the designs the document kept.
+/// The graphs in the art of the symbols that came in are drawn with the document's designs as they
+/// come in ([`import_graph_designs`]).
 pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<Vec<String>> {
     let imported = import_graph_designs(lib, d, names)?;
-    if !imported.kept_designs.is_empty() {
-        redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
-    }
     if !imported.added_designs.is_empty() {
-        refresh_graphs(d, &imported.added_designs, &[], &BTreeSet::new())?;
+        refresh_graphs(d, &imported.added_designs, &[], &imported.added_symbols)?;
     }
     Ok(imported.warnings)
 }

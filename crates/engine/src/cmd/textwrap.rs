@@ -26,7 +26,8 @@ enum Pass {
     /// Type was only measured, in the fonts there are. Area type with another number of shapes than the
     /// wrap objects above it there give, or shapes with other options, keeps them: they were made
     /// elsewhere, as in a symbol made of type and a wrap object of two layers. So does all type in art
-    /// that wraps around paths only. Type with new shapes is laid out for the first frame.
+    /// that wraps around paths only, with no graph among them. Type with new shapes is laid out for the
+    /// first frame.
     Measured,
 }
 
@@ -278,13 +279,17 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
 /// work of finding where the members of clipping paths overlap.
 pub(super) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
-/// Whether a wrap object in `art` holds more than paths: fonts don't change the outlines of paths, so
-/// art that wraps around nothing else keeps its shapes when type is measured.
+/// Whether a wrap object in `art` holds more than paths, or a graph: fonts don't change the outlines of
+/// paths, so art that wraps around nothing else keeps its shapes when type is measured. A graph can be
+/// drawn again with another design.
 fn wraps_around_measured(art: &Node) -> bool {
     let mut found = false;
     art.walk(&mut |object| {
         if object.extras().wrap.is_some() {
-            object.walk(&mut |n| found |= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. }));
+            object.walk(&mut |n| {
+                let paths = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. });
+                found |= !paths || n.extras().graph.is_some();
+            });
         }
     });
     found

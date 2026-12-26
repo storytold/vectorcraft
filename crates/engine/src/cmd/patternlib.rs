@@ -182,10 +182,11 @@ pub(crate) fn imported_name(imported: &Imported, name: &str) -> String {
 
 /// The pattern of `d` that [`import`] of pattern `name` of library `lib` would use without adding
 /// anything to `d` → its name in `d`, and the swatches of `d` that the art takes under another
-/// name than its own, as [`import`] lists them. A pattern whose art uses no other resource is
-/// compared as [`existing_pattern`] does. One whose art uses other resources, such as a pattern it
-/// is painted with, is imported into a copy of `d` as [`probe_import`] does, so that those
-/// resources are compared too, with numbered names skipping `reserved`.
+/// name than its own, as [`import`] lists them. A pattern whose art uses no other resource, and
+/// whose graphs draw with no design, is compared as [`existing_pattern`] does. One whose art uses
+/// other resources, such as a pattern it is painted with, is imported into a copy of `d` as
+/// [`probe_import`] does, so that those resources are compared too, with numbered names skipping
+/// `reserved`.
 pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved: &Reserved) -> Option<(String, SwatchNames)> {
     let gathered = gather(lib, name);
     let only_pattern = gathered.patterns.len() == 1
@@ -196,7 +197,8 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
         && gathered.para_styles.is_empty()
         && gathered.brushes.is_empty()
         && gathered.images.is_empty()
-        && gathered.graph_designs.is_empty();
+        && gathered.graph_designs.is_empty()
+        && gathered.patterns.iter().flat_map(|p| &p.art).all(|a| super::graph::drawn_designs(a).is_empty());
     if only_pattern {
         return existing_pattern(d, lib, name).map(|target| (target, vec![]));
     }
