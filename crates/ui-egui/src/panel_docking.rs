@@ -1387,38 +1387,42 @@ fn shared_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
     shared_command_with(app, id, params, Extra::default())
 }
 
+/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates.
+fn layout_command(app: &mut VectorcraftApp, action: Action<String>) -> Result<Value, String> {
+    let reveal = match &action {
+        Action::Activate { panel, .. } | Action::Open { panel, .. } => {
+            check_panel_reveal(app, panel)?;
+            Some(panel.clone())
+        }
+        Action::OpenAt { panel, .. } => Some(panel.clone()),
+        _ => None,
+    };
+    // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
+    let placed = match &action {
+        Action::Float { panel, .. }
+        | Action::MoveFloating { panel, .. }
+        | Action::MovePanel { panel, to: Target::Float { .. }, .. }
+        | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
+        | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
+        | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
+        Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
+        Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
+        _ => None,
+    };
+    let value = run(app, vec![action], reveal)?;
+    if placed.is_some() && app.dock_rt.float_growth.as_ref().map(|growth| &growth.panel) == placed.as_ref() {
+        app.dock_rt.float_growth = None;
+    }
+    Ok(value)
+}
+
 /// [`shared_command`], with the panel put where `extra.legacy` says instead of where the command
 /// puts it, and its group then minimized or restored (`extra.minimized`). Places a newly reopened float
 /// before the command uses its geometry.
 fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra: Extra) -> Result<Value, String> {
     let p: Params = serde_json::from_value(resolve_panels(params)?).map_err(|e| e.to_string())?;
     if id == "window.panel.layout" {
-        let action = p.action.ok_or("action is required")?;
-        let reveal = match &action {
-            Action::Activate { panel, .. } | Action::Open { panel, .. } => {
-                check_panel_reveal(app, panel)?;
-                Some(panel.clone())
-            }
-            Action::OpenAt { panel, .. } => Some(panel.clone()),
-            _ => None,
-        };
-        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
-        let placed = match &action {
-            Action::Float { panel, .. }
-            | Action::MoveFloating { panel, .. }
-            | Action::MovePanel { panel, to: Target::Float { .. }, .. }
-            | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
-            | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
-            | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
-            Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
-            Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
-            _ => None,
-        };
-        let value = run(app, vec![action], reveal)?;
-        if placed.is_some() && app.dock_rt.float_growth.as_ref().map(|growth| &growth.panel) == placed.as_ref() {
-            app.dock_rt.float_growth = None;
-        }
-        return Ok(value);
+        return layout_command(app, p.action.ok_or("action is required")?);
     }
     let panel = p.panel.clone().ok_or("panel is required")?;
     if id == "window.panel.activate" {
