@@ -343,10 +343,6 @@ pub struct NodeExtras {
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
-    /// The group holds the copies that a Transform effect makes of one type object, and has that
-    /// object's attributes: its link leads from each copy, not from the space between them. Baking
-    /// the effect sets it; documents do not save it.
-    pub type_copies: bool,
     /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
     /// that paint this path in one color each: a piece that a clipping path left of a shape does not
     /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
@@ -459,7 +455,6 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,
-    type_copies: false,
     mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,

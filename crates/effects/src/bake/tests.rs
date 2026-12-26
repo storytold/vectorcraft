@@ -1083,46 +1083,6 @@ fn type_with_its_own_transform_effect_copies_stays_type() {
     assert!(!d.node(NodeId(50)).unwrap().visible);
 }
 
-/// The group of type that a Transform effect copies has the type's name and attributes, and is marked
-/// as such; the copies have no attributes. The same under an effect of the type's own and one of its
-/// group. Type that is only moved in a group keeps them itself.
-#[test]
-fn copies_of_type_have_their_attributes_on_the_group_around_them() {
-    if skip_without_craft_fonts() {
-        return;
-    }
-    for copies in [0, 2] {
-        for in_group in [false, true] {
-            let effects = vec![fx("distort.transform", json!({"moveV": 50, "copies": copies}))];
-            let mut text = type_node(50);
-            text.name = Some("Label".into());
-            text.edit_attrs(|a| {
-                a.url = "https://example.com/type".into();
-                a.note = "keep".into();
-            });
-            let want = text.extras().attrs.clone();
-            let n = if in_group {
-                let mut g = type_group(effects);
-                g.children_mut().unwrap()[0] = Arc::new(text);
-                g
-            } else {
-                text.appearance.effects = effects;
-                text
-            };
-            let d = bake_document(&doc_with(n)).unwrap();
-            assert_eq!(type_origins(&d).len(), copies + 1);
-            let mut holders = vec![];
-            d.walk(|n| holders.extend(n.extras().attrs.is_some().then(|| (matches!(n.kind, NodeKind::Text(_)), n.extras().attrs.clone()))));
-            let on_type = in_group && copies == 0;
-            assert_eq!(holders, [(on_type, want)], "{copies} copies, in a group {in_group}");
-            let mut marked = vec![];
-            d.walk(|n| marked.extend(n.extras().type_copies.then(|| n.name.clone())));
-            let named = if on_type { vec![] } else { vec![Some("Label".to_string())] };
-            assert_eq!(marked, named, "{copies} copies, in a group {in_group}");
-        }
-    }
-}
-
 #[test]
 fn type_under_other_geometry_effects_is_still_outlined() {
     for effects in [

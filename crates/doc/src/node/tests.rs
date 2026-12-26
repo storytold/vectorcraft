@@ -145,21 +145,6 @@ fn image_marks_are_not_saved_or_read() {
     assert!(back.extras().image_marks.is_none());
 }
 
-/// The mark of the copies of a type object is not saved, and a file that holds it does not set it.
-#[test]
-fn the_mark_of_type_copies_is_not_saved_or_read() {
-    let plain = Node::group(NodeId(9), vec![]);
-    let saved = serde_json::to_value(&plain).unwrap();
-    let mut marked = plain.clone();
-    marked.extras_mut().type_copies = true;
-    assert_ne!(marked, plain);
-    assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
-    let mut file = saved;
-    file["type_copies"] = true.into();
-    let back: Node = serde_json::from_value(file).unwrap();
-    assert!(!back.extras().type_copies);
-}
-
 #[test]
 fn rect_live_shape_roundtrip() {
     let l = LiveShape::Rectangle {

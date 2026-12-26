@@ -581,7 +581,6 @@ impl From<NodeWire> for Node {
             object_pieces: false,
             bent_type: None,
             pattern_tiles: false,
-            type_copies: false,
             mesh_one_color: [false; 3],
             instance_art: w.instance_art,
             placed_around: None,

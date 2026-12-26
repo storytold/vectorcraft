@@ -47,19 +47,21 @@ impl Exporter<'_> {
         {
             return;
         }
-        let uri = n.url().filter(|u| opens(u));
-        // The link of type that a Transform effect copies covers each copy, not the space between them.
-        let of_copies = uri.filter(|_| n.extras().type_copies);
-        if let Some(uri) = of_copies {
-            for b in n.children().into_iter().flatten().filter(|c| c.visible).filter_map(|c| self.measure_for_links(c)) {
-                Self::push_link(uri, b, within, to_page, links, more);
-            }
-        }
-        let uri = uri.filter(|_| of_copies.is_none());
         // Only a link and a clipping group read the box.
+        let uri = n.url().filter(|u| opens(u));
         let bounds = (uri.is_some() || n.clips()).then(|| self.measure_for_links(n)).flatten();
         if let (Some(uri), Some(b)) = (uri, bounds) {
-            Self::push_link(uri, b, within, to_page, links, more);
+            let shown = b.intersect(within);
+            if shown.width() > 0.0 && shown.height() > 0.0 {
+                let rect = to_page.transform_rect_bbox(shown);
+                if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| !v.is_finite()) {
+                    // Off any page a reader can show: no link.
+                } else if links.len() < MAX_LINKS {
+                    links.push(Link { uri: uri_bytes(uri), rect });
+                } else {
+                    *more = true;
+                }
+            }
         }
         // What a clipping group holds shows only inside its clipping path's bounds.
         let within = match bounds {
@@ -72,23 +74,6 @@ impl Exporter<'_> {
         }
         for child in n.children().into_iter().flatten() {
             self.link_node(child, within, to_page, links, more);
-        }
-    }
-
-    /// Adds a link to `uri` over the part of `bounds` that shows within `within`. A box off any page a
-    /// reader can show gets none, and past [`MAX_LINKS`] `more` is set instead.
-    fn push_link(uri: &str, bounds: Rect, within: Rect, to_page: Affine, links: &mut Vec<Link>, more: &mut bool) {
-        let shown = bounds.intersect(within);
-        if shown.width() > 0.0 && shown.height() > 0.0 {
-            let rect = to_page.transform_rect_bbox(shown);
-            if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| !v.is_finite()) {
-                return;
-            }
-            if links.len() < MAX_LINKS {
-                links.push(Link { uri: uri_bytes(uri), rect });
-            } else {
-                *more = true;
-            }
         }
     }
 

@@ -1,29 +1,18 @@
 //! Links (`<a xlink:href>`, <https://www.w3.org/TR/SVG2/linking.html#Links>) in exported SVG: none is
-//! inside another, each object leads to the innermost link around it, and type copied by a Transform
-//! effect has its attributes once.
+//! inside another, and each object leads to the innermost link around it.
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol};
 use vectorcraft_svg::{ExportOptions, Output, export, export_full, import};
 
 const OUTER: &str = "https://example.com/outer";
 const INNER: &str = "https://example.com/inner";
-
-/// Without craft-fonts the type has no glyphs to copy.
-fn skip_without_craft_fonts() -> bool {
-    let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
-    if skip {
-        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "craft-fonts is required");
-        eprintln!("SKIPPED: needs craft-fonts");
-    }
-    skip
-}
 
 /// A 20 pt square at `x` that links to `url`, unless that is empty.
 fn square(d: &mut Document, x: f64, url: &str) -> Arc<Node> {
@@ -49,12 +38,12 @@ fn href<'a>(n: roxmltree::Node<'a, '_>) -> Option<&'a str> {
     n.attribute(("http://www.w3.org/1999/xlink", "href"))
 }
 
-/// Where each shape, `<use>` and `<text>` drawn by `svg` leads, in paint order: the links around it, from
-/// the innermost.
+/// Where each shape and `<use>` drawn by `svg` leads, in paint order: the links around it, from the
+/// innermost.
 fn leads(svg: &str) -> Vec<Vec<String>> {
     let xml = roxmltree::Document::parse(svg).unwrap();
     let drawn = |n: &roxmltree::Node| {
-        matches!(n.tag_name().name(), "rect" | "path" | "polygon" | "use" | "text") && !n.ancestors().any(|a| a.tag_name().name() == "defs")
+        matches!(n.tag_name().name(), "rect" | "path" | "polygon" | "use") && !n.ancestors().any(|a| a.tag_name().name() == "defs")
     };
     let around = |n: roxmltree::Node| n.ancestors().filter(|a| a.tag_name().name() == "a").filter_map(href).map(str::to_string).collect();
     xml.descendants().filter(drawn).map(around).collect()
@@ -375,47 +364,5 @@ fn a_shared_definition_warns_about_the_links_it_leaves_out() {
         let out = export_full(&d, &ExportOptions::default(), None);
         assert_eq!(out.svg.matches("<symbol ").count(), 1, "{links:?}: {}", out.svg);
         assert_eq!(out.warnings.iter().any(|w| w.starts_with("links inside linked symbols")), warns, "{links:?}: {:?}", out.warnings);
-    }
-}
-
-/// Type that its own Transform effect or that of its group copies is written as one linked group: its
-/// link, data, event and class are in the file once, and import gives them to one object. The same in a
-/// knockout group.
-#[test]
-fn type_copied_by_a_transform_effect_has_its_attributes_once() {
-    if skip_without_craft_fonts() {
-        return;
-    }
-    let copies = || Effect { id: "distort.transform".into(), params: json!({"moveV": 50, "copies": 2}), visible: true };
-    for (in_group, knockout) in [(false, Knockout::Neutral), (true, Knockout::Neutral), (true, Knockout::On)] {
-        let mut d = Document::new(200.0, 200.0);
-        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-        let text = TextObject::point(Point::new(20.0, 40.0), "Type", style);
-        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
-        n.edit_attrs(|a| {
-            a.url = OUTER.into();
-            a.data.push(("role".into(), "label".into()));
-            a.events.push(("onclick".into(), "go()".into()));
-            a.classes.push("caption".into());
-        });
-        if in_group {
-            let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
-            g.knockout = knockout;
-            g.appearance.effects.push(copies());
-            add(&mut d, g);
-        } else {
-            n.appearance.effects.push(copies());
-            add(&mut d, n);
-        }
-        let svg = export(&d, &ExportOptions::default());
-        assert_eq!(leads(&svg), [[OUTER], [OUTER], [OUTER]], "in a group {in_group}: {svg}");
-        for once in ["<a ", "data-role=\"label\"", "onclick=\"go()\"", "class=\"caption"] {
-            assert_eq!(svg.matches(once).count(), 1, "{once} in a group {in_group}: {svg}");
-        }
-        let back = import(&svg).unwrap();
-        assert_eq!(urls(&back), [OUTER], "in a group {in_group}: {svg}");
-        let mut data = vec![];
-        back.walk(|n| data.extend(n.extras().attrs.iter().flat_map(|a| a.data.clone())));
-        assert_eq!(data, [("role".to_string(), "label".to_string())], "in a group {in_group}: {svg}");
     }
 }
