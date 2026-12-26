@@ -648,11 +648,7 @@ fn actual_text_goes_to_the_clipped_lines_before_a_path() {
 fn actual_text_over_more_glyphs_and_clips_than_are_kept_comes_in_once() {
     let many = format!("BT /F 20 Tf 1 0 0 1 20 700 Tm {}ET", "(x) Tj 0 0 Td ".repeat(17_000));
     let clip = |corners: usize| format!("0 0 m {}W n", "600 0 l 0 800 l ".repeat(corners));
-    for (first, clip, want) in [
-        (FIRST, clip(1), &["one ", "two"][..]),
-        (FIRST, clip(80_000), &["one two"]),
-        (many.as_str(), clip(1), &["one two"]),
-    ] {
+    for (first, clip, want) in [(FIRST, clip(1), &["one ", "two"][..]), (FIRST, clip(80_000), &["one two"]), (many.as_str(), clip(1), &["one two"])] {
         let report = open_changing(&format!("{first} q {clip} {SECOND} Q"));
         assert_eq!(lines(&report), want, "{} bytes of the first line, {} of the clip", first.len(), clip.len());
     }

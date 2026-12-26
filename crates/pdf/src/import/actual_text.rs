@@ -643,17 +643,12 @@ impl Builder<'_> {
                 let last_clip = waiting.last_clip.and_then(|(last, emitted)| waiting.changes.get(last).map(|change| (change, emitted)));
                 let (matches_outer, repeats) = match last_clip {
                     Some(((_, Change::Clip { clip: outer, .. }), emitted)) => {
-                        let matches = waiting.emitted == emitted
-                            && fill_rule(outer.fill) == rule
-                            && outer.path == clip.path
-                            && has_open_subpath(&clip.path);
+                        let matches =
+                            waiting.emitted == emitted && fill_rule(outer.fill) == rule && outer.path == clip.path && has_open_subpath(&clip.path);
                         (matches, matches && waiting.emitted == glyphs)
                     }
                     // An outer clip that opens outside the queue precedes at least one waiting glyph.
-                    _ => (
-                        waiting.empty_pair.is_none() && waiting.emitted == 0 && self.clip_pair.is_outer(&clip.path, rule, objects),
-                        false,
-                    ),
+                    _ => (waiting.empty_pair.is_none() && waiting.emitted == 0 && self.clip_pair.is_outer(&clip.path, rule, objects), false),
                 };
                 let has_frame = layerless || !*to_box;
                 let ends_line = has_frame || matches_outer;
@@ -846,11 +841,7 @@ impl Builder<'_> {
                 Some(false) => Start::No,
                 None => {
                     probe(line.insert(TextLine::new(g.at, g.opacity)), g, blank);
-                    if new_stretch {
-                        Start::Line
-                    } else {
-                        row.as_ref().map_or(Start::Line, |row| row.start(g))
-                    }
+                    if new_stretch { Start::Line } else { row.as_ref().map_or(Start::Line, |row| row.start(g)) }
                 }
             };
             let start = stroked.start(start, shows, stroke.and_then(|i| waiting.get(i)));
