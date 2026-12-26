@@ -28,6 +28,9 @@ const MAX_CELLS: usize = 4_000_000;
 /// Stands for whitespace outside literals while a source is masked.
 const SPACE: char = '\u{1}';
 
+/// Starts the key of a line whose `)` closes a tuple of one element, which its comma makes a tuple.
+const ONE_TUPLE: char = '\u{2}';
+
 /// The first and last line of a range, 1-based.
 pub(super) type Range = (usize, usize);
 
@@ -178,6 +181,9 @@ struct Side<'a> {
 struct Item {
     kind: &'static str,
     name: String,
+    /// The headers of the inline modules, `impl`s, `trait`s and macro calls around it, with their `cfg`
+    /// attributes and its own, all without whitespace.
+    scope: String,
     first: usize,
     /// The line where the declaration starts, after the comments and the attributes.
     head: usize,
@@ -192,7 +198,7 @@ impl<'a> Side<'a> {
         let lines: Vec<&str> = src.split('\n').collect();
         let keys = line_keys(src, &m);
         let mut items = vec![];
-        Scan { m: &m, starts: Lines::new(src), lines: &lines }.items(0, m.len(), 0, &mut items);
+        Scan { src, m: &m, starts: Lines::new(src), lines: &lines }.items(0, m.len(), 0, "", &mut items);
         for item in &mut items {
             item.text = joined(&keys, item.first..=item.last).0;
         }
@@ -220,12 +226,14 @@ impl<'a> Side<'a> {
 
 /// The text of each line of `src`, whose [`mask`] is `m`, without the whitespace outside literals and
 /// without the visibility at its start. `None` for a blank line and for the lines of a `use`. A line
-/// that starts in a literal starts with a line break here, and one with a comment ends with one.
+/// that starts in a literal starts with a line break here, and one with a comment ends with one. A
+/// line that closes a tuple of one element starts with [`ONE_TUPLE`].
 fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
     let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\r');
     let marked: String = src.chars().map(|c| if matches!(c, ' ' | '\t' | '\r') { SPACE } else { c }).collect();
     let literals = mask_parts(&marked, false, true);
     let in_literal = lines_in_literals(src);
+    let tuples = one_tuples(m);
     let (mut at, mut in_use) = (0, false);
     let mut keys = vec![];
     for (n, line) in src.split('\n').enumerate() {
@@ -239,6 +247,9 @@ fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
             continue;
         }
         let mut key: Vec<u8> = if literal { vec![b'\n'] } else { vec![] };
+        if !literal && tuples.contains(&from) {
+            key.push(ONE_TUPLE as u8);
+        }
         let (mut comment, mut gap) = (false, false);
         for i in from..end {
             let c = src.as_bytes()[i];
@@ -259,6 +270,72 @@ fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
         keys.push((!key.is_empty()).then(|| String::from_utf8_lossy(&key).into_owned()));
     }
     keys
+}
+
+/// Where the `)` of each tuple of one element is in the masked code `m`: `(a,)`, not the arguments of
+/// a call or the parameters of a function.
+fn one_tuples(m: &[u8]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    // The open brackets: which one, whether it can start a tuple, and the commas right inside it.
+    let mut open: Vec<(u8, bool, usize)> = vec![];
+    // The last byte before `at` that is no whitespace.
+    let mut last: Option<usize> = None;
+    // The end of a closure's parameters.
+    let mut skip = 0;
+    for (at, &c) in m.iter().enumerate() {
+        match c {
+            _ if at < skip => {}
+            b'(' => open.push((c, last.is_none_or(|last| starts_group(m, last)), 0)),
+            b'[' | b'{' => open.push((c, false, 0)),
+            // Generic arguments: rustfmt puts a space before the operators `<` and `<<`.
+            b'<' if open.last().is_some_and(|top| top.0 == b'<') || at > 0 && (is_ident(m[at - 1]) || m[at - 1] == b':') => {
+                open.push((c, false, 0));
+            }
+            b'>' if last.is_some_and(|last| !matches!(m[last], b'-' | b'=')) => {
+                open.pop_if(|top| top.0 == b'<');
+            }
+            b'|' if last.is_some_and(|last| b"(,=[{;".contains(&m[last]) || word_before(m, last) == b"move") => {
+                skip = find(m, b"|", at + 1).map_or(at, |end| end + 1);
+            }
+            b')' | b']' | b'}' => {
+                while open.pop_if(|top| top.0 == b'<').is_some() {}
+                if open.pop() == Some((b'(', true, 1)) && last.is_some_and(|last| m[last] == b',') {
+                    out.insert(at);
+                }
+            }
+            b',' => {
+                if let Some((_, _, commas)) = open.last_mut() {
+                    *commas += 1;
+                }
+            }
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() {
+            last = Some(at);
+        }
+    }
+    out
+}
+
+/// Whether a `(` after the token that ends at `last` groups or starts a tuple instead of holding
+/// arguments or parameters.
+fn starts_group(m: &[u8], last: usize) -> bool {
+    match m[last] {
+        // The end of `->` or `=>`, or of generic arguments.
+        b'>' => last > 0 && matches!(m[last - 1], b'-' | b'='),
+        b')' | b']' | b'}' | b'!' | b'?' => false,
+        c if is_ident(c) || c >= 0x80 => {
+            [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where"].contains(&word_before(m, last))
+        }
+        _ => true,
+    }
+}
+
+/// The word that ends at `last`, with the `#` of a raw identifier such as `r#match`; empty when none
+/// ends there.
+fn word_before(m: &[u8], last: usize) -> &[u8] {
+    let start = m[..=last].iter().rposition(|&c| !is_ident(c) && c < 0x80 && c != b'#').map_or(0, |at| at + 1);
+    &m[start..=last]
 }
 
 /// Whether two tokens, the first with `before` as its last byte and the second with `after` as its
@@ -289,7 +366,7 @@ fn item_start(line: &str) -> usize {
 }
 
 /// The keys of `lines` as one text, with where each line starts in it. rustfmt ends a list that it
-/// breaks into lines with a comma, which is left out.
+/// breaks into lines with a comma, which is left out, except in a tuple of one element.
 fn joined(keys: &[Option<String>], lines: impl IntoIterator<Item = usize>) -> (String, Vec<(usize, usize)>) {
     let (mut text, mut starts) = (String::new(), vec![]);
     for line in lines {
@@ -297,6 +374,7 @@ fn joined(keys: &[Option<String>], lines: impl IntoIterator<Item = usize>) -> (S
         if text.ends_with(',') && key.starts_with([')', ']', '}']) {
             text.pop();
         }
+        let key = key.strip_prefix(ONE_TUPLE).unwrap_or(key);
         if text.bytes().last().zip(key.bytes().next()).is_some_and(|(before, after)| would_merge(before, after)) {
             text.push(' ');
         }
@@ -309,6 +387,8 @@ fn joined(keys: &[Option<String>], lines: impl IntoIterator<Item = usize>) -> (S
 // ---- The items of a file ----
 
 struct Scan<'a> {
+    src: &'a str,
+    /// [`mask`] of `src`.
     m: &'a [u8],
     starts: Lines,
     lines: &'a [&'a str],
@@ -323,8 +403,8 @@ struct Declared {
 }
 
 impl Scan<'_> {
-    /// Adds the items between `from` and `to`, which start below line `above`.
-    fn items(&self, from: usize, to: usize, mut above: usize, out: &mut Vec<Item>) {
+    /// Adds the items between `from` and `to`, which start below line `above` and are in `scope`.
+    fn items(&self, from: usize, to: usize, mut above: usize, scope: &str, out: &mut Vec<Item>) {
         let m = self.m;
         let mut at = skip_ws(m, from);
         while at < to {
@@ -347,7 +427,10 @@ impl Scan<'_> {
             let (first, last) = (self.starts.of(start), self.starts.of(found.end));
             let mut inner = vec![];
             if let Some((open, close)) = found.body.filter(|_| matches!(found.kind, "mod" | "impl" | "trait" | "macro")) {
-                self.items(open + 1, close, self.starts.of(open), &mut inner);
+                let header = String::from_utf8_lossy(&m[head..open]);
+                let mut scope = format!("{scope}{}", self.gates(start, head));
+                scope.extend(header[item_start(&header)..].chars().filter(|c| !c.is_whitespace()).chain(['{']));
+                self.items(open + 1, close, self.starts.of(open), &scope, &mut inner);
             }
             let whole = match found.kind {
                 "use" | "mod" | "impl" | "trait" => false,
@@ -360,14 +443,28 @@ impl Scan<'_> {
                     text.starts_with("//") && !text.starts_with("//!")
                 };
                 let notes = (above + 1..first).rev().take_while(|&line| is_note(line)).count();
+                let (scope, text) = (format!("{scope}{}", self.gates(start, head)), String::new());
                 let head = self.starts.of(head);
-                out.push(Item { kind: found.kind, name: found.name, first: first - notes, head, last, text: String::new() });
+                out.push(Item { kind: found.kind, name: found.name, scope, first: first - notes, head, last, text });
             } else {
                 out.append(&mut inner);
             }
             above = last;
             at = skip_ws(m, found.end + 1);
         }
+    }
+
+    /// The `cfg` and `cfg_attr` attributes from `at` to `head`, without their whitespace.
+    fn gates(&self, mut at: usize, head: usize) -> String {
+        let mut out = String::new();
+        while let Some(end) = attribute_end(self.m, at).filter(|&end| end < head) {
+            let text: String = self.src[at..=end].chars().filter(|c| !c.is_whitespace()).collect();
+            if text.starts_with("#[cfg(") || text.starts_with("#[cfg_attr(") {
+                out += &text;
+            }
+            at = skip_ws(self.m, end + 1);
+        }
+        out
     }
 }
 
@@ -512,6 +609,13 @@ impl<'a> Pairs<'a> {
         }
         let within = pairs.matched(|(f, _), item| (f, item.kind, item.name.as_str(), ""), |old, new| pairs.alike(old, new));
         pairs.take(within, true);
+        // An item whose declaration changed too, such as its visibility, is still in its module. A macro
+        // call has no name of its own.
+        let rewritten = pairs.matched(
+            |(f, _), item| (f, item.kind, item.name.as_str(), item.scope.as_str()),
+            |old, new| (!matches!(pairs.old[old].1.kind, "macro" | "extern")).then(|| pairs.kept_lines(old, new)),
+        );
+        pairs.take(rewritten, false);
         let exact = pairs.matched(|_, item| (0, "", "", item.text.as_str()), |_, _| Some(0));
         pairs.take(exact, true);
         let alike = pairs.matched(|_, item| (0, item.kind, item.name.as_str(), ""), |old, new| pairs.alike(old, new));
@@ -656,6 +760,12 @@ struct Compared {
 
 fn compare(before: &Side, old: &Item, after: &Side, new: &Item) -> Compared {
     let (a, b) = (before.keyed(old), after.keyed(new));
+    if old.text == new.text {
+        // The same code: a line such as `);` that both have can end different calls.
+        let mut out = Compared::default();
+        out.gap(before, &a, after, (&[], &b, &[]));
+        return out;
+    }
     let (old_keys, new_keys): (Vec<&str>, Vec<&str>) = (a.iter().map(|&l| before.key(l)).collect(), b.iter().map(|&l| after.key(l)).collect());
     let mut out = Compared::default();
     let (mut i, mut j) = (0, 0);
@@ -796,6 +906,19 @@ mod tests {
         assert_eq!(since(&[(A, WAITS)], &[(A, &edited), (B, WAITS)]), [sleep(B, 4)], "the code stays and is edited");
         let rewritten = "#[test]\nfn waits() {\n    let mut list = read();\n    list.sort();\n    list.dedup();\n    assert_eq!(list, [1, 2]);\n}\n";
         assert_eq!(since(&[(A, WAITS)], &[(A, rewritten), (B, WAITS)]), [sleep(B, 4)], "the code stays with another body");
+        let visible = rewritten.replace("fn waits()", "pub(crate) fn waits()");
+        assert_eq!(since(&[(A, WAITS)], &[(A, &visible), (B, WAITS)]), [sleep(B, 4)], "the code stays with another visibility and body");
+        let other = rewritten.replace("fn waits()", "async fn waits()");
+        assert_eq!(since(&[(A, WAITS)], &[(A, &other), (B, WAITS)]), [sleep(B, 4)], "the code stays with another declaration and body");
+        let module = |name: &str, inner: &str| format!("mod {name} {{\n    use super::*;\n\n    {}\n}}\n", inner.trim_end().replace('\n', "\n    "));
+        let (one, two) = (module("one", WAITS), module("two", &visible));
+        assert_eq!(since(&[(A, &one)], &[(A, &two), (B, WAITS)]), [], "another module gets a test with the name of the one that moved");
+        let (test, unix) = (format!("#[cfg(test)]\n{one}"), format!("#[cfg(unix)]\n{}", module("one", &visible)));
+        assert_eq!(since(&[(A, &test)], &[(A, &unix), (B, WAITS)]), [], "a module with another cfg gets one");
+        let gated = "#[cfg(a = \"b\")]\n#[allow(c)]\nmod m {\n    #[cfg_attr(d, cfg(e))]\n    fn f() {}\n}\nproptest! {\n    fn f() {}\n}\n";
+        let side = Side::read(gated);
+        let scopes: Vec<&str> = side.items.iter().map(|item| item.scope.as_str()).collect();
+        assert_eq!(scopes, ["#[cfg(a=\"b\")]modm{#[cfg_attr(d,cfg(e))]", "proptest!{"]);
         let beside = format!("{edited}mod old {{\n    use super::*;\n\n    {}\n}}\n", WAITS.trim_end().replace('\n', "\n    "));
         assert_eq!(since(&[(A, WAITS)], &[(A, &beside)]), [sleep(A, 13)], "in a module below the edited code");
         let c = "crates/c/src/tests.rs";
@@ -865,6 +988,14 @@ mod tests {
         let (long, short) = (test("run(\n        first,\n        thread::sleep(D),\n    )"), test("run(first, thread::sleep(D))"));
         assert_eq!(since(&[(A, &long)], &[(B, &short)]), []);
         assert_eq!(since(&[(A, &short)], &[(B, &long)]), []);
+        // The `);` of the first call is not that of the second one.
+        let calls = |one: &str, two: &str| format!("#[test]\nfn waits() {{\n    {one};\n    {two};\n    assert_eq!(count(), 2);\n}}\n");
+        let before = calls("run(\n        first,\n        thread::sleep(D),\n    )", "run(second, thread::sleep(E))");
+        let after = calls("run(first, thread::sleep(D))", "run(\n        second,\n        thread::sleep(E),\n    )");
+        assert_eq!(since(&[(A, &before)], &[(B, &after)]), [], "one call joined and the other broken");
+        let tuple = test("(\n        thread::sleep(D),\n    )");
+        assert_eq!(since(&[(A, &tuple)], &[(B, &test("(thread::sleep(D),)"))]), [], "a tuple of one element");
+        assert_eq!(since(&[(A, &tuple)], &[(B, &tuple.replace("(D),", "(D)"))]), [sleep(B, 4)], "no tuple without its comma");
     }
 
     #[test]
@@ -878,6 +1009,17 @@ mod tests {
         assert_eq!(keys("a*-b"), keys("a * -b"), "operators that never read as one");
         assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
         assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
+        let whole = |src: &str| joined(&keys(src), 1..=src.lines().count()).0;
+        let starts = [("f", false), ("f::<A>", false), ("vec!", false), ("x = ", true), ("return ", true), ("fn f() -> ", true), ("f(b, ", true)];
+        for element in ["f::<Vec<A>, B>(a)", "|a, b| c", "move |a, b| -> R<(), ()> { c }"] {
+            assert_ne!(whole(&format!("(\n    {element},\n)")), whole(&format!("({element})")), "{element}");
+        }
+        assert_eq!(whole("r#match(\n    a,\n)"), whole("r#match(a)"));
+        for (start, tuple) in starts {
+            assert_eq!(whole(&format!("{start}(\n    a,\n)")) == whole(&format!("{start}(a)")), !tuple, "{start}");
+            assert_eq!(whole(&format!("{start}(\n    a,\n)")) == whole(&format!("{start}(a,)")), tuple, "{start}");
+            assert_eq!(whole(&format!("{start}(\n    a,\n    b,\n)")), whole(&format!("{start}(a, b)")), "{start}");
+        }
         assert_ne!(keys("f(\"a b\")"), keys("f(\"ab\")"), "the spaces of a literal");
         assert_ne!(keys("f(\"\n  a\")"), keys("f(\"\na\")"), "the indentation inside a literal");
         assert_eq!(keys("use a::{\n    b,\n};\nf();"), [None, None, None, Some("f();".to_owned())]);
