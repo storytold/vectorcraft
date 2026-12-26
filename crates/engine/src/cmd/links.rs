@@ -3943,6 +3943,34 @@ fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: Relin
         .collect()
 }
 
+/// The other stored objects of `doc` linked to the same files as `ids`, each once.
+fn other_instances(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    // Missing files that a drawing stored in different folders can be linked to one path.
+    let mut files: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
+    for (link, key, _) in ids.iter().filter_map(|id| stored(doc, *id).and_then(linked)) {
+        files.entry(&link.path).or_default().insert(unread_source(link, key));
+    }
+    let same_file = |link: &LinkInfo, key: &str| {
+        files.get(link.path.as_str()).is_some_and(|sources| {
+            let source = unread_source(link, key);
+            source.is_none() || sources.contains(&None) || sources.contains(&source)
+        })
+    };
+    let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
+    let mut more = vec![];
+    doc.visit_stored(|n, place| {
+        if let Some((l, key, _)) = linked(n)
+            && !doc.is_variant_art(place.root)
+            && same_file(l, key)
+            && n.id.0 != 0
+            && given.insert(n.id)
+        {
+            more.push(n.id);
+        }
+    });
+    more
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
     // How the new file takes the image's place this time (default: its Placement Options).
@@ -4004,31 +4032,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the images to relink, or pass ids"));
     }
-    // All Instances: the other stored objects linked to the same files, each once.
     if scope == Scope::All {
-        // Missing files that a drawing stored in different folders can be linked to one path.
-        let mut files: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
-        for (link, key, _) in ids.iter().filter_map(|id| stored(&doc, *id).and_then(linked)) {
-            files.entry(&link.path).or_default().insert(unread_source(link, key));
-        }
-        let same_file = |link: &LinkInfo, key: &str| {
-            files.get(link.path.as_str()).is_some_and(|sources| {
-                let source = unread_source(link, key);
-                source.is_none() || sources.contains(&None) || sources.contains(&source)
-            })
-        };
-        let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
-        let mut more = vec![];
-        doc.visit_stored(|n, place| {
-            if let Some((l, key, _)) = linked(n)
-                && !doc.is_variant_art(place.root)
-                && same_file(l, key)
-                && n.id.0 != 0
-                && given.insert(n.id)
-            {
-                more.push(n.id);
-            }
-        });
+        let more = other_instances(&doc, &ids);
         ids.extend(more);
     }
     if copy_to.is_some() && ids.iter().any(|id| matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
