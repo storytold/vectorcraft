@@ -27,11 +27,8 @@ fn file(groups: &[(&str, &str)], xobjects: &[String], content: &str, config: &st
     let named = |prefix: &str, refs: &[String]| refs.iter().enumerate().map(|(i, r)| format!("/{prefix}{i} {r} ")).collect::<String>();
     let mut objects: Vec<String> = groups.iter().map(|(name, usage)| format!("<< /Type /OCG /Name ({name}) {usage} >>")).collect();
     objects.extend(xobjects.iter().map(|x| fill(x)));
-    let resources = format!(
-        "/Properties << {} >> /XObject << {} >> /ExtGState << /Half << /ca 0.5 >> >>",
-        named("G", &group_refs),
-        named("X", &xobject_refs)
-    );
+    let resources =
+        format!("/Properties << {} >> /XObject << {} >> /ExtGState << /Half << /ca 0.5 >> >>", named("G", &group_refs), named("X", &xobject_refs));
     let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
     let catalog = format!("/OCProperties << /OCGs [{}] /D << {} >> >> ", group_refs.join(" "), fill(config));
     let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
