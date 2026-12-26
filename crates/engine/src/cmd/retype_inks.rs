@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use kurbo::{BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, NEAR_WORK, NearKey, RetypeIndex, Script, is_combining_mark, near_key, shape_key};
+use vectorcraft_text::retype::{
+    GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, NEAR_WORK, NearKey, RetypeIndex, Script, is_combining_mark, near_key, shape_key,
+};
 use vectorcraft_text::{FontDb, FontFace};
 use vectorcraft_trace as tr;
 

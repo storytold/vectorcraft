@@ -397,11 +397,7 @@ fn a_wider_crop_swaps_inks_only_when_the_assigned_tones_differ() {
 
 #[test]
 fn a_free_standing_letter_at_an_internal_crop_edge_asks_for_more_pixels() {
-    let make = |width| {
-        Raster::from_fn(width, 60, |x, y| {
-            if within(18..24, 10..48)(x, y) || within(18..42, 42..48)(x, y) { WHITE } else { CLEAR }
-        })
-    };
+    let make = |width| Raster::from_fn(width, 60, |x, y| if within(18..24, 10..48)(x, y) || within(18..42, 42..48)(x, y) { WHITE } else { CLEAR });
     let first = Ink::dark(128);
     let clipped = inks::letters(&make(32), first, &[], |b| (b.x1 < 31.0, b.x1 >= 31.0)).unwrap();
     assert!(clipped.goes_on && clipped.groups.is_empty());
