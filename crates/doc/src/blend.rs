@@ -916,6 +916,11 @@ enum StrokeClosure {
 }
 
 impl StrokeClosure {
+    /// A compound shape's own stroke follows its closed area, not its members' contours.
+    fn own_strokes(node: &Node) -> Self {
+        if node.is_compound_shape() { Self::Closed } else { Self::of(node) }
+    }
+
     fn of(node: &Node) -> Self {
         let mut any = false;
         let mut all = true;
@@ -4207,7 +4212,7 @@ fn paired_members(n: &Node) -> Vec<usize> {
 /// paints its area and not its members, so it has the appearance ([`group_appearance`]) and the
 /// transparency of `n`.
 fn member_group(n: &Node, other: &Node) -> Node {
-    if !other.is_compound_shape() {
+    if !blends_as_compound_shape(n, other) {
         return Node::group(NodeId(0), vec![Arc::new(n.clone())]);
     }
     let mut member = n.clone();
@@ -5366,7 +5371,7 @@ impl Lerp {
         let boxes = (appearance_needs_boxes(&a.appearance) || appearance_needs_boxes(&b.appearance))
             .then(|| a.flat_geometric_bounds().zip(b.flat_geometric_bounds()))
             .flatten();
-        let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
+        let mut closure = (StrokeClosure::own_strokes(&a), StrokeClosure::own_strokes(&b));
         let mut heads_from = None;
         let mut fold_profiles = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
@@ -5403,8 +5408,11 @@ impl Lerp {
                 _ => None,
             };
         }
-        let profiles = fold_profiles
-            .unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)));
+        let profiles = if copies_blend_paint(&a, &b) {
+            Vec::new()
+        } else {
+            fold_profiles.unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)))
+        };
         Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None, stroke_edges: false }
     }
 
@@ -5756,9 +5764,7 @@ impl Lerp {
     /// paints over its members, or a path or compound path, whose stroke draws an open contour
     /// ([`strokes_open_contour`]).
     fn copied_paint(&self, copy: &Node) -> Option<Appearance> {
-        let kinds = |k: &&Node| matches!(k.kind, NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. });
-        let paired = [&self.a, &self.b].iter().all(kinds);
-        (paired && self.a.is_compound_shape() != self.b.is_compound_shape()).then(|| (*copy.appearance).clone())
+        copies_blend_paint(&self.a, &self.b).then(|| (*copy.appearance).clone())
     }
 
     /// Make the group step `n` at `t` a compound shape when a key is one ([`blends_as_compound_shape`]),
@@ -5774,6 +5780,13 @@ impl Lerp {
         }
         n.extras_mut().compound_shape = true;
     }
+}
+
+/// Whether a step copied from the nearer key keeps that key's appearance.
+fn copies_blend_paint(a: &Node, b: &Node) -> bool {
+    let kinds = |k: &&Node| matches!(k.kind, NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let paired = [a, b].iter().all(kinds);
+    paired && a.is_compound_shape() != b.is_compound_shape()
 }
 
 /// `n` and its descendants with id 0 (generated objects).
@@ -7459,8 +7472,13 @@ fn profile_weight(
             return unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform));
         }
         let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
-        let most = mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS);
-        if sum <= 2 * MAX_BLEND_PROFILE_POINTS { most.min(sampled).min(2 * MAX_BLEND_PROFILE_POINTS) } else { most.min(sum.saturating_mul(2)) }
+        // Shifting adds up to 31 cut samples, the unused 256-point budget, and four seam
+        // points per profile. Each added position can emit two tuples and survive thinning.
+        let added = |n: usize, start: f64| if n == 0 || start == 0.0 { 0 } else { 2 * (31 + 256usize.saturating_sub(n) + 4) };
+        let extra = added(nx, xs).saturating_add(added(ny, ys));
+        let most = mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).saturating_add(extra);
+        let cap = if sum <= 2 * MAX_BLEND_PROFILE_POINTS { 2 * MAX_BLEND_PROFILE_POINTS } else { sum.saturating_mul(2) };
+        most.min(sampled.saturating_add(extra)).min(cap.saturating_add(extra))
     };
     if appearance_stacks_match(a, b) {
         a.items
@@ -7605,7 +7623,7 @@ fn can_start_elsewhere(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>
 /// can need samples that the keys' own do not. `cut`: the keys whose closed contours can start
 /// elsewhere ([`can_start_elsewhere`]).
 fn scaled_profile_weight(a: &Node, b: &Node, cut: (bool, bool)) -> usize {
-    let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
+    let closure = (StrokeClosure::own_strokes(a), StrokeClosure::own_strokes(b));
     let own = appearance_profile_weight(&a.appearance, &b.appearance, closure);
     let contours = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     if !contours(a) || !contours(b) || !turning_can_cost(a, b) {
@@ -7715,9 +7733,10 @@ impl StepCount {
     /// Keys that blend member by member pair as [`member_pairing`] pairs them. For other pairs,
     /// conservatively count the larger of the two keys as a copy, allowing for interpolated profiles.
     fn step(&mut self, a: &Node, b: &Node, strokes: StepStrokes) -> usize {
-        let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
+        let closure = (StrokeClosure::own_strokes(a), StrokeClosure::own_strokes(b));
         let inner = match member_pairing(a, b) {
             Some((_, pairs)) => {
+                let closure = if blends_as_compound_shape(a, b) { (StrokeClosure::Closed, StrokeClosure::Closed) } else { closure };
                 let (ga, gb) = (group_appearance(a, b), group_appearance(b, a));
                 // The steps near a key keep its rows, a hidden stroke's profile included.
                 let prof = appearance_profile_weight(&ga, &gb, closure).max(copied_profile_weight(&ga)).max(copied_profile_weight(&gb));
@@ -7740,6 +7759,7 @@ impl StepCount {
                     })
                     .fold(prof, usize::saturating_add)
             }
+            None if copies_blend_paint(a, b) => self.node(a, true).max(self.node(b, true)),
             None => {
                 let prof = match strokes {
                     StepStrokes::Own => appearance_profile_weight(&a.appearance, &b.appearance, closure),
@@ -17682,6 +17702,184 @@ mod tests {
             let hole = step_members(&lerp.at(0.5))[1].geometric_bounds().unwrap();
             assert!((hole.x0 - 110.0).abs() < 1e-6 && (hole.width() - 20.0).abs() < 1e-6, "{hole:?}");
         }
+    }
+
+    /// A compound shape's stroke keeps its offset on the closed area while its open members ignore theirs.
+    #[test]
+    fn compound_shapes_of_open_paths_keep_their_own_stroke_profile_offset() {
+        let key = |x: f64| {
+            let mut member = polygon(&[(x, 0.0), (x + 40.0, 0.0), (x + 40.0, 40.0)], Color::BLACK);
+            if let NodeKind::Path { path, .. } = &mut member.kind {
+                path.subpaths[0].closed = false;
+            }
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+            let stroke = appearance.stroke_mut().unwrap();
+            stroke.profile = Some(WidthProfile::lens());
+            stroke.profile_start = 0.25;
+            member.appearance = appearance.clone().into();
+            let mut shape = compound_shape_of(vec![(member, ShapeMode::Add)], Color::BLACK);
+            shape.appearance = appearance.into();
+            shape
+        };
+        let (a, b) = (key(0.0), key(200.0));
+        let lerp = Lerp::new(&a, &b, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = lerp.at(t);
+            assert!(step.is_compound_shape());
+            let stroke = step.appearance.stroke().unwrap();
+            assert!((stroke.profile_start - a.appearance.stroke().unwrap().profile_start).abs() < 1e-9, "at {t}");
+            assert_eq!(stroke.profile, a.appearance.stroke().unwrap().profile);
+            let members = step_members(&step);
+            assert_eq!(members[0].appearance.stroke().unwrap().profile_start, 0.0, "the open member ignores its offset at {t}");
+        }
+    }
+
+    /// Unequal offsets place each compound shape's profile steps separately in the step budget.
+    #[test]
+    fn compound_shape_step_budget_counts_shifted_profile_steps() {
+        let profile = WidthProfile {
+            points: (0..4096)
+                .flat_map(|i| {
+                    let t = f64::from(i) / 4096.0;
+                    [(t, 0.25, 0.25), (t, 1.0, 1.0)]
+                })
+                .collect(),
+        };
+        let key = |x: f64, offset: f64| {
+            let mut member = polygon(&[(x, 0.0), (x + 40.0, 0.0), (x + 40.0, 40.0)], Color::BLACK);
+            if let NodeKind::Path { path, .. } = &mut member.kind {
+                path.subpaths[0].closed = false;
+            }
+            let mut shape = compound_shape_of(vec![(member, ShapeMode::Add)], Color::BLACK);
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+            let stroke = appearance.stroke_mut().unwrap();
+            stroke.profile = Some(profile.clone());
+            stroke.profile_start = offset;
+            shape.appearance = appearance.into();
+            Arc::new(shape)
+        };
+        let keys = [key(0.0, 0.0), key(200.0, 0.5 / 4096.0)];
+        let step = Lerp::new(&keys[0], &keys[1], (None, None)).at(0.5);
+        let points = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!(points > profile.points.len(), "the offsets separate the discontinuities");
+        let drawn = 1 + profile_tuple_weight(points);
+        assert!(drawn > 1, "the generated profile exceeds the free tuples");
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+        let cost = step_costs(&keys, &spec)[0];
+        assert!(cost >= drawn, "the charged weight {cost} covers the generated profile weight {drawn}");
+        assert_eq!(blend_steps(&keys, &spec), vec![1000.min(MAX_BLEND_STEPS / cost)]);
+    }
+
+    /// A dormant stroke on an open path follows the closed area when it pairs with a compound shape.
+    #[test]
+    fn compound_shape_step_budget_closes_the_wrapped_paths_own_stroke() {
+        let (mut shape, mut path) = shifted_compound_profile_keys();
+        shape.appearance.stroke_mut().unwrap().profile_start = 0.0;
+        path.appearance.stroke_mut().unwrap().profile_start = 0.5 / 4096.0;
+        path.kind = segment((200.0, 0.0), (240.0, 40.0)).kind;
+        path.appearance.stroke_mut().unwrap().width = 0.0;
+        for (a, b) in [(&shape, &path), (&path, &shape)] {
+            assert!(member_pairing(a, b).is_some());
+            let step = Lerp::new(a, b, (None, None)).at(0.5);
+            assert!(step.is_compound_shape());
+            let points = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+            let drawn = 1 + profile_tuple_weight(points);
+            assert!(drawn > 1 + node_profile_weight(a).max(node_profile_weight(b)));
+            let cost = StepCount::default().step(a, b, StepStrokes::Own);
+            assert!(cost >= drawn, "the charged weight {cost} covers the generated profile weight {drawn}");
+        }
+    }
+
+    /// A visibly stroked open path and a compound shape copy the nearer key's profiles.
+    #[test]
+    fn compound_shape_step_budget_charges_for_copied_open_path_paint() {
+        let (shape, mut path) = shifted_compound_profile_keys();
+        path.kind = segment((200.0, 0.0), (240.0, 40.0)).kind;
+        for (a, b) in [(&shape, &path), (&path, &shape)] {
+            assert!(member_pairing(a, b).is_none());
+            let pair = Lerp::new(a, b, (None, None));
+            assert!(pair.profiles.is_empty(), "copied paint needs no interpolated profile tables");
+            let copied = 1 + StepCount::default().node(a, true).max(StepCount::default().node(b, true));
+            for strokes in [StepStrokes::Own, StepStrokes::Turned(&pair), StepStrokes::Scaled((false, false))] {
+                let cost = StepCount::default().step(a, b, strokes);
+                assert_eq!(cost, copied, "copied paint charges only for the larger key");
+                for t in [0.25, 0.5, 0.75] {
+                    let step = pair.at(t);
+                    let near = if t < 0.5 { a } else { b };
+                    assert_eq!(step.appearance.stroke().unwrap().profile, near.appearance.stroke().unwrap().profile);
+                    let drawn = 1 + StepCount::default().node(&step, true);
+                    assert!(cost >= drawn, "the charged weight {cost} covers the copied step weight {drawn} at {t}");
+                }
+            }
+        }
+    }
+
+    /// Samples added at narrow cuts remain in the step and count toward its charge.
+    #[test]
+    fn narrow_profile_cuts_are_charged() {
+        let keys = [0.25, 0.5].map(|offset| {
+            let mut points = vec![(0.0, 1.0, 1.0)];
+            let (gap, spacing) = if offset == 0.25 { (8e-9, 1e-10) } else { (10e-9, 1.137e-10) };
+            for side in [-1.0, 1.0] {
+                for i in 0..255 {
+                    points.push((1.0 - offset + side * (gap + i as f64 * spacing), 1.0 + (i % 2) as f64, 1.0));
+                }
+            }
+            points.push((1.0, 3.0, 1.0));
+            points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut key = shifted_compound_profile_keys().0;
+            let stroke = key.appearance.stroke_mut().unwrap();
+            stroke.profile = Some(WidthProfile { points });
+            stroke.profile_start = offset;
+            key
+        });
+        let pair = Lerp::new(&keys[0], &keys[1], (None, None));
+        let step = pair.at(0.5);
+        let points = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        assert!(points > 2 * MAX_BLEND_PROFILE_POINTS, "{points}");
+        let drawn = 1 + StepCount::default().node(&step, true);
+        for strokes in [StepStrokes::Own, StepStrokes::Turned(&pair), StepStrokes::Scaled((false, false))] {
+            let cost = StepCount::default().step(&keys[0], &keys[1], strokes);
+            assert!(cost >= drawn, "the charged weight {cost} covers the step weight {drawn}");
+        }
+    }
+
+    /// A copied blend charges for profiles interpolated on a compound shape's closed area.
+    #[test]
+    fn copied_blend_budget_counts_the_compound_shapes_own_profile_offset() {
+        let (shape, mut other) = shifted_compound_profile_keys();
+        other.kind = NodeKind::Blend { children: Vec::new(), spec: Default::default() };
+        for (a, b) in [(&shape, &other), (&other, &shape)] {
+            assert!(member_pairing(a, b).is_none());
+            let step = Lerp::new(a, b, (None, None)).at(0.5);
+            let points = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+            let drawn = 1 + profile_tuple_weight(points);
+            assert!(drawn > 1 + node_profile_weight(a).max(node_profile_weight(b)));
+            let cost = StepCount::default().step(a, b, StepStrokes::Scaled((false, false)));
+            assert!(cost >= drawn, "the charged weight {cost} covers the generated profile weight {drawn}");
+        }
+    }
+
+    /// Compound shapes with open members carry discontinuities at different profile offsets.
+    fn shifted_compound_profile_keys() -> (Node, Node) {
+        let key = |x, offset| {
+            let member = segment((x, 0.0), (x + 40.0, 40.0));
+            let mut shape = compound_shape_of(vec![(member, ShapeMode::Add)], Color::BLACK);
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+            let stroke = appearance.stroke_mut().unwrap();
+            stroke.profile = Some(WidthProfile {
+                points: (0..4096)
+                    .flat_map(|i| {
+                        let t = f64::from(i) / 4096.0;
+                        [(t, 0.25, 0.25), (t, 1.0, 1.0)]
+                    })
+                    .collect(),
+            });
+            stroke.profile_start = offset;
+            shape.appearance = appearance.into();
+            shape
+        };
+        (key(0.0, 0.5 / 4096.0), key(200.0, 0.0))
     }
 
     /// The members only one compound shape has are not paired with a shared one, whose area would come
