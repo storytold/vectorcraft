@@ -29,6 +29,9 @@ pub(super) struct Sheets {
     sheets: Vec<Sheet>,
     /// The place of each named style in `sheets`.
     places: HashMap<String, usize>,
+    /// The keys of the attributes that other sheets give type under these ones, as paragraph styles do
+    /// under character styles, by the places of those sheets. Empty where they give none.
+    pub(super) under: Vec<Vec<u32>>,
     /// The document's styles have something the sheets leave out.
     pub(super) lost: bool,
 }
@@ -36,7 +39,7 @@ pub(super) struct Sheets {
 impl Sheets {
     /// The sheet of the Normal style, called `name`, which writes `own` and gives type `whole`.
     pub(super) fn normal(name: &str, own: Attributes, whole: Attributes, lost: bool) -> Self {
-        Self { sheets: vec![Sheet { name: name.into(), own, whole }], places: HashMap::new(), lost }
+        Self { sheets: vec![Sheet { name: name.into(), own, whole }], places: HashMap::new(), under: vec![], lost }
     }
 
     /// The sheets of the styles `defs` after Normal's, `sheet` giving the attributes a style sets
@@ -95,6 +98,29 @@ impl Sheets {
         self.sheets.get(at).is_some_and(|s| s.whole.iter().any(|(k, own)| *k == key && same(own, v)))
     }
 
+    /// The names of the sheets, by their places.
+    pub(super) fn names(&self) -> Vec<String> {
+        self.sheets.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// The value of attribute `key` that the sheet at `at` writes.
+    pub(super) fn own(&self, at: usize, key: u32) -> Option<&V> {
+        value(&self.sheets.get(at)?.own, key)
+    }
+
+    /// The value of attribute `key` that type in no named style has from the Normal sheet.
+    pub(super) fn normal_value(&self, key: u32) -> Option<&V> {
+        value(&self.sheets.first()?.whole, key)
+    }
+
+    /// Writes `attribute` in the sheet at `at` too.
+    pub(super) fn give(&mut self, at: usize, attribute: (u32, V)) {
+        if let Some(s) = self.sheets.get_mut(at) {
+            s.own.push(attribute);
+            s.own.sort_by_key(|(k, _)| *k);
+        }
+    }
+
     /// The attributes the sheets write.
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
         self.sheets.iter().flat_map(|s| s.own.iter().map(|(_, v)| v))
@@ -105,6 +131,11 @@ impl Sheets {
     pub(super) fn resources(&self, attributes: u32, based_on: Option<u32>) -> Vec<V> {
         self.sheets.iter().enumerate().map(|(i, s)| resource(&s.name, &s.own, attributes, based_on.filter(|_| i > 0))).collect()
     }
+}
+
+/// The value of attribute `key` among `attributes`.
+pub(super) fn value(attributes: &[(u32, V)], key: u32) -> Option<&V> {
+    attributes.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
 /// Are `a` and `b` written the same? Lists of different lengths are not looked into, so a paragraph

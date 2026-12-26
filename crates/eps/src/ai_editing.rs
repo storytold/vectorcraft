@@ -670,11 +670,12 @@ fn export_held_inner(
         let held = writer::wraps_held(source, &styled, &mut |n| scale == 1.0 && w.object_style(n, n).is_some());
         w.wraps_held = held;
     }
-    w.link_type_paints(&[&writer::in_styles(&doc.char_styles)]);
+    w.link_type_paints(&[&writer::in_styles(&doc.char_styles, |d| &d.attrs), &writer::in_styles(&doc.para_styles, |d| &d.char_attrs)]);
     w.texts.set_char_styles(doc);
     if w.texts.loses_char_styles() {
         w.warnings.push(writer::CHARACTER_STYLES.to_string());
     }
+    w.warnings.extend(w.texts.set_para_characters(doc).then(|| writer::PARAGRAPH_STYLES.to_string()));
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {
         w.layer(layer);

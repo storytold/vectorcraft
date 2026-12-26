@@ -2,12 +2,15 @@
 //! `Texts::character_style_defs` read them: [`Sheets`] whose attributes are in key 6, as a
 //! character run's are.
 
+use std::collections::HashMap;
+
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
-use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource};
+use super::para_sheets::CHARACTERS;
+use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource, same, value};
 use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
@@ -22,11 +25,17 @@ pub(super) struct CharSheets {
     pub(super) sheets: Sheets,
     /// The document has a Normal style that isn't the app's.
     own_normal: bool,
+    /// Type in the Normal style, as its sheet holds it.
+    normal: CharStyle,
+    /// The character attributes that each paragraph style gives type, Normal's for those it doesn't
+    /// set, by the place of its sheet ([`TextDoc::set_para_characters`]). Empty when no style
+    /// written has any.
+    given: Vec<Attributes>,
 }
 
 impl Default for CharSheets {
     fn default() -> Self {
-        Self { sheets: normal(normal_attributes(), false), own_normal: false }
+        Self { sheets: normal(normal_attributes(), false), own_normal: false, normal: CharStyle::default(), given: vec![] }
     }
 }
 
@@ -37,19 +46,25 @@ impl CharSheets {
         self.sheets.any() || self.own_normal
     }
 
-    /// The sheet a run in the style named `style` names, and those of its attributes `features` the
-    /// run keeps: the ones that differ from its style's, or all of them for a run in no style that
-    /// is written. An attribute that `features` leaves out as it is without a key ([`unset`]) is
-    /// written where the run's sheet, Normal's for a run in no style, sets another value.
-    pub(super) fn run(&self, style: Option<&str>, features: V) -> (V, usize) {
+    /// Do paragraph styles give type character attributes?
+    pub(super) fn under_paragraphs(&self) -> bool {
+        !self.given.is_empty()
+    }
+
+    /// The sheet a run in the style named `style` names in a paragraph whose sheet is at `paragraph`,
+    /// and those of its attributes `features` the run keeps. The run has the attributes its style
+    /// sets, then those its paragraph's style gives, then Normal's, and it keeps the ones that differ.
+    /// One in no style that is written keeps those that Normal has too. An attribute that `features`
+    /// leaves out as it is without a key ([`unset`]) is written where the run would have another value.
+    pub(super) fn run(&self, style: Option<&str>, features: V, paragraph: usize) -> (V, usize) {
         let place = self.sheets.place(style);
         let at = place.unwrap_or(0);
         let V::Dict(mut d) = features else { return (features, at) };
-        d.extend(unset(&d).into_iter().filter(|(k, v)| self.sheets.sets(at, *k) && !self.sheets.gives(at, *k, v)));
+        let given = |key: u32| value(self.given.get(paragraph)?, key);
+        let has = |key: u32| place.and_then(|at| self.sheets.own(at, key)).or_else(|| given(key)).or_else(|| self.sheets.normal_value(key));
+        d.extend(unset(&d).into_iter().filter(|(k, v)| has(*k).is_some_and(|h| !same(h, v))));
         d.sort_by_key(|(k, _)| *k);
-        if place.is_some() {
-            d.retain(|(k, v)| !self.sheets.gives(at, *k, v));
-        }
+        d.retain(|(k, v)| (place.is_none() && given(*k).is_none()) || has(*k).is_none_or(|h| !same(h, v)));
         (dict(d), at)
     }
 
@@ -101,7 +116,56 @@ impl TextDoc {
             let (_, own, held) = self.char_defined(&style, &d.attrs, scales.scale(&d.name));
             self.style_room(&resource(&d.name, &own, ATTRIBUTES, None), fonts).then_some((own, held))
         });
-        self.char_sheets = CharSheets { sheets, own_normal: style != base };
+        self.char_sheets = CharSheets { sheets, own_normal: style != base, normal: style, given: vec![] };
+    }
+
+    /// Write the character attributes of the paragraph styles of `doc` in their sheets (key 32), as
+    /// [`Self::set_char_styles`], which is called before, writes those of a character style: over the
+    /// Normal character style's, and a named style's over the Normal paragraph style's too. Whether
+    /// they are the first thing the paragraph styles lose ([`super::PARAGRAPH_STYLES`]).
+    pub(in crate::ai_editing) fn set_para_characters(&mut self, doc: &Document) -> bool {
+        if doc.para_styles.iter().all(|d| d.char_attrs.is_empty()) {
+            return false;
+        }
+        let scales = StyleScales::of(doc, self.canvas_scale, false);
+        // Of styles that share a name, the first is the one written.
+        let mut defs: HashMap<&str, &TextStyleDef> = HashMap::new();
+        for d in doc.para_styles.iter() {
+            defs.entry(d.name.as_str()).or_insert(d);
+        }
+        let mut base = self.char_sheets.normal.clone();
+        // The font new type starts in is the first.
+        self.font(&base);
+        let mut lost = false;
+        let mut given: Vec<Attributes> = vec![];
+        for (at, name) in self.para_sheets.0.names().iter().enumerate() {
+            let mut own = vec![];
+            if let Some(d) = defs.get(name.as_str()).filter(|d| !d.char_attrs.is_empty()) {
+                let fonts = self.fonts.len();
+                let (style, set, held) = self.char_defined(&base, &d.char_attrs, scales.scale(name));
+                let characters = || (CHARACTERS, dict(set.iter().map(copy).collect()));
+                let room = self.style_room(&dict(vec![characters()]), fonts);
+                // A font record sets both the family and the style, so one given alone also sets the inherited other.
+                let fixes_font = d.char_attrs.contains_key("font_style") != d.char_attrs.contains_key("font_family");
+                lost |= !held || !room || fixes_font;
+                if room && !set.is_empty() {
+                    self.para_sheets.0.give(at, characters());
+                    own = set;
+                    if at == 0 {
+                        base = style;
+                    }
+                }
+            }
+            given.push(over(given.first().map_or(&[], Vec::as_slice), &own));
+        }
+        if given.iter().all(Vec::is_empty) {
+            given.clear();
+        }
+        self.char_sheets.sheets.under = given.iter().map(|g| g.iter().map(|(k, _)| *k).collect()).collect();
+        self.char_sheets.given = given;
+        let first = lost && !self.para_sheets.0.lost;
+        self.para_sheets.0.lost |= lost;
+        first
     }
 
     /// Whether the document's character styles have something the text document leaves out
@@ -229,11 +293,12 @@ fn plain(p: &Paint) -> bool {
     matches!(p, Paint::Solid { .. } | Paint::None)
 }
 
-/// A type object with a run in each of the styles `defs`: the colors whose swatch links are looked
-/// at for them. Paint a sheet doesn't hold ([`plain`]) is left out, so that no pattern is defined for it.
-pub(in crate::ai_editing) fn in_styles(defs: &[TextStyleDef]) -> TextObject {
+/// A type object with a run in each of the styles `defs`, whose character attributes are `attrs` of
+/// them: the colors whose swatch links are looked at for them. Paint a sheet doesn't hold ([`plain`])
+/// is left out, so that no pattern is defined for it.
+pub(in crate::ai_editing) fn in_styles(defs: &[TextStyleDef], attrs: fn(&TextStyleDef) -> &Map<String, Value>) -> TextObject {
     let run = |d: &TextStyleDef| {
-        let mut style = read(&CharStyle::default(), &d.attrs).0;
+        let mut style = read(&CharStyle::default(), attrs(d)).0;
         for p in [&mut style.fill, &mut style.stroke] {
             if !plain(p) {
                 *p = Paint::None;

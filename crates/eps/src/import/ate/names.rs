@@ -153,7 +153,7 @@ const PARA_FEATURES: [Key; 26] = [
     ("MojiKumiTable", "28", Kind::Other),
     ("TabStops", "30", Kind::TabStops),
     ("DefaultTabWidth", "31", Kind::Other),
-    ("DefaultStyle", "32", Kind::Other),
+    ("DefaultStyle", "32", Kind::CharFeatures),
     ("ParagraphDirection", "33", Kind::Other),
 ];
 
@@ -366,6 +366,16 @@ mod tests {
              /DocumentObjects << /OriginalNormalParagraphFeatures << /MojiKumiTable 0 /Kinsoku /nil >> >>",
         );
         assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
+    }
+
+    /// The character attributes a paragraph sheet gives its type have the keys of a character sheet's.
+    #[test]
+    fn a_paragraph_sheets_character_attributes_by_name_are_numbered() {
+        let doc = numbered(parse(
+            "/DocumentResources << /ParagraphSheetSet << /Resources [ << /Resource << /Name (Body) \
+             /Features << /StartIndent 3 /DefaultStyle << /FontSize 18 /Tracking 5 >> >> >> >> ] >> >>",
+        ));
+        assert_eq!(doc, parse("/0 << /6 << /0 [ << /0 << /0 (Body) /5 << /2 3 /32 << /1 18 /8 5 >> >> >> >> ] >> >>"));
     }
 
     #[test]
