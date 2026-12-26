@@ -3809,20 +3809,24 @@ fn a_radial_shading_between_circles_apart_paints_its_cone() {
 }
 
 /// A shape that a cone shading extended at both ends covers opens as one path, not in a clip
-/// group, and so does one whose shading pattern has a background around the cone.
+/// group. A background of the shading pattern shows around the cone, under the clip group.
 #[test]
 fn a_shape_inside_a_cone_shading_is_not_clipped() {
-    let clipped = |rect: &str, background: &str| {
+    let yellow = Some(Color::rgb(1.0, 1.0, 0.0));
+    let opens = |rect: &str, background: &str| {
         let pattern = format!(
             "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 50 20 60 50 10] /Extend [true true] {background} /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>"
         );
         let nodes = all(&open(&one_page(&format!("/Pattern cs /P0 scn {rect} re f"), &pattern, &[])));
         assert!(nodes.iter().any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_)))), "{rect}: a gradient fill");
-        nodes.iter().any(|n| matches!(n.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }))
+        let clipped = nodes.iter().any(|n| matches!(n.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }));
+        (clipped, nodes.iter().any(|n| fill_color(n) == yellow))
     };
-    assert!(!clipped("55 45 10 10", ""), "inside the cone");
-    assert!(clipped("55 5 10 90", ""), "across its sides");
-    assert!(!clipped("55 5 10 90", "/Background [1 1 0]"), "with a background");
+    let background = "/Background [1 1 0]";
+    assert_eq!(opens("55 45 10 10", ""), (false, false), "inside the cone");
+    assert_eq!(opens("55 5 10 90", ""), (true, false), "across its sides");
+    assert_eq!(opens("55 45 10 10", background), (false, false), "inside the cone, which hides the background");
+    assert_eq!(opens("55 5 10 90", background), (true, true), "across its sides, over the background");
 }
 
 /// GUARDS: an exponential function with N off 1 (how a gradient midpoint is written) keeps its

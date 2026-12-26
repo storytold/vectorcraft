@@ -358,13 +358,13 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             (PathDrawMode::Fill(_), None) => bp.bounding_box(),
         };
-        let band = shading.and_then(|sp| extend_clip(sp, area));
+        let band = shading.and_then(|sp| extend_clip(sp, area, background.is_some()));
         // Preserve a visible strip even if the average-width editable stroke would miss it.
         let strip = visible_off_page.is_some();
         if band.is_none() && outline.is_none() {
             outline = visible_off_page;
         }
-        // A gradient that extends past both ends hides its background.
+        // A gradient that covers all of the area hides its background.
         let background = background.filter(|_| band.is_some());
         let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
         // The same shape painted with the background.

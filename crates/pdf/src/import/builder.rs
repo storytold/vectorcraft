@@ -2492,7 +2492,7 @@ impl<'p> Builder<'p> {
             let mut filled = Node::path(self.id(), PathData::from_bezpath(area), look);
             filled.blend = blend;
             // A gradient that doesn't extend past its ends paints only between them.
-            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box())) {
+            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box(), false)) {
                 Some(band) => {
                     let clip = self.clip_node(&band, FillRule::EvenOdd);
                     clipped(clip, filled, self.id())

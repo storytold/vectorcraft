@@ -1057,7 +1057,8 @@ fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<Colo
 /// document space (even-odd) for art filling `bounds`; `None` when it extends at both ends (a
 /// radial one between circles neither of which holds the other keeps to their cone). A
 /// function-based shading paints only over its domain: that, unless it covers `bounds`.
-pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> {
+/// `over_background`: the art goes over the shading's background, which then shows around the cone.
+pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bool) -> Option<BezPath> {
     if let ShadingType::FunctionBased { domain, matrix, .. } = sp.shading.shading_type.as_ref() {
         let m = sp.matrix * *matrix;
         if m.determinant().abs() < 1e-12 {
@@ -1077,12 +1078,13 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
     let start = Circle::new((f(0), f(1)), f(2).max(0.0));
     let end = Circle::new((f(3), f(4)), f(5).max(0.0));
     // Neither circle holds the other: they lie on a cone, which bounds the paint even when the
-    // shading extends at both ends (a background colors the rest, so that one isn't bounded).
+    // shading extends at both ends. (A background colors the rest: art that leaves the background
+    // out isn't bounded then.)
     let apart = (end.center - start.center).hypot();
     let past_larger = if start.radius > end.radius { extend[0] } else { extend[1] };
     let limit = if past_larger { WIDE_CONE_MAX } else { CONE_MAX };
     let cone = !axial && (end.radius - start.radius).abs() < apart * limit;
-    if extend[0] && extend[1] && (!cone || sp.shading.background.is_some()) {
+    if extend[0] && extend[1] && (!cone || (sp.shading.background.is_some() && !over_background)) {
         return None;
     }
     let m = sp.matrix;
