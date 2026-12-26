@@ -1716,12 +1716,13 @@ fn cmaps_over_predefined_cmaps_draw_the_glyphs_a_cidfont_carries() {
     check("/CIDInit /ProcSet findresource begin 12 dict begin begincmap { /Nowhere-H usecmap } stopped endcmap end end");
 }
 
-/// A Type 42 font `/Plain42` whose codes are all `.notdef`, glyph 0 of Source Sans 3.
+/// A Type 42 font `/Plain42` with `I` at code 0 and `.notdef` at other codes, from Source Sans 3.
 fn plain_type42() -> String {
+    let (i, _) = glyph('I');
     format!(
         "10 dict begin /FontName /Plain42 def /FontType 42 def /FontMatrix [1 0 0 1 0 0] def /FontBBox [0 0 1 1] def /PaintType 0 def\n\
-         /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for\n\
-         /CharStrings 1 dict def CharStrings begin /.notdef 0 def end\n\
+         /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for Encoding 0 /I put\n\
+         /CharStrings 2 dict def CharStrings begin /.notdef 0 def /I {i} def end\n\
          /sfnts [\n{}] def FontName currentdict end definefont pop\n",
         sfnts()
     )
@@ -1755,12 +1756,65 @@ fn notdef_mappings_can_select_base_fonts() {
     let base = plain_type42();
     let cmap = coded_cmap("[null null]", "2 begincidchar <42> 9 <43> 1 endcidchar 1 usefont 1 beginnotdefrange <41> <43> 1 endnotdefrange");
     check(&format!(
-        "{primary}{base}{cmap}/Plain42 50 selectfont <00> stringwidth pop /baseWidth exch def\n\
+        "{primary}{base}{cmap}/Plain42 50 selectfont <01> stringwidth pop /notdefWidth exch def\n\
+         <00> stringwidth pop notdefWidth sub abs 0.01 gt\n\
          /X /Coded-H [/TestCID /Plain42] composefont 50 scalefont setfont\n\
-         (A) stringwidth pop baseWidth sub abs 0.01 lt\n\
-         (B) stringwidth pop baseWidth sub abs 0.01 lt and\n\
+         (A) stringwidth pop notdefWidth sub abs 0.01 lt and\n\
+         (B) stringwidth pop notdefWidth sub abs 0.01 lt and\n\
          (C) stringwidth pop 30 sub abs 0.01 lt and"
     ));
+}
+
+/// A named base font warns and leaves the point in place when asked for its notdef glyph.
+#[test]
+fn named_base_fonts_warn_and_skip_notdef_glyphs() {
+    let primary = cid_font_in_a_directory(false);
+    let cmap = coded_cmap("[null null]", "1 begincidchar <41> 9 endcidchar 1 usefont 1 beginnotdefchar <41> 1 endnotdefchar");
+    for glyph in ["A", ".notdef"] {
+        let r = super::tests::read(&format!(
+            "{primary}{cmap}/Helvetica findfont dup length dict copy\n\
+             dup /Encoding 256 array 0 1 255 {{ 2 copy /.notdef put pop }} for dup 0 /{glyph} put put\n\
+             /Fallback exch definefont pop\n\
+             /X /Coded-H [/TestCID /Fallback] composefont 50 scalefont setfont 10 20 moveto (A) show\n\
+             currentpoint 20 eq exch 10 eq and {{ 0 0 10 10 rectfill }} if"
+        ));
+        assert!(texts(&r).is_empty(), "{glyph}: {:?}", plain_texts(&r));
+        assert_eq!(paths(&r).len(), 1, "{glyph}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NO_NOTDEF], "{glyph}: {:?}", r.warnings);
+    }
+}
+
+/// Type 3 notdef fallbacks give BuildChar the encoded code and BuildGlyph the name /.notdef.
+/// With only BuildChar and no encoded notdef, the glyph is skipped and the point stays in place.
+#[test]
+fn notdef_mappings_use_type3_build_procedures() {
+    let primary = cid_font_in_a_directory(false);
+    let cmap = coded_cmap("[null null]", "1 begincidchar <41> 9 endcidchar 1 usefont 1 beginnotdefrange <41> <42> 1 endnotdefrange");
+    let cases = [("BuildChar", "0", "", true), ("BuildChar", "7", "Encoding 7 /.notdef put", false), ("BuildGlyph", "/.notdef", "", false)];
+    for (builder, arg, encoding, skipped) in cases {
+        let after_show = if skipped { "currentpoint 20 eq exch 10 eq and { 0 0 10 10 rectfill } if" } else { "" };
+        for code in ["A", "B"] {
+            let r = super::tests::read(&format!(
+                "{primary}{cmap}10 dict begin /FontName /Fallback def /FontType 3 def\n\
+                 /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 500 700] def\n\
+                 /Encoding 256 array def 0 1 255 {{ Encoding exch /A put }} for {encoding}\n\
+                 /{builder} {{ exch pop {arg} eq {{ 600 0 setcharwidth 0 0 500 700 rectfill }} if }} def\n\
+                 FontName currentdict end definefont pop\n\
+                 /X /Coded-H [/TestCID /Fallback] composefont 50 scalefont setfont 10 20 moveto ({code}) show\n\
+                 {after_show}"
+            ));
+            let p = paths(&r);
+            assert_eq!(p.len(), 1, "{builder} {arg} ({code}): {:?}", r.warnings);
+            assert!(texts(&r).is_empty(), "{builder} {arg} ({code}): {:?}", plain_texts(&r));
+            let warnings = super::tests::program_warnings(&r.warnings);
+            if skipped {
+                assert!((p[0].width() - 10.0).abs() < 0.01, "{p:?}");
+                assert_eq!(warnings, [super::text::NO_NOTDEF], "{builder} {arg} ({code}): {:?}", r.warnings);
+            } else {
+                assert!(warnings.is_empty(), "{builder} {arg} ({code}): {:?}", r.warnings);
+            }
+        }
+    }
 }
 
 /// A missing glyph takes its notdef descendant's outline, width and matrix.
@@ -1772,11 +1826,13 @@ fn notdef_glyphs_use_the_selected_descendants_metrics() {
         .replace("/FontMatrix [1 0 0 1 0 0] def", "/FontMatrix [2 0 0 0.5 0 0] def");
     let cmap = coded_cmap(
         "[null null]",
-        "2 begincidchar <41> 9 <42> 9 endcidchar \
-         1 usefont 1 beginnotdefchar <41> 1 endnotdefchar 2 usefont 1 beginnotdefchar <42> 1 endnotdefchar",
+        "3 begincidchar <41> 9 <42> 9 <43> 9 endcidchar \
+         1 usefont 1 beginnotdefchar <41> 1 endnotdefchar 1 beginnotdefrange <43> <44> 9 endnotdefrange \
+         2 usefont 1 beginnotdefchar <42> 1 endnotdefchar",
     );
     let set = format!("{primary}{fallback}{cmap}/X /Coded-H [/TestCID /FallbackCID] composefont 50 scalefont setfont");
     check(&format!("{set} (A) stringwidth pop 60 sub abs 0.01 lt (B) stringwidth pop 25 sub abs 0.01 lt and"));
+    check(&format!("{set} (C) stringwidth pop 50 sub abs 0.01 lt (D) stringwidth pop 50 sub abs 0.01 lt and"));
     check(&format!("{set} {{pop 60 sub abs 0.01 lt exch 65 eq and currentfont /CIDFontName get /FallbackCID eq and}} (A) cshow"));
     for op in ["(A) show", "(A) false charpath fill", "{pop pop (A) show} (A) cshow"] {
         let r = super::tests::read(&format!("{set} 10 20 moveto {op}"));

@@ -1790,6 +1790,7 @@ impl Interp<'_> {
         };
         let mut glyphs = Vec::with_capacity(chars.len());
         let mut warn_near = false;
+        let notdef_name: Rc<str> = Rc::from(".notdef");
         for c in chars {
             let glyph = match (fonts.get(c.font), c.base) {
                 // A base font's code, or its glyph name (at the code its encoding gives it, if any).
@@ -1801,10 +1802,19 @@ impl Interp<'_> {
                     let name = code.is_none().then_some(name);
                     Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, text: None, outer, vertical, value: c.value })
                 }
-                // A code without a mapping in a base font (not a CIDFont): its code 0, the
-                // `.notdef` glyph CID 0 stands for in a CIDFont.
+                // A code without a character mapping in a base font takes its `.notdef` glyph.
                 (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code: 0, name: None, cid: None, text: None, outer, vertical, value: c.value })
+                    Some(Mapped {
+                        font: d.clone(),
+                        pick: 0,
+                        code: 0,
+                        name: Some(notdef_name.clone()),
+                        cid: None,
+                        text: None,
+                        outer,
+                        vertical,
+                        value: c.value,
+                    })
                 }
                 (Some(Obj::Dict(d)), None) => {
                     let notdef = c.notdef.and_then(|(number, cid)| Some((cid_descendant(fonts.get(number)?)?.clone(), cid)));
@@ -1828,7 +1838,7 @@ impl Interp<'_> {
                 _ => None,
             };
             let Some(mut g) = glyph else { continue };
-            self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)))?;
+            self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)), &notdef_name)?;
             // Text from a notdef descendant still needs the stand-in warning.
             let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
             warn_near |= c.known == Known::Nearly && !own_unicode;
@@ -1840,8 +1850,8 @@ impl Interp<'_> {
         Ok(glyphs)
     }
 
-    /// A missing CID can use named fallback text or a base font's code 0.
-    fn resolve_cid_notdef(&mut self, g: &mut Mapped, notdef_font: Option<&Obj>) -> Res<()> {
+    /// A missing CID can use named fallback text or a base font's `.notdef` glyph.
+    fn resolve_cid_notdef(&mut self, g: &mut Mapped, notdef_font: Option<&Obj>, notdef_name: &Rc<str>) -> Res<()> {
         let Some((cid, _)) = &g.cid else { return Ok(()) };
         if matches!(&g.text, Some((Some(_), _))) && self.cid_glyph(&g.font, *cid)?.is_some() {
             g.text = None;
@@ -1852,6 +1862,7 @@ impl Interp<'_> {
         {
             g.font = d.clone();
             g.code = 0;
+            g.name = Some(notdef_name.clone());
             g.cid = None;
         }
         Ok(())
@@ -2235,7 +2246,10 @@ impl Interp<'_> {
             return self.cid_glyph_at(g, *cid, notdef.as_ref(), at, paint).map(|(width, _)| width);
         }
         if builds {
-            let glyph = g.name.clone().map_or(Glyph::Code(g.code), Glyph::Name);
+            let Some(glyph) = self.type3_mapped_glyph(g)? else {
+                self.out.warn(NO_NOTDEF);
+                return Ok(Vec2::ZERO);
+            };
             return self.type3_glyph_in(&g.font, glyph, at, paint == Draw::Fill, g.outer);
         }
         // An em of the descendant's glyphs: a Type 42 font's matrix maps ems, a Type 1 font's
@@ -2247,6 +2261,10 @@ impl Interp<'_> {
         if let Some((outline, advance)) = self.type42_glyph(&g.font, g.code, g.name.as_deref())? {
             self.type42_paint(outline, at, fm, paint)?;
             return Ok(fm * Point::new(advance, 0.0) - fm * Point::ZERO);
+        }
+        if g.name.as_deref() == Some(".notdef") {
+            self.out.warn(NO_NOTDEF);
+            return Ok(Vec2::ZERO);
         }
         // Set as type in the descendant's font, under the composite font's matrix.
         let c = g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
@@ -2271,10 +2289,21 @@ impl Interp<'_> {
         r
     }
 
-    /// Glyph `cid` of CIDFont `g.font` at user point `at` (else the notdef mapping's glyph, else
-    /// CID 0's). Returns its displacement in user space and the descendant that supplies the
-    /// glyph. In writing mode 1, the glyph's origin is half its width left of the point and 0.88 em
-    /// above it, and the next point is an em below it (the defaults in ISO 32000-1 §9.7.4.3).
+    /// BuildChar can draw the notdef glyph only if the font's encoding gives it a code.
+    fn type3_mapped_glyph(&mut self, g: &Mapped) -> Res<Option<Glyph>> {
+        let Some(name) = &g.name else { return Ok(Some(Glyph::Code(g.code))) };
+        if &**name == ".notdef" && !g.font.borrow().contains_key(&Key::name("BuildGlyph")) {
+            self.spend_encoding(name)?;
+            return Ok(encoded(&g.font.borrow(), name).map(Glyph::Code));
+        }
+        Ok(Some(Glyph::Name(name.clone())))
+    }
+
+    /// Glyph `cid` of CIDFont `g.font` at user point `at`. If missing, try the notdef mapping's CID
+    /// and CID 0 in its descendant, then CID 0 in `g.font`. Returns the displacement in user space
+    /// and the descendant that supplies the glyph. In writing mode 1, the glyph's origin is half
+    /// its width left of the point and 0.88 em above it, and the next point is an em below it
+    /// (the defaults in ISO 32000-1 §9.7.4.3).
     /// A CID with no glyph or known character draws nothing, an em wide.
     fn cid_glyph_at<'a>(&mut self, g: &'a Mapped, cid: u32, notdef: Option<&'a (DictRef, u32)>, at: Point, paint: Draw) -> Res<(Vec2, &'a DictRef)> {
         let mut font = &g.font;
@@ -2283,6 +2312,9 @@ impl Interp<'_> {
             && let Some((other, cid)) = notdef
         {
             glyph = self.cid_glyph(other, *cid)?;
+            if glyph.is_none() {
+                glyph = self.cid_glyph(other, 0)?;
+            }
             if glyph.is_some() {
                 font = other;
             }
@@ -2703,6 +2735,9 @@ const MAX_TYPE1: usize = 256;
 /// The warning for CID-keyed type in a CIDFont the file doesn't carry whose CIDs stand for no
 /// characters, or whose character collection isn't known.
 pub(super) const MISSING_CID_FONT: &str = "CID-keyed type in a font the file doesn't carry was left out";
+
+/// The warning for characters whose font cannot draw the notdef glyph.
+pub(super) const NO_NOTDEF: &str = "characters without a glyph were left out: their font has no glyph for missing characters";
 
 /// Most bytes the decoded codes of [`Interp::named_cid_type`] take for each byte of a string: two
 /// lists of codes (16 bytes a code) and their characters (up to 4 bytes a character, a few
