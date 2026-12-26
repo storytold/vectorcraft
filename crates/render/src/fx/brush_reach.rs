@@ -200,7 +200,7 @@ impl Measure<'_, '_> {
             return self.fallback(n, None, reach, scale * std::f64::consts::SQRT_2);
         }
         if effects::has_container_appearance(n) {
-            let art = effects::evaluate_container(Some(doc), n);
+            let art = effects::drawn_container(Some(doc), n);
             return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
         }
         if let Some(art) = painted_art(self.symbols, n) {

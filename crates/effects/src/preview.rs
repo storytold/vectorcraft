@@ -70,11 +70,11 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    copies_carry_raster, crop_marks_art, draws, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
-    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
-    has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects,
-    outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
-    solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
+    copies_carry_raster, crop_marks_art, drawn_container, draws, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids,
+    has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline,
+    outer_effects, outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in,
+    solid_art_in, solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1661,7 +1661,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container {
             if (copies || (reshapes(n) || has_own_paint(n)) && (whole || self.has_raster_reach(n)))
-                && let Some(art) = evaluate_container(Some(doc), n)
+                && let Some(art) = drawn_container(Some(doc), n)
             {
                 let evaluated_box = |c: &Node| self.bounds_in(c, a);
                 return self.paint(&art, a, &mut || evaluated_box(&art), &evaluated_box, whole);
@@ -2299,7 +2299,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some((solids, _)) = self.solids_of(n) {
             return self.raster_extent(&solids);
         }
-        let evaluated = (reshapes(n) || has_own_paint(n)).then(|| evaluate_container(Some(self.symbols.document()), n)).flatten();
+        let evaluated = (reshapes(n) || has_own_paint(n)).then(|| drawn_container(Some(self.symbols.document()), n)).flatten();
         let art = evaluated.as_ref().unwrap_or(n);
         let b = match &art.kind {
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => children

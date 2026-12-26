@@ -1647,7 +1647,7 @@ impl Renderer {
             .or_else(|| if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) })
         {
             Some(r) => r,
-            None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
+            None if container => effects::drawn_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),
             None => match knockout_steps(doc, a) {
                 Some(group) => {
