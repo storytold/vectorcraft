@@ -138,8 +138,8 @@ jobs:
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   # The steps, inputs and environment of the shared gate's `lint` leg (craft-common-actions
-  # gate.yml) as ci.yml's `gate` job calls it, so keep the values below in step with ci.yml. That
-  # workflow checks out the commit of its own run, so it cannot lint a pull request from here.
+  # gate.yml) as ci.yml's `font-tests` job calls it, so keep the values below in step with ci.yml.
+  # That workflow checks out the commit of its own run, so it cannot lint a pull request from here.
   # This job runs the pull request's code: its token only reads, and it saves no cache.
   lint:
     name: lint (ubuntu-24.04)

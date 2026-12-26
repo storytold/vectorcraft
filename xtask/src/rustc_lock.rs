@@ -1,5 +1,5 @@
-//! The rustc wrapper of `cargo xtask ci archive`'s build: the library test harnesses of the largest
-//! crates compile one at a time, alone.
+//! The rustc wrapper of the build that `cargo xtask ci archive` and `ci group` make: the library
+//! test harnesses of the largest crates compile one at a time, alone.
 //!
 //! `ci archive` builds every shard's tests with one cargo command, which shares one feature
 //! resolution and one compile of each dependency. Cargo would also compile the library test

@@ -50,8 +50,8 @@ jobs:
       craft-fonts-ref: ""
       tools: ""
       targets: ""
-      # The test run takes every test of the app (`--bin vectorcraft --test it`). The UI crate's
-      # `tests::printps` tests use mock print services and run in ci.yml's test shards.
+      # The test run takes every test of the app (`--bin vectorcraft --test app_it`). The UI crate's
+      # `tests::printps` tests use mock print services and run in ci.yml's `interface` job.
       command: |
         cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
-        cargo test --locked -p vectorcraft --bin vectorcraft --test it
+        cargo test --locked -p vectorcraft --bin vectorcraft --test app_it

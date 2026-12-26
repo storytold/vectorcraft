@@ -1,15 +1,16 @@
 name: CI
 
 # Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions. Every night the gate runs a cold build:
-# the safety net for the workspace crates it keeps between runs (`cache-workspace-crates`), and a
-# fresh start for that cache entry.
+# suite's shared gate workflow in craft-common-actions. The tests build in several jobs, one for
+# each group of crates in xtask/src/gate_groups.rs, and each job's tests run as soon as its own
+# build ends. Every night the gate runs cold builds: the safety net for the workspace crates it
+# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
-  # `labeled` so adding the `full-ci` label starts a run of all six shards.
+  # `labeled` so adding the `full-ci` label starts a run of every group.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -24,9 +25,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # On a push to main, waits until this run may start, or ends it when a newer commit supersedes it.
-  # The two gate calls below share this turn, so a commit's tests run together or not at all. Other
-  # events skip it.
+  # With an interval, a push to main waits here until its run may start, or ends when a newer commit
+  # supersedes it. The gate calls below share this turn, so a commit's tests run together or not at
+  # all. They also run when the turn is skipped, as it is with an interval of 0 and on other events.
   turn:
     permissions:
       contents: read
@@ -36,11 +37,80 @@ jobs:
       # (the nightly signer needs one for its exact commit).
       interval-minutes: 0
 
-  gate:
-    needs: turn
+  # The groups a run needs. A pull request runs only the groups whose crates its changes reach: the
+  # crates that own a changed file or declare a read of it (`[package.metadata.craft] reads`), and
+  # every crate that depends on them. The log lists the crates left out and why; pushes to main, the
+  # nightly run and the `full-ci` label run every group.
+  groups:
+    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'full-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      # Whether the `interface` job runs, and the groups of the `tests` job (a JSON array).
+      interface: ${{ steps.groups.outputs.interface }}
+      tests: ${{ steps.groups.outputs.tests }}
+      # GATE_TESTS and GATE_TEST_SKIP for the groups' commands, which leave out the crates the
+      # changes do not reach.
+      selection: ${{ steps.groups.outputs.selection }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The merge commit and its first parent. Other events run every group without a checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          # One line for each group, in the order of `names` below, with the crates that
+          # xtask/src/gate_groups.rs › GATE_GROUPS gives it.
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-engine vectorcraft-engine-test-support
+            vectorcraft-engine-tests-draw vectorcraft-engine-tests-paint
+            vectorcraft-engine-tests-files vectorcraft-engine-tests-session
+            (rest)
+      - name: Name the groups
+        id: groups
+        shell: bash
+        env:
+          # The numbers of the lines above that the run needs, from 1.
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          names=(interface engine engine-draw engine-files rest)
+          groups=$(jq -cn --argjson selected "$SELECTED" '$ARGS.positional as $names | [$selected[] | $names[. - 1]]' --args "${names[@]}")
+          interface=$(jq -c 'index("interface") != null' <<<"$groups")
+          tests=$(jq -c '. - ["interface"]' <<<"$groups")
+          echo "The groups this run needs: $groups"
+          {
+            echo "interface=$interface"
+            echo "tests=$tests"
+            echo "selection<<SELECTION"
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+            echo "SELECTION"
+          } >> "$GITHUB_OUTPUT"
+
+  # vectorcraft-ui-egui's tests: the `build` job builds them once and writes one nextest archive per
+  # shard (`cargo xtask ci archive interface`), then runs the doctests from the same build. The two
+  # test legs each download their archive and run half of the tests (xtask/src/shards.rs). Only one
+  # gate call can have shards with archives, because the shared gate gives the archives and results
+  # of every call the same names.
+  interface:
+    needs: [turn, groups]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && needs.groups.outputs.interface == 'true' }}
     # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs that
     # run here, only `cache replace` inherits it; the others set their own permissions.
     permissions:
@@ -53,14 +123,14 @@ jobs:
       main-ci-interval-minutes: 0
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      # A cold build of every shard's tests (the nightly run, or any run after a toolchain or
-      # lockfile change) took 90 minutes to reach its last three steps on 2026-11-27 and was
-      # canceled there; with those steps and the save it needs about two hours.
+      env: ${{ needs.groups.outputs.selection }}
+      # A cold build of the whole workspace's tests (the nightly run, or any run after a toolchain or
+      # lockfile change) took about two hours on 2026-11-27. Each group's cold build has this limit.
       timeout-minutes: 150
       # A test shard's command stops after 90 minutes, and its log lists the processes still running
       # a minute before. A shard runs the archived tests and compiles only xtask. From 2026-12-17 to
       # 2026-12-19 no passing shard took more than 59 minutes, except one that waited 99 minutes on
-      # a stalled download. The build and lint jobs keep the 150 minutes above.
+      # a stalled download. The build job keeps the 150 minutes above.
       shard-gate-timeout-minutes: 90
       # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
       # CARGO_PROFILE_TEST_STRIP=symbols), as photocraft's do: linking ~100 test binaries with line
@@ -70,47 +140,28 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
-      # the library test harnesses of vectorcraft-engine, the vectorcraft-engine-tests crates and
-      # vectorcraft-ui-egui one at a time and alone (xtask/src/rustc_lock.rs), and writes one
-      # nextest archive per shard with that shard's test binaries (`cargo xtask ci archive`), then
-      # runs the doctests from the same build (`cargo xtask ci doctests`). The test legs and the
-      # cache save wait for that job, so steps that need a build of their own run elsewhere. Five
-      # test legs download their own archive and run it without building: shards 1 and 2 each run
-      # half of vectorcraft-ui-egui's tests, and shards 3 to 5 the tests of their own crates
-      # (xtask/src/shards.rs). The `lint (<os>)` leg and the `font-tests` job below run the other
-      # `cargo xtask ci` steps beside them, each with a dependency cache of its own.
-      # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
-      # check of its own.
-      test-shards: 5
+      # No wasm32 target: the `lint` leg of the `font-tests` job checks the wasm build.
+      targets: ""
+      # The build compiles the library test harness of vectorcraft-ui-egui (about 10 GiB of memory)
+      # alone (xtask/src/rustc_lock.rs).
+      test-shards: 2
       # A shard of a pushed commit or the nightly run runs all of its tests and lists every failure
       # (the profile in .config/nextest.toml); a pull request's shard stops at the first one.
-      shard-command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci shard
-      archive-command: cargo xtask ci archive
+      shard-command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci shard interface
+      archive-command: cargo xtask ci archive interface
       add-swap: true
       shard-archives: true
-      after-archive-command: cargo xtask ci doctests
-      lint-command: cargo xtask ci checks
-      # A pull request runs only the test shards whose crates its changes reach: the crates that
-      # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
-      # crate that depends on them. The `select legs` log lists the shards left out and why; pushes
-      # to main, the nightly run and the `full-ci` label run all five. `shard-members` names each
-      # shard's crates, as xtask/src/shards.rs › GROUPS does.
-      select-tests: true
-      shard-members: |
-        vectorcraft-ui-egui
-        vectorcraft-ui-egui
-        vectorcraft-engine vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-paint vectorcraft-engine-tests-files vectorcraft-engine-tests-session
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
-        (rest)
+      after-archive-command: cargo xtask ci doctests interface
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build
-      # rebuilds only the crates its changes reach. Each main run's `build` job saves a rolling
-      # entry of its own, and every build restores the newest one. With `cache-replace`, the gate's
-      # `cache replace` job deletes the entry it replaced as soon as the `build` job ends, so the
-      # branch does not hold two rolling entries while the test legs run; cache-prune.yml still runs
-      # after each attempt and deletes any entry that job missed. The nightly run restores nothing
-      # and builds everything from source.
+      # rebuilds only the crates its changes reach. This call's `build` job alone saves it: each main
+      # run saves a rolling entry of its own, and the builds of every group restore the newest one.
+      # Every group compiles the dependencies with the whole workspace's features
+      # (xtask/src/gate_groups.rs), so it finds those of this job there. With `cache-replace`, the
+      # gate's `cache replace` job deletes the entry it replaced as soon as the `build` job ends, so
+      # the branch does not hold two rolling entries while the test legs run; cache-prune.yml still
+      # runs after each attempt and deletes any entry that job missed. The nightly run restores
+      # nothing and builds everything from source.
       cache-workspace-crates: true
       cache-replace: true
       cold-build: ${{ github.event_name == 'schedule' }}
@@ -118,17 +169,107 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
-      # `.rs` files that no workspace module reaches on purpose: fixture trees (the gate's default)
-      # and the example panel plug-in, a Cargo project of its own that builds for wasm32 only.
-      unreached-rs-allow: |
-        **/fixtures/**
-        crates/plugins/example-panel/**
+
+  # The tests of every other group, each in one job that builds them, runs them and runs their
+  # doctests (`cargo xtask ci group <group>`).
+  tests:
+    name: ${{ matrix.group }}
+    needs: [turn, groups]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && needs.groups.result == 'success' && needs.groups.outputs.tests != '[]' }}
+    strategy:
+      # A failing group must not cancel the others and hide their failures.
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.tests) }}
+    permissions:
+      contents: read
+    # These builds restore the entry that the `interface` job saves and save none of their own: a
+    # second entry of about 4.6 GB would not fit in the repository's 10 GB beside the others.
+    cache-mode: read
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      main-ci-interval-minutes: 0
+      # Same craft-fonts commit as the job above and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      env: ${{ needs.groups.outputs.selection }}
+      timeout-minutes: 150
+      # As in the job above: no debug info, symbols or line tables, and no wasm32 target.
+      dev-strip: true
+      dev-debug: "0"
+      targets: ""
+      # The library test harness of vectorcraft-engine takes about 13 GiB of memory to compile, and
+      # the runner has 16. `add-swap` needs an archive command, so this adds a swap file of up to
+      # 16 GiB that leaves 20 GiB of the disk free.
+      setup-command: |
+        size=$(( $(df --output=avail -B1 / | tail -n 1) / 1073741824 - 20 ))
+        if [ "$size" -gt 16 ]; then size=16; fi
+        if [ "$size" -ge 2 ]; then
+          sudo fallocate -l "${size}G" /gate-swap
+          sudo chmod 600 /gate-swap
+          sudo mkswap /gate-swap
+          sudo swapon /gate-swap
+        fi
+      # As with the shards above, a pushed commit or the nightly run lists every failure.
+      command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ matrix.group }}
+      cache-workspace-crates: true
+      cold-build: ${{ github.event_name == 'schedule' }}
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev
+
+  # Passes when every group the run needs passed. A group that failed, was canceled or did not run
+  # fails it. .github/nightly-signing-policy.json requires this check by its name.
+  # `font-tests / gate` and `font-tests / lint` are checks of their own. A run for another label
+  # skips this job under another name, so its skipped check does not hide the result of the real run.
+  gate:
+    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / gate (ubuntu-24.04)' || 'gate (another label)' }}
+    needs: [turn, groups, interface, tests]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Every group passed
+        shell: bash
+        env:
+          GROUPS_RESULT: ${{ needs.groups.result }}
+          INTERFACE: ${{ needs.groups.outputs.interface }}
+          INTERFACE_RESULT: ${{ needs.interface.result }}
+          TESTS: ${{ needs.groups.outputs.tests }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          set -euo pipefail
+          status=0
+          # A job's result, and the one it must have.
+          expect() {
+            echo "$1: $2"
+            if [ "$2" != "$3" ]; then
+              echo "::error::$1 ended with $2, not $3"
+              status=1
+            fi
+          }
+          expect groups "$GROUPS_RESULT" success
+          expect interface "$INTERFACE_RESULT" "$([ "$INTERFACE" = true ] && echo success || echo skipped)"
+          expect "the groups $TESTS" "$TESTS_RESULT" "$([ "$TESTS" != '[]' ] && echo success || echo skipped)"
+          exit "$status"
 
   # The tests that need builds of their own (`cargo xtask ci font-tests`): vectorcraft-text without
-  # its bundled fonts, and the text, CLI and PDF tests that read the fonts from a folder. The test
-  # archives compile the fonts in, so the two builds share only the dependencies. `select-tests`
+  # its bundled fonts, and the text, CLI and PDF tests that read the fonts from a folder. The groups'
+  # builds compile the fonts in, so the two builds share only the dependencies. `select-tests`
   # passes the pull request's selection, and the command runs nothing when that selects only some
   # tests and the changes touch no fonts code.
+  #
+  # The `lint (<os>)` leg runs the `cargo xtask ci` steps that are not tests. It is in this call
+  # because this one runs for every pull request, whatever groups its changes reach.
   font-tests:
     needs: turn
     if: >-
@@ -140,23 +281,28 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       main-ci-interval-minutes: 0
-      # Same craft-fonts commit as the gate above and release.yml.
+      # Same craft-fonts commit as the jobs above and release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      timeout-minutes: 120
-      # As in the gate above: no debug info, symbols or line tables.
+      # For both legs.
+      timeout-minutes: 150
+      # As in the jobs above: no debug info, symbols or line tables.
       dev-strip: true
       dev-debug: "0"
-      # No wasm32 target: the gate's `lint` leg checks the wasm build.
-      targets: ""
-      # One leg without `test-shards`, whose result artifacts would replace those of the gate above.
+      # One leg without `test-shards`, whose result artifacts would replace those of `interface`.
       command: cargo xtask ci font-tests
+      lint-command: cargo xtask ci checks
       select-tests: true
-      # Its own dependency cache, apart from the gate above.
+      # Its own dependency cache, apart from the groups' entry. The lint leg has one more.
       cache-name: font-tests
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+      # `.rs` files that no workspace module reaches on purpose: fixture trees (the gate's default)
+      # and the example panel plug-in, a Cargo project of its own that builds for wasm32 only.
+      unreached-rs-allow: |
+        **/fixtures/**
+        crates/plugins/example-panel/**
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
@@ -164,9 +310,9 @@ jobs:
   # the old entries when the `build` job starts saving (craft-common-actions actions/cache-prune,
   # `clear-rolling-on-save`). When the job fails or is canceled, before its save or during it, this
   # job fails too, so "Re-run failed jobs" runs it again beside the re-run build. The build starts
-  # after `gate / select legs` and a free runner. The action waits up to `watch-minutes` from its
-  # own start for the build to start, then up to `watch-minutes` from the build's start for the save
-  # to finish, so `timeout-minutes` stays above twice `watch-minutes`.
+  # after `interface / select legs` and a free runner. The action waits up to `watch-minutes` from
+  # its own start for the build to start, then up to `watch-minutes` from the build's start for the
+  # save to finish, so `timeout-minutes` stays above twice `watch-minutes`.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
@@ -182,9 +328,9 @@ jobs:
       - name: Delete the old rolling entries before the save
         uses: storytold/craft-common-actions/actions/cache-prune@main
         with:
-          clear-rolling-on-save: '^gate / build \(ubuntu-'
-          # The rolling family of the gate's `build` job: its keys without the profile hash and the
-          # run and attempt numbers.
+          clear-rolling-on-save: '^interface / build \(ubuntu-'
+          # The rolling family of the `build` job: its keys without the profile hash and the run and
+          # attempt numbers.
           rolling-family: v2-rust-gate-crates-Linux-x64
           # The same condition as the gate's `cache-save` for the build job.
           cache-save: ${{ github.ref_name == github.event.repository.default_branch }}
