@@ -35,6 +35,11 @@ fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
 /// there.
 pub const MAX_WRAP_WORK: usize = 2_000_000;
 
+/// The most [`wrap_outline_units`] of art that takes the text wrap options of the object it replaces
+/// ([`Node::take_text_wrap`]). Each area type object below copies the outline, so this leaves
+/// [`MAX_WRAP_WORK`] room for more than 90 of them. It is a limit of VectorCraft's own.
+pub const MAX_TAKEN_WRAP: usize = 20_000;
+
 /// The most anchors the members of a clipping path hold together for [`overlap_area`] to intersect
 /// them, and the most anchors that the area where they overlap can have.
 pub(super) const MAX_OVERLAP_ANCHORS: usize = 4096;
@@ -526,6 +531,13 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
             }
         }
     }
+}
+
+/// The anchors and subpaths of the outline type wraps around when `n` is a wrap object
+/// ([`wrap_outline`]), counted without making it.
+pub fn wrap_outline_units(n: &Node) -> usize {
+    let (anchors, subpaths) = outline_size(n, &mut OverlapBudget::new());
+    anchors.saturating_add(subpaths)
 }
 
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:

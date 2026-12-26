@@ -269,6 +269,32 @@ fn group_blocks_write_a_group_as_an_insert() {
     assert!(!entities(&text(&cnc)).contains(&"INSERT".to_string()));
 }
 
+/// `binary` writes every drawing as a binary DXF that opens again, through both commands and to a
+/// file; ASCII by default, and with CNC / CAM.
+#[test]
+fn binary_writes_a_binary_dxf_that_opens_again() {
+    let is_binary = |bytes: &[u8]| bytes.starts_with(vectorcraft_cad::import::BINARY_SENTINEL);
+    let mut s = two_boards();
+    for p in [json!({}), json!({"binary": false}), json!({"dxfPreset": "cnc"})] {
+        assert!(!is_binary(&b64(&s.execute("document.exportDxf", &p).unwrap())), "{p}");
+    }
+    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true, "binary": true})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| is_binary(&b64(f))), "each artboard's drawing");
+    let dir = std::env::temp_dir().join(format!("vc-dxf-binary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cut.dxf").to_string_lossy().to_string();
+    s.execute("document.exportDxf", &json!({"path": path, "dxfPreset": "cnc", "binary": true})).unwrap();
+    assert!(is_binary(&std::fs::read(&path).unwrap()));
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(r["format"], "dxf");
+    let mut paths = 0;
+    s.doc().unwrap().doc.walk(|n| paths += usize::from(n.children().is_none()));
+    assert_eq!(paths, 2, "the outlines of both rectangles");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `includeImages` and `includeHatches` leave out placed images (with their files) and fill
 /// hatches, each on its own, through both commands, with and without a path; CNC / CAM leaves
 /// out both, and the options given override it.
@@ -355,6 +381,7 @@ fn bad_dxf_options_are_refused() {
         json!({"includeImages": "no"}),
         json!({"includeHatches": 0}),
         json!({"groupBlocks": "yes"}),
+        json!({"binary": "yes"}),
     ] {
         let e = s.execute("document.exportDxf", &p).unwrap_err().to_string();
         assert!(e.contains("DXF"), "{p}: {e}");
@@ -383,6 +410,7 @@ fn formats_list_dxf_and_what_can_not_be_written() {
         "alterPaths",
         "outlineText",
         "groupBlocks",
+        "binary",
         "selectedOnly",
         "useArtboards",
     ] {
