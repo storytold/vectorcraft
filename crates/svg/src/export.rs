@@ -272,6 +272,7 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
+        fine_clips: 0,
         stroke_space: StrokeSpace::Placed,
         stroke_first: false,
         exact_type: false,
@@ -559,7 +560,8 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
     /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] it was written for (1 except in SVG Tiny).
+    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
+    /// ([`Self::fine_clips`]).
     patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
@@ -648,6 +650,9 @@ struct Writer<'a> {
     /// How much the patterns and the groups of scaled type around the current art enlarge it, which
     /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
     around_stretch: f64,
+    /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
+    /// (SVG Tiny).
+    fine_clips: usize,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// Whether the characters being written have their stroke under their fill.

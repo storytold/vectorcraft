@@ -919,6 +919,8 @@ struct Placing {
     /// Whether the art of each opacity mask looked at so far is baked ([`Placing::bakes_mask`]), by the
     /// address of the art. The art is kept so that its address stays its own.
     live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
+    /// Whether the tiles of patterns are being baked. An export that leaves masks out has no art of theirs.
+    in_tiles: std::cell::Cell<bool>,
 }
 
 /// The art of an opacity mask, and what baking it depends on.
@@ -1176,8 +1178,13 @@ impl Placing {
     }
 
     /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not. The
-    /// root of a mask's art is drawn even when it is hidden, by an export that writes masks.
+    /// root of a mask's art is drawn even when it is hidden, by an export that writes masks. One that
+    /// does not bakes none in tiles, so that they take nothing from what distorted Repeaters may
+    /// generate.
     fn bakes_mask(&self, n: &Node) -> bool {
+        if self.in_tiles.get() && !self.layers.masks {
+            return false;
+        }
         let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide()) else { return false };
         let key = Arc::as_ptr(&m.art) as usize;
         if let Some((_, baked)) = self.live_masks.borrow().get(&key) {
@@ -1245,6 +1252,15 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     baked
 }
 
+/// Run `f` for the tiles of patterns ([`Placing::in_tiles`]).
+fn baking_tiles<T>(f: impl FnOnce() -> T) -> T {
+    let set = |on: bool| PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.in_tiles.replace(on)));
+    let before = set(true);
+    let out = f();
+    set(before);
+    out
+}
+
 /// The patterns of `d` whose tiles [`bake_document_placing_symbols`] bakes, each by its place in the
 /// document with how deep its tiles draw: those that the written art uses and whose art needs it,
 /// when the export writes tiles. The one to bake first is the last: the one whose tiles draw the
@@ -1254,8 +1270,8 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
     let mut seen = HashSet::new();
     // The first of two patterns of one name is the one drawn.
     let first = d.patterns.iter().enumerate().filter(|(_, p)| seen.insert(p.name.as_str()));
-    let live: Vec<(usize, &str)> =
-        first.filter(|(_, p)| p.art.iter().any(|n| needs_bake(n) || holds_export_art(n))).map(|(i, p)| (i, p.name.as_str())).collect();
+    let live = first.filter(|(_, p)| p.art.iter().any(|n| needs_bake(n) || holds_export_art(n)));
+    let live: Vec<(usize, &str)> = baking_tiles(|| live.map(|(i, p)| (i, p.name.as_str())).collect());
     if live.is_empty() {
         return vec![];
     }
@@ -1297,21 +1313,20 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             Self { level: self.level + by, ..self }
         }
 
-        /// Is the art deeper, or less deep, than each time it was in `seen` in as few tiles or fewer?
-        /// Takes it in there then. Less deep art can draw what the depth limit leaves out of it where it
+        /// Was the art not in `seen` yet as deep as this, in as few tiles or fewer? Takes it in there
+        /// then. Each depth counts: less deep art can draw what the depth limit leaves out of it where it
         /// is deeper.
         fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Vec<Self>>, key: K) -> bool {
             let places = seen.entry(key).or_default();
-            let before = || places.iter().filter(|at| at.tiles <= self.tiles);
-            let adds = before().all(|at| at.level < self.level) || before().all(|at| at.level > self.level);
-            if adds {
-                places.push(self);
+            if places.iter().any(|at| at.level == self.level && at.tiles <= self.tiles) {
+                return false;
             }
-            adds
+            places.push(self);
+            true
         }
     }
-    // What is left to look at, with where it draws. Art is looked at again only when it draws deeper or
-    // less deep than before in as few tiles.
+    // What is left to look at, with where it draws. Art is looked at once for each depth it draws at,
+    // and again only in fewer tiles.
     type Left<'a> = Vec<(&'a Node, At, Hidden)>;
     let mut arts: HashMap<(bool, &str), &[Arc<Node>]> = HashMap::new();
     for s in &d.symbols {
@@ -3187,8 +3202,8 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
                 symbol_ids.insert(n.id);
             });
         }
-        let (masks, live_masks) = Default::default();
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers, masks, live_masks }
+        let (masks, live_masks, in_tiles) = Default::default();
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers, masks, live_masks, in_tiles }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
@@ -3239,7 +3254,7 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
         let Some(art) = d.patterns.get(i).map(|p| p.art.clone()) else { continue };
         LEVEL.with(|c| c.set(level));
         let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
-        let baked: Vec<Arc<Node>> = crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect());
+        let baked: Vec<Arc<Node>> = baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect()));
         // Only art that draws other tiles can change how deep those draw.
         let again = places
             && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && [old, new].into_iter().any(|n| draws_tiles(n, &mut HashSet::new())));

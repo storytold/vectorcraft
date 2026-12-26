@@ -408,11 +408,15 @@ impl Writer<'_> {
         let nest = self.pattern_nest;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|(_, nesting, _)| nesting.serves(nest));
         let finest = serving().max_by(|(.., a), (.., b)| a.total_cmp(b));
-        if let Some((id, nesting, _)) =
+        if let Some((id, nesting, finest)) =
             finest.filter(|(.., finest)| *finest >= stretch || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_PATTERN_SIZES)
         {
             self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
-            let id = id.clone();
+            let (id, finest) = (id.clone(), *finest);
+            self.fine_clips += usize::from(finest.is_finite());
+            if finest < stretch {
+                self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+            }
             self.warn_shared_blends(&id, true);
             return Some(id);
         }
@@ -433,6 +437,7 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let around = self.around_stretch;
         self.around_stretch *= max_stretch(m);
+        let clips = self.fine_clips;
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
@@ -459,7 +464,8 @@ impl Writer<'_> {
         self.pattern_nest -= 1;
         let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
         self.pattern_reach = self.pattern_reach.max(reach);
-        self.patterns.entry(key).or_default().push((id.clone(), nesting, stretch));
+        let fine_for = if self.fine_clips > clips { stretch } else { f64::INFINITY };
+        self.patterns.entry(key).or_default().push((id.clone(), nesting, fine_for));
         self.masks = masks;
         self.shared_masks = shared_masks;
         self.filter_context = enclosing_filter;
@@ -693,6 +699,7 @@ impl Writer<'_> {
             }
             StrokeAlign::Outside if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
+                self.fine_clips += 1;
                 let stretch = self.around_stretch * max_stretch(self.xf);
                 let (shape, exact) = stroke::even_odd_shape(shape, rule, stretch);
                 if !exact {
