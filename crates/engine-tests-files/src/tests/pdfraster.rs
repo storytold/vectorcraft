@@ -425,6 +425,9 @@ fn flattening_bakes_the_live_tiles_that_are_painted() {
         d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]));
     }
     let mut square = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+    // A pattern that nothing uses paints with the unused one.
+    square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Unused"));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Outer", vec![Arc::new(square.clone())]));
     square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Used"));
     add(&mut d, square);
     let flat = crate::flatten_raster_effects(&d).unwrap();

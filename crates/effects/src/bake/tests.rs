@@ -1923,6 +1923,49 @@ fn tiles_past_the_nesting_limit_are_not_baked() {
     assert_eq!(nested(&[patterned(701, "T5"), patterned(702, "T1")]), 5);
 }
 
+/// A pattern draws as deep as its deepest use, also when that is in more tiles than one use and less
+/// deep than another that is too many tiles in to draw it.
+#[test]
+fn a_tile_counts_its_deepest_use_that_is_drawn() {
+    let level = |uses: &[usize]| {
+        let objects = [
+            // In the tile of a pattern, 20 groups down.
+            patterned(701, "Middle"),
+            patterned(702, "Outer"),
+            // In the third tile, 30 groups down: "Child" would be the fifth.
+            patterned(703, "Deep1"),
+        ];
+        let used = uses.iter().map(|&i| Arc::new(objects[i].clone())).collect();
+        let mut d = doc_with(Node::group(NodeId(700), used));
+        let mut pattern = |name: &str, art: Node| d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]));
+        pattern("Outer", patterned(801, "Child"));
+        pattern("Child", moved_square(802));
+        pattern("Middle", in_groups(1000, 20, patterned(1100, "Outer")));
+        pattern("Deep1", patterned(803, "Deep2"));
+        pattern("Deep2", patterned(804, "Deep3"));
+        pattern("Deep3", in_groups(2000, 30, patterned(2100, "Outer")));
+        drawn_levels(&d, true).get(&(true, "Child")).copied()
+    };
+    assert_eq!(level(&[2]), None);
+    assert!(level(&[1]).is_some() && level(&[1]) < level(&[0]));
+    assert_eq!([level(&[0, 1, 2]), level(&[2, 1, 0])], [level(&[0]); 2]);
+}
+
+/// An object at 0% opacity draws nothing, so what its pattern's tiles hold is not baked. The steps of a
+/// blend can show its keys.
+#[test]
+fn tiles_of_clear_objects_are_not_baked() {
+    let moved = |blend: bool, opacity: f32| {
+        let clear = Node { opacity, ..patterned(701, "Tile") };
+        let children = vec![Arc::new(clear), Arc::new(moved_square(702))];
+        let kind = if blend { NodeKind::Blend { children, spec: Default::default() } } else { NodeKind::Group { children, clip: false } };
+        let mut d = doc_with(Node::new(NodeId(700), kind));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        tile_moved(&bake_document_placing_symbols(&d, true, ALL).unwrap(), "Tile")
+    };
+    assert_eq!([moved(false, 1.0), moved(false, 0.0), moved(true, 0.0)], [true, false, true]);
+}
+
 /// The live art in the mask of an object in a pattern's tile, and the symbol instances in the tile,
 /// are baked too.
 #[test]

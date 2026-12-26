@@ -1594,12 +1594,13 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         }
     }
     report.in_symbol = false;
-    let painted = painted_patterns(&out);
+    // SVG Tiny has no masks.
+    let painted = effects::drawn_patterns(&out, !matches!(which, Which::Pixel { filters: false, .. }));
     for i in 0..out.patterns.len() {
         let Some(mut art) = out.patterns.get(i).map(|p| p.art.clone()).filter(|a| any(a)) else { continue };
-        // Nothing draws the tiles of a pattern that nothing paints with, so its Repeaters take nothing
+        // Nothing draws the tiles of a pattern that no art paints with, so its Repeaters take nothing
         // from what those in the others may generate.
-        let used = out.patterns.get(i).is_some_and(|p| painted.as_ref().is_none_or(|names| names.contains(&p.name)));
+        let used = out.patterns.get(i).is_some_and(|p| painted.contains(&p.name));
         for n in &mut art {
             let made = if used { walk_baked(&mut out, n, report) } else { walk(&mut out, n, report) };
             if let Some(m) = made {
@@ -1630,26 +1631,6 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     out.patterns = patterns;
     Some(out)
-}
-
-/// The names of the patterns that something in `d` paints with, hidden objects and the art of symbols,
-/// patterns and opacity masks included. `None` for a document with brushes, whose art can use any.
-fn painted_patterns(d: &Document) -> Option<std::collections::HashSet<String>> {
-    use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-    if d.unknown.contains_key("brushes") {
-        return None;
-    }
-    let mut names = std::collections::HashSet::new();
-    let art = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
-    for n in art {
-        walk_with_masks(n, &mut |n| {
-            names.extend(node_paints(n).chain(override_paints(n)).filter_map(|p| match p {
-                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
-                _ => None,
-            }));
-        });
-    }
-    Some(names)
 }
 
 /// Finish separated subtrees whose geometry has been evaluated. Resource art can still carry

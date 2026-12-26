@@ -1267,11 +1267,12 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
 /// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. Tiles nested
-/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. A pattern in
-/// a symbol's art counts as used also when its instances replace the paint. `masks`:
-/// whether the art of enabled opacity masks is written. The art of brushes is stored outside the
-/// document's trees, as `brushes` in [`Document::unknown`], where any text can be such a name:
-/// those count as used [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
+/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. What objects
+/// at 0% opacity use is not drawn and does not count, except in a blend. A pattern in a symbol's art
+/// counts as used also when its instances replace the paint. `masks`: whether the art of enabled
+/// opacity masks is written. The art of brushes is stored outside the document's trees, as `brushes` in
+/// [`Document::unknown`], where any text can be such a name: those count as used
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
 fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
@@ -1296,19 +1297,20 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             Self { level: self.level + by, ..self }
         }
 
-        /// Is the art deeper, or in fewer tiles, than in all of `seen`? Takes it in there then.
-        fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Self>, key: K) -> bool {
-            let Some(at) = seen.get_mut(&key) else {
-                seen.insert(key, self);
-                return true;
-            };
-            let adds = self.level > at.level || self.tiles < at.tiles;
-            (at.level, at.tiles) = (at.level.max(self.level), at.tiles.min(self.tiles));
-            adds
+        /// Is the art deeper than each time it was in `seen` in as few tiles or fewer? Takes it in there
+        /// then.
+        fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Vec<Self>>, key: K) -> bool {
+            let places = seen.entry(key).or_default();
+            if places.iter().any(|at| at.level >= self.level && at.tiles <= self.tiles) {
+                return false;
+            }
+            places.retain(|at| at.level > self.level || at.tiles < self.tiles);
+            places.push(self);
+            true
         }
     }
     // What is left to look at, with where it draws. Art is looked at again only when it draws deeper
-    // or in fewer tiles.
+    // than before in as few tiles.
     type Left<'a> = Vec<(&'a Node, At, Hidden)>;
     let mut arts: HashMap<(bool, &str), &[Arc<Node>]> = HashMap::new();
     for s in &d.symbols {
@@ -1318,7 +1320,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         arts.entry((true, p.name.as_str())).or_insert(&p.art);
     }
     let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
-    let mut levels: HashMap<(bool, &'a str), At> = HashMap::new();
+    let mut levels: HashMap<(bool, &'a str), Vec<At>> = HashMap::new();
     let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, at: At| {
         let at = At { tiles: at.tiles + u32::from(pattern), ..at };
         if at.level > MAX_DRAWN_DEPTH || at.tiles > MAX_TILE_DEPTH {
@@ -1341,9 +1343,9 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             _ => {}
         }
     }
-    let mut masked: HashMap<*const Node, At> = HashMap::new();
+    let mut masked: HashMap<*const Node, Vec<At>> = HashMap::new();
     while let Some((n, at, hidden)) = stack.pop() {
-        if n.is_ruler_guide() || (hidden == Hidden::LeftOut && unwritten(n)) {
+        if n.is_ruler_guide() || (hidden == Hidden::LeftOut && (unwritten(n) || n.opacity <= 0.0)) {
             continue;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -1380,7 +1382,15 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             }
         }
     }
-    levels.into_iter().map(|(art, at)| (art, at.level)).collect()
+    levels.into_iter().filter_map(|(art, places)| Some((art, places.iter().map(|at| at.level).max()?))).collect()
+}
+
+/// The names of the patterns that the art of `d` paints with, hidden objects included, by way of the
+/// symbols and patterns it uses too. `masks`: also the art of enabled opacity masks. Any pattern that
+/// a brush names counts, and those only in tiles nested past
+/// [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] or in objects at 0% opacity do not.
+pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
+    drawn_levels(d, masks).into_keys().filter(|(pattern, _)| *pattern).map(|(_, name)| name.to_owned()).collect()
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
