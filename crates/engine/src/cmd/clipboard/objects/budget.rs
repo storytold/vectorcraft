@@ -1,0 +1,370 @@
+//! The limits on the symbol art in one copy. Instances of symbols that hold several instances of
+//! others multiply at each level, which the limit on nesting does not stop.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use craft_geom::{Affine, FillRule, PathData, Rect};
+use vectorcraft_doc::blend::{blend_steps_at, member_pairs_of, most_step_anchors};
+use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::intertwine::tier_areas;
+use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
+use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
+
+/// A path counts as one more object for each of this many anchor points, and an image for each of
+/// this many bytes: every instance writes them again.
+const ANCHORS_AN_OBJECT: usize = 32;
+const IMAGE_BYTES_AN_OBJECT: usize = 1 << 16;
+/// The objects that a fallback of an object in symbol art, or of one that shows some, counts as at
+/// least.
+const FALLBACK_OBJECTS: u64 = 512;
+/// The objects that a placed document counts as in a PNG that draws it. Its file is not opened to
+/// count them.
+pub(super) const PLACED_FILE_OBJECTS: u64 = MAX_SYMBOL_NODES / 256;
+
+/// The copy has no room left for the art of a symbol instance.
+#[derive(Debug, PartialEq)]
+pub(super) struct NoRoom;
+
+/// What the symbol instances of one copy may still make.
+pub(super) struct SymbolBudget {
+    /// Objects of symbol art, in the objects written and in those that Object › Expand gives for a
+    /// fallback, and of the art that the fills and strokes of groups make for a fallback.
+    left: u64,
+    /// Objects of symbol art that the PNGs of fallbacks draw, those made and then dropped for lack of
+    /// room, and the cost of the fallbacks in symbol art.
+    fallbacks_left: u64,
+    /// The objects that the art of each symbol counted so far shows, by name and by how it is counted
+    /// ([`Self::shown`]).
+    arts: HashMap<(String, Counted), u64>,
+    /// The symbols whose art is being counted.
+    counting: HashSet<String>,
+    /// What each Blend in the object being counted holds and makes, by address ([`Self::placed`]). A
+    /// Blend that is a key of another one is counted again for the steps on both sides of it.
+    blends: HashMap<(usize, Counted), u64>,
+}
+
+/// How [`SymbolBudget`] counts an object.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Counted {
+    /// Count what a PNG of the object draws: placed documents too ([`PLACED_FILE_OBJECTS`]), and no
+    /// disabled opacity masks.
+    drawn: bool,
+    /// Count the objects themselves ([`SymbolBudget::drawn_weight`]), not the symbol art they show
+    /// ([`SymbolBudget::shown`]).
+    own: bool,
+    /// The scale the object is placed at, in quarter powers of two from -80 to 80. Each placement rounds
+    /// it up, so the steps of a Blend that depend on its size are not counted short. The few values it
+    /// can have keep [`SymbolBudget::arts`] small.
+    scale: i8,
+}
+
+impl Counted {
+    fn scale(self) -> f64 {
+        (f64::from(self.scale) / 4.0).exp2()
+    }
+
+    /// The same for art stretched up to `stretch` times more.
+    fn resized(self, stretch: f64) -> Self {
+        // A rotation can stretch by a rounding error more than 1.
+        let quarters = (f64::from(self.scale) + 4.0 * stretch.log2() - 1e-6).ceil().clamp(-80.0, 80.0);
+        Self { scale: quarters as i8, ..self }
+    }
+}
+
+impl Default for SymbolBudget {
+    fn default() -> Self {
+        Self::with_room(SYMBOL_ART_MAX_NODES)
+    }
+}
+
+impl SymbolBudget {
+    /// A budget with room for `left` objects of symbol art.
+    pub(super) fn with_room(left: u64) -> Self {
+        Self { left, fallbacks_left: MAX_SYMBOL_NODES, arts: HashMap::new(), counting: HashSet::new(), blends: HashMap::new() }
+    }
+
+    /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
+    pub(super) fn forget_symbols(&mut self) {
+        self.arts.clear();
+    }
+
+    /// The objects of symbol art that the copy may still make.
+    pub(super) fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Give back the room taken since there were `left` objects left, for art that is dropped. It
+    /// counts with the fallbacks instead.
+    pub(super) fn give_back(&mut self, left: u64) {
+        self.fallbacks_left = self.fallbacks_left.saturating_sub(left.saturating_sub(self.left));
+        self.left = left;
+    }
+
+    /// The art that `make` gives symbol instance `n` of `doc`, when there is room for all that `n`
+    /// shows, the instances in its art included. That is counted before `make` runs. The art counts
+    /// against the budget without that of the instances in it, which count when their own art is made.
+    pub(super) fn instance(&mut self, doc: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, NoRoom> {
+        self.room_for(doc, n)?;
+        let Some(art) = make() else { return Ok(None) };
+        self.spend(weight(doc, &art))?;
+        Ok(Some(art))
+    }
+
+    /// Type `n` of `doc` as `make` draws it, with the art of its inline graphics in groups marked
+    /// [`vectorcraft_doc::NodeExtras::inline_art`], when there is room for all that the graphics show.
+    /// That is counted before `make` runs ([`Self::take`]). The copies that effects in the graphics make
+    /// are known only from the art, so what it holds beyond that count is counted after. Art that does
+    /// not fit then is dropped.
+    pub(super) fn graphics(&mut self, doc: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, NoRoom> {
+        let before = self.left;
+        self.take(doc, n)?;
+        let taken = before - self.left;
+        let art = make();
+        let more = art.as_ref().map_or(0, |art| graphics_weight(doc, art).saturating_sub(taken));
+        let fits = self.spend(more);
+        if art.is_none() || fits.is_err() {
+            self.give_back(before);
+        }
+        fits.map(|()| art)
+    }
+
+    /// The objects that the symbol instances and inline graphics in `n`, an object of `doc`, show, the
+    /// instances in that art included, when there is room for all of them. They are not counted yet.
+    pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
+        let all = self.count_all(doc, n, Counted { drawn: false, own: false, scale: 0 });
+        if all > self.left { Err(NoRoom) } else { Ok(all) }
+    }
+
+    /// Count all that [`Self::room_for`] finds.
+    pub(super) fn take(&mut self, doc: &Document, n: &Node) -> Result<(), NoRoom> {
+        self.left -= self.room_for(doc, n)?;
+        Ok(())
+    }
+
+    /// Count `objects` more of symbol art, made already. Those that do not fit are dropped, and count
+    /// with the fallbacks.
+    pub(super) fn spend(&mut self, objects: u64) -> Result<(), NoRoom> {
+        let Some(left) = self.left.checked_sub(objects) else {
+            self.fallbacks_left = self.fallbacks_left.saturating_sub(objects);
+            return Err(NoRoom);
+        };
+        self.left = left;
+        Ok(())
+    }
+
+    /// Count a fallback of `n`, an object of `doc`: the symbol art its PNG draws with `drawn`, as much
+    /// as one PNG draws at most. All that an object in such art (`inside`) draws is symbol art. A
+    /// fallback that draws such art, or of an object in it, counts at least [`FALLBACK_OBJECTS`].
+    pub(super) fn fallback(&mut self, doc: &Document, n: &Node, drawn: bool, inside: bool) -> Result<(), NoRoom> {
+        let shown = Counted { drawn: true, own: false, scale: 0 };
+        let own = if drawn && inside { self.count_all(doc, n, Counted { own: true, ..shown }) } else { 0 };
+        let art = if drawn { self.count_all(doc, n, shown).saturating_add(own).min(MAX_SYMBOL_NODES) } else { 0 };
+        let cost = if inside || art > 0 { art.max(FALLBACK_OBJECTS) } else { 0 };
+        self.fallbacks_left = self.fallbacks_left.checked_sub(cost).ok_or(NoRoom)?;
+        Ok(())
+    }
+
+    /// [`Self::count`] of an object that is not counted for another one.
+    fn count_all(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        // An address stands for its object only while that is counted.
+        self.blends.clear();
+        self.count(doc, n, how)
+    }
+
+    fn count(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        if how.own { self.drawn_weight(doc, n, how) } else { self.shown(doc, n, how) }
+    }
+
+    /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
+    /// holds its art and with what the instances in that art show, all the way down. The copies of a
+    /// Repeat, the steps of a Blend and the raised parts of intertwined objects count too
+    /// ([`Self::placed`]). Hidden members count, because the steps of a Blend draw them.
+    fn shown(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        let mut all = self.placed(doc, n, how);
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = self.art(doc, symbol, how.resized(max_stretch(*xf)));
+                // Placing art through 9-slice guides keeps an instance in it whole.
+                all = art.saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
+            }
+            NodeKind::PlacedDocument(_) if how.drawn => all = PLACED_FILE_OBJECTS,
+            NodeKind::Text(t) => {
+                for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    all = all.saturating_add(self.art(doc, &graphic.symbol, how)).saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !how.drawn || !mask.disabled) {
+            all = all.saturating_add(self.shown(doc, &mask.art, how));
+        }
+        all
+    }
+
+    /// The [`weight`] of what a PNG of `n` draws: the copies of a Repeat, the steps of a Blend and the
+    /// raised parts of intertwined objects count too ([`Self::placed`]), and disabled opacity masks do
+    /// not.
+    fn drawn_weight(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        let mut all = own_weight(doc, n).saturating_add(self.placed(doc, n, how));
+        if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !mask.disabled) {
+            all = all.saturating_add(self.drawn_weight(doc, &mask.art, how));
+        }
+        all
+    }
+
+    /// What the members of `n` count as where `n` draws them: once for each copy that a Repeat makes, a
+    /// Repeater's boundary once, the keys of a Blend with the steps between them, and a member of an
+    /// Intertwine group once more for each area where it is raised.
+    fn placed(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        // A copy of a Repeat is a group.
+        let group = u64::from(how.own);
+        match &n.kind {
+            NodeKind::Repeat(repeat) => {
+                let copy = self.sum(doc, repeat.repeated(), how).saturating_add(group);
+                let copies = if copy > 0 { repeat.instances(Some(doc)) as u64 } else { 0 };
+                let boundary = repeat.boundary().map_or(0, |boundary| self.count(doc, boundary, how));
+                copy.saturating_mul(copies).saturating_add(boundary)
+            }
+            NodeKind::Blend { children, spec } => {
+                let key = (std::ptr::from_ref(n) as usize, how);
+                if let Some(all) = self.blends.get(&key) {
+                    return *all;
+                }
+                let mut all = self.sum(doc, children, how);
+                if all > 0 {
+                    for (pair, made) in children.windows(2).zip(blend_steps_at(children, spec, how.scale())) {
+                        if let [a, b] = pair
+                            && made > 0
+                        {
+                            all = all.saturating_add(self.step(doc, a, b, how).saturating_mul(made as u64));
+                        }
+                    }
+                }
+                self.blends.insert(key, all);
+                all
+            }
+            NodeKind::Intertwine { children } => children.iter().fold(0_u64, |all, c| {
+                let once = self.count(doc, c, how);
+                // A raised part is a group of its area and a copy of the member.
+                tier_areas(c).filter(|_| c.visible).fold(all.saturating_add(once), |all, (_, area)| {
+                    let clip = group * (2 + anchor_objects(area) as u64);
+                    all.saturating_add(once).saturating_add(clip)
+                })
+            }),
+            _ => self.sum(doc, n.children().map_or(&[], Vec::as_slice), how),
+        }
+    }
+
+    fn sum(&mut self, doc: &Document, nodes: &[Arc<Node>], how: Counted) -> u64 {
+        nodes.iter().fold(0_u64, |all, n| all.saturating_add(self.count(doc, n, how)))
+    }
+
+    /// What a step between keys `a` and `b` of a Blend counts as at most: the members that pair up, in a
+    /// group, or else the larger of the two keys. The opacity masks that a step leaves out count too.
+    fn step(&mut self, doc: &Document, a: &Node, b: &Node, how: Counted) -> u64 {
+        if let Some(pairs) = member_pairs_of(a, b) {
+            return pairs.into_iter().fold(u64::from(how.own), |all, pair| {
+                all.saturating_add(match pair {
+                    (Some(a), Some(b)) => self.step(doc, a, b, how),
+                    // It grows out of a point, or shrinks to one.
+                    (Some(alone), None) | (None, Some(alone)) => self.count(doc, alone, how),
+                    (None, None) => 0,
+                })
+            });
+        }
+        let [a_stretch, b_stretch] = step_stretches(a, b);
+        let key = self.count(doc, a, how.resized(a_stretch)).max(self.count(doc, b, how.resized(b_stretch)));
+        // The contours of a step can have the anchor points of both keys.
+        let anchors = if how.own { most_step_anchors(a, b) } else { 0 };
+        if anchors == 0 {
+            return key;
+        }
+        let members = |n: &Node| n.children().map_or(0, Vec::len);
+        key.max((1 + members(a).max(members(b)) + anchors / ANCHORS_AN_OBJECT) as u64)
+    }
+
+    /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
+    /// it show. An instance inside its own symbol shows nothing.
+    fn art(&mut self, doc: &Document, symbol: &str, how: Counted) -> u64 {
+        let key = (symbol.to_string(), how);
+        if let Some(art) = self.arts.get(&key) {
+            return *art;
+        }
+        let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
+        if !self.counting.insert(found.name.clone()) {
+            return 0;
+        }
+        let own = if how.drawn { self.drawn_weight(doc, &found.art, Counted { own: true, ..how }) } else { weight(doc, &found.art) };
+        let art = own.saturating_add(self.shown(doc, &found.art, how));
+        self.counting.remove(symbol);
+        self.arts.insert(key, art);
+        art
+    }
+}
+
+/// How much a step between keys `a` and `b` of a Blend stretches a copy of each at most: a copy takes a
+/// size between those of both.
+fn step_stretches(a: &Node, b: &Node) -> [f64; 2] {
+    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return [1.0; 2] };
+    let ratio = |own: f64, other: f64| if own > 1e-9 { other / own } else { 1.0 };
+    let stretch = |own: Rect, other: Rect| ratio(own.width(), other.width()).max(ratio(own.height(), other.height())).max(1.0);
+    [stretch(a, b), stretch(b, a)]
+}
+
+/// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
+/// that art into pieces.
+fn cut_pieces(doc: &Document, n: &Node, symbol: &str, xf: Affine) -> u64 {
+    if doc.symbol_nine_slice(symbol).is_none() {
+        return 0;
+    }
+    let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
+    let art = vectorcraft_render::instance_art(&found.art, n);
+    doc.symbol_slice_map(symbol, xf).map_or(0, |m| m.most_placed(&art, doc).saturating_sub(art.count_with_masks() as u64))
+}
+
+/// The objects that the anchor points of `path` count as, besides the path itself.
+fn anchor_objects(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>() / ANCHORS_AN_OBJECT
+}
+
+/// The objects that `items` fills and strokes of a group's or layer's own make when each paints
+/// `shapes`: a path for each shape, and a group of them.
+pub(super) fn paint_weight(items: usize, shapes: &[(PathData, FillRule)]) -> u64 {
+    let paths = shapes.iter().fold(0_u64, |sum, (path, _)| sum.saturating_add(anchor_objects(path) as u64).saturating_add(1));
+    let group = u64::from(!shapes.is_empty());
+    paths.saturating_add(group).saturating_mul(items as u64)
+}
+
+/// The [`weight`] of the art of inline graphics in `n`, type of `doc` as drawn: of its groups marked
+/// [`vectorcraft_doc::NodeExtras::inline_art`]. The letters are not counted.
+fn graphics_weight(doc: &Document, n: &Node) -> u64 {
+    if n.extras().inline_art {
+        return weight(doc, n);
+    }
+    n.children().into_iter().flatten().fold(0, |sum, c| sum.saturating_add(graphics_weight(doc, c)))
+}
+
+/// The objects in `n`, art of `doc`, its masks included, with those that long paths, type (one for
+/// each byte of its text) and large images count as.
+pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
+    let mut total = own_weight(doc, n);
+    for child in n.children().into_iter().flatten() {
+        total = total.saturating_add(weight(doc, child));
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        total = total.saturating_add(weight(doc, &mask.art));
+    }
+    total
+}
+
+/// [`weight`] without the members and the mask of `n`.
+fn own_weight(doc: &Document, n: &Node) -> u64 {
+    let more = match &n.kind {
+        NodeKind::Path { path, .. } => anchor_objects(path),
+        NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
+        NodeKind::Image(im) => im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT,
+        _ => 0,
+    };
+    (more as u64).saturating_add(1)
+}

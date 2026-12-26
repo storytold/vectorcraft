@@ -6149,8 +6149,8 @@ fn restore_cleared_paints(n: &mut Node) {
 /// (top and bottom), rounded, less one, from 1 to 1000. Keys with no width are measured in their
 /// mean height across as well, keys with no height in their mean width, and keys with neither in
 /// points.
-fn spatial_steps(ba: Rect, bb: Rect) -> usize {
-    let (w, h) = ((ba.width() + bb.width()) / 2.0, (ba.height() + bb.height()) / 2.0);
+fn spatial_steps(ba: Rect, bb: Rect, scale: f64) -> usize {
+    let (w, h) = ((ba.width() + bb.width()) / 2.0 * scale, (ba.height() + bb.height()) / 2.0 * scale);
     let size = |s: f64, other: f64| {
         if s > 1e-9 {
             s
@@ -6161,7 +6161,9 @@ fn spatial_steps(ba: Rect, bb: Rect) -> usize {
         }
     };
     let (w, h) = (size(w, h), size(h, w));
-    let q = ((ba.x0 - bb.x0).abs().max((ba.x1 - bb.x1).abs()) / w).max((ba.y0 - bb.y0).abs().max((ba.y1 - bb.y1).abs()) / h);
+    let dx = (ba.x0 - bb.x0).abs().max((ba.x1 - bb.x1).abs()) * scale;
+    let dy = (ba.y0 - bb.y0).abs().max((ba.y1 - bb.y1).abs()) * scale;
+    let q = (dx / w).max(dy / h);
     if !q.is_finite() {
         return 1;
     }
@@ -6179,11 +6181,11 @@ fn level_steps(d: f64) -> f64 {
 /// Smooth Color's steps between two keys whose colors or opacities differ by `d` (see [`color_distance`]):
 /// [`level_steps`], and at most eight per point of the largest of the keys' widths and heights
 /// and the distance between their centers along either axis.
-fn color_steps(d: f64, ba: Rect, bb: Rect) -> usize {
+fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
     let by_color = level_steps(d);
     let (ca, cb) = (ba.center(), bb.center());
     let reach = [(ca.x - cb.x).abs(), (ca.y - cb.y).abs(), ba.width(), ba.height(), bb.width(), bb.height()].into_iter().fold(0.0f64, f64::max);
-    let by_density = (8.0 * reach + 0.5).floor().clamp(1.0, 254.0);
+    let by_density = (8.0 * reach * scale + 0.5).floor().clamp(1.0, 254.0);
     if !by_density.is_finite() {
         return by_color as usize;
     }
@@ -6195,30 +6197,30 @@ fn color_steps(d: f64, ba: Rect, bb: Rect) -> usize {
 /// whatever the spine: keys whose colors or opacities differ make [`color_steps`] ([`level_steps`]
 /// when either key has no bounds), and others make [`spatial_steps`] (1 when either key has no bounds).
 pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> usize {
-    blend_step_count_with_rings(a, b, spacing, len, false)
+    blend_step_count_with_rings(a, b, spacing, len, false, 1.0)
 }
 
-fn blend_step_count_with_rings(a: &Node, b: &Node, spacing: BlendSpacing, len: f64, rings: bool) -> usize {
+fn blend_step_count_with_rings(a: &Node, b: &Node, spacing: BlendSpacing, len: f64, rings: bool, scale: f64) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
         BlendSpacing::Distance(d) => {
-            let d = d.max(0.01);
-            ((len / d).round() as i64 - 1).clamp(0, 1000) as usize
+            let d = d.max(0.01) / scale;
+            ((len / d).round() as i64).saturating_sub(1).clamp(0, 1000) as usize
         }
-        BlendSpacing::SmoothColor => smooth_steps(a, b, color_distance(a, b, rings)),
+        BlendSpacing::SmoothColor => smooth_steps(a, b, color_distance(a, b, rings), scale),
     }
 }
 
 /// Smooth Color's steps between two keys whose colors or opacities differ by `distance`
 /// ([`color_distance`]).
-fn smooth_steps(a: &Node, b: &Node, distance: Option<f64>) -> usize {
+fn smooth_steps(a: &Node, b: &Node, distance: Option<f64>, scale: f64) -> usize {
     let bounds = counted_bounds(a).zip(counted_bounds(b));
     match (distance, bounds) {
         // Color or opacity differences below a thousandth of a step count as zero.
-        (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
+        (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb, scale),
         (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
         // Same colors and opacities, gradients and patterns: the distance between the objects.
-        (_, Some((ba, bb))) => spatial_steps(ba, bb),
+        (_, Some((ba, bb))) => spatial_steps(ba, bb, scale),
         (_, None) => 1,
     }
 }
@@ -7128,18 +7130,18 @@ pub fn steps_knockout_shows(steps: &[Arc<Node>]) -> bool {
 pub const MAX_BLEND_STEPS: usize = 100_000;
 
 /// The steps between each pair of keys, as the blend's spacing asks for them.
-fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> Vec<usize> {
+fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> Vec<usize> {
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
             [a, b] => match spec.plate_color_distances.get(i) {
                 Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => {
                     let (source_a, source_b) = spec.plate_source_keys.get(i).zip(spec.plate_source_keys.get(i + 1)).unwrap_or((a, b));
-                    smooth_steps(source_a, source_b, *distance)
+                    smooth_steps(source_a, source_b, *distance, scale)
                 }
                 _ => {
                     let len = rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i));
-                    blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings)
+                    blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
                 }
             },
             _ => 0,
@@ -7495,6 +7497,8 @@ enum StepStrokes<'a> {
 /// address while the count runs.
 #[derive(Default)]
 struct StepCount {
+    /// The scale the blends are drawn at, 1 when `None`.
+    scale: Option<f64>,
     known: std::collections::HashMap<(usize, bool), usize>,
 }
 
@@ -7598,7 +7602,7 @@ impl StepCount {
     /// in all, its keys' included. `keep` as in [`Self::steps`].
     fn blend(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, keep: impl FnMut(usize, Lerp)) -> (Vec<usize>, usize) {
         let inside = self.nodes(keys, false);
-        let want = requested_steps(keys, spec, rail);
+        let want = requested_steps(keys, spec, rail, self.scale.unwrap_or(1.0));
         let each = self.steps(keys, spec, &want, inside, keep);
         let kept = fit_steps(&want, &each, inside);
         let total = kept.iter().zip(&each).map(|(&n, &c)| n.saturating_mul(c)).fold(inside, usize::saturating_add);
@@ -7627,7 +7631,34 @@ impl StepCount {
 /// spacing asks for, fewer when they and the steps of the blends nested in them would pass
 /// [`MAX_BLEND_STEPS`] ([`blend_expand`] makes these).
 pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
-    StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+    blend_steps_at(keys, spec, 1.0)
+}
+
+/// [`blend_steps`] of the blend scaled by `scale`, a positive number. The scale changes the lengths
+/// used for spacing without resizing the keys.
+pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
+    StepCount { scale: Some(scale), ..StepCount::default() }.blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+}
+
+/// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
+/// closed contours each gain at most the anchors of the other ([`contours::fits`]), and an open one runs
+/// out and back when it is paired with a closed one ([`out_and_back`]).
+pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
+    let (a, b) = (contours(a), contours(b));
+    let most = |i: usize| match (a.get(i), b.get(i)) {
+        (Some(p), Some(q)) => {
+            let (m, n) = (p.anchors.len(), q.anchors.len());
+            match (p.closed, q.closed) {
+                (true, true) => m.saturating_add(n),
+                (true, false) => m.max(n.saturating_mul(2)),
+                (false, true) => n.max(m.saturating_mul(2)),
+                (false, false) => m.max(n),
+            }
+        }
+        (Some(p), None) | (None, Some(p)) => p.anchors.len(),
+        (None, None) => 0,
+    };
+    (0..a.len().max(b.len())).map(most).fold(0, usize::saturating_add)
 }
 
 /// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them
