@@ -930,32 +930,44 @@ fn letters_read_by_a_run_are_not_read_again_by_the_command() {
 #[test]
 fn lines_past_the_standard_canvas_limit_join_in_the_worker() {
     let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
-    let infinite_lines = || {
-        let mut s = joined_letters(false);
-        s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
-        s.execute("object.move", &json!({"dx": 0, "dy": 48, "copy": true})).unwrap();
-        s.execute("select.all", &json!({})).unwrap();
-        s.execute("object.move", &json!({"dx": 2.0 * crate::MAX_COORD, "dy": 0})).unwrap();
+    let text = "First line\nSecond one";
+    // Two lines of outlined type, each letter an outline of its own, past the limit of a standard canvas.
+    let far_lines = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400, "canvas": "infinite"})).unwrap();
+        let type_params = json!({"x": 40, "y": 100, "text": text, "size": 24, "font": "Source Sans 3", "style": "Regular"});
+        let id = s.execute("text.create", &type_params).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let group = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        s.execute("object.move", &json!({"dx": crate::MAX_COORD, "dy": 0})).unwrap();
         s
     };
-    for cmd in READERS {
-        let (mut here, mut away) = (infinite_lines(), infinite_lines());
-        let params = json!({"installed": false});
-        let expected = here.execute(cmd, &params).unwrap();
-        let run = run_in_loaded_fonts(&away, cmd, &json!({}));
-        assert_eq!(crate::coord_limit(), crate::MAX_COORD);
-        let found = run.search().run().unwrap();
-        assert_eq!(crate::coord_limit(), crate::MAX_COORD);
-        assert!(found.fonts_current(), "{cmd}");
-        found.hand_in(&mut away);
-        let (result, read) = readings(|| away.execute(cmd, &params).unwrap());
-        assert_eq!(read, 0, "{cmd}: the command uses the handed-in matches");
-        assert_eq!(result, expected, "{cmd}");
-        if cmd == "type.retype" {
-            assert_eq!(result["ids"].as_array().unwrap().len(), 1, "{result}");
-            assert_eq!(result["texts"], json!(["do\ndo"]), "{result}");
-        }
-    }
+    let (mut here, mut away) = (far_lines(), far_lines());
+    let params = json!({"installed": false});
+    let (expected, read) = readings(|| here.execute("type.retype", &params).unwrap());
+    assert!(read > 0, "without a run the command looks for letters to read");
+    assert_eq!(expected["texts"], json!([text]), "{expected}");
+    let run = run_in_loaded_fonts(&away, "type.retype", &json!({}));
+    // The limit decides whether these lines join: the standard one keeps them apart.
+    let work = run.search.work.as_ref().unwrap();
+    let texts_within = |limit: f64| -> Vec<String> {
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(limit);
+        let matches = work.matches(FontDb::global(), work.pieces().unwrap(), None, super::Installed::default()).unwrap();
+        let super::Matches::Type(retyped) = matches else { panic!("type.retype sets type") };
+        retyped.lines.iter().map(|l| l.text.clone()).collect()
+    };
+    assert_eq!(texts_within(crate::MAX_COORD), ["First line", "Second one"]);
+    assert_eq!(texts_within(work.content.coord_limit()), [text]);
+    // The run takes the document's limit, and leaves this thread's as it was.
+    assert_eq!(crate::coord_limit(), crate::MAX_COORD);
+    let found = run.search().run().unwrap();
+    assert_eq!(crate::coord_limit(), crate::MAX_COORD);
+    assert!(found.fonts_current());
+    found.hand_in(&mut away);
+    let (result, read) = readings(|| away.execute("type.retype", run.params()).unwrap());
+    assert_eq!(read, 0, "the command uses the handed-in matches");
+    assert_eq!(result, expected);
 }
 
 #[test]
@@ -980,6 +992,8 @@ fn a_cancel_while_letters_are_read_hands_nothing_over() {
 
 #[test]
 fn letters_read_for_other_content_or_params_are_read_again() {
+    // Other threads change no fonts between the two results compared.
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
     let cases = [
         ("content", "type.retype", json!({"installed": false})),
         ("tolerance", "type.retype", json!({"installed": false, "tolerance": 0.02})),
