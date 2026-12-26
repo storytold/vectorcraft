@@ -381,11 +381,27 @@ fn holds_distortion(n: &Node) -> bool {
     live_holds(n, |c| matches!(&c.kind, NodeKind::Repeat(r) if r.distorted()))
 }
 
-/// Is `n` a live object other than a placed document for which, or for an object in which, `test` holds?
+/// Is `n` a live object other than a placed document for which, or for an object that adds to the region
+/// it clips to, `test` holds? Hidden members add nothing there, and neither does what a clip group in
+/// it clips ([`clip_members`]). A blend shows steps made from hidden objects too, so each object in one
+/// counts.
 fn live_holds(n: &Node, test: fn(&Node) -> bool) -> bool {
     use std::ops::ControlFlow;
 
-    vectorcraft_doc::live::is_live(n) && n.try_walk(&mut |c| if test(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+    fn holds(n: &Node, test: fn(&Node) -> bool) -> bool {
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            return n.try_walk(&mut |c| if test(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+        }
+        if test(n) {
+            return true;
+        }
+        if vectorcraft_doc::live::is_live(n) {
+            return n.children().into_iter().flatten().any(|c| c.visible && holds(c, test));
+        }
+        clip_members(n).any(|(_, c)| holds(c, test))
+    }
+
+    vectorcraft_doc::live::is_live(n) && holds(n, test)
 }
 
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
@@ -651,13 +667,17 @@ fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node>
     Some(art)
 }
 
-/// Give the topmost visible path, compound path or compound shape in `art` the fills and strokes
-/// `items`. Returns whether there is one.
+/// Give the topmost visible path or compound path with points, or compound shape, in `art` the fills
+/// and strokes `items`. Returns whether there is one.
 fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
     if !art.visible || art.extras().raised_copy {
         return false;
     }
-    if matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || art.is_compound_shape() {
+    let path = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+    if path && crate::group::has_no_points(art) {
+        return false;
+    }
+    if path || art.is_compound_shape() {
         art.appearance.items = items.to_vec();
         return true;
     }
@@ -703,7 +723,7 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
     }
     let mut top = match &art.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
-            if !art.appearance.items.iter().any(crate::paints) {
+            if !shows_paint(art) {
                 return None;
             }
             let mut top = art.clone();
@@ -724,6 +744,11 @@ fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node
     Some(top)
 }
 
+/// Does path or compound path `n` have points and a fill or stroke that paints?
+fn shows_paint(n: &Node) -> bool {
+    !crate::group::has_no_points(n) && n.appearance.items.iter().any(crate::paints)
+}
+
 /// Is the topmost visible object that paints in `n`, or in what it is made of, type? `None` when
 /// nothing in it paints.
 fn type_on_top(n: &Node) -> Option<bool> {
@@ -731,8 +756,8 @@ fn type_on_top(n: &Node) -> Option<bool> {
         return None;
     }
     match &n.kind {
-        NodeKind::Text(_) => Some(true),
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(crate::paints).then_some(false),
+        NodeKind::Text(_) => topmost_paint(n, Default::default()).is_some().then_some(true),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => shows_paint(n).then_some(false),
         NodeKind::Mesh(_) => Some(false),
         _ => n.children()?.iter().rev().find_map(|c| type_on_top(c)),
     }

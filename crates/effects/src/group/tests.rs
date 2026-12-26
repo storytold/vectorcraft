@@ -4363,6 +4363,25 @@ fn the_shape_of_a_live_clipping_path_has_the_paint_of_its_topmost_object() {
     }
 }
 
+/// A path or compound path without points on top in a live clipping path shows nothing, so the shape has
+/// the fill and the opacity of the square below it.
+#[test]
+fn a_path_without_points_gives_a_live_clipping_path_no_paint() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let bare = Node::path(NodeId(2), PathData::default(), Appearance::basic(Paint::solid(red), Paint::None, 0.0));
+    let mut compound = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(bare.clone())], rule: FillRule::NonZero });
+    compound.appearance = bare.appearance.clone();
+    for (what, top) in [("path", bare), ("compound path", compound)] {
+        let mut square = square_at_100();
+        square.opacity = 0.5;
+        let clip = one_cell(Node::group(NodeId(4), vec![Arc::new(square), Arc::new(top)]));
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+        assert_eq!((fill, shape.opacity), (Some(&Paint::solid(Color::BLACK)), 0.5), "{what}");
+    }
+}
+
 /// The shape of a repeat of type that clips has the opacity and blend mode of the type, and the opacity
 /// of a repeat around it.
 #[test]
@@ -4417,34 +4436,93 @@ fn the_shape_of_a_live_clipping_path_has_the_effects_that_the_canvas_applies() {
     }
 }
 
-/// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
-/// envelope bends without paint there. So has that of a repeat of the envelope.
-#[test]
-fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
+/// An arc envelope of `square` with 60 pt type in front of it that has the fill `fill` and no stroke.
+fn envelope_of_type_over(square: Node, fill: Paint) -> Node {
     use vectorcraft_doc::{EnvelopeKind, live};
-    if skip_without_craft_fonts() {
-        return;
-    }
-    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
     let mut text = TextObject::point(Point::new(120.0, 180.0), "HH", CharStyle::default());
     for r in &mut text.runs {
-        (r.style.size, r.style.fill) = (60.0, blue.clone());
+        (r.style.size, r.style.fill, r.style.stroke) = (60.0, fill.clone(), Paint::None);
     }
     let envelope = NodeKind::Envelope {
-        content: vec![Arc::new(square_at_100()), Arc::new(Node::new(NodeId(31), NodeKind::Text(Box::new(text))))],
+        content: vec![Arc::new(square), Arc::new(Node::new(NodeId(31), NodeKind::Text(Box::new(text))))],
         kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET }),
         fidelity: 50.0,
         editing: false,
         options: Default::default(),
         frame: Box::new(craft_geom::Affine::IDENTITY),
     };
-    let envelope = Node::new(NodeId(42), envelope);
+    Node::new(NodeId(42), envelope)
+}
+
+/// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
+/// envelope bends without paint there. So has that of a repeat of the envelope.
+#[test]
+fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let envelope = envelope_of_type_over(square_at_100(), blue.clone());
     for (what, clip) in [("envelope", envelope.clone()), ("repeat", one_cell(envelope))] {
         let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
         let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
         let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
         assert_eq!(fill, Some(&blue), "{what}");
     }
+}
+
+/// Type without paint on top in a clipping envelope does not stand for the art below it: the shape has
+/// the fill, the opacity and the blend mode of the square there.
+#[test]
+fn unpainted_type_on_top_in_a_clipping_envelope_leaves_the_look_of_the_art_below() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut square = square_at_100();
+    (square.opacity, square.blend) = (0.5, BlendMode::Multiply);
+    let clip = with_effect(envelope_of_type_over(square, Paint::None), offset_10());
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let [shape, _] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(shape.appearance.items.iter().any(|i| i.is_fill() && paints(i)), "the fill of the square");
+    assert_eq!((shape.opacity, shape.blend), (0.5, BlendMode::Multiply));
+}
+
+/// A Distorted Repeater that adds nothing to a clipping path, as it is hidden or a clip group in the
+/// path clips it, does not change the region: the Intertwine clips by its square without that square's
+/// own Offset Path, as it does without the Repeater.
+#[test]
+fn a_distorted_repeater_that_adds_nothing_to_a_clipping_path_leaves_its_region() {
+    let square = || Arc::new(with_effect(square_at_100(), offset_10()));
+    let woven = |children| Node::new(NodeId(40), NodeKind::Intertwine { children });
+    let mut hidden = distorted_repeater(true);
+    hidden.visible = false;
+    let inside = Node::path(NodeId(41), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), black());
+    let clipped = NodeKind::Group { children: vec![Arc::new(inside), Arc::new(distorted_repeater(true))], clip: true };
+    let (area, want) = clipped_region(&woven(vec![square()]));
+    assert!(near(want, Rect::new(100.0, 100.0, 200.0, 200.0)), "{want:?}");
+    for (what, other) in [("hidden", hidden), ("clipped", Node::new(NodeId(42), clipped))] {
+        let (made, drawn) = clipped_region(&woven(vec![square(), Arc::new(other)]));
+        assert!(near(drawn, want) && (made - area).abs() < 1e-3, "{what}: {drawn:?}, area {made}");
+    }
+}
+
+/// A blend shows the steps made from a hidden Distorted Repeater, so as a clipping path it clips by
+/// them with the effects of the Repeater's boundary, which move them to the right.
+#[test]
+fn the_steps_of_a_hidden_distorted_repeater_clip_with_its_boundarys_effects() {
+    let left = |distorted: bool| {
+        let mut hidden = distorted_repeater(true);
+        hidden.visible = false;
+        let NodeKind::Repeat(spec) = &mut hidden.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        let far = Node::path(NodeId(41), shapes::rectangle(Rect::new(1000.0, 0.0, 1100.0, 100.0)), black());
+        let steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(far)], spec: Box::new(steps) };
+        clipped_region(&Node::new(NodeId(40), blend)).1.x0
+    };
+    let (moved, plain) = (left(true), left(false));
+    assert!(moved > plain + 1.0, "{moved}, not past {plain}");
 }
 
 /// A Repeater of a 10 pt square whose boundary, a 100 pt square at the origin, moves the copies 20 pt
@@ -7791,6 +7869,39 @@ fn a_member_without_points_is_charged_to_a_placement_once() {
     }
 }
 
+/// A compound shape with an effect of its own that takes part in an operation inside a group with an
+/// effect charges a bounded placement for its symbol art once. When its area is empty, the look at
+/// whether it had geometry charges nothing more.
+#[test]
+fn an_empty_compound_shape_operand_is_charged_to_a_placement_once() {
+    use vectorcraft_doc::live::with_placement_work;
+
+    let doc = doc_with_symbols(vec![("s", Node::path(NodeId(1), PathData::default(), black()))]);
+    let mut shape = Node::group(NodeId(10), vec![Arc::new(instance_of(2, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    let shape = with_effect(shape, effect("distort.transform", serde_json::json!({"moveH": 20})));
+    let cost = |evaluate: &dyn Fn()| {
+        let mut left = 1000;
+        let made = with_placement_work(&mut left, || {
+            evaluate();
+            ((), 0)
+        });
+        assert!(made.is_some(), "there is room");
+        1000 - left
+    };
+    let once = cost(&|| {
+        let area = compound_shape_area(Some(&doc), &shape, Some(&|n: &Node| member_art(Some(&doc), n)));
+        assert!(area.is_some_and(|area| area.is_empty()), "the shape has no area");
+    });
+    assert!(once > 0, "the art is charged");
+    let taken = cost(&|| {
+        let _operand = OperandArt::enter();
+        let art = compound_shape_operand(Some(&doc), &shape).expect("the shape takes part");
+        assert!(art.children().is_some_and(|ch| ch.is_empty()) && !art.extras().drawn_object, "without an area or a mark");
+    });
+    assert_eq!(taken, once, "the art is charged once");
+}
+
 /// Once a compound shape has no room left for symbol art, it places no more of it to look at whether a
 /// member had geometry, and it has no area.
 #[test]
@@ -7952,6 +8063,25 @@ fn a_compound_shapes_transform_turns_its_fills_shadow() {
         Some(crate::RasterFx::DropShadow { dx, dy, .. }) => assert!(dx.abs() < 1e-9 && (dy + 10.0).abs() < 1e-9, "{dx} {dy}"),
         other => panic!("expected a drop shadow, got {other:?}"),
     }
+}
+
+/// A caller's room for symbol art covers all the instances in a compound shape. An instance past it
+/// refuses the whole area, instead of being left out of it, and the art made is counted.
+#[test]
+fn a_compound_shapes_symbol_art_is_held_to_the_callers_room() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = |y: f64| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf }))
+    };
+    let mut shape = Node::group(NodeId(0), vec![instance(0.0), instance(50.0)]);
+    shape.extras_mut().compound_shape = true;
+    let (area, made) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 1600.0).abs() < 0.01);
+    assert!(made >= 16, "the squares of both instances count: {made}");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 13).is_none(), "the second instance has no room");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 0).is_none(), "neither has room");
 }
 
 /// A compound shape draws the area its members' modes make, one unpainted path that its own
@@ -8208,9 +8338,45 @@ fn unpainted_paths_still_cut_beside_a_compound_shape_under_the_effect_of_a_group
     }
 }
 
+/// While an export bakes a clipping path, a symbol instance in a compound shape adds nothing to the
+/// shape's area, also when the group around the shape has an effect. Anywhere else it adds its art.
+#[test]
+fn an_instance_in_a_compound_shape_adds_nothing_to_an_exported_clipping_path_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(instance_of(7, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let hook = |c: &Node| member_art(Some(&doc), c);
+    for (clipping, want) in [(true, Rect::new(3.0, 0.0, 13.0, 10.0)), (false, Rect::new(3.0, 0.0, 203.0, 200.0))] {
+        let leaves = crate::bake::with_clipping_path(clipping, || member_leaves(Some(&doc), &moved, Some(&hook)));
+        assert_eq!(leaves.len(), 1, "clipping path: {clipping}");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!(near(b, want), "clipping path: {clipping}, {b:?}");
+    }
+}
+
+/// A compound shape past the budget in a group with an effect is drawn as its members, and the image
+/// that the refused area drew gives its room back: with room for the art of one image, the image takes
+/// its effect.
+#[test]
+fn the_image_of_a_refused_compound_area_gives_its_room_back_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![]);
+    let inner = with_effect(Node::group(NodeId(5), vec![Arc::new(with_effect(image_node(6), offset_10()))]), scaled(50.0));
+    // 200 squares in one place overlap in 19,900 pairs.
+    let squares = (100..300).map(|id| sq(id, 0.0, Color::BLACK));
+    let mut shape = Node::group(NodeId(10), std::iter::once(Arc::new(inner)).chain(squares).collect());
+    shape.extras_mut().compound_shape = true;
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    assert!(compound_shape_area(Some(&doc), &shape, Some(&hook)).is_none());
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let art = starting_with_placed_room(room_for_one_image(), || shape_art(Some(&doc), &moved, Some(&hook))).unwrap();
+    assert_eq!(images_and_effects(&art), (1, 0));
+}
+
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
 /// shape a box. One past the budget takes part as its members, each with its own effect applied before
-/// the one of the group, and its own fill adds nothing.
+/// the one of the group, and its own fill adds nothing, also with a Pathfinder effect of its own.
 #[test]
 fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     let mut apart = (*sq(2, 30.0, Color::BLACK)).clone();
@@ -8231,12 +8397,16 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
-    let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
-    assert_eq!(leaves.len(), 200);
-    for leaf in &leaves {
-        // 10 pt, offset by 10 pt on each side and then halved.
-        let b = leaf.geometric_bounds().unwrap();
-        assert!((b.width() - 15.0).abs() < 1e-3, "{:?}: {b:?}", leaf.id);
+    let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    for many in [many, divided] {
+        let own = many.appearance.effects.clone();
+        let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
+        assert_eq!(leaves.len(), 200, "{own:?}");
+        for leaf in &leaves {
+            // 10 pt, offset by 10 pt on each side and then halved.
+            let b = leaf.geometric_bounds().unwrap();
+            assert!((b.width() - 15.0).abs() < 1e-3, "{own:?}, {:?}: {b:?}", leaf.id);
+        }
     }
 }
 

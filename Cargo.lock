@@ -5378,8 +5378,7 @@ dependencies = [
 [[package]]
 name = "kurbo"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
+source = "git+https://github.com/storytold/craft-libs?rev=6926e53df1306a0a733dc0e894e144c62ea498c6#6926e53df1306a0a733dc0e894e144c62ea498c6"
 dependencies = [
  "arrayvec",
  "euclid",
