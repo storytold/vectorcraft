@@ -12,12 +12,7 @@ use crate::dialogs::color_picker;
 use crate::dialogs::script_run::{self, CLOSE_KIND, CloseQuestion, NOTICE_KIND, ScriptNotice};
 use crate::{VectorcraftApp, menus, script_runs};
 
-pub(super) fn app() -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    app
-}
+include!("../tests/support/tests/script_dialogs.rs");
 
 fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()

@@ -6,6 +6,7 @@ use vectorcraft_doc::NodeKind;
 use super::*;
 use crate::cmd::parse_range;
 
+include!("../../../../engine/src/tests/support/cmd/fileio/exif_block.rs");
 include!("../../../../engine/src/tests/support/cmd/fileio/tests.rs");
 
 fn open(s: &mut Session, name: &str, bytes: &[u8]) -> Value {
