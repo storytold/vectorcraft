@@ -1,10 +1,11 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
-use super::state::{Builder, touches};
+use super::state::{Builder, OutlinedLines, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
@@ -20,6 +21,9 @@ pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
 
 /// The name of the paths text imports as.
 pub(super) const TEXT_OUTLINES: &str = "<Text Outlines>";
+
+/// The name of the paths the lines round text import as, where no stroke of one weight draws them.
+pub(super) const TEXT_LINE_OUTLINES: &str = "<Text Stroke Outlines>";
 
 /// A page whose overprint (ISO 32000-1 §8.6.7) is left out rather than given to the wrong objects.
 pub(super) const OVERPRINT_UNREAD: &str = "the overprint of a page's objects couldn't be read: they knock out";
@@ -41,7 +45,8 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB).
+/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
+/// are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -50,6 +55,20 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 /// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
+
+/// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
+pub(super) const GLYPHS_PARTED: &str =
+    "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
+
+/// Warning: the objects of a see-through group over other art of its knockout group became elements of
+/// that group.
+pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
+     its objects hide each other where they overlap";
+
+/// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
+/// overlap.
+pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
+     some that overlap hide each other where they are see-through";
 
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
@@ -314,9 +333,16 @@ pub fn is_inks_note(note: &str) -> bool {
     note == MIXED_INKS_NOTE || note == STOP_INKS_NOTE
 }
 
-/// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`)?
+/// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`), or the outline of
+/// their line ([`is_glyph_line_outlines`])?
 pub fn is_glyph_outlines(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_OUTLINES)
+    matches!(n.kind, NodeKind::Path { .. }) && (n.name.as_deref() == Some(TEXT_OUTLINES) || is_glyph_line_outlines(n))
+}
+
+/// Is `n` the outline of the line round glyphs kept as outlines, filled in place of a stroke (a path
+/// the import names `<Text Stroke Outlines>`)?
+pub fn is_glyph_line_outlines(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_LINE_OUTLINES)
 }
 
 /// Does `doc` hold glyphs kept as outlines ([`is_glyph_outlines`])?
@@ -471,10 +497,12 @@ fn read_opened(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
     b.warnings = notes;
+    b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
@@ -534,11 +562,19 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        // The see-through text is matched to the paths drawn too, when what the walk found of it
+        // depends on the path after it: the interpreter leaves out some paths the walk counts, as of
+        // a shading it can't read.
+        let varies = scan.see_through_text_varies();
+        let count = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let drawn = (tied || placed || varies).then(count).flatten();
+        let counted = (tied || placed) && drawn == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
         }
+        // Without a count the page's see-through text is told as one, the same as before each path.
+        scan.match_see_through_text(drawn);
         if route {
             let mut seen = HashSet::new();
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
@@ -568,7 +604,7 @@ fn read_opened(
             for (_, art) in &mut parts {
                 art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
             }
-            parts.retain(|(_, art)| !art.is_empty());
+            parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
         // Viewers show a page through its crop box, so art reaching past it (a mock-up backdrop
         // around the page, say) never showed. A clip to the page box that the file states is
@@ -598,7 +634,7 @@ fn read_opened(
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
         if opts.crop == CropTo::Bounding
-            && let Some(art) = shown_bounds(&children)
+            && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
@@ -673,7 +709,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines, &b.pages);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages, &b.outlined_lines);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -746,10 +782,13 @@ fn read_opened(
 fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) {
     let layered = parts.iter().any(|(g, _)| g.is_some());
     let Some((None, art)) = parts.first_mut() else { return };
-    // Not a spot colour: a white ink is art.
+    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline, and
+    // one that isolates its blending.
     let fill = art.first().is_some_and(|n| {
         layered
+            && n.name.as_deref() != Some(STROKED_FILL)
             && n.blend == BlendMode::Normal
+            && !n.isolate
             && white_cover(n, page)
             && n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Solid { swatch: None, .. }))
             && n.geometric_bounds().is_some_and(|b| contains(page.inflate(0.5, 0.5), b))
@@ -763,12 +802,13 @@ fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) 
 }
 
 /// Union of the geometric bounds of `nodes`, without the clip groups in them whose clip has no area,
-/// which show none of their art.
-fn shown_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
+/// which show none of their art. The outline of a line (`outlined`) is measured by the path the line
+/// goes along, as a stroke is.
+fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
     let bounds = nodes.iter().filter_map(|n| match &n.kind {
-        NodeKind::Group { children, clip: false } => shown_bounds(children),
+        NodeKind::Group { children, clip: false } => shown_bounds(children, outlined),
         NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
-        _ => n.geometric_bounds(),
+        _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| along.bounding_box())),
     });
     bounds.reduce(|a, b| a.union(b))
 }
@@ -778,7 +818,7 @@ fn is_only_text(nodes: &[Arc<Node>]) -> bool {
     fn walk(nodes: &[Arc<Node>], text: &mut bool) -> bool {
         nodes.iter().all(|n| match &n.kind {
             NodeKind::Path { clipping: true, .. } => true,
-            NodeKind::Path { .. } if n.name.as_deref() == Some(TEXT_OUTLINES) => {
+            NodeKind::Path { .. } if is_glyph_outlines(n) => {
                 *text = true;
                 true
             }
@@ -868,6 +908,54 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     }
 }
 
+/// Mask art that several objects use, by its address: as it was read, and moved. The first is kept so
+/// that no other art gets its address.
+type MovedMasks = HashMap<*const Node, (Arc<Node>, Arc<Node>)>;
+
+/// Moves `n` by `shift` with its masks, which imported objects are all linked to. Mask art that several
+/// objects use ([`Builder::fresh_mask`]) is moved once, and they still share it.
+fn shift_art(n: &mut Arc<Node>, shift: Affine, moved: &mut MovedMasks) {
+    let n = Arc::make_mut(n);
+    shift_masks(n, shift, moved);
+    n.transform(shift, false);
+    link_masks(n);
+}
+
+/// Moves the masks of `n` and of the objects in it by `shift`, and unlinks them, so that they stay there
+/// when `n` moves.
+fn shift_masks(n: &mut Node, shift: Affine, moved: &mut MovedMasks) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        if Arc::strong_count(&m.art) == 1 {
+            shift_art(&mut m.art, shift, moved);
+        } else {
+            let read = Arc::clone(&m.art);
+            m.art = match moved.get(&Arc::as_ptr(&read)) {
+                Some((_, art)) => Arc::clone(art),
+                None => {
+                    let mut art = Arc::clone(&read);
+                    shift_art(&mut art, shift, moved);
+                    moved.insert(Arc::as_ptr(&read), (read, Arc::clone(&art)));
+                    art
+                }
+            };
+        }
+        m.linked = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        shift_masks(Arc::make_mut(c), shift, moved);
+    }
+}
+
+/// Links the masks of `n` and of the objects in it again ([`shift_masks`]).
+fn link_masks(n: &mut Node) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        m.linked = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        link_masks(Arc::make_mut(c));
+    }
+}
+
 /// Moves a `.ai` page's art (`art`, its bounds) right until it clears the art before it (at
 /// `clear`), and its lines of type with it. Gives how far.
 fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, first_id: u64, clear: f64, art: Rect) -> f64 {
@@ -875,17 +963,19 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     let dx = Some((clear - art.x0).max(0.0)).filter(|dx| dx.is_finite()).unwrap_or(0.0);
     if dx > 0.0 {
         let shift = Affine::translate((dx, 0.0));
+        let mut moved = MovedMasks::new();
         for (_, v) in parts.iter_mut() {
             for n in v.iter_mut() {
-                Arc::make_mut(n).transform(shift, false);
+                shift_art(n, shift, &mut moved);
             }
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for facts in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).map(|(_, facts)| facts) {
-            for ink in &mut facts.ink {
-                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
-            }
+        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
+            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        }
+        for (_, (along, _)) in b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            along.apply_affine(shift);
         }
     }
     dx
@@ -929,6 +1019,45 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+    }
+
+    /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
+    /// shared afterwards. A copy of its own moves as well.
+    #[test]
+    fn a_page_moves_mask_art_that_its_objects_share_once() {
+        use craft_geom::PathData;
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+        let square = |id: u64| {
+            let path = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1));
+            Node::path(NodeId(id), path, Appearance::default())
+        };
+        let masked = |id: u64, art: &Arc<Node>| {
+            let mut n = square(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::clone(art), ..OpacityMask::new(square(0), true) }));
+            Arc::new(n)
+        };
+        let inner = Arc::new(square(1));
+        let shared = Arc::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]));
+        let own = Arc::new(square(5));
+        let page = vec![masked(6, &shared), Arc::new(Node::group(NodeId(7), vec![masked(8, &shared)])), masked(9, &own)];
+        drop(own);
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(10, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        let mut parts = [(None, page)];
+        assert_eq!(shift_ai_page(&mut parts, &mut b, 0, 30.0, Rect::new(0.0, 0.0, 10.0, 10.0)), 30.0);
+        let [(_, art)] = parts;
+        let mask = |n: &Arc<Node>| n.extras().mask.as_deref().cloned().unwrap();
+        let first = |n: &Arc<Node>| n.children().and_then(|c| c.first()).cloned().unwrap();
+        let (a, b, c) = (mask(&art[0]), mask(&first(&art[1])), mask(&art[2]));
+        assert!(Arc::ptr_eq(&a.art, &b.art), "one art for both objects");
+        let (x, y) = (mask(&a.art.children().unwrap()[0]), mask(&a.art.children().unwrap()[1]));
+        assert!(Arc::ptr_eq(&x.art, &y.art), "one art for both objects of the mask");
+        let to = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+        for (what, n) in [("object", &art[0]), ("mask", &a.art), ("mask in the mask", &x.art), ("mask of its own", &c.art)] {
+            assert_eq!(n.geometric_bounds(), to, "{what}");
+        }
+        assert!([a, b, c, x, y].iter().all(|m| m.linked));
+        assert_eq!(shared.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "the art read stays");
     }
 
     #[test]

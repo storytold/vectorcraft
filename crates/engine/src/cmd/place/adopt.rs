@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol, name_template_sources};
+pub(super) use vectorcraft_engine_art::each_mut;
+use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -18,19 +20,6 @@ use super::super::clipboard::resources::{numbered_swatch_copy, numbered_swatch_n
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::links::{SpotPlates, document_plate_usage, mapped_plate_names, rename_image_plates};
 use super::unique_name;
-
-/// Visit `n` and every descendant (children and opacity-mask art) mutably.
-pub(super) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
-    f(n);
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        each_mut(Arc::make_mut(&mut m.art), f);
-    }
-    if let Some(ch) = n.children_mut() {
-        for c in ch {
-            each_mut(Arc::make_mut(c), f);
-        }
-    }
-}
 
 /// A reference from art to a document resource.
 enum Ref<'a> {
@@ -298,43 +287,93 @@ fn count_name() {
 /// `n` as `dst` would copy it in ([`Document::reid`]), with the ids a document of its own gives it:
 /// art copied in once, which differs from the file's only in its ids, compares equal to the file's.
 fn canon(dst: &Document, n: &Node) -> Node {
+    let mut canonical = canon_document(dst, [n]).reid(n);
+    clear_layout_caches(&mut canonical);
+    canonical
+}
+
+/// The art `parts` of one definition as [`canon`] gives it, with its connectors attached to the
+/// objects among them ([`Document::reid_connector_parts`]), as `dst` copies symbol and pattern art in.
+fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> Vec<Node> {
+    let mut canonical = canon_document(dst, parts.iter().map(|n| &**n)).reid_connector_parts(parts);
+    canonical.iter_mut().for_each(clear_layout_caches);
+    canonical
+}
+
+/// The document that [`canon`] copies `parts` into: it has the images of `dst` that decide the keys
+/// of the pixels they carry.
+fn canon_document<'a>(dst: &Document, parts: impl IntoIterator<Item = &'a Node>) -> Document {
     let mut own = Document::new(0.0, 0.0);
     // Pixels the art carries take a key `dst` doesn't use for other pixels, as they do in `dst`.
     let mut keys = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        if let NodeKind::Image(im) = &c.kind
-            && im.pixels.is_some()
-        {
-            keys.push(im.key.clone());
-        }
-    });
+    for n in parts {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::Image(im) = &c.kind
+                && im.pixels.is_some()
+            {
+                keys.push(im.key.clone());
+            }
+        });
+    }
     for (k, blob) in &dst.images {
         if keys.iter().any(|key| k == key || k.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('-'))) {
             own.images.insert(k.clone(), blob.clone());
         }
     }
-    let mut canonical = own.reid(n);
-    // Derived layout caches do not define the stored art's resource identity.
-    each_mut(&mut canonical, &mut |node| {
+    own
+}
+
+/// Derived layout caches do not define the stored art's resource identity.
+fn clear_layout_caches(art: &mut Node) {
+    each_mut(art, &mut |node| {
         if let NodeKind::Text(text) = &mut node.kind {
             text.cached_bounds = None;
             text.cached_baselines.clear();
             text.cached_ink = None;
+            text.cached_fit = None;
         }
     });
-    canonical
 }
 
-/// Do symbols `a` and `b` draw the same, whatever ids their art has ([`canon`])?
-fn same_symbol(dst: &Document, a: &Symbol, b: &Symbol) -> bool {
-    let own = |s: &Symbol| Symbol { art: Arc::new(canon(dst, &s.art)), ..s.clone() };
-    own(a) == own(b)
+/// [`canon`] of `dst`'s own art `n`, with the names that art to place has already got for the sources
+/// of its Template Repeaters that draw a variant ([`super::symbols::fit`]).
+fn canon_own(dst: &Document, n: &Node) -> Node {
+    let mut own = canon(dst, n);
+    name_template_sources(&mut own, &|name| dst.variant_base(name));
+    own
 }
 
-/// Do patterns `a` and `b` draw the same, whatever ids their art has ([`canon`])?
-fn same_pattern(dst: &Document, a: &PatternDef, b: &PatternDef) -> bool {
+/// Is the definition art `ours` of `dst` the art `theirs` to place, whatever ids they have
+/// ([`canon_linked`]), with the names that [`canon_own`] gives `ours`?
+fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    if ours.len() != theirs.len() {
+        return false;
+    }
+    let mut own = canon_linked(dst, ours);
+    own.iter_mut().for_each(|n| name_template_sources(n, &|name| dst.variant_base(name)));
+    own == canon_linked(dst, theirs)
+}
+
+/// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
+fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
+    let Symbol { name, art, dynamic } = ours;
+    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, std::slice::from_ref(art), std::slice::from_ref(&theirs.art))
+}
+
+/// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
+fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(a) == bare(b) && a.art.len() == b.art.len() && a.art.iter().zip(&b.art).all(|(x, y)| canon(dst, x) == canon(dst, y))
+    bare(ours) == bare(theirs) && same_art(dst, &ours.art, &theirs.art)
+}
+
+/// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
+/// got ([`canon_own`])?
+fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
+    let mut named = ours.clone();
+    brush_art(&mut named).into_iter().for_each(|n| name_template_sources(n, &|name| dst.variant_base(name)));
+    named == *theirs
 }
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches) gives
@@ -536,7 +575,7 @@ fn reusable_name(
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
                 for art in brush_art(&mut normalized) {
-                    *art = canon(dst, art);
+                    *art = canon_own(dst, art);
                 }
                 normalized == incoming
             })
@@ -1182,8 +1221,9 @@ fn map_renamed_raster_keys(
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
-/// `nodes` at the names they got. → the keys of images and placed documents that changed, each with
-/// its new one.
+/// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
+/// planes ([`leave_planes`]). → the keys of images and placed documents that changed, each with its
+/// new one.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
@@ -1242,7 +1282,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     };
     let dst_brushes = vectorcraft_brush::library(dst);
     let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
-    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
+    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| same_brush(dst, a, b) && !moves_art(b));
     // Likewise a symbol, pattern or brush whose art uses a resource that moves isn't the
     // document's of that name: it is copied under a free name, which can move what uses it in turn.
     loop {
@@ -1303,7 +1343,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
-            def.art = Arc::new(dst.reid(&def.art));
+            def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -1313,8 +1353,8 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             def.name = new.to_string();
             for a in &mut def.art {
                 refs(Arc::make_mut(a), &mut rename);
-                *a = Arc::new(dst.reid(a));
             }
+            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }
@@ -1336,7 +1376,20 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst.swatches.push(w);
         }
     }
+    leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
+}
+
+/// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as
+/// Release with Perspective does.
+pub(crate) fn leave_planes(nodes: &mut [Node]) {
+    for n in nodes {
+        each_mut(n, &mut |n| {
+            if attachment(n).is_some() {
+                release(n);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

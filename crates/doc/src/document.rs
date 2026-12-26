@@ -113,6 +113,7 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            unresolved_fonts: _,
             plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
@@ -123,6 +124,7 @@ impl Document {
             open_fills_hidden: _,
             inline_cycles: _,
             mounted_art: _,
+            link_given: _,
             prepared_placed: _,
             editable_read: _,
             placed_preview_keys: _,
@@ -368,6 +370,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            unresolved_fonts: Default::default(),
             plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
@@ -378,6 +381,7 @@ impl Document {
             open_fills_hidden: false,
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
             placed_preview_keys: Default::default(),
@@ -400,6 +404,20 @@ impl Document {
         id
     }
 
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
+    }
+
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
     }
@@ -407,6 +425,12 @@ impl Document {
     /// Makes the next id at least `id`, so ids below it are not given out again.
     pub fn raise_next_id(&mut self, id: u64) {
         self.next_id = self.next_id.max(id);
+    }
+
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
     }
 
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give

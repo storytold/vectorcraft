@@ -13,7 +13,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new() })
+    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new(), blanks: HashMap::new() })
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {

@@ -15,7 +15,9 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included. A layer's or group's `pathItems` list the paths directly in
 //!   it, topmost first, and make their paths on top of its contents; a layer or group that is hidden
-//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`].
+//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`], and a
+//!   group that takes no new art ([`refuses_art`]) throws, with nothing made. A compound path and a
+//!   compound shape take the path as a new member.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
@@ -28,6 +30,12 @@
 //!   fill or stroke only.
 //! - `closed` is true when every subpath of the path is closed, and assigning it opens or closes
 //!   them all.
+//! - `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE`
+//!   otherwise, on a path with no area too. Assigning the other value reverses every subpath, so a
+//!   path with no area reverses each time it is assigned `NEGATIVE` and still reads `POSITIVE`. A
+//!   path that is the same reversed is left as it is.
+//!   Assigning a guide the value it does not have throws an error that says it is not available yet,
+//!   or a `Cannot edit` error while guides are locked.
 //! - `pathItems.add()` and the shape creators make their path on top of the active layer (a layer's
 //!   or group's: on top of its contents), whatever the drawing mode, painted as new art is; `add()` makes a path with no points. `filled` and `stroked` set to true give a path with no fill or stroke new art's fill or
 //!   stroke (solid, gradient or pattern), or black when new art has none. `PathPoints.add()` adds
@@ -35,10 +43,11 @@
 //!   Removing the last points leaves the path, with no points.
 //! - A point whose index is past the end of its path throws `Stale path point`, and so does a
 //!   point read before the run removed a point of its path or replaced its points
-//!   (`PathPoint.remove()`, `PathPoints.removeAll()`, `setEntirePath`), or before anything other
-//!   than the object model changed the path's points (a command run with `vc.run`, such as
-//!   `path.setAnchors`, `object.move` or `edit.undo`). Points stay valid through the object
-//!   model's other changes to the path or to an object that holds it, such as `translate()`.
+//!   (`PathPoint.remove()`, `PathPoints.removeAll()`, `setEntirePath`) or reversed them
+//!   (`polarity`), or before anything other than the object model changed the path's points (a
+//!   command run with `vc.run`, such as `path.setAnchors`, `object.move` or `edit.undo`). Points
+//!   stay valid through the object model's other changes to the path or to an object that holds
+//!   it, such as `translate()`.
 //! - Shape creators take sizes and radii that are finite and not negative; `sides` is a whole
 //!   number from 3 to 1000 and `points` one from 2 to 1000. `inscribed` true throws an error that
 //!   says it is not available yet. `rotateAbout` and `scaleAbout` default to
@@ -61,7 +70,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect, Vec2};
+use kurbo::ParamCurveArea;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
@@ -75,7 +85,8 @@ use super::{
     point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::appearance_owner;
-use crate::{DocState, NodeId, NodeKind};
+use crate::cmd::create::refuses_art;
+use crate::{DocState, Document, NodeId, NodeKind};
 
 /// The error of a point whose index is past the end of its path, or that was read before the run
 /// removed or replaced points of its path.
@@ -469,10 +480,16 @@ fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
     st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
 }
 
-/// Runs a path creation command with its layer placement recorded.
-fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+/// Runs the path creation command `id` in `doc` with its place recorded: `memberOf` or `parent` names
+/// `container` ([`takes_members`]), and without one `onLayer` names [`new_path_layer`].
+fn drawing_in(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
     let mut params = params.clone();
-    params["onLayer"] = json!(parent.map(|p| p.0));
+    let (key, place) = with_doc(h, doc, |_, st| match container {
+        Some(c) if takes_members(&st.doc, c) => ("memberOf", Some(c)),
+        Some(c) => ("parent", Some(c)),
+        None => ("onLayer", new_path_layer(st)),
+    });
+    params[key] = json!(place.map(|p| p.0));
     super::command_value(h, id, &params)
 }
 
@@ -934,60 +951,53 @@ pub(super) fn is_live_paint_group(st: &DocState, id: NodeId) -> bool {
     st.doc.node(id).is_some_and(vectorcraft_tools::builder::is_live_paint)
 }
 
-/// Runs `make`, which makes a path in `doc` on top of the current layer and gives its id, with the
-/// selection and the current layer kept. With a layer or group `container`, the container's layer
-/// is the current one while `make` runs (`layer.setCurrent`, not an undo step), and a path made
-/// outside the container then moves on top of its contents in the same step; a container that is
-/// hidden or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`]
-/// before anything is made, and a Live Paint group throws [`LIVE_PAINT_CONTAINER`]. → the new path.
-fn make_in(
-    h: &super::Host,
-    doc: Doc,
-    container: Option<NodeId>,
-    make: impl FnOnce(&super::Host) -> std::result::Result<NodeId, HostError>,
-) -> Answer {
+/// Whether a creation command makes a path for `container` with `memberOf` instead of `parent`, which
+/// refuses a compound path, a compound shape, a group inside one and a group on a locked artboard.
+fn takes_members(d: &Document, container: NodeId) -> bool {
+    let in_shape = || d.ancestry(container).unwrap_or_default().into_iter().any(|id| d.node(id).is_some_and(crate::doc::Node::is_compound_shape));
+    match d.node(container).map(|n| &n.kind) {
+        Some(NodeKind::Compound { .. }) => true,
+        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked) || in_shape(),
+        _ => false,
+    }
+}
+
+/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
+/// contents ([`drawing_in`]), with the new path's direction reversed when `reversed`, and keeps the
+/// selection and the current layer. One edit makes the path where it stays, so a symbol being edited
+/// never holds it beside its container. A container that is hidden or locked, or that is in a hidden
+/// or locked layer or group, throws [`CONTAINER_LOCKED`] before anything is made, a Live Paint group
+/// throws [`LIVE_PAINT_CONTAINER`], and any other group that takes no new art throws the reason
+/// ([`refuses_art`]). → the new path.
+/// Selecting the new path and putting the selection back load the selected objects' paint and
+/// stroke width into new art, so new art's paint from before, the defaults a script set included,
+/// is put back.
+fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, mut params: Value, reversed: bool) -> Answer {
     if let Some(c) = container {
-        let (open, live) = with_doc(h, doc, |_, st| (editable(&st.doc, c), is_live_paint_group(st, c)));
+        let (open, live, refused) = with_doc(h, doc, |_, st| {
+            let d = &st.doc;
+            let is_compound = d.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
+            let refused = if is_compound { None } else { refuses_art(d, c, true) };
+            (editable(d, c), is_live_paint_group(st, c), refused)
+        });
         if !open {
             return Err(HostError::Error(CONTAINER_LOCKED.into()));
         }
         if live {
             return Err(HostError::Error(LIVE_PAINT_CONTAINER.into()));
         }
+        if let Some(why) = refused {
+            return Err(HostError::Error(why));
+        }
     }
-    let made = match container {
-        // Making a path can take more than one command (a stroke, a reversal): a failure of a later
-        // one undoes the path too.
-        None => super::atomically(h, |h| on_doc(h, doc.uid, true, make))?,
-        Some(c) => super::atomically(h, |h| {
-            let id = on_doc(h, doc.uid, true, |h| {
-                command(h, "layer.setCurrent", &json!({"id": c.0, "keepRows": true}))?;
-                make(h)
-            })?;
-            super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-            Ok(id)
-        })?,
-    };
-    let s = h.session.borrow();
-    let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
-    Ok(super::item_ref(h, st, made))
-}
-
-/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
-/// contents ([`make_in`]), and reverses the new path's direction when `reversed`. → the new path.
-/// Selecting the new path and putting the selection back load the selected objects' paint and
-/// stroke width into new art, so new art's paint from before, the defaults a script set included,
-/// is put back.
-fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value, reversed: bool) -> Answer {
+    if reversed {
+        params["reversed"] = json!(true);
+    }
     keeping_paint(h, || {
-        make_in(h, doc, container, |h| {
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, id, params)?)?;
-            if reversed {
-                command(h, "path.reverse", &json!({"ids": [id.0]}))?;
-            }
-            Ok(id)
-        })
+        let made = on_doc(h, doc.uid, true, |h| made_id(&drawing_in(h, doc, container, id, &params)?))?;
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+        Ok(super::item_ref(h, st, made))
     })
 }
 
@@ -1035,7 +1045,7 @@ fn items_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let (w, ht) = (size(a, 3, None, "width")?, size(a, 4, None, "height")?);
     let reversed = flag(a, 5, "reversed")?;
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.rectangle", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The anchors of a rectangle `r` with elliptical corners of radii `rx` and `ry`, clockwise on the
@@ -1083,7 +1093,7 @@ fn items_rounded_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let reversed = flag(a, 7, "reversed")?;
     let p = corner(h, doc, left, top)?;
     let anchors: Vec<Value> = rounded(Rect::new(p.x, p.y, p.x + w, p.y + ht), rx, ry).iter().map(anchor_json).collect();
-    make(h, doc, into, "path.create", &json!({"anchors": anchors, "closed": true}), reversed)
+    make(h, doc, into, "path.create", json!({"anchors": anchors, "closed": true}), reversed)
 }
 
 /// `ellipse(top = 100, left = 100, width = 50, height = 100, reversed = false, inscribed)`.
@@ -1097,7 +1107,7 @@ fn items_ellipse(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("ellipse with inscribed true is not available yet".into()));
     }
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.ellipse", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.ellipse", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The center of a polygon or star, in document coordinates.
@@ -1114,7 +1124,7 @@ fn items_polygon(h: &super::Host, a: &[Data]) -> Answer {
     let r = size(a, 3, Some(50.0), "radius")?;
     let sides = count(a, 4, 8.0, 3.0, 1000.0, "sides")?;
     let reversed = flag(a, 5, "reversed")?;
-    make(h, doc, into, "shape.polygon", &json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
+    make(h, doc, into, "shape.polygon", json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
 }
 
 /// `star(centerX = 200, centerY = 300, radius = 50, innerRadius = 20, points = 5, reversed =
@@ -1126,33 +1136,15 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
     let r2 = size(a, 4, Some(20.0), "innerRadius")?;
     let points = count(a, 5, 5.0, 2.0, 1000.0, "points")?;
     let reversed = flag(a, 6, "reversed")?;
-    make(h, doc, into, "shape.star", &json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
+    make(h, doc, into, "shape.star", json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
 }
 
 /// `pathItems.add()`: a path with no points on top of the active layer, or of the layer's or
-/// group's contents ([`make_in`]), from `path.create` with empty path data, painted as new art.
-/// When new art has no fill and no stroke, the black stroke `path.create` gives an open path is set
-/// back to none in the same step, and new art keeps the paint it had before.
+/// group's contents ([`make`]), from `path.create` with empty path data, painted as new art. When
+/// new art has no fill and no stroke, neither has the path.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
-    let (doc, into) = items_scope(h, a)?;
-    // New art's paint is read with the document active, since activating a document can load its
-    // selection's appearance into new art. Selecting the new path loads its temporary stroke into
-    // new art, and putting the selection back does not undo that, so new art's paint from before
-    // the path is put back.
-    keeping_paint(h, || {
-        make_in(h, doc, into, |h| {
-            let unpainted = {
-                let ap = h.session.borrow().new_art();
-                ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-            };
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
-            if unpainted {
-                command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
-            }
-            Ok(id)
-        })
-    })
+    let (doc, container) = items_scope(h, a)?;
+    make(h, doc, container, "path.create", json!({"d": "", "keepUnpainted": true}), false)
 }
 
 // ---- PathItem geometry ----
@@ -1209,7 +1201,113 @@ fn path_set_evenodd(h: &super::Host, a: &[Data]) -> Answer {
 /// The area in square points: negative when the path runs counterclockwise on the page.
 fn path_area(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_path(h, item, |_, _, pd| num(pd.subpaths.iter().map(SubPath::signed_area).sum()))
+    read_path(h, item, |_, _, pd| num(area_of(pd)))
+}
+
+/// The signed area of `pd`'s subpaths together: negative when they run counterclockwise on the page.
+/// Each subpath is measured from its first point, so its rounding error does not grow with its
+/// distance from the other subpaths. An area no larger than its rounding error ([`measured_area`])
+/// is 0, so a line has no direction and does not hide another subpath's area.
+fn area_of(pd: &PathData) -> f64 {
+    let (mut area, mut rounding) = (0.0, 0.0);
+    for sp in &pd.subpaths {
+        let (own, error) = measured_area(sp);
+        if own.abs() > error {
+            area += own;
+            rounding += error;
+        }
+    }
+    if area.abs() <= rounding { 0.0 } else { area }
+}
+
+/// The signed area of `sp`, and how far rounding can put it from the exact area. An anchor out of
+/// place changes the area by the distance between the anchors beside it, and a point of a curve by
+/// the size of the curve too, so a part of the path that runs back along itself adds little however
+/// long it is. The points can have been rounded farther out, before they were moved, so each counts
+/// as at least [`crate::MAX_COORD`] from the origin.
+fn measured_area(sp: &SubPath) -> (f64, f64) {
+    let Some(first) = sp.anchors.first().map(|a| a.p) else { return (0.0, 0.0) };
+    let reach = |v: Vec2| v.x.abs().max(v.y.abs());
+    let at = |p: Point| reach(p.to_vec2()).max(crate::MAX_COORD);
+    let to_origin = Affine::translate(-first.to_vec2());
+    let near = SubPath::new(sp.anchors.iter().map(|a| a.transform(to_origin)).collect(), sp.closed);
+    let count = near.anchors.len();
+    let points = near.anchors.iter().map(|a| a.p);
+    let beside = points.clone().cycle().skip(count - 1).zip(points.cycle().skip(1));
+    let mut placed: f64 = sp.anchors.iter().zip(beside).map(|(a, (from, to))| at(a.p) * reach(to - from)).sum();
+    let (mut area, mut areas, mut products) = (0.0, 0.0, 0.0);
+    // The line that closes an open subpath ends at the origin, so it has no area here.
+    for i in 0..near.segment_count() {
+        // The triangle from the origin to the ends of the segment, and what a curve adds to it.
+        let c = near.segment(i);
+        let (start, chord) = (c.p0.to_vec2(), c.p3 - c.p0);
+        let mut own = start.cross(chord) / 2.0;
+        products += 2.0 * reach(start) * reach(chord);
+        if !near.segment_is_line(i) {
+            let size = [c.p1, c.p2, c.p3].into_iter().map(|p| reach(p - c.p0)).fold(0.0, f64::max);
+            own += (Affine::translate(-start) * c).signed_area();
+            products += 10.0 * size * size;
+            placed += 2.0 * at(sp.segment(i).p0) * size;
+        }
+        area += own;
+        areas += own.abs();
+    }
+    // A coordinate can have been rounded a few times, and adding up the segments rounds once for each.
+    (area, (2.0 * placed + products + float(count as u64) * areas) * f64::EPSILON)
+}
+
+/// `PolarityValues.NEGATIVE` while the path's `area` is negative, else `PolarityValues.POSITIVE`.
+fn path_polarity(h: &super::Host, a: &[Data]) -> Answer {
+    let item = this_path(h, a)?;
+    read_path(h, item, |_, _, pd| Data::String(if area_of(pd) < 0.0 { NEGATIVE } else { POSITIVE }.into()))
+}
+
+/// The value of `polarity` for a path whose area is negative.
+const NEGATIVE: &str = "PolarityValues.NEGATIVE";
+/// The value of `polarity` for a path whose area is not negative.
+const POSITIVE: &str = "PolarityValues.POSITIVE";
+/// The error of assigning `polarity` a value a guide does not have.
+pub const GUIDE_POLARITY: &str = "Changing polarity on a guide is not available yet";
+
+/// Assigning `polarity` the value the path does not have reverses all its subpaths with one
+/// `path.reverse`, so holes in it stay holes. The selected anchors and segments stay selected under
+/// their new indexes, and the points read before go stale, since each index names another point. The
+/// value the path has, and any value on a path that is the same reversed (such as one with no
+/// points or one corner point), runs no command.
+fn path_set_polarity(h: &super::Host, a: &[Data]) -> Answer {
+    let negative = match arg(a, 1) {
+        Data::String(s) if s == NEGATIVE => true,
+        Data::String(s) if s == POSITIVE => false,
+        _ => return Err(HostError::Type("polarity must be a PolarityValues value".into())),
+    };
+    let item = this_path(h, a)?;
+    let (now, same, guide) = read_path(h, item, |_, n, pd| {
+        let same = |sp: &SubPath| {
+            let mut reversed = sp.clone();
+            reversed.reverse();
+            reversed == *sp
+        };
+        (area_of(pd) < 0.0, pd.subpaths.iter().all(same), matches!(n.kind, NodeKind::Path { guide: true, .. }))
+    })?;
+    if now == negative || same {
+        return Ok(Data::Undefined);
+    }
+    if let Some(e) = with_doc(h, item.doc, |_, st| protected(h, st, item.id)) {
+        return Err(e);
+    }
+    if guide {
+        return Err(HostError::Error(GUIDE_POLARITY.into()));
+    }
+    see_all_points(h)?;
+    let kept = h.dom.editing.replace(Some(item));
+    // The command gives the selection the points' new indexes, so the selection from before is not
+    // put back.
+    let r =
+        keeping_paint(h, || keeping_paths(h, item, || on_doc(h, item.doc.uid, false, |h| command(h, "path.reverse", &json!({"ids": [item.id.0]})))));
+    h.dom.editing.set(kept);
+    r?;
+    cut_points(h, item);
+    Ok(Data::Undefined)
 }
 
 fn path_length(h: &super::Host, a: &[Data]) -> Answer {
@@ -1447,9 +1545,6 @@ fn path_stroke_color(h: &super::Host, a: &[Data]) -> Answer {
 /// linked to it at that tint already. A `SpotColor` without a `spot`, as a color linked to a global
 /// process swatch reads, throws: it does not name the swatch it was read from.
 fn set_spot_color(h: &super::Host, a: &[Data], fill: bool, spot: &Data, tint: f64) -> Answer {
-    if matches!(spot, Data::Undefined) {
-        return Err(HostError::Error("SpotColor.spot must be a Spot; a color read from a global process swatch cannot be assigned yet".into()));
-    }
     let (item, look) = this_look(h, a)?;
     let now = if fill { &look.fill } else { &look.stroke };
     let at_tint = |t: &f32| *t == colors::unit(tint, 100.0);
@@ -1461,9 +1556,26 @@ fn set_spot_color(h: &super::Host, a: &[Data], fill: bool, spot: &Data, tint: f6
     Ok(Data::Undefined)
 }
 
+/// Paints the fill (`fill`) or the stroke with the Gradient `gradient`, or with the default one when
+/// the color names none, unless the path draws it already.
+fn set_gradient_color(h: &super::Host, a: &[Data], fill: bool, gradient: &Data) -> Answer {
+    let (item, look) = this_look(h, a)?;
+    let now = if fill { &look.fill } else { &look.stroke };
+    let given = super::resources::assigned_gradient(h, gradient, item.doc)?;
+    if !super::gradients::draws(h, item.doc, given.as_deref(), now) {
+        let paint = given.map_or_else(super::gradients::default_paint, |name| json!({"swatch": name}));
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, paint)?;
+    }
+    Ok(Data::Undefined)
+}
+
+/// Paints the fill (`fill`) or the stroke with the color of argument 1.
 fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
         return set_spot_color(h, a, fill, spot, tint);
+    }
+    if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
+        return set_gradient_color(h, a, fill, gradient);
     }
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;
@@ -2156,7 +2268,8 @@ const HANDLE_SELECTIONS: &[&str] = &["PathPointSelection.LEFTDIRECTION", "PathPo
 /// `selected = PathPointSelection.ANCHORPOINT` adds the point to the direct-selected anchors, and
 /// `NOSELECTION` removes it, with `select.anchorsMany`; the other selected objects and anchors stay
 /// selected, except that selecting an anchor of a path with selected segments replaces that path's
-/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command.
+/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command;
+/// `ANCHORPOINT` leaves no text of the document selected then too, as `PageItem.selected` does.
 /// Direction handles cannot be selected, so `LEFTDIRECTION`, `RIGHTDIRECTION` and
 /// `LEFTRIGHTPOINT` throw an error, and so does `NOSELECTION` on a path selected through a group or
 /// compound path that holds it, and `ANCHORPOINT` on a guide while guides are locked. The setter
@@ -2180,6 +2293,9 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         (anchor_selected(&st.selection, item.id, held, subs, i), locate(subs, i), selectable, held, guide)
     });
     if now == on {
+        if on {
+            super::text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let Some((s, j)) = at else { return Err(HostError::Error(STALE_POINT.into())) };
@@ -2197,6 +2313,7 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let params = json!({"items": [{"id": item.id.0, "anchors": [[s, j]]}], "mode": if on { "add" } else { "subtract" }});
     on_doc(h, item.doc.uid, false, |h| command(h, "select.anchorsMany", &params))?;
+    super::text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 
@@ -2366,6 +2483,7 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("closed", point_property(l, path_closed, path_set_closed), typed("boolean")),
         ("evenodd", property(l, path_evenodd, path_set_evenodd), typed("boolean")),
         ("area", get(l, path_area), typed("number")),
+        ("polarity", property(l, path_polarity, path_set_polarity), typed("PolarityValues")),
         ("length", get(l, path_length), typed("number")),
         ("guides", property(l, path_guides, path_set_guides), typed("boolean")),
         ("clipping", get(l, path_clipping), typed("boolean")),
@@ -2388,7 +2506,7 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset), typed("number")),
         ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
     ]);
-    m.extend(["polarity", "resolution"].into_iter().map(|n| later(l, "PathItem", n)));
+    m.push(later(l, "PathItem", "resolution"));
     m
 }
 

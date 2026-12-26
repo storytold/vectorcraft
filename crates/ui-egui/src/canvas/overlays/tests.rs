@@ -345,6 +345,41 @@ fn a_long_dashed_line_overlay_paints_only_its_dashes_on_the_canvas() {
     assert!(drawn.iter().flatten().all(|p| near.contains(*p) && (p.y - 100.0).abs() < 1e-3), "{drawn:?}");
 }
 
+/// A solid line whose far end is billions of points away, as a nearly straight curve's normal is, is painted from its
+/// near end to the canvas's edge, and one that never reaches the canvas is not painted.
+#[test]
+fn a_solid_line_with_a_far_end_is_painted_only_on_the_canvas() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let view = view();
+    let tokens = tokens(Mode::Light, Contrast::Standard);
+    let style = marks_style();
+    let mut frames = Frames::new();
+    let mut painted = |line: Overlay| {
+        let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+            paint(draw, &view, std::slice::from_ref(&line), &PathOptionsSettings::default(), &style);
+        });
+        shapes.iter().map(|shape| shape.visual_bounding_rect()).filter(|bounds| bounds.is_positive()).reduce(|a, b| a.union(b))
+    };
+    let near = Point::new(80.0, 100.0);
+    let far = |y: f64| Point::new(3e9, y + 1e9);
+    let lines =
+        |a: Point, b: Point| [Overlay::Line { a, b, color: [255, 138, 0], dashed: false }, Overlay::GridLine { a, b, color: [255, 138, 0, 255] }];
+    for line in lines(near, far(near.y)) {
+        let bounds = painted(line.clone()).expect("the part on the canvas is painted");
+        let start = view.to_screen(near);
+        assert!(bounds.left_top().distance(start) < 4.0, "{line:?} starts at its near end: {bounds:?}");
+        assert!(view.rect.expand(4.0).contains_rect(bounds), "{line:?} ends at the canvas's edge: {bounds:?}");
+    }
+    for line in lines(Point::new(0.0, 5000.0), far(5000.0)) {
+        assert_eq!(painted(line.clone()), None, "{line:?} is off the canvas");
+    }
+}
+
 /// The caret marks the Type tool shows at the offset `at` of the text `params` creates.
 fn caret_marks(params: &serde_json::Value, at: usize) -> Vec<Overlay> {
     use serde_json::json;

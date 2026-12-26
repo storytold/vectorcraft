@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{AICB, BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
@@ -56,12 +56,21 @@ pub(super) struct Board {
     copy_before_bitmap_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of text alone.
     copy_before_text_read: Option<Vec<Flavour>>,
+    /// Another app copies this right after the app's next read that gives this type.
+    copy_after_type: Option<(&'static str, Vec<Flavour>)>,
+    /// The work of every read prepared for later reads what the clipboard holds when it runs.
+    defer_reads: bool,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
     render_on_bitmap_read: bool,
     /// Start the bitmap transfer only when the returned work runs.
     defer_bitmap_read: bool,
+    /// The other apps' formats and the text are read only when the returned work runs, as the
+    /// clipboards of macOS and Linux read them.
+    defer_public_reads: bool,
+    /// Once the app has read the text, asking for these formats finds the clipboard busy.
+    busy_after_text_read: Option<&'static [&'static str]>,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
     busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
@@ -162,6 +171,12 @@ impl ClipboardBackend for Fake {
                 b.copy_elsewhere(copied);
             }
         }
+        if let Some(f) = &found {
+            let mut b = self.board();
+            if let Some((_, copied)) = b.copy_after_type.take_if(|(mime, _)| *mime == f.mime) {
+                b.copy_elsewhere(copied);
+            }
+        }
         Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
@@ -173,9 +188,25 @@ impl ClipboardBackend for Fake {
     }
 
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        {
+            let b = self.board();
+            if b.text_reads > 0 && b.busy_after_text_read.is_some_and(|busy| mimes == busy) {
+                return Err(ClipboardError::Busy);
+            }
+        }
         if mimes == [BITMAP] && self.board().defer_bitmap_read {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
+        }
+        let defer = {
+            let b = self.board();
+            b.defer_reads || (b.defer_public_reads && (mimes == PUBLIC_ORDER || mimes == [TEXT]))
+        };
+        if defer {
+            let held = self.find(mimes).is_some();
+            let mut backend = Fake(Arc::clone(&self.0));
+            let mimes: Vec<String> = mimes.iter().map(|m| (*m).to_string()).collect();
+            return Ok(held.then(|| -> TryLaterRead { Box::new(move || backend.read(&mimes.iter().map(String::as_str).collect::<Vec<_>>(), limit)) }));
         }
         Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
     }
@@ -213,6 +244,10 @@ impl ClipboardBackend for Fake {
             return mimes.contains(&TEXT) && self.find(&[TEXT]).is_some();
         }
         self.find(mimes).is_some()
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
     }
 }
 
@@ -295,12 +330,39 @@ pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
     board.lock().unwrap().busy_text_probe = busy;
 }
 
+/// Another app copies `flavours` right before the app's next read of text alone.
+pub(super) fn copy_before_next_text_read(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_before_text_read = Some(flavours);
+}
+
+/// The other apps' formats and the text are read only when the work of a deferred read runs.
+pub(super) fn defer_public_reads(board: &Arc<Mutex<Board>>) {
+    board.lock().unwrap().defer_public_reads = true;
+}
+
+/// Another app opens the clipboard once the app has read its text: asking for `mimes` is then busy.
+pub(super) fn busy_after_text_read(board: &Arc<Mutex<Board>>, mimes: &'static [&'static str]) {
+    board.lock().unwrap().busy_after_text_read = Some(mimes);
+}
+
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
 /// `keep_others`, the formats other than text are written.
 pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
     let mut b = board.lock().unwrap();
     b.partial = true;
     b.partial_keeps_others = keep_others;
+}
+
+/// Another app copies `flavours` right after the app's next read that gives data of type `mime`.
+pub(super) fn copy_after_read_of(board: &Arc<Mutex<Board>>, mime: &'static str, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_after_type = Some((mime, flavours));
+}
+
+/// With `defer`, the reads the app prepares for later give what the clipboard holds as they run.
+pub(super) fn defer_reads(board: &Arc<Mutex<Board>>, defer: bool) {
+    board.lock().unwrap().defer_reads = defer;
 }
 
 /// Another app copies `data` of type `mime` while the app's next write tries to open the
@@ -651,11 +713,13 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     let mut limits = ClipboardLimits::DEFAULT;
     limits.app_bytes = 64;
     let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
+    // The registered path format also observes this limit on Windows.
     let notes = Arc::default();
-    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &notes), &notes);
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, cfg!(windows), &notes), &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
-    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
+    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, AICB, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
     assert_eq!(held, [SVG, PNG, TEXT]);
+    assert_eq!(cb.has(&[EMF]), cfg!(windows));
 
     let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)], &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
@@ -853,7 +917,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, AICB, EMF, PNG, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -869,8 +933,8 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
 }
 
-/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and comes first of the
-/// formats other apps read when both preferences are off, for Copy and for Cut.
+/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and follows the
+/// legacy paths when both preferences are off, for Copy and for Cut.
 #[test]
 fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
     let (mut app, board) = app();
@@ -878,12 +942,12 @@ fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
     run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
     copy_rect(&mut app);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, EMF, PNG, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, AICB, EMF, PNG, TEXT]);
     run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
     run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
     run(&mut app, "edit.cut", json!({}));
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, EMF, PNG]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, AICB, EMF, PNG]);
 }
 
 /// The metafile of art it can't show as it looks (50% opacity, a blending mode, an opacity mask)
@@ -924,6 +988,64 @@ fn a_metafile_that_changes_the_look_comes_after_the_picture() {
             }
         }
     }
+}
+
+/// Both writes carry editable paths on a Windows host, even with SVG and PDF off.
+/// The fake board never opens the system clipboard.
+#[test]
+fn ai3_copy_and_cut_publish_the_same_rectangle_alongside_other_formats() {
+    crate::sysclip::register_formats();
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    app.session.prefs.copy_as_svg = false;
+    app.session.prefs.copy_as_pdf = false;
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    let data = || board.lock().unwrap().flavours.iter().find(|f| f.mime == AICB).unwrap().data.clone();
+    let copied = data();
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, AICB, EMF, PNG]);
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(writes(&board), 2);
+    assert_eq!(data(), copied);
+    copy_elsewhere(&board, vec![(AICB, copied)]);
+    run(&mut app, "edit.paste", json!({}));
+    let pasted = pasted(&app);
+    assert_eq!(pasted.len(), 1);
+    let node = &pasted[0];
+    assert!(node.path_data().unwrap().subpaths[0].closed);
+    let b = node.geometric_bounds().unwrap();
+    assert!((b.width() - 40.0).abs() < 0.01 && (b.height() - 20.0).abs() < 0.01);
+}
+
+/// A stroke wider than the diameter of its circle loses its inner lobe when
+/// trimming is on. The deferred encoder must see the choice at Copy time.
+#[test]
+fn ai3_clipboard_checks_the_actual_stroke_and_keeps_the_copy_time_trim_setting() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_render::effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+
+    let circle = shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
+    let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    assert!(loses_inner_lobe(&circle.to_bezpath(), appearance.stroke().unwrap()));
+    let mut clip = InternalClipboard::default();
+    clip.nodes.push(Node::path(NodeId(1), circle, appearance));
+    let mut clip = Arc::new(clip);
+    let rendered = |clip: &Arc<InternalClipboard>, copy_trim, worker_trim| {
+        let parts = with_trim_inner_lobes(copy_trim, || crate::sysclip::copy_parts(clip, false, false, true, &Arc::default()));
+        with_trim_inner_lobes(worker_trim, || {
+            parts.into_iter().find_map(|part| match part {
+                CopyPart::Later { mime, render } if mime == AICB => render(),
+                _ => None,
+            })
+        })
+    };
+    assert!(rendered(&clip, true, false).is_none(), "a trimmed curve is not offered");
+    assert!(rendered(&clip, false, true).is_some(), "an earlier copy still carries the untrimmed curve");
+    Arc::make_mut(&mut clip).nodes[0].appearance.stroke_mut().unwrap().width = 1.0;
+    assert!(rendered(&clip, true, true).is_some(), "a thin stroke has no lobe to trim");
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
@@ -1827,7 +1949,7 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
 
 /// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
 /// finishes the read off the UI thread.
-fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+pub(super) fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
     match app.adopt_system_clipboard_or_defer(defer)? {
         Some(make) => make().0.map(|f| f.map(SystemPaste::into_flavour)),
         None => Ok(None),

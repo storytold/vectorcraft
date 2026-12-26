@@ -105,10 +105,13 @@ impl MemoProps for Live {
 fn type_shown(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
     let style = character::font_field_style(app)?;
     let hold = font_menu::hold(app);
+    // A document in a window of its own shows its bar there.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::font_library::follow_menu(app, ctx);
     let fonts = (
         (style.font_family, style.font_style),
         focus_off_canvas(app, ctx).then(|| font_menu::sample_text(app)),
-        (hold.settings, hold.filters, hold.document, hold.recently_added),
+        (hold.settings, hold.filters, hold.document, hold.recently_added, hold.library),
         app.session.prefs.font_preview,
         vectorcraft_text::layout_inputs(),
     );

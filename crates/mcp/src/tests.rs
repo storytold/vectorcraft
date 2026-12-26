@@ -1825,6 +1825,7 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.pointer", drag(json!([true])), "mods"),
         // A whole rectangle comes before the malformed event, and none of it is drawn.
         ("ui.pointer", after_rect(json!({"kind": "move", "x": "bad", "y": 0})), "x"),
+        ("ui.pointer", after_rect(json!({"kind": "move", "x": 1})), "y"),
         ("ui.pointer", after_rect(json!({"kind": "wiggle", "x": 0, "y": 0})), "wiggle"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1, "y": 1, "pressure": "bad"})), "pressure"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1, "y": 1, "holdMs": true})), "holdMs"),
@@ -2515,6 +2516,68 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
         let handled = serde_json::from_str::<Value>(&text_of(&r)).ok().is_some_and(|v| v["handledBy"] == "tool");
         assert_eq!(handled, tool, "{key} {mods}: {r}");
     }
+}
+
+/// Headless `press_key` gives the Paintbrush a plain `]`, which steps the stroke weight, and runs Bring Forward for
+/// Cmd+].
+#[test]
+fn brackets_step_the_paintbrush_weight_and_with_cmd_arrange() {
+    let mut s = server();
+    let square = json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50});
+    let r = call(&mut s, 1, "draw_shape", square);
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let weight = |s: &mut Server, id: u64| {
+        let r = call(s, id, "run_command", json!({"command": "appearance.newArt", "params": {}}));
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        let items = v["appearance"]["items"].as_array().unwrap().clone();
+        items.iter().find(|item| item["kind"] == "stroke").and_then(|item| item["width"].as_f64()).unwrap_or_else(|| panic!("{v}"))
+    };
+    let before = weight(&mut s, 3);
+    let r = call(&mut s, 4, "press_key", json!({"key": "]"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let stepped = weight(&mut s, 5);
+    assert!(stepped > before, "{before} to {stepped}");
+    let r = call(&mut s, 6, "press_key", json!({"key": "]", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.arrange.bringForward", "{r}");
+    // No shortcut is bound to Ctrl+] alone, and the idle tool does not take it either.
+    let r = call(&mut s, 7, "press_key", json!({"key": "]", "mods": {"ctrl": true}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(weight(&mut s, 8), stepped);
+}
+
+/// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
+/// it still runs the command bound to it (Cmd+3 hides the selection).
+#[test]
+fn number_keys_set_a_bristle_brushs_paint_opacity() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "brush.setCurrent", "params": {"name": "Bristle Round"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "0"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 5, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+    let r = call(&mut s, 6, "run_command", json!({"command": "brush.get", "params": {"name": "Bristle Round"}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["opacity"].as_f64(), Some(100.0), "{r}");
+}
+
+/// While the perspective grid shows, 3 picks a plane and Cmd+3 still hides the selection.
+#[test]
+fn modified_plane_keys_keep_their_commands() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "press_key", json!({"key": "3"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

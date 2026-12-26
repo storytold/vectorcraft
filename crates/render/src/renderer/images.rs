@@ -7,6 +7,13 @@ use vello_cpu::peniko::{BlendMode, Compose, Mix};
 
 use crate::images;
 
+/// Do the inks of an image object with `extras` show through the CMYK profile the image embeds
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`])? A CMYK document shows every image's inks
+/// through its own profile.
+fn shows_embedded(doc: &Document, extras: &vectorcraft_doc::NodeExtras) -> bool {
+    extras.embedded_profile && doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+}
+
 /// The color image node `n` of `doc` is colorized with ([`vectorcraft_doc::NodeExtras::colorize`]),
 /// if it is and its pixels take it ([`vectorcraft_doc::ImageBlob::takes_colorize`]), as `ink`
 /// paints it: the display color, or on an ink plane the color's own inks, as a fill of that color
@@ -140,7 +147,8 @@ impl Renderer {
     /// Draw an image, or with `area` (a region in the document inside the image's frame, see
     /// [`plain_image`]) the image painted into that region; colorized with `tint` when given. The
     /// image object's `extras` say how its pixels show: with
-    /// [`vectorcraft_doc::NodeExtras::pixelated`] without smoothing, with
+    /// [`vectorcraft_doc::NodeExtras::pixelated`] without smoothing (a colorized one drawn
+    /// magnified), with
     /// [`vectorcraft_doc::NodeExtras::embedded_profile`] a CMYK image's inks through the profile it
     /// embeds.
     pub(super) fn draw_image_in(
@@ -152,7 +160,12 @@ impl Renderer {
         tint: Option<images::Tint>,
         extras: &vectorcraft_doc::NodeExtras,
     ) {
-        let (pixelated, embedded) = (extras.pixelated, extras.embedded_profile);
+        // A colorized image marked pixelated is smoothed where it is drawn reduced, as one that
+        // isn't marked: a dithered image mask shows its tone, and a stack's images draw alike. The
+        // pieces of a warped image, each at its own scale, keep hard pixels throughout.
+        let magnified = images::magnified(f.view * im.xf);
+        let hard_scale = magnified || tint.is_none() || self.in_warp_piece || extras.warp_piece;
+        let (pixelated, embedded) = (extras.pixelated && f.opts.hard_image_masks && hard_scale, shows_embedded(f.doc, extras));
         let rect = Rect::new(0.0, 0.0, im.width as f64, im.height as f64);
         // Outline mode draws the image's frame, and with Document Setup → Show Images in Outline
         // Mode ([`Self::shows_outline_images`]) its pixels in grayscale under the frame.
@@ -205,7 +218,7 @@ impl Renderer {
             && extras.colorize_clear_on_screen
             && tint.as_ref().is_some_and(|t| t.paper.is_some());
         let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
-        let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
+        let magnified = magnified && mask && !in_stack && f.opts.hard_image_masks;
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         let shown = if let Some(pm) = stacked {
             Some(pm)
@@ -412,11 +425,12 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             let mut tint = image_tint(doc, n, f.ink, f.opts.proof.as_ref())?;
-            let (mut k, pm) = if let Some(reduced) = reduced_opaque(doc, &shown, n.extras().embedded_profile, &tint) {
+            let embedded = shows_embedded(doc, n.extras());
+            let (mut k, pm) = if let Some(reduced) = reduced_opaque(doc, &shown, embedded, &tint) {
                 tint.direct = true;
                 reduced?
             } else {
-                self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false, true)?
+                self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), embedded, false, true)?
             };
             k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
             own.push((k, (pm.width(), pm.height())));
@@ -489,7 +503,7 @@ impl Renderer {
         for (i, n) in stack.members.iter().enumerate() {
             let NodeKind::Image(im) = &n.kind else { return false };
             let shown = f.doc.shown_image(n, im);
-            let embedded = n.extras().embedded_profile;
+            let embedded = shows_embedded(f.doc, n.extras());
             let mut key = match keys.as_ref().and_then(|k| k.own.get(i)) {
                 Some((k, _)) => Some(k.clone()),
                 None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false).map(|(k, _)| k),
@@ -565,7 +579,7 @@ impl Renderer {
         {
             self.stack_member_keys += 1;
         }
-        self.image_key(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false)
+        self.image_key(doc, &shown.key, shown.pixels.as_deref(), shows_embedded(doc, n.extras()), false)
     }
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels

@@ -107,11 +107,12 @@ std::thread_local! {
 /// [`FontDb::generation`](crate::FontDb::generation) change only on this thread: a change on another
 /// thread (a system font loaded for a character no loaded font covers, fonts added, a rescan, a
 /// composite font set or removed) waits until it is dropped, before it publishes anything. So does a
-/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]), the other input of
-/// [`crate::layout_inputs`]. A change on this thread waits until no other thread holds one, unless
-/// every other thread that holds one is itself waiting to change fonts. Tests hold it to count the
-/// layouts that a cache keyed on the generation keeps. The guards one thread holds count as one,
-/// until the last of them is dropped, in whatever order they are.
+/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]), the other inputs of [`crate::layout_inputs`]. A change
+/// on this thread waits until no other thread holds one, unless every other thread that holds one is
+/// itself waiting to change fonts. Tests hold it to count the layouts that a cache keyed on the
+/// generation keeps. The guards one thread holds count as one, until the last of them is dropped, in
+/// whatever order they are.
 pub struct SteadyFonts {
     /// Dropped on the thread that made it.
     _thread: std::marker::PhantomData<*const ()>,
@@ -224,6 +225,33 @@ pub(crate) enum GateAsk {
 pub(crate) fn gate_decisions() -> std::sync::MutexGuard<'static, Vec<(std::thread::ThreadId, GateAsk, bool)>> {
     static DECISIONS: std::sync::Mutex<Vec<(std::thread::ThreadId, GateAsk, bool)>> = std::sync::Mutex::new(Vec::new());
     DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A first scan of the installed fonts that waits until this is dropped ([`hold_global_scan`]).
+pub struct HeldScan {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+/// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
+/// [`HeldScan`] is dropped. A test that never drops it fails rather than hangs: the scan gives up
+/// waiting in the end.
+pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = std::sync::Arc::new(move || {
+        let held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = held.recv_timeout(std::time::Duration::from_secs(120));
+        Vec::new()
+    });
+    (crate::FontDb::with_font_dirs_and_lister(font_dirs, hold), HeldScan { _release: release })
+}
+
+/// Make [`FontDb::global`](crate::FontDb::global) a database whose installed fonts are those in
+/// `font_dirs`, with their first scan held until the [`HeldScan`] is dropped. `None` when the
+/// process has made the global database already: a test that needs it is the only one of its binary.
+pub fn hold_global_scan(font_dirs: Vec<std::path::PathBuf>) -> Option<HeldScan> {
+    let (db, held) = held_scan(font_dirs);
+    crate::FontDb::make_global(db).then_some(held)
 }
 
 /// The family of [`variable_font`].
@@ -2279,6 +2307,15 @@ pub fn ideograph_optical_font() -> Option<Vec<u8>> {
     remapped_source_sans(IDEOGRAPH_OPTICAL_FAMILY, "IdeographProfileSans-Regular", &[('日', 'A'), ('本', 'V'), ('カ', 'T'), ('な', 'o'), ('Ｗ', 'W')])
 }
 
+/// The family of [`two_script_font`], a Japanese name.
+pub const TWO_SCRIPT_FAMILY: &str = "見本ゴシック";
+
+/// A face made for Japanese, as its name tells, that maps the Latin A to the bundled Source Sans 3
+/// `A` outline, and the ideograph 日 and the kana カ to its `V` and `T` outlines.
+pub fn two_script_font() -> Option<Vec<u8>> {
+    remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
@@ -2860,27 +2897,19 @@ pub fn family_style_version(family: &str, face: FamilyStyle<'_>, version: &str) 
 /// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
 /// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
 pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
-    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     const ENGLISH: u16 = 0x0409;
     const JAPANESE: u16 = 0x0411;
-    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let full = format!("{family} {style}");
-    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
-    let n = u16::try_from(records.len()).ok()?;
-    let (mut name, mut strings) = (Vec::new(), Vec::new());
-    for v in [0, n, 6 + 12 * n] {
-        name.extend_from_slice(&v.to_be_bytes());
-    }
-    for (language, id, s) in records {
-        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
-            name.extend_from_slice(&v.to_be_bytes());
-        }
-        strings.extend(bytes);
-    }
-    name.extend(strings);
+    multilingual_font(&[(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)])
+}
+
+/// The bundled Source Sans 3 Regular with a `name` table of Windows records (language id, name id,
+/// string), for a font named in several languages. `None` when it can't be built.
+pub fn multilingual_font(records: &[(u16, u16, &str)]) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let mut builder = FontBuilder::new();
-    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_raw(Tag::new(b"name"), crate::file_font::localized_name_table(records)?);
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {

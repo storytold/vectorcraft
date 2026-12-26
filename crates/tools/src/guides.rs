@@ -58,12 +58,14 @@ mod touch;
 
 pub(crate) use bitangent::TangentLine;
 pub(crate) use moved::{Landing, MovedArt, Search};
+#[cfg(test)]
+pub(crate) use snap::DRAWING_GATHERS;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
 pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
-pub(crate) use targets::{ArtWithoutGuides, ShownTargets};
+pub(crate) use targets::{ArtWithoutGuides, PIXEL_ALIGNED, ShownTargets, is_whole};
 pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};

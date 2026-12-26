@@ -21,6 +21,8 @@ const ORIGIN: Pos2 = pos2(100.0, 50.0);
 struct Window {
     /// Desktop rect of its content.
     rect: Rect,
+    /// The physical pixels per point of the display it is on.
+    scale: f32,
     tool_window: Option<bool>,
     resizable: Option<bool>,
     events: Vec<Event>,
@@ -50,6 +52,9 @@ struct Window {
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
+    /// The same texts by their layout rects, each with the clip it was painted in: a text cut off by a scroll area
+    /// reaches past its clip.
+    clipped_texts: Vec<(String, Rect, Rect)>,
     /// The named nodes of the last access tree it gave, with their roles and their rects in the window. Their order
     /// follows their ids, which differ between builds: [`Harness::control`] finds one whatever the order.
     nodes: Vec<(Role, String, Rect)>,
@@ -73,16 +78,16 @@ struct Host {
 
 impl Host {
     fn infos(&self) -> egui::ViewportIdMap<egui::ViewportInfo> {
-        let info = |id: ViewportId, rect: Rect| egui::ViewportInfo {
+        let info = |id: ViewportId, rect: Rect, scale: f32| egui::ViewportInfo {
             inner_rect: Some(rect),
             outer_rect: Some(rect),
             focused: Some(self.focus == id),
-            native_pixels_per_point: Some(1.0),
+            native_pixels_per_point: Some(scale),
             ..Default::default()
         };
-        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
+        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()), 1.0)))
             .chain(self.windows.iter().map(|(id, w)| {
-                let mut info = info(*id, w.rect);
+                let mut info = info(*id, w.rect, w.scale);
                 info.minimized = Some(w.minimized);
                 if w.close_requested {
                     info.events.push(egui::ViewportEvent::Close);
@@ -122,6 +127,7 @@ impl Host {
             let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
             host.windows.entry(id).or_insert_with(|| Window {
                 rect,
+                scale: 1.0,
                 tool_window: builder.tool_window,
                 resizable: builder.resizable,
                 events: Vec::new(),
@@ -139,6 +145,7 @@ impl Host {
                 focus_requests: 0,
                 frames: 0,
                 texts: Vec::new(),
+                clipped_texts: Vec::new(),
                 nodes: Vec::new(),
             });
             let viewports = host.infos();
@@ -187,6 +194,13 @@ impl Host {
             .into_iter()
             .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
             .collect();
+        let clipped = crate::tests_labels::painted_shapes(&full.shapes)
+            .into_iter()
+            .filter_map(|(shape, transform, clip)| match shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+                _ => None,
+            })
+            .collect();
         let nodes = full.platform_output.accesskit_update.as_ref().map_or_else(Vec::new, |update| {
             let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
             update.nodes.iter().filter_map(|(_, node)| Some((node.role(), node.label()?.to_string(), rect(node.bounds()?)))).collect()
@@ -194,6 +208,7 @@ impl Host {
         let mut host = host.borrow_mut();
         if let Some(window) = host.windows.get_mut(&id) {
             window.texts = shown;
+            window.clipped_texts = clipped;
             if !nodes.is_empty() {
                 window.nodes = nodes;
             }
@@ -244,7 +259,7 @@ impl Harness {
         full
     }
 
-    fn frames(&mut self, n: usize) {
+    pub(crate) fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame(vec![]);
         }
@@ -292,9 +307,53 @@ impl Harness {
         self.ctx.clone()
     }
 
-    /// One frame with `events` sent to the native window `viewport`.
-    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) {
-        frame_in(self, viewport, events);
+    /// One frame with `events` sent to the window `viewport`: the main window's output.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) -> egui::FullOutput {
+        if viewport == ViewportId::ROOT { self.main_frame(events) } else { frame_in(self, viewport, events) }
+    }
+
+    /// Gives the window `viewport` the keyboard, which brings it to the front.
+    pub(crate) fn focus_window(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().focus = viewport;
+    }
+
+    /// Puts the native window `viewport` at `rect`, in its own points, on a display with `scale` pixels per point.
+    pub(crate) fn place(&mut self, viewport: ViewportId, rect: Rect, scale: f32) {
+        let mut host = self.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).expect("the window is open");
+        (window.rect, window.scale) = (rect, scale);
+    }
+
+    /// Minimizes the native window `viewport`.
+    pub(crate) fn minimize(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.get_mut(&viewport).expect("the window is open").minimized = true;
+    }
+
+    /// Takes the closed native window `viewport` off the desktop.
+    pub(crate) fn forget(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.remove(&viewport).expect("the window was open");
+    }
+
+    /// Where the content of the window `viewport` starts on the desktop, in its own points, and its pixels per point.
+    fn origin(&self, viewport: ViewportId) -> (Pos2, f32) {
+        if viewport == ViewportId::ROOT {
+            return (ORIGIN, 1.0);
+        }
+        let host = self.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.rect.min, window.scale)
+    }
+
+    /// The desktop pixel at the point `at` of the window `viewport`.
+    pub(crate) fn pixel_at(&self, viewport: ViewportId, at: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        (min + at.to_vec2()) * scale
+    }
+
+    /// The desktop pixel `pixel` in the points of the window `viewport`.
+    pub(crate) fn point_in(&self, viewport: ViewportId, pixel: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        pixel / scale - min.to_vec2()
     }
 
     /// One frame with the focus on `control` in the window `viewport`.
@@ -1361,6 +1420,57 @@ fn delete_after_a_row_click_in_a_native_appearance_window_removes_the_row() {
 /// The text of the selected label.
 const LABEL: &str = "234 pt";
 
+/// Image Trace's OS window opens at its default height and grows once, down from the same corner, where the heading of
+/// its Advanced section needs more: in German, with the settings of Color mode. A later pass leaves it there.
+#[test]
+fn a_new_image_trace_window_grows_to_its_advanced_heading() {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    place_and_trace(&mut h);
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+    let viewport = h.float("imageTrace");
+    h.frames(3);
+    let shown = h.host.borrow().windows[&viewport].rect;
+    let start = floating_size("imageTrace");
+    assert_eq!((shown.min, shown.width()), (ORIGIN + vec2(200.0, 200.0), start.x));
+    assert!(shown.height() > start.y, "{shown:?} is taller than {start:?}");
+    h.frames(3);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, shown);
+    // The heading as it is painted: the accessibility bounds of a cut off control end at the scroll area, whose clip ends
+    // above the panel's footer.
+    let advanced = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let painted = h.host.borrow().windows[&viewport].clipped_texts.iter().find(|(text, ..)| text == advanced).cloned();
+    let (_, heading, clip) = painted.expect("the heading is painted");
+    assert!(clip.expand(0.5).contains_rect(heading), "{heading:?} is cut off at {clip:?}");
+    let window = floating_window(layout_of(&h.app.ui), "imageTrace").unwrap();
+    assert!((window.rect.height() - shown.height()).abs() < 1.0, "the layout records the new height: {:?}", window.rect);
+}
+
+/// A new OS window given a placement by a layout action opens at the placement's size and keeps it, at a height of its
+/// own and at the default height, where the same panel without a placement grows.
+#[test]
+fn a_new_os_float_given_a_placement_does_not_grow() {
+    let panel = "imageTrace";
+    let start = floating_size(panel);
+    for size in [vec2(start.x, 300.0), start] {
+        let mut h = Harness::new();
+        h.app.session.prefs.interface_language = "de".into();
+        place_and_trace(&mut h);
+        h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        let at = ORIGIN + vec2(200.0, 100.0);
+        let mut placement = Placement::new(size.into(), 1.0);
+        placement.normal.pos = at.into();
+        placement.position_px = Some([at.x as i32, at.y as i32]);
+        h.app.run("window.panel.layout", json!({"action": Action::set_native(panel.to_owned(), Some(placement))})).unwrap();
+        h.frames(5);
+        let viewport = h.viewport(panel);
+        assert_eq!(h.host.borrow().windows[&viewport].rect.size(), size, "the OS window keeps the placement's size");
+        let native = floating_window(layout_of(&h.app.ui), panel).unwrap().native.clone().expect("the placement stays recorded");
+        assert_eq!(egui::Vec2::from(native.normal.size), size);
+    }
+}
+
 /// Image Trace's eye button pressed and held in a floating panel's OS window: the canvas in the
 /// main window renders with the selected traced object listed for its source image (its frame
 /// key's `trace_source`) until the button is released in that window, while the main window's
@@ -1764,6 +1874,78 @@ fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles
     frame_in(&mut h, popup, vec![button(rectangle, false)]);
     h.frames(2);
     assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
+}
+
+/// In a floating Layers panel's OS window, which has no canvas, Down after a click on a selection square nudges the
+/// art, and with the preference on Delete after a click on a name deletes that row and leaves the selected art.
+#[test]
+fn a_native_layers_windows_keys_act_on_what_was_clicked_last() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let [a, b] = [("A", 10), ("B", 80)].map(|(name, x)| {
+        let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        h.app.run("layer.setProps", json!({"ids": [id], "name": name})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    h.app.run("select.none", json!({})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let click = |h: &mut Harness, role: Role, name: &str| {
+        let at = h.control(viewport, role, name).center();
+        frame_in(h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(h, viewport, vec![button(at, false)]);
+        h.frames(2);
+    };
+    let top = |h: &Harness| h.app.session.active().unwrap().doc.node(a).unwrap().geometric_bounds().unwrap().y0;
+
+    click(&mut h, Role::Button, "Select art of A");
+    let from = top(&h);
+    h.key_in(viewport, Key::ArrowDown);
+    let step = h.app.session.prefs.keyboard_increment;
+    assert!((top(&h) - from - step).abs() < 1e-6, "Down moves A by one increment, from {from} to {}", top(&h));
+
+    click(&mut h, Role::TreeItem, "B");
+    h.key_in(viewport, Key::Delete);
+    let doc = &h.app.session.active().unwrap().doc;
+    assert!(doc.node(b).is_none(), "Delete deletes the row clicked last");
+    assert!(doc.node(a).is_some(), "Delete leaves the selected art");
+
+    // A press in the document's own OS window is a press outside the panel.
+    let document = h.float_document();
+    click(&mut h, Role::TreeItem, "A");
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    let at = SCREEN.min + vec2(200.0, 200.0);
+    frame_in(&mut h, document, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, document, vec![button(at, false)]);
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "Delete is the canvas's again");
+}
+
+/// The window a Layers panel leaves keeps no keys of the last click in it: with the preference on, a panel docked by a
+/// command after a click on a name lets go of Delete.
+#[test]
+fn a_layers_panel_moved_to_another_window_lets_go_of_the_last_clicks_keys() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+    h.app.run("layer.setProps", json!({"ids": [id], "name": "A"})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let at = h.control(viewport, Role::TreeItem, "A").center();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "layers"), "the dock shows the panel");
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "the docked panel has none of the old window's keys");
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

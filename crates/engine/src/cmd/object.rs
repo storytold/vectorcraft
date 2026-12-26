@@ -38,7 +38,7 @@ mod transform;
 pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, placed_anchors};
 pub(crate) use arrange::group_nodes;
 pub use arrange::selection_has_ungroup_target;
-pub(crate) use bounds::{add_flat_warning, bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
+pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
 pub use compound::selection_has_clipping_release_target;
@@ -55,8 +55,8 @@ pub(crate) use pixelgrid::{
 pub(crate) use props::check_props;
 pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
-    RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent, repeater_extent_option, scaling,
-    transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
+    ExtentUse, RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent, repeater_extent_option,
+    scaling, transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
     with_pattern_tiles,
 };
 pub use transform::{reflect_axis, scale_factors, shear_tangent};

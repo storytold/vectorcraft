@@ -53,8 +53,8 @@ pub fn merged_params(id: &str, params: &Value) -> Value {
 /// (`lightRotation`, `lightHeight`, `lightBehind`). Scribble took one `variation` before its
 /// separate `overlapVariation` and `spacingVariation`. Earlier values (from a file or a script of
 /// then) become the current ones that show exactly the same, unless those are given too, which win.
-/// Scribble's angle is also stored above -180° and up to 180° (270° becomes -90°), and a Warp's
-/// map `version` given as a whole float is stored as an integer.
+/// Scribble's angle is also stored above -180° and up to 180° (270° becomes -90°), and a Warp's or
+/// Free Distort's map `version` given as a whole float is stored as an integer.
 pub fn upgrade_params(id: &str, params: &Value) -> Value {
     match params {
         Value::Object(m) => {
@@ -62,7 +62,7 @@ pub fn upgrade_params(id: &str, params: &Value) -> Value {
             upgrade_perspective(id, &mut m);
             upgrade_light(id, &mut m);
             upgrade_scribble(id, &mut m);
-            upgrade_warp_version(id, &mut m);
+            upgrade_map_version(id, &mut m);
             Value::Object(m)
         }
         other => other.clone(),
@@ -95,9 +95,9 @@ fn upgrade_perspective(id: &str, m: &mut Map<String, Value>) {
     }
 }
 
-/// A Warp's map `version` given as a whole float (`1.0`) is stored as the integer.
-fn upgrade_warp_version(id: &str, m: &mut Map<String, Value>) {
-    if !id.starts_with("warp.") {
+/// A Warp's or Free Distort's map `version` given as a whole float (`1.0`) is stored as the integer.
+fn upgrade_map_version(id: &str, m: &mut Map<String, Value>) {
+    if !crate::warp::takes_map_version(id) {
         return;
     }
     if let Some(v) = m.get_mut("version")
@@ -209,11 +209,11 @@ pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
 
 /// The values in `given`, the parameters of built-in effect `id` that a painted live-effect plug-in
 /// returned, that are checked further: an SVG filter's XML, `scale`, `origin`, `axes` and
-/// `name`; a Free Distort's four `corners`; Curves' `points` as pairs from 0 to 255; a Transform's whole
-/// `copies` and `reference`; a Warp's `version`; a `color` the effect can draw; a
-/// shadow's or glow's blend `mode`; a Levels or Curves `channel`; a Radial
-/// Blur's center; the `_scaled` sizes of Mosaic Tiles and Patchwork; and the type of each parameter
-/// without a default.
+/// `name`; a pixel filter's texture frame; a Free Distort's four `corners`; Curves' `points` as
+/// pairs from 0 to 255; a Transform's whole `copies` and `reference`; a Warp's or Free Distort's
+/// `version`; a `color` the effect can draw; a shadow's or glow's blend `mode`; a Levels or Curves
+/// `channel`; a Radial Blur's center; the `_scaled` sizes of Mosaic Tiles and Patchwork; and the type
+/// of each parameter without a default.
 fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), String> {
     let number = |key: &str| given.get(key).is_some_and(|v| !v.is_number());
     let switch = |key: &str| given.get(key).is_some_and(|v| !v.is_boolean());
@@ -237,6 +237,11 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
             return Err("an SVG filter is named by its id: give `xml` with `name`".into());
         }
     }
+    if crate::pixel::TEXTURE_BASIS_EFFECTS.contains(&id)
+        && given.get(crate::pixel::TEXTURE_BASIS).is_some_and(|b| crate::pixel::valid_texture_basis(b).is_none())
+    {
+        return Err("`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse".into());
+    }
     let pair = |p: &Value| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)));
     if id == "distort.freeDistort" && given.get("corners").is_some_and(|c| !c.as_array().is_some_and(|c| c.len() == 4 && c.iter().all(pair))) {
         return Err("`corners` must be four [x, y] pairs of numbers".into());
@@ -249,7 +254,7 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     {
         return Err(format!("`{key}` must be a whole number"));
     }
-    if id.starts_with("warp.") && given.get("version").is_some_and(|v| crate::warp_version(v).is_none()) {
+    if crate::takes_map_version(id) && given.get("version").is_some_and(|v| crate::warp_version(v).is_none()) {
         return Err(format!("`version` must be 0 or {}", crate::WARP_NET));
     }
     let takes_color = catalog_index().get(id).is_some_and(|info| info.defaults.get("color").is_some_and(Value::is_string));

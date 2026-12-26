@@ -135,16 +135,31 @@ fn ok(v: Value) -> Reply {
 pub(crate) fn err(e: impl std::fmt::Display) -> Reply {
     Reply::from_result(Err(e.to_string()))
 }
+/// How the error of a request that stopped with a panic starts.
+pub(crate) const INTERNAL_ERROR: &str = "internal error: ";
+/// The reply to a request that stopped with the panic `msg`.
+pub(crate) fn panicked(msg: &str) -> Reply {
+    err(format!("{INTERNAL_ERROR}{msg} (please report this bug)"))
+}
 fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
+/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`), without the whole paths of
+/// files the request may not see.
+fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> Value {
+    let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::javascript_files::show_selected(app, &mut open);
+    crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    open
+}
+
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
 /// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
-fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+fn set_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
     let id = id.value().to_string();
-    let open = craft::automation::dialogs::inspect(host);
+    let open = shown_dialogs(app, host);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 
@@ -180,8 +195,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         }
         leave_out_unreadable_paths(fields);
     }
-    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
-    crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| shown_dialogs(app, host)));
     crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
@@ -1214,7 +1228,8 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
+/// paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1234,6 +1249,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     }
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
+        vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1372,7 +1388,7 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
         Ok(reply) => reply,
         Err(msg) => {
             app.session.set_replaying(false);
-            err(format!("internal error: {msg} (please report this bug)"))
+            panicked(&msg)
         }
     };
     let mut reply = match reply {
@@ -1677,6 +1693,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
+            // The app's own commands are not in that check: params that aren't an object would run them
+            // with their defaults.
+            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
+                return err(e.to_string());
+            }
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
             {
@@ -1697,9 +1718,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
-        // limit with `forget`.
+        // limit with `forget`. The second name is taken for a dialog request.
         #[cfg(test)]
-        "test.panic" => {
+        "test.panic" | "ui.dialog.testPanic" => {
             if p.get("forget").and_then(Value::as_bool) == Some(true) {
                 app.ui.color_guide_limit.clear();
             }
@@ -1727,7 +1748,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         },
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
-            // Create Object Mosaic and Width Point convert against the selection as it is now.
+            // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
+            // moves by the canvas as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
@@ -1796,10 +1818,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
                 // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
-                // read.
+                // read, and Save for Web a background the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
                     return Some(err(reason));
                 }
@@ -1847,10 +1870,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
                             && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));
                         }
-                        let dialog = set_dialog(host, &params);
+                        let dialog = set_dialog(app, host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
                         {
@@ -1874,7 +1898,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         }
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.
-                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(host, &params))),
+                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(app, host, &params))),
                     (set, _) => set.map(wrap),
                 }
             });
@@ -1985,7 +2009,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
         },
         "app.save" | "app.export" => {
-            let mut p = if p.is_object() { p.clone() } else { json!({}) };
+            // The key check below refuses params that aren't an object.
+            let mut p = if p.is_null() { json!({}) } else { p.clone() };
             // `wait: true`: the file is written before the reply, whatever Background Save and
             // Background Export are set to, so the reply is the written file or the error.
             let wait = match crate::menus::opt_bool(&p, "wait") {
@@ -2210,8 +2235,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                     other => return Err(format!("unknown pointer kind `{other}`")),
                 };
                 PointerEvent::json_check(e)?;
-                let at = |k: &str| crate::menus::opt_number(e, k).map(|n| n.unwrap_or(0.0));
-                Ok((kind, at("x")?, at("y")?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                Ok((kind, PointerEvent::json_position(e)?, packet_mods(e.get("mods"))?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2232,21 +2256,21 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (kind, at, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);
             }
             continue;
         }
         let pos = if screen {
             match canvas {
-                Some(canvas) => canvas.to_doc(egui::pos2(x as f32, y as f32)),
+                Some(canvas) => canvas.to_doc(egui::pos2(at.x as f32, at.y as f32)),
                 None => return err("no canvas yet"),
             }
         } else {
-            craft_geom::Point::new(x, y)
+            at
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {
