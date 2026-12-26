@@ -1286,6 +1286,82 @@ fn painted_groups_in_containers_copy_as_paths() {
     }
 }
 
+/// The group in a symbol pastes as paths with the paints of a dynamic instance's overrides, and with
+/// its fill on each square where the symbol's 9-slice guides place that square. A group around the
+/// instance with a fill of its own makes Expand take the art out of the symbol.
+#[test]
+fn painted_groups_in_dynamic_and_9_slice_symbols_copy_as_paths() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::cmd::clipboard::SymbolOptions;
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{Document, Symbol, SymbolNineSlice};
+
+    let (blue, violet) = (Color::rgb(0.2, 0.4, 0.6), Color::rgb(0.5, 0.1, 0.8));
+    let (red, orange) = (Color::rgb(0.8, 0.1, 0.3), Color::rgb(0.9, 0.5, 0.1));
+    let same = |a: Color, b: Color| a.to_rgb().iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-3);
+    let outlined = |id: u64, at: f64| {
+        let square = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+        path(id, square, vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(violet), 2.0))])
+    };
+    let symbol = |dynamic: bool, members: Vec<Node>| Symbol {
+        name: "Badge".into(),
+        art: Arc::new(painted_group(10, fill(Paint::solid(blue)), members)),
+        dynamic,
+    };
+    let instance = |xf: Affine| Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf });
+
+    let mut overridden = instance(Affine::IDENTITY);
+    overridden.extras_mut().symbol_overrides = vec![
+        SymbolOverride { fill: Some(Paint::solid(red)), ..Default::default() },
+        SymbolOverride { path: vec![0], stroke: Some(Paint::solid(orange)), ..Default::default() },
+    ];
+    // At twice the size the squares in the corners keep theirs. The middle section grows from 0.4 to
+    // 1.4 times the width of the art, so the square in it is 3.5 times as wide and high.
+    let corners_and_middle = vec![outlined(11, 0.0), outlined(12, 15.0), outlined(13, 30.0)];
+    let guides = SymbolNineSlice::new(0.3, 0.3, 0.3, 0.3);
+    assert!(guides.is_some());
+    let cases = [
+        ("overrides", symbol(true, vec![outlined(11, 0.0)]), None, overridden, red, orange, vec![100.0]),
+        ("9-slice", symbol(false, corners_and_middle), guides, instance(Affine::scale(2.0)), blue, violet, vec![100.0, 100.0, 1225.0]),
+    ];
+    for (what, symbol, nine_slice, instance, fill_color, stroke_color, want) in cases {
+        let options = SymbolOptions { nine_slice, ..SymbolOptions::of(&Document::new(100.0, 100.0), "Badge") };
+        let green = fill(Paint::solid(Color::rgb(0.2, 0.6, 0.2)));
+        let holders = [
+            ("group", Node::group(NodeId(40), vec![Arc::new(instance.clone())])),
+            ("painted group", painted_group(40, green, vec![instance, small_square(41, 200.0)])),
+        ];
+        for (holder, node) in holders {
+            let clip = Clipboard {
+                nodes: vec![node],
+                symbols: vec![symbol.clone()],
+                symbol_options: [("Badge".to_string(), options.clone())].into(),
+                ..Default::default()
+            };
+            let (back, _) = round_trip(&clip);
+            assert_eq!(back.nodes.len(), 1, "{what} in a {holder}");
+            assert_eq!(images_and_paths(&back.nodes[0]).0, 0, "{what} in a {holder}: images");
+            let (mut areas, mut stroked) = (vec![], false);
+            back.nodes[0].walk(&mut |c| {
+                stroked |= c.appearance.items.iter().any(|i| i.paint().color().is_some_and(|color| same(color, stroke_color)));
+                if let (Some(path), Some(color)) = (c.path_data(), c.appearance.fill().and_then(|f| f.paint.color()))
+                    && same(color, fill_color)
+                {
+                    areas.push(path.to_bezpath().area().abs());
+                }
+            });
+            assert!(stroked, "{what} in a {holder}: no path has the color of the stroke");
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas.len(), want.len(), "{what} in a {holder}: {areas:?}");
+            for (got, want) in areas.iter().zip(&want) {
+                assert!((got - want).abs() < 1e-3, "{what} in a {holder}: {areas:?}");
+            }
+        }
+    }
+}
+
 /// A blend or Intertwine with a fill of its own pastes with only its members' paint.
 #[test]
 fn blend_and_intertwine_copy_only_their_members_paint() {
