@@ -299,7 +299,7 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, Stroke, rect_sub};
     use super::*;
     use crate::records::{ColorRec, Node3, PerspectiveRec};
 
@@ -931,6 +931,23 @@ mod tests {
         let (tile, _) = filled(&mut builder, rec(11), false).expect("a tile");
         assert!(matches!(tile.items.as_slice(), [Item::ClipGroup { .. }]), "{:?}", tile.items);
         assert!(builder.mask_only, "the shape is still a mask");
+    }
+
+    #[test]
+    fn the_paint_of_a_clipping_path_is_enough_to_draw_a_tile() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = |fill, width: Option<f64>| {
+            let stroke = width.map(|width| Stroke { color: black, width, dash: vec![], start_arrow: None, end_arrow: None });
+            Path { subpaths: vec![rect_sub([0.0, 0.0, 9.0, 9.0], 0.0, 0.0).unwrap()], even_odd: false, fill, stroke }
+        };
+        for (fill, width, drawn) in
+            [(Fill::None, None, false), (Fill::None, Some(0.0), false), (Fill::None, Some(1.0), true), (Fill::Solid(black), None, true)]
+        {
+            let shape = square(fill, width);
+            assert_eq!(has_drawable(&[Item::Path(shape.clone())]), drawn, "{shape:?}");
+            let clipped = Item::ClipGroup { clip: shape, children: vec![Item::Path(square(Fill::None, None))] };
+            assert_eq!(has_drawable(std::slice::from_ref(&clipped)), drawn, "{clipped:?}");
+        }
     }
 
     #[test]

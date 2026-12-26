@@ -117,9 +117,8 @@ impl Projection {
 }
 
 /// The box around the outlines of `items`, painted or not, without their stroke widths. Text without
-/// a box of its own does not count. A clip group counts as its clipping path, also when nothing is
-/// left in it. The drawing may have had art there that is not imported, and without the path the
-/// rest would be drawn too large.
+/// a box of its own does not count. A clip group counts as its clipping path. One that lost its art is
+/// a path here and counts too, because without it the rest would be drawn too large.
 pub(crate) fn art_box(items: &[Item]) -> Option<Rect> {
     let boxes = items.iter().filter_map(|item| match item {
         Item::Group(kids) => art_box(kids),
