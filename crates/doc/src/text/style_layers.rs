@@ -48,6 +48,16 @@ pub fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Va
     st
 }
 
+/// Give `st`, read back from the saved form of `cur` with other attributes, the opened file's font
+/// that `cur` is set in, which the saved form leaves out. Type that changed to another font, version,
+/// PostScript name or Variable Font settings is no longer set in it.
+pub fn keep_file_font(cur: &CharStyle, st: &mut CharStyle) {
+    let same_font = cur.font_family == st.font_family && cur.font_style == st.font_style && cur.font_postscript == st.font_postscript;
+    if same_font && cur.font_version == st.font_version && cur.font_axes == st.font_axes {
+        st.file_font_id = cur.file_font_id;
+    }
+}
+
 /// Are `a` and `b` the same attribute value, with a whole number and a float of the same value (`2`
 /// and `2.0`) the same at any depth? A file's style keeps its numbers as saved, while the
 /// attributes of type and those the commands store are floats.
@@ -185,6 +195,16 @@ impl TypeStyles {
         attrs
     }
 
+    /// The attributes that the styles over `[Normal Character Style]` set for a character in
+    /// character style `name` in a paragraph in style `para`. That style gives the others.
+    pub fn attrs_over_normal(&self, para: Option<&str>, name: Option<&str>) -> Map<String, Value> {
+        let mut attrs = self.para_attrs(para);
+        if let Some(own) = name.filter(|n| *n != NORMAL_CHAR).and_then(|n| self.char_def(Some(n))) {
+            attrs.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        attrs
+    }
+
     /// The look of a character that sets nothing itself and has no character style, in a paragraph
     /// in style `para`: `[Normal Character Style]` with the paragraph style's character attributes
     /// over it.
@@ -225,6 +245,13 @@ impl TypeStyles {
             || self.char_def(None).and_then(|a| a.get(LANGUAGE)).is_some_and(|l| !l.is_null())
             || name.and_then(|n| self.char_def(Some(n))).is_some_and(|a| a.contains_key(LANGUAGE));
         self.language.filter(|_| !set).map(|l| json!(l))
+    }
+
+    /// The document's language, when it is not the default and no style sets one for a character in
+    /// character style `name` in a paragraph in style `para`: such a character in it follows its
+    /// styles.
+    pub fn document_language(&self, para: Option<&str>, name: Option<&str>) -> Option<&'static str> {
+        self.unstyled_language(&self.para_attrs(para), name).and(self.language)
     }
 
     /// [`Self::base`] with character style `name` over it.
@@ -338,10 +365,7 @@ impl TypeChanges {
             take(&mut m, true);
         }
         let mut st: CharStyle = changed.then(|| serde_json::from_value(Value::Object(m)).ok()).flatten()?;
-        if font == had {
-            // The saved form leaves it out.
-            st.file_font_id = cur.file_font_id;
-        }
+        keep_file_font(cur, &mut st);
         Some(st).filter(|st| st != cur)
     }
 }

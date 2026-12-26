@@ -771,6 +771,101 @@ fn cmyk_image_pixels_go_through_the_working_cmyk_profile() {
     assert_ne!(&pixels[..3], &[0, 0, 0], "not converted without the profile");
 }
 
+/// The pixels of a CMYK image that shows through the profile it embeds go through that profile, as
+/// on the canvas. In a CMYK document, and with a profile that can't convert, they go through the
+/// working one.
+#[test]
+fn cmyk_image_pixels_go_through_the_profile_the_image_shows_through() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let fogra = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        broken[at..at + 4].copy_from_slice(bytes);
+    }
+    let pixels = |icc: &[u8], own: bool, mode: ColorMode| {
+        let (mut d, _, layer, _) = mixed();
+        d.color_mode = mode;
+        d.images.insert("k".into(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(icc)).unwrap());
+        let mut n = image_node(&mut d, "k", (1, 1), None);
+        n.extras_mut().embedded_profile = own;
+        let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+        let o = encode_read_only(&d, d.node(id).unwrap()).unwrap();
+        craft_vectorcraft_format::base64::decode(o["pixelsBase64"].as_str().unwrap()).unwrap()
+    };
+    let working = pixels(&fogra, false, ColorMode::Rgb);
+    let own = pixels(&fogra, true, ColorMode::Rgb);
+    let want = cms::active().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+    for (got, want) in own.iter().zip(want) {
+        assert!(got.abs_diff((want.clamp(0.0, 1.0) * 255.0).round() as u8) <= 3, "{own:?} against {want:?}");
+    }
+    assert!(own.iter().zip(&working).any(|(a, b)| a.abs_diff(*b) > 10), "the profiles differ: {own:?} and {working:?}");
+    assert_eq!(pixels(&fogra, true, ColorMode::Cmyk), working, "in a CMYK document");
+    assert_eq!(pixels(&broken, true, ColorMode::Rgb), working, "with a profile that can't convert");
+}
+
+/// Images that take turns between profiles share one table for each; other color settings get their
+/// own, and the table used longest ago goes when there are too many.
+#[test]
+fn images_that_embed_different_profiles_reuse_their_tables() {
+    use vectorcraft_color::cms::{self, ColorSettings};
+    let settings = || Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    let active = settings();
+    let profile = |name| Some(cms::icc_bytes(name).unwrap().to_vec());
+    let (a, b) = (profile(cms::FOGRA51_CMYK), profile(cms::FOGRA52_CMYK));
+    let mut kept = vec![];
+    let first = [None, a.clone(), b.clone()].map(|icc| display_table(&mut kept, &active, icc));
+    assert!(!Arc::ptr_eq(&first[0], &first[1]) && !Arc::ptr_eq(&first[1], &first[2]), "a table for each profile");
+    for _ in 0..2 {
+        for (icc, table) in [None, a.clone(), b.clone()].into_iter().zip(&first) {
+            assert!(Arc::ptr_eq(&display_table(&mut kept, &active, icc), table), "built again");
+        }
+    }
+    assert_eq!(kept.len(), 3);
+
+    let other = display_table(&mut kept, &settings(), a.clone());
+    assert!(!Arc::ptr_eq(&other, &first[1]), "other settings, another table");
+    // Profiles that can't convert, each with bytes of its own, fill the rest of the tables.
+    for bytes in 1..KEPT_TABLES {
+        display_table(&mut kept, &active, Some(vec![0; bytes]));
+        assert!(Arc::ptr_eq(&display_table(&mut kept, &active, b.clone()), &first[2]), "in use, so kept");
+    }
+    assert_eq!(kept.len(), KEPT_TABLES);
+    assert!(!Arc::ptr_eq(&display_table(&mut kept, &active, a), &first[1]), "used longest ago, so gone");
+}
+
+/// One input takes images with [`MAX_INPUT_PROFILES`] embedded profiles, here ones that can't convert,
+/// which count as the others do. One with
+/// another profile comes with `pixelsOmitted`, not decoded; images with the profiles used before it,
+/// and one that shows through the working profile, still have their pixels.
+#[test]
+fn an_input_converts_through_a_limited_number_of_embedded_profiles() {
+    let (mut d, _, layer, _) = mixed();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let mut place = |n: usize, own: bool| {
+        // A CMYK profile header of its own for each `n`.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        icc[399] = n as u8;
+        let key = format!("k{n}");
+        d.images.insert(key.clone(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+        let mut image = image_node(&mut d, &key, (1, 1), None);
+        image.extras_mut().embedded_profile = own;
+        d.insert(Some(layer), usize::MAX, image).unwrap()
+    };
+    let mut ids: Vec<NodeId> = (0..=MAX_INPUT_PROFILES).map(|n| place(n, true)).collect();
+    ids.extend([place(0, true), place(MAX_INPUT_PROFILES, false)]);
+    DECODES.with(|n| n.set(0));
+    let (bytes, _) = encode_input_with(&d, &ids, &[InputKind::Image], usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let omitted: Vec<bool> = v["objects"].as_array().unwrap().iter().map(|o| o["pixelsOmitted"] == json!(true)).collect();
+    assert_eq!(omitted, [vec![false; MAX_INPUT_PROFILES], vec![true, false, false]].concat());
+    assert_eq!(DECODES.with(|n| n.get()), MAX_INPUT_PROFILES + 2, "the one past the limit isn't decoded");
+}
+
 /// The image object for `key` in `d`'s layer, `size` pixels.
 fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeId {
     let n = image_node(d, key, size, None);
@@ -1131,7 +1226,7 @@ fn input_totals_cover_images_and_type_in_order() {
     let size: usize = ["runs", "paragraphs"].iter().map(|k| one["text"][k].to_string().len() - 2).sum();
     // A 2 × 1 image is 12 characters of base64: two fit 30, the third doesn't.
     let ids = [text, text2, embedded, image2, image3];
-    let left = Allowance { pixels: 30, text: size, input: usize::MAX };
+    let left = Allowance { pixels: 30, text: size, ..Allowance::FULL };
     let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, None, left).unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = v["objects"].as_array().unwrap();
