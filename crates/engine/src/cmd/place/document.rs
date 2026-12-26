@@ -28,6 +28,7 @@ use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocum
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_pdf::CropTo;
 
+use super::super::expand::discard_own_paint;
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -1065,10 +1066,19 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     expand_all(d, &[id], &mut Passes::default(), cmd, |_, _| Ok(()))
 }
 
-/// What the [`expand_all`] calls of one command have taken of the limits on fitting the symbols of
-/// each file, by the file's [`file_id`].
+/// Symbol fitting limits used by one command's [`expand_all`] calls, keyed by [`file_id`], and
+/// whether to discard the placed documents' own paint.
 #[derive(Default)]
-pub(crate) struct Passes(BTreeMap<(String, String), super::symbols::Spent>);
+pub(crate) struct Passes {
+    spent: BTreeMap<(String, String), super::symbols::Spent>,
+    pub(crate) discard_paint: bool,
+}
+
+impl Passes {
+    pub(crate) fn new(discard_paint: bool) -> Self {
+        Self { discard_paint, ..Self::default() }
+    }
+}
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
 /// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
@@ -1124,7 +1134,7 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
-    let spent = passes.0.entry(file_id(p)).or_default();
+    let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
     let mut known = BTreeMap::new();
@@ -1158,6 +1168,9 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        if passes.discard_paint {
+            discard_own_paint(&mut out)?;
+        }
         out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
         replace_placed(d, out, dimensions)?;

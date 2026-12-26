@@ -580,6 +580,41 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
     assert!(copies(intertwined_whole * 2 - 1).unwrap_err().to_string().contains("the blends would make too many objects"));
 }
 
+/// The steps of a blend from a placed document to a path carry the path's fill, which the canvas does
+/// not draw on a placed document. `Passes::new(true)` leaves it off the groups they become.
+#[test]
+fn expand_placed_blend_steps_can_discard_unused_paint() {
+    use std::collections::HashSet;
+
+    use crate::cmd::{expand::expand_placed_under, place::document::Passes};
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, MAX_GENERATED};
+
+    let dir = Folder::new("placed-expand-blend-step-paint");
+    let src = dir.file("blue.vectorcraft");
+    source(&src, 40.0, 20.0, BLUE, 0);
+    let mut s = session();
+    let placed = place(&mut s, &src);
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let path = doc.alloc_id();
+    doc.insert(Some(layer), usize::MAX, Node::path(path, shapes::rectangle(Rect::new(280.0, 140.0, 320.0, 160.0)), look(RED))).unwrap();
+    let blend = doc.alloc_id();
+    // The first of two steps copies the placed key at one third of the distance.
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    doc.wrap(&[placed, path], |children| Node::new(blend, NodeKind::Blend { children, spec })).unwrap();
+
+    let groups = |mut doc: Document, mut passes: Passes| {
+        let mut left = MAX_GENERATED;
+        expand_placed_under(&mut doc, &[blend], &mut left, &mut HashSet::new(), &mut passes).unwrap();
+        let children = doc.node(blend).unwrap().children().unwrap();
+        let groups: Vec<_> = children.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).collect();
+        assert_eq!(groups.len(), 2, "the placed key and its generated step become groups");
+        groups.iter().any(|n| !n.appearance.items.is_empty())
+    };
+    assert!(groups(doc.clone(), Passes::default()));
+    assert!(!groups(doc, Passes::new(true)));
+}
+
 #[test]
 fn flattening_regression_adjusted_alpha_images_are_detected_after_baking() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

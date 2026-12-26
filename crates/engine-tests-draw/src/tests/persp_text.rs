@@ -8,7 +8,7 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::Mods;
 use vectorcraft_tools::distort::perspective::{self as persp, Plane};
 
-use crate::tests_persp_select::{attached, drag, grid, persp_session, undo_len};
+use crate::tests_persp_select::{attached, drag, grid, group_with_solid, images_and_paths, offset_group, persp_session, undo_len};
 use crate::*;
 
 /// Point type "HELLO" (48 pt) at (430, 400), attached to the right plane.
@@ -753,6 +753,85 @@ fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
         }
     });
     assert_eq!(instances, 1, "a hidden Warp keeps the instance");
+}
+
+/// Create Outlines and Expand of warped type in perspective give an inline graphic's member in
+/// Rendered mode as the image the canvas draws, beside the letters' paths, in one undo step. The
+/// document holds the pixels, saved and opened again too. Without Rendered mode, and where Offset
+/// Path on the type's group or layer or in the graphic reshapes paths only, it gives its shaded faces.
+/// The Offset Path of a layer with a fill of its own does not reach the member's 3D art, and neither does
+/// that of a group on such a layer with a geometry effect. The type's own reaches the letters only.
+#[test]
+fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
+    use vectorcraft_doc::Effect;
+
+    let offset = || Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+    for command in ["type.createOutlines", "object.expand"] {
+        for (what, rendered, on_type, image) in [
+            ("rendered", true, "warp.arc", true),
+            ("shaded", false, "warp.arc", false),
+            ("rendered in an offset group", true, "warp.arc", false),
+            ("rendered on an offset layer", true, "warp.arc", false),
+            ("rendered on an offset layer with a fill", true, "warp.arc", true),
+            ("rendered on a layer with a fill, the type in an offset group", true, "warp.arc", false),
+            ("rendered on a moved layer with a fill, the type in an offset group", true, "warp.arc", true),
+            ("rendered in offset type", true, "path.offsetPath", true),
+        ] {
+            let art = |d: &mut vectorcraft_doc::Document| {
+                let solid = group_with_solid(d, rendered);
+                if what == "rendered in an offset group" { offset_group(d, solid) } else { solid }
+            };
+            let (mut s, id) = type_with_graphic(&[("Solid", &art)]);
+            s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+            let params = if on_type == "warp.arc" { json!({"bend": 60}) } else { json!({"offset": 2}) };
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": on_type, "params": params})).unwrap();
+            if what.contains(" layer") {
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let (parent, at, _) = d.position(id).unwrap();
+                if what.ends_with("the type in an offset group") {
+                    let text = d.remove(id).unwrap();
+                    let group = offset_group(d, std::sync::Arc::unwrap_or_clone(text));
+                    d.insert(parent, at, group).unwrap();
+                }
+                let layer = d.node_mut(parent.unwrap()).unwrap();
+                if what.contains("with a fill") {
+                    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.2, 0.4, 0.6));
+                    layer.appearance = vectorcraft_doc::Appearance::basic(blue, vectorcraft_color::Paint::None, 0.0).into();
+                }
+                if what.contains("offset layer") {
+                    layer.appearance.effects.push(offset());
+                } else if what.contains("moved layer") {
+                    layer.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+                }
+            }
+            let doc = s.doc().unwrap().doc.clone();
+            let on_canvas = || vectorcraft_render::effects::reshape(Some(&doc), doc.node(id).unwrap(), None).unwrap();
+            let drawn = if image { vectorcraft_render::effects::drawing_three_d_members(false, on_canvas) } else { on_canvas() };
+            assert_eq!(images_and_paths(&drawn).0 > 0, image, "{command}, {what}: as drawn");
+            let steps = undo_len(&s);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+
+            s.execute(command, &json!({})).unwrap();
+
+            assert_eq!(undo_len(&s), steps + 1, "{command}, {what}: one undo step");
+            let out = node(&s, s.doc().unwrap().selection.objects[0]);
+            let (made, want) = (images_and_paths(&out), images_and_paths(&drawn));
+            assert_eq!(made.0, want.0, "{command}, {what}: the images the canvas draws");
+            if command == "type.createOutlines" {
+                assert_eq!(made.1, want.1, "{what}: the paths the canvas draws, the letters among them");
+            }
+            let saved = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+            for d in [&*s.doc().unwrap().doc, &saved] {
+                d.node(out.id).unwrap().walk(&mut |c| {
+                    if let NodeKind::Image(im) = &c.kind {
+                        assert!(im.pixels.is_none() && !d.images[&im.key].bytes.is_empty(), "{command}, {what}: the document holds the pixels");
+                    }
+                });
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(matches!(node(&s, id).kind, NodeKind::Text(_)), "{command}, {what}: undone");
+        }
+    }
 }
 
 /// Renumbering a warped inline graphic keeps the random Transform of its unlinked mask in place. A
