@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use vectorcraft_doc::Knockout;
 use vectorcraft_render::effects::builds_solid;
 
+use super::super::edit::{editable_roots, roots_in_paint_order};
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
@@ -40,10 +41,12 @@ pub(super) fn roots_param(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 }
 
 /// [`roots_param`] with a compound path in place of a named path of it, as a selected one stands for
-/// its compound path: for commands that move the objects into a new one.
-pub(super) fn whole_roots_param(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// its compound path: for a command `cmd` that moves the objects into a new one. A named object that
+/// is hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+pub(super) fn whole_roots_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let roots = roots_param(s, p)?;
-    Ok(crate::cmd::edit::roots_in_paint_order(&s.doc()?.doc, &roots))
+    let d = &s.doc()?.doc;
+    if named_ids(p)?.is_some() { editable_roots(d, &roots, cmd) } else { Ok(roots_in_paint_order(d, &roots)) }
 }
 
 /// Selected nodes of a kind (the selection itself or an ancestor). None while an object of a

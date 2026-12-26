@@ -247,7 +247,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     // editable in the same way.
     let editable = d.editable();
     let check = |ids: &[NodeId]| match ids.iter().find(|id| d.node(**id).is_some_and(|n| !n.is_layer()) && !editable(**id)) {
-        Some(id) => Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0))),
+        Some(id) => Err(super::edit::not_editable(C, *id)),
         None => Ok(()),
     };
     let mut ids = match ids_param(p, "ids", C)? {

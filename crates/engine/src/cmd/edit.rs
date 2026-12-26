@@ -1319,6 +1319,25 @@ pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId
     roots_placed(doc, ids, &paths, |_, _| false)
 }
 
+/// The error for object `id`, named in the ids of `cmd`, which edits only objects that are visible, unlocked and not on
+/// a locked artboard ([`Document::is_editable`]).
+pub(crate) fn not_editable(cmd: &str, id: NodeId) -> EngineError {
+    bad(cmd, format!("object {} is hidden or locked, or on a locked artboard", id.0))
+}
+
+/// [`roots_in_paint_order`] of the objects that a caller names in `ids` for `cmd`, a command that takes them out of
+/// their places to make a new object: an error when one of them can't be edited. An object listed with one that holds it
+/// is not checked, since it goes along with that one. Layers are not objects, so an object listed with its layer is
+/// checked.
+pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Result<Vec<NodeId>> {
+    let editable = doc.editable();
+    let objects = ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !n.is_layer())).collect();
+    if let Some(id) = outermost(doc, objects).into_iter().find(|id| !editable(*id)) {
+        return Err(not_editable(cmd, id));
+    }
+    Ok(roots_in_paint_order(doc, ids))
+}
+
 /// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
 /// compound's id or the member's id.
 fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {

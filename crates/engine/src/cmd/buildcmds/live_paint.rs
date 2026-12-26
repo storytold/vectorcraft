@@ -191,7 +191,7 @@ fn move_isolation_from_sources(s: &mut Session, group: NodeId) -> Result<()> {
 }
 
 pub(super) fn lp_make(s: &mut Session, p: &Value) -> Result<Value> {
-    let roots = whole_root_ids(s, p)?;
+    let roots = whole_root_ids(s, p, "livePaint.make")?;
     if let Some(reply) = lone_live_group(s, &roots)? {
         return Ok(reply);
     }
@@ -332,7 +332,7 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
 }
 
 pub(super) fn lp_merge(s: &mut Session, p: &Value) -> Result<Value> {
-    let roots = whole_root_ids(s, p)?;
+    let roots = whole_root_ids(s, p, "livePaint.merge")?;
     if let Some(reply) = lone_live_group(s, &roots)? {
         return Ok(reply);
     }
@@ -889,7 +889,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     crate::cmd::paint::check_keep_model(p, C)?;
     let paint = paint_from(s, p)?.unwrap_or_else(|| s.paint.fill.clone());
     let group = object_param(p, "group", C)?;
-    let roots = if group.is_none() { whole_root_ids(s, p)? } else { vec![] };
+    let roots = if group.is_none() { whole_root_ids(s, p, C)? } else { vec![] };
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
     // the faces its scope adds, and every visible face the drag crosses; → (the face at the point,
     // the faces).

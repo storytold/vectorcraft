@@ -35,7 +35,7 @@ use vectorcraft_render::effects::{
 
 use super::textwrap::WrapRefreshBudget;
 
-use super::patterncmds::{is_repeater, roots, selected_repeats};
+use super::patterncmds::{is_repeater, readable_roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, given, has_doc, has_selection, id_param, number_or, switch_or};
 
 pub(crate) mod last;
@@ -1155,7 +1155,7 @@ fn first_choice(s: &Session, p: &Value, cmd: &str) -> Result<Option<bool>> {
 /// An error gives the reason it cannot make a Repeater.
 fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGrid, Option<RepeaterGrid>)> {
     const C: &str = "object.repeater.make";
-    let mut roots = roots(s, p, C)?;
+    let mut roots = readable_roots(s, p, C)?;
     if let Some(template) = template_id(p, C)? {
         roots.retain(|id| *id != template);
     }

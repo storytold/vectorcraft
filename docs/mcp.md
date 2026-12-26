@@ -8400,6 +8400,16 @@ selected one does. In `object.blend.make`, the `object.envelope.make…` command
 path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. A blend's
 `starts` entry for such a path is an error: give the id of the compound path.
 
+`object.blend.make`, the `object.envelope.make…` commands, `object.repeat.grid`, `object.repeat.radial`,
+`object.repeat.mirror`, `livePaint.make`, `livePaint.merge`, `livePaint.fill`, `object.intertwine.make` and
+`object.objectsOnPath.attach` move the objects they are given into a new object. As in
+`transparency.makeOpacityMask`, an object named in `ids` that is hidden or locked, or in a hidden or locked layer or
+group, or on a locked artboard, is an error ("object N is hidden or locked, or on a locked artboard") that changes
+nothing, also when a saved step names it. The `path` of `object.objectsOnPath.attach` is checked too. An object named
+together with a group or compound path that holds it is not checked, and neither are the objects inside a named one. New
+art on a locked artboard is accepted while it stays selected. `object.pattern.make` and `object.pattern.replaceArt`
+copy the art and leave the objects in place, so they also take hidden and locked objects.
+
 Knockout Group has three states: `transparency.set {knockout: "on"|"off"|"neutral"}` (`true` = on, `false` =
 neutral, the default). In a knockout group each child hides what it covers of the children below it; neutral groups
 pass the enclosing group's setting to their children, off groups never knock out. `knockoutShape: true` makes the
@@ -11023,7 +11033,7 @@ already walks Image Trace. Short agent entry points:
   `cursorSwatchPreview` on, the active paint shows as a ringed chip above the pointer between the swatches before and
   after it, except during a fill or stroke drag or with Alt held; a solid color that is no swatch shows alone, and a paint that is not a solid color shows no chip. Left and
   Right step the swatches with `cursorSwatchPreview` off too.
-  `livePaint.merge` keeps the bottom Live Paint group's id, name, lock, visibility, transparency, appearance, opacity
+  `livePaint.merge` keeps the bottom Live Paint group's id, name, transparency, appearance, opacity
   mask and graphic style link. With a Live Paint group among the objects, `livePaint.make` adds the others to it as
   `livePaint.merge` does, and so does `livePaint.fill {ids}` when `point` is outside that group's faces.
   `livePaint.fill` does not fill a face that is hidden on its own. With `group`, a point on a hidden face is an

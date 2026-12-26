@@ -87,7 +87,7 @@ fn spine_mode_param(p: &Value, cmd: &str, key: &str, current: BlendSpineMode) ->
 
 pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.make";
-    let roots = whole_roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select at least two objects"));
     }

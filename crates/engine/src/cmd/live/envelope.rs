@@ -76,7 +76,7 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithWarp";
     let kind = warp_kind(p, C, None)?;
-    let roots = whole_roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -98,7 +98,7 @@ fn mesh_kind(map: &EnvelopeMap, maintain: bool, rows: u32, cols: u32) -> Envelop
 pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithMesh";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let roots = whole_roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     let st = s.doc()?;
     let nodes: Vec<Arc<Node>> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).map(Arc::new).collect();
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
@@ -121,7 +121,7 @@ pub(super) fn outline_of(n: &Node) -> Option<PathData> {
 
 pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithTopObject";
-    let roots = whole_roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select the content and a path on top"));
     }
