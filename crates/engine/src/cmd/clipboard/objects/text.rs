@@ -527,6 +527,7 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
                 for (t, slice) in many.iter_mut().zip(slices) {
                     if linked {
                         t.first_para_continues = slice.continues;
+                        t.polytonic_ends = slice.polytonic_ends;
                         t.set_list_counts(slice.list_counts());
                     }
                     t.runs = slice.runs;

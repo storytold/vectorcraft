@@ -764,7 +764,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
+                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });

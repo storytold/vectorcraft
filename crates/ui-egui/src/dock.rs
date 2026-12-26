@@ -747,6 +747,7 @@ impl ObjectStyle {
             paras: t.paras.clone(),
             first_para_continues: t.first_para_continues,
             first_para_lead: t.first_para_lead,
+            polytonic_ends: t.polytonic_ends,
             area: t.area.clone(),
             path_effect: t.path_effect,
             path_align: t.path_align,

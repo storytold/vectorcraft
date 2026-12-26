@@ -1,6 +1,6 @@
 //! Break points from the bundled hyph-utf8 patterns for French, Spanish, Dutch, Danish, Finnish,
 //! Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian, matched by craft-proof's pattern
-//! reader. A Greek word in polytonic spelling has patterns of its own ([`polytonic_points`]).
+//! reader. A Greek word of text in polytonic spelling has patterns of its own ([`polytonic_points`]).
 //! Provenance and licenses: `crates/text/patterns/README.md`. Only bundled, trusted pattern data is
 //! parsed.
 
@@ -30,7 +30,8 @@ const SOURCES: [(&str, &str, (usize, usize)); TAGS.len()] = [
     (include_str!("../../patterns/hyph-lt.tex"), "", (2, 2)),
     (include_str!("../../patterns/hyph-sk.tex"), "ĺ", (2, 3)),
     (include_str!("../../patterns/hyph-sl.tex"), "", (2, 2)),
-    // One accent (monotonic). `polytonic_points` takes the words with the marks of the older spelling.
+    // One accent (monotonic). `polytonic_points` takes the words of text with the marks of the older
+    // spelling.
     (include_str!("../../patterns/hyph-el-monoton.tex"), "", (1, 1)),
     // Its patterns with a hyphen in them (`-'8ї8`) are read as exception words. Each has a digit, so no
     // word matches one.
@@ -123,6 +124,27 @@ fn polytonic_points(word: &[char]) -> Option<Vec<usize>> {
     let mut points = patterns.points(&word.iter().collect::<String>());
     points.retain(|&p| word.get(p) != Some(&'ι') || !p.checked_sub(1).and_then(|i| word.get(i)).is_some_and(|&c| takes_iota_beside(c)));
     Some(points)
+}
+
+/// Whether `text` holds a Greek letter with a mark that only polytonic spelling has: a breathing, a
+/// grave, a circumflex, an iota subscript, a breve or a macron, composed with the letter or after it,
+/// also where no character has the letter with all its marks. A mark that stands by itself, such as
+/// the koronis (`᾽`) typed for an apostrophe, is no letter.
+pub(super) fn has_polytonic_letter(text: &str) -> bool {
+    let mut greek = false;
+    text.nfd().any(|c| {
+        if is_combining_mark(c) {
+            return greek && matches!(c, '\u{300}' | '\u{304}' | '\u{306}' | '\u{313}' | '\u{314}' | '\u{342}' | '\u{345}');
+        }
+        greek = matches!(c, '\u{370}'..='\u{3ff}') && c.is_alphabetic();
+        false
+    })
+}
+
+/// Character-index candidates for a Greek word of a paragraph in polytonic spelling, whatever its own
+/// marks, before the paragraph's limits. `letters` and `starts` are the word's, from [`letters`].
+pub(super) fn polytonic_greek_points(letters: &[char], starts: &[usize]) -> Vec<usize> {
+    polytonic_points(letters).unwrap_or_default().into_iter().filter_map(|p| starts.get(p).copied()).collect()
 }
 
 /// Character-index candidates for one language, before the paragraph's limits. French, Greek and
