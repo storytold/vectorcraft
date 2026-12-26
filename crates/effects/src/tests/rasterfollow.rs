@@ -4068,8 +4068,10 @@ fn each_copy_of_a_live_object_carries_the_svg_filter_listed_before_it() {
         assert!(crate::outer_effects(&n).iter().all(|e| e.id != crate::SVG_FILTER), "{kind}");
         for (how, art) in [("drawn", crate::reshape(None, &n, None)), ("expanded", expand_outlined(None, &n, None))] {
             let art = art.unwrap_or_else(|| panic!("{kind}: {how}"));
-            assert!(has_spaces(&art, &want), "{kind}: {how} {:?}", filters_in(&art));
-            assert!(filters_in(&art).iter().all(|e| e.visible), "{kind}: {how} {:?}", filters_in(&art));
+            let filters = filters_in(&art);
+            assert_eq!(filters.len(), want.len(), "{kind}: {how} {filters:?}");
+            assert!(filters.iter().all(|e| e.visible), "{kind}: {how} {filters:?}");
+            assert!(has_spaces(&art, &want), "{kind}: {how} {filters:?}");
         }
     }
 }
@@ -4120,6 +4122,7 @@ fn the_fills_in_a_live_objects_copies_move_as_they_do_without_its_shadow() {
         let mut out = vec![];
         crate::reshape(None, &n, None).unwrap().walk(&mut |m| {
             if matches!(m.kind, NodeKind::Path { .. }) {
+                assert!(m.appearance.has_drawn_fill(), "a copy without its fill: {:?}", m.appearance);
                 out.extend(m.geometric_bounds());
             }
         });
