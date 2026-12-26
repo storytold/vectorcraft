@@ -8619,13 +8619,15 @@ In a compound shape, or in a group or layer with a Pathfinder effect, an Intertw
 the parts drawn over others add no shape of their own. A compound shape and the effects Add, Intersect, Exclude,
 Subtract and Minus Back join the members into one shape, and these effects paint it as the topmost member in the
 stacking order. Outline takes the members in their stacking order. The other effects follow the parts drawn over others.
-Divide, Trim, Merge and Trap take the member drawn in front in each place. Crop does too inside its cropping shape,
+Divide, Trim and Merge take the member drawn in front in each place. Trap adds its trap along the edges that show, and
+its options say which of the two colors spreads. Crop takes the member in front inside its cropping shape,
 which is still the topmost one in the stacking order. Soft Mix mixes the members of each place in the order they are
 drawn there. Hard Mix gives the same color in any order, with the opacity and blend mode of the member drawn in front.
 When these effects would need more work for the parts drawn over others than one operation allows, they use the stacking
 order. `object.expand` keeps all of this: each such part becomes a clip group that adds no shape there and tells these
 effects where its member is in front. It does that while the member is below it with the same shapes, fills, strokes,
-opacity and blend mode as the art in it. The clip group is drawn only where the operation leaves the members as they
+opacity and blend mode as the art in it, and a symbol instance or an image with the same changes to its colors. The clip
+group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
 group like any other.
 

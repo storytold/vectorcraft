@@ -1560,6 +1560,20 @@ pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option
     Some(g)
 }
 
+/// [`blend_as_group`] for a group that is only compared with other art. The limits of an evaluation
+/// running on this thread neither refuse the group nor are charged for it, as in
+/// [`expanded_for_measuring`]. `None` when `charge` or the limit on generated objects refuses it.
+pub(crate) fn blend_as_group_to_compare(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
+    let repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+    let placement = PlacementBudget(PLACEMENT_BUDGET.replace(None));
+    let group = super::without_copy_room(|| blend_as_group(n, charge));
+    drop((repeaters, placement));
+    GENERATED_LEFT.set(left);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    group.filter(|_| !refused)
+}
+
 /// Recursively replace every live object in `n` by plain geometry (for exporters).
 pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
     expand_deep_hooks(n, outline.into())
