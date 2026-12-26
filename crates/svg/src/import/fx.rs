@@ -8,7 +8,7 @@
 //! our export writes, so export → import keeps the effects.
 
 use craft_svg::tree::usvg;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
@@ -18,7 +18,7 @@ use craft_svg::tree::usvg::filter::{
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
-use vectorcraft_doc::Effect;
+use vectorcraft_doc::{Document, Effect};
 
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
 /// (filters composite normally; the mode comes back on import).
@@ -175,9 +175,10 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
     filters
         .iter()
         .map(|filter| {
-            // A filter styled by the document is left out rather than drawn differently.
-            let source = source_of(filter, sources).filter(|s| !s.styled)?;
-            let mut params = json!({ "name": source.name()?, "xml": source.xml, "scale": space.scale, "origin": space.origin });
+            let (source, name) = source_kept(filter, sources)?;
+            #[cfg(test)]
+            COPIED.set(COPIED.get() + 1);
+            let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
             if let Some(axes) = space.axes {
                 params["axes"] = json!(axes);
             }
@@ -186,14 +187,45 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`kept`] copied a filter's XML on this thread.
+    pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The source of `filter` in `sources` and its name, when an effect can keep it ([`kept`]). A filter
+/// styled by the document is left out rather than drawn differently.
+fn source_kept<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Option<(&'a Source, &'a String)> {
+    let source = source_of(filter, sources).filter(|s| !s.styled)?;
+    Some((source, source.name()?))
+}
+
+/// Does [`kept`] take `filters`? Nothing is copied to find out.
+fn keeps(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> bool {
+    vectorcraft_effects::svg_filter::user_space(ts).is_some() && filters.iter().all(|filter| source_kept(filter, sources).is_some())
+}
+
 /// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
 pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
     filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
 }
 
-/// The names of the files that the effects [`kept`] makes of `filters` hold.
-pub(super) fn files(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> impl Iterator<Item = Arc<str>> {
-    filters.iter().filter_map(|filter| source_of(filter, sources)).flat_map(|source| source.files.iter().cloned())
+/// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
+/// symbols, patterns and masks included.
+pub(super) fn files_in<'a>(doc: &Document, sources: &'a HashMap<String, Source>) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    let mut holding: HashMap<&str, &'a Source> = sources.values().filter(|s| !s.files.is_empty()).map(|s| (s.xml.as_str(), s)).collect();
+    if holding.is_empty() {
+        return names;
+    }
+    doc.visit_stored(|n, _| {
+        for effect in n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER) {
+            if let Some(source) = effect.params["xml"].as_str().and_then(|xml| holding.remove(xml)) {
+                names.extend(source.files.iter().map(|name| &**name));
+            }
+        }
+    });
+    names
 }
 
 /// The images the `<feImage>`s of `filters` show.
@@ -435,6 +467,12 @@ pub(super) fn imported(
         return Some((fx, false));
     }
     effects(filters, ts, blends, Blurs::Nearest).map(|fx| (fx, true))
+}
+
+/// Does [`imported`] make live effects of `filters`? No filter's XML is copied to find out.
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>, sources: &HashMap<String, Source>) -> bool {
+    let draws = |blurs| effects(filters, ts, blends, blurs).is_some();
+    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)
 }
 
 fn color(c: usvg::Color) -> Color {

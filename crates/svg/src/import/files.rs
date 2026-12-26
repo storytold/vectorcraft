@@ -157,8 +157,6 @@ pub(in crate::import) struct Files {
     held_by_filters: AtomicUsize,
     /// The bytes of them that the effects of the objects made so far hold, each object's its own.
     held_by_objects: AtomicUsize,
-    /// The names of those files.
-    embedded: Mutex<BTreeSet<Arc<str>>>,
     /// The largest count of `<use>`s that link to art outside each SVG.
     outside: Mutex<HashMap<Holder, usize>>,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
@@ -311,6 +309,19 @@ impl FilterFiles {
 fn too_many_pixels(bytes: &[u8]) -> bool {
     let layout = craft_image_codecs::detect(bytes).and_then(|kind| vectorcraft_doc::decode::decoded_layout(bytes, kind));
     layout.is_some_and(|(w, h, _)| u64::from(w) * u64::from(h) > vectorcraft_effects::svg_filter::MAX_IMAGE_PIXELS)
+}
+
+/// The warning that the files `names` are embedded in the filters of the objects, naming at most
+/// [`MAX_NAMED`]; `None` when there are none.
+pub(in crate::import) fn embedded_note(names: &BTreeSet<&str>) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut list = names.iter().take(MAX_NAMED).copied().collect::<Vec<&str>>().join(", ");
+    if let Some(more) = names.len().checked_sub(MAX_NAMED).filter(|more| *more > 0) {
+        list.push_str(&format!(" and {more} more"));
+    }
+    Some(format!("images linked from filters are embedded in the document: {list}"))
 }
 
 enum DataUrl {
@@ -1030,32 +1041,11 @@ impl Files {
         if self.linked_from_filter.load(Ordering::Relaxed) {
             notes.push(LINKED_FROM_FILTER.into());
         }
-        notes.extend(self.embedded_note());
         notes.extend(self.outside_note());
         if let Ok(warnings) = self.changes.lock() {
             notes.extend(warnings.iter().cloned());
         }
         notes
-    }
-
-    /// The warning that names the files embedded in the filters of the objects.
-    fn embedded_note(&self) -> Option<String> {
-        let names = self.embedded.lock().ok()?;
-        if names.is_empty() {
-            return None;
-        }
-        let mut list = names.iter().take(MAX_NAMED).map(|name| &**name).collect::<Vec<&str>>().join(", ");
-        if let Some(more) = names.len().checked_sub(MAX_NAMED).filter(|more| *more > 0) {
-            list.push_str(&format!(" and {more} more"));
-        }
-        Some(format!("images linked from filters are embedded in the document: {list}"))
-    }
-
-    /// Notes that an object's effects hold the files `names`.
-    pub(in crate::import) fn embed(&self, names: impl Iterator<Item = Arc<str>>) {
-        if let Ok(mut embedded) = self.embedded.lock() {
-            embedded.extend(names);
-        }
     }
 
     /// The warning about the `<use>`s that link to art outside the SVG they are in.
@@ -2516,13 +2506,16 @@ mod tests {
     /// pixels than a filter's images may have isn't held, however short its file is.
     #[test]
     fn a_filter_holds_all_its_files_or_none() {
-        let mut wide = std::io::Cursor::new(vec![]);
-        image::GrayImage::new(4097, 4096).write_to(&mut wide, image::ImageFormat::Png).unwrap();
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        let mut wide = vec![];
+        // The fastest compression makes a file longer than a filter may be.
+        let best = PngEncoder::new_with_quality(&mut wide, CompressionType::Best, FilterType::NoFilter);
+        image::GrayImage::new(4097, 4096).write_with_encoder(best).unwrap();
         let served = [
             ("a.png", png()),
             ("half.png", noise(90, 50)),
             ("big.png", noise(130, 130)),
-            ("wide.png", wide.into_inner()),
+            ("wide.png", wide),
             ("b.svg", linking(&["a.png"])),
         ];
         assert!(data("image/png", &served[3].1).len() < SvgFilter::MAX_XML - 100, "only its pixels are too many");
@@ -2607,12 +2600,13 @@ mod tests {
     /// The warning about the files embedded in filters names each once, and no more than [`MAX_NAMED`].
     #[test]
     fn the_files_embedded_in_filters_are_named() {
-        let files = Files::default();
-        assert!(files.left_out().is_empty());
-        files.embed(["b.png", "a.png", "b.png"].into_iter().map(Arc::from));
-        assert_eq!(files.left_out(), ["images linked from filters are embedded in the document: a.png, b.png"]);
-        files.embed((0..MAX_NAMED).map(|i| Arc::from(format!("c{i}.png"))));
-        let [note] = &files.left_out()[..] else { panic!("one warning") };
+        let mut names = BTreeSet::new();
+        assert_eq!(embedded_note(&names), None);
+        names.extend(["b.png", "a.png", "b.png"]);
+        assert_eq!(embedded_note(&names).as_deref(), Some("images linked from filters are embedded in the document: a.png, b.png"));
+        let more: Vec<String> = (0..MAX_NAMED).map(|i| format!("c{i}.png")).collect();
+        names.extend(more.iter().map(String::as_str));
+        let note = embedded_note(&names).unwrap();
         assert!(note.ends_with("c7.png and 2 more"), "{note}");
     }
 

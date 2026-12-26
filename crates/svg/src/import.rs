@@ -528,6 +528,7 @@ pub(crate) fn import_finding(
         });
         im.found.retain(|_, id| retained.contains(id));
     }
+    im.warnings.extend(files::embedded_note(&fx::files_in(&im.doc, &im.filter_sources)));
     let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
     Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
 }

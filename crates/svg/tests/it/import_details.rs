@@ -1650,6 +1650,24 @@ fn a_file_linked_from_a_filter_is_held_by_the_filter() {
     }
 }
 
+/// The warning names a file only when the document holds it: a group nested too deep is merged into the
+/// one around it, and its filter goes with it.
+#[test]
+fn a_file_of_a_filter_the_document_does_not_keep_is_not_named() {
+    let dir = folder("filterdeep");
+    std::fs::write(dir.join("img").join("a.png"), png(2, 2)).unwrap();
+    let filter = filtered_by_image(r#"<feImage href="img/a.png"/>"#, 0);
+    let opened = |depth: usize| {
+        let around: String = (0..depth).map(|i| format!(r#"<g id="g{i}">"#)).collect();
+        let rects = r#"<rect width="50" height="50"/><rect x="60" width="50" height="50"/>"#;
+        open_in(&dir, &format!(r#"{filter}{around}<g filter="url(#f)">{rects}</g>{}"#, "</g>".repeat(depth)))
+    };
+    let (shallow, deep) = (opened(2), opened(vectorcraft_doc::MAX_DEPTH + 2));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((kept_filters(&shallow.0).len(), shallow.1), (1, vec![EMBEDDED.to_string()]));
+    assert_eq!((kept_filters(&deep.0).len(), deep.1), (0, vec![vectorcraft_doc::depth::merged_note()]));
+}
+
 /// A symbolic link in the SVG's folder to a file elsewhere isn't followed for a filter.
 #[cfg(unix)]
 #[test]

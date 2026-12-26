@@ -774,12 +774,8 @@ impl Importer {
             self.warn(super::files::LINKED_FROM_FILTER.into());
         }
         let imported = fits.then(|| fx::imported(filters, ts, &self.blends, &self.filter_sources)).flatten();
-        if held > 0 && fits {
-            if matches!(imported, Some((_, false))) {
-                self.files.embed(fx::files(filters, &self.filter_sources));
-            } else {
-                self.files.set_held_by_objects(held_before);
-            }
+        if !matches!(imported, Some((_, false))) {
+            self.files.set_held_by_objects(held_before);
         }
         let Some((effects, live)) = imported else {
             // usvg wraps a filtered element in a group of its own: name the element then.
@@ -845,7 +841,7 @@ impl Importer {
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. A filter that didn't import (drawn without it) clips nothing.
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::imported(g.filters(), ts, &self.blends, &self.filter_sources).is_some_and(|(_, live)| live) {
+        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.blends, &self.filter_sources) {
             return Some(n);
         }
         let id = n.id;
@@ -1661,6 +1657,31 @@ mod tests {
         PIXEL_CHECKS.set(0);
         let (doc, warnings) = crate::import::import(svg, opts, crate::MAX_NODES).unwrap();
         (doc, warnings, PIXEL_CHECKS.get())
+    }
+
+    /// A filter that links to a file is copied once for each effect that keeps it, and isn't copied for
+    /// an object whose filters would hold more than the files of all objects may take.
+    #[test]
+    fn a_filter_is_copied_only_into_the_effects_that_keep_it() {
+        let dir = std::env::temp_dir().join(format!("vectorcraft-svg-filter-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = png(90, 90, 1);
+        std::fs::write(dir.join("a.png"), &picture).unwrap();
+        let folder = dir.to_string_lossy();
+        let read = |path: &str| Some((std::fs::read(path).ok()?, vectorcraft_doc::LinkInfo::new(path)));
+        let opts = crate::ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let past = (64 << 20) / data_url("image/png", &picture).len() + 1;
+        let filter = r#"<filter id="f"><feImage href="a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
+        let found = [1, 3, past].map(|uses| {
+            let body = format!(r#"{filter}<rect width="50" height="50" filter="{}"/>"#, "url(#f) ".repeat(uses));
+            fx::COPIED.set(0);
+            let (doc, _) = crate::import::import(&svg_of(&body), &opts, crate::MAX_NODES).unwrap();
+            let mut effects = 0;
+            doc.walk(|n| effects += n.appearance.effects.len());
+            (effects, fx::COPIED.get())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
     }
 
     /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again
