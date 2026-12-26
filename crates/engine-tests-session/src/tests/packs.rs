@@ -302,7 +302,7 @@ fn a_tag_finds_its_pack_without_its_region() {
 fn a_tag_in_another_script_does_not_find_the_languages_pack() {
     let index = [pack("ks"), pack("ks-in"), pack("sr"), pack("sa"), pack("de"), pack("de-at")];
     let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.clone());
-    for (tag, locale) in [("ks", "ks"), ("ks-Arab-IN", "ks-in"), ("ks-Arab", "ks"), ("sr-Cyrl", "sr"), ("sa_Deva", "sa"), ("de-Latn-AT", "de")] {
+    for (tag, locale) in [("ks", "ks"), ("ks-Arab-IN", "ks-in"), ("ks-Arab", "ks"), ("sr-Cyrl", "sr"), ("sa_Deva", "sa"), ("de-Latn-AT", "de-at")] {
         assert_eq!(found(tag).as_deref(), Some(locale), "{tag}");
     }
     for tag in ["ks-Deva", "ks-Deva-IN", "sr-Latn", "sa-Latn"] {

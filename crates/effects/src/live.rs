@@ -1134,17 +1134,16 @@ mod tests {
         art.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Across;
         let mut doc = tiled_doc(art);
         doc.patterns[0].tile = Rect::new(0.0, 0.0, 0.08, 0.08);
-        let mut points = 0;
-        expand_live_deep(Some(&doc), &enveloped_tiles(Affine::scale(500.0))).walk(&mut |n| {
-            let NodeKind::Mesh(mesh) = &n.kind else { return };
-            for p in &mesh.points {
+        // The deep expansion draws the mesh as pieces of one color each.
+        let (pieces, strokes) = painted(&expand_live_deep(Some(&doc), &enveloped_tiles(Affine::scale(500.0))));
+        assert!(pieces.len() > 100 && strokes.is_empty(), "{} pieces, {strokes:?}", pieces.len());
+        for piece in pieces {
+            for anchor in piece.path_data().unwrap().subpaths.iter().flat_map(|s| &s.anchors) {
                 // The stroke is from 7.5 to 12.5 pt from the middle.
-                let r = p.p.distance(craft_geom::Point::new(20.0, 20.0));
+                let r = anchor.p.distance(craft_geom::Point::new(20.0, 20.0));
                 assert!((5.0..15.0).contains(&r), "{r} pt from the middle");
-                points += 1;
             }
-        });
-        assert!(points > 0, "no mesh");
+        }
     }
 
     /// Bending the evaluated tiles does not go on into the symbols nested past the depth at which

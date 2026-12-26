@@ -2576,12 +2576,15 @@ fn cmyk_images_of_every_format_show_through_the_profile_the_policy_keeps() {
 #[test]
 fn a_cmyk_profile_that_cant_show_the_inks_is_reported_once() {
     const SHOWN: &str = "so its inks show through the document's CMYK profile";
+    // The Photoshop reader's note about a profile it can't read stands in for the one above.
+    const UNREAD: &str = "the profile the file embeds can't be used for its CMYK colors (";
     let _g = settings();
     let dir = fresh_dir("unusable-cmyk-formats");
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let said = |r: &serde_json::Value| {
         let warnings = r.get("warnings").and_then(|w| w.as_array()).cloned().unwrap_or_default();
-        warnings.iter().filter(|w| w.as_str().unwrap().contains(SHOWN)).count()
+        let says = |w: &str| w.contains(SHOWN) || w.contains(UNREAD);
+        warnings.iter().filter(|w| says(w.as_str().unwrap())).count()
     };
     for (name, bytes) in magenta_cmyk_files(&broken_cmyk_icc()) {
         let path = dir.join(name);

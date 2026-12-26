@@ -648,7 +648,9 @@ fn perspective_copy_rejects_an_unknown_id_without_editing() {
         ("perspective.transform", json!({"ids": ids, "copy": true, "matrix": matrix, "onePlane": true})),
     ] {
         let err = s.execute(cmd, &params).unwrap_err();
-        assert!(matches!(err, EngineError::NoNode(missing) if missing == unknown), "{cmd} {params}: {err}");
+        // The ids are checked before the command runs, under its own name.
+        let refused = format!("no such object id {}", unknown.0);
+        assert!(matches!(&err, EngineError::BadParams { cmd: of, msg } if of == cmd && *msg == refused), "{cmd} {params}: {err}");
         assert_eq!(s.doc().unwrap().doc, before, "{cmd} {params}");
         assert_eq!(undo_len(&s), undo, "{cmd} {params}");
     }

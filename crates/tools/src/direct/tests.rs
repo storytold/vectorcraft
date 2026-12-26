@@ -466,11 +466,13 @@ fn a_press_on_the_cap_of_a_hidden_hook_takes_it_only_at_an_open_end() {
 }
 
 /// The miter tip where a closed subpath of one curved segment closes takes a press for that segment, though
-/// the mask hides the whole curve.
+/// the mask hides the whole curve. The curve starts and ends in one place, at an anchor for each end: a
+/// subpath of a single anchor has no segment to paint.
 #[test]
 fn a_press_on_the_visible_tip_of_a_hidden_loop_takes_its_segment() {
-    let anchor = Anchor::with_handles(Point::new(510.0, 450.0), Point::new(560.0, 470.0), Point::new(560.0, 430.0));
-    assert_eq!(hidden_segment_taken(craft_geom::SubPath::new(vec![anchor], true), |_| {}), Some(0));
+    let at = Point::new(510.0, 450.0);
+    let loop_ends = vec![Anchor::with_handles(at, at, Point::new(560.0, 430.0)), Anchor::with_handles(at, Point::new(560.0, 470.0), at)];
+    assert_eq!(hidden_segment_taken(craft_geom::SubPath::new(loop_ends, true), |_| {}), Some(0));
 }
 
 /// The part of a width profile taken for some segments of a subpath has the widths the whole profile has
