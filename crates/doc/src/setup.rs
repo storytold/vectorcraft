@@ -209,9 +209,10 @@ impl Quotes {
 
     /// Is `quote`, between `prev` and `next`, a closing single quote where an apostrophe belongs? A
     /// `'` typed at the end of the text closes, and a letter typed after it makes it an apostrophe.
-    /// A character that also closes double quotes stays a quote.
+    /// A character that also closes double quotes stays a quote, and a letter or digit picked as the
+    /// closing quote stays as typed.
     pub fn closed_as_apostrophe(&self, prev: Option<char>, quote: char, next: Option<char>) -> bool {
-        quote == self.single[1] && quote != '’' && quote != self.double[1] && self.is_apostrophe(prev, next)
+        quote == self.single[1] && !quote.is_alphanumeric() && quote != '’' && quote != self.double[1] && self.is_apostrophe(prev, next)
     }
 }
 
@@ -683,6 +684,8 @@ mod tests {
         assert!(!ukrainian.closed_as_apostrophe(Some('р'), '“', Some(' ')));
         assert!(!ukrainian.closed_as_apostrophe(Some('р'), '»', Some('я')));
         assert!(!language_quotes("Bulgarian").unwrap().closed_as_apostrophe(Some('р'), '“', Some('я')));
+        // Letters as quotes are typed as letters too.
+        assert!(!Quotes { single: ['a', 'b'], ..Quotes::ENGLISH }.closed_as_apostrophe(Some('a'), 'b', Some('c')));
         // Straight single quotes stay straight.
         let straight = Quotes { double: ['«', '»'], single: ['\'', '\''] };
         assert_eq!(quoted(straight, "it's 'x'"), "it's 'x'");

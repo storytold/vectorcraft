@@ -608,7 +608,8 @@ impl TypeTool {
         let len = edit::runs_len(&t.runs);
         let (start, end) = self.sel();
         let (start, end) = (start.min(len), end.min(len));
-        let at = start.checked_sub(quote.len_utf8())?;
+        // A selection that starts inside the quote is edited from before it, so the quote stays.
+        let at = start.checked_sub(quote.len_utf8()).filter(|&at| t.plain_text().get(at..start).is_some_and(|c| c.starts_with(quote)))?;
         let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
         (look(at) == look(start)).then_some(at)
     }

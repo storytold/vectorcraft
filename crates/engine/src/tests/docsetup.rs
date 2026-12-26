@@ -418,6 +418,23 @@ fn a_letter_typed_past_the_end_makes_the_quote_before_it_an_apostrophe() {
     assert_eq!(text(&s, id).plain_text(), "l’e");
 }
 
+/// A letter typed at an offset inside the closing quote's bytes goes before the quote, and the text
+/// before it stays.
+#[test]
+fn a_letter_typed_inside_the_bytes_of_a_quote_goes_before_it() {
+    for inside in 1.."›".len() {
+        let mut s = session();
+        s.execute("document.setup", &json!({"language": "French"})).unwrap();
+        let id = create_text(&mut s, "al›");
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": "al".len() + inside, "end": "al".len() + inside}));
+        s.tool_typed_text("e", v).unwrap();
+        s.keep_typing().unwrap();
+        assert_eq!(text(&s, id).plain_text(), "ale›", "{inside} bytes into the quote");
+    }
+}
+
 /// Ruby that ends with a closing quote stays on it when a letter typed after it makes the quote an
 /// apostrophe, whatever the quote's length in bytes, and one undo step takes the typing back.
 #[test]
