@@ -2238,26 +2238,26 @@ fn a_new_float_grows_no_taller_than_the_float_area() {
 /// A window keeps the height a command gives it, and the height the user left it at when it opens again.
 #[test]
 fn a_float_with_a_height_of_its_own_does_not_grow() {
-    let mut h = tall_trace_harness();
-    let given = json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": 300});
-    h.app.run("window.panel.float", given.clone()).unwrap();
-    h.frames(4);
-    let window = float_rect(&h, "imageTrace");
-    assert_eq!(window.height(), 300.0);
-    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
-    h.frames(2);
-    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
-    h.frames(4);
-    assert_eq!(float_rect(&h, "imageTrace"), window, "it opens again as it was");
-    // Opened at the default size and given a height before it is drawn.
-    let mut h = tall_trace_harness();
-    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
-    h.app.run("window.panel.float", given).unwrap();
-    h.frames(4);
-    assert_eq!(float_rect(&h, "imageTrace"), window);
-    // The same by each layout action that gives a rect, which may have the default height too.
+    // The height given may be the default height too.
     for height in [300.0, floating_size("imageTrace").y] {
         let window = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, height));
+        let given = json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": height});
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel.float", given.clone()).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window);
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window, "it opens again as it was");
+        // Opened at the default size and given a height before it is drawn.
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run("window.panel.float", given).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window);
+        // The same by each layout action that gives a rect.
         let panel = || "imageTrace".to_owned();
         let mut location = craft::behavior::dock::Location::new(None, DockPlacement::tab(None));
         location.floating = Some(window);
@@ -2344,11 +2344,32 @@ fn a_float_that_left_a_shared_window_keeps_a_remembered_or_given_height() {
     h.frames(4);
     assert_eq!(float_rect(&h, "imageTrace"), shared);
 
-    let mut h = tall_trace_harness();
-    share_a_window_with_stroke(&mut h);
-    h.app.run("window.panel.float", json!({"panel": "imageTrace", "height": 300})).unwrap();
-    h.frames(4);
-    assert_eq!(float_rect(&h, "imageTrace").height(), 300.0);
+    for height in [300.0, floating_size("imageTrace").y] {
+        let mut h = tall_trace_harness();
+        share_a_window_with_stroke(&mut h);
+        h.app.run("window.panel.float", json!({"panel": "imageTrace", "height": height})).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace").height(), height);
+    }
+}
+
+/// Image Trace added as a tab to a window with the default height, and alone there before the next draw, keeps that
+/// height, which was given to the window it joined: whether it was closed before or waited to grow in a window of its own.
+#[test]
+fn a_tab_left_alone_in_the_window_it_joined_does_not_grow() {
+    let start = floating_size("imageTrace").y;
+    for opened in [false, true] {
+        let mut h = tall_trace_harness();
+        if opened {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        h.app.run("window.panel.float", json!({"panel": "stroke", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": "imageTrace", "onto": "stroke"})).unwrap();
+        h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it is alone in the window it joined: opened {opened}");
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace").height(), start, "opened {opened}");
+    }
 }
 
 /// The room the panel asks for counts only once it is drawn in a window of its own: a command of the same pass can float
@@ -2385,7 +2406,9 @@ fn a_new_float_grows_down_from_the_top_it_is_given() {
     h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
     h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": top})).unwrap();
     h.frames(4);
-    assert!((float_rect(&h, "imageTrace").top() - top).abs() < 0.5);
+    let low = float_rect(&h, "imageTrace");
+    assert!((low.top() - top).abs() < 0.5, "{low:?} is moved to {top}");
+    assert!(low.height() > start && low.bottom() <= bottom + 0.5, "{low:?} grew within {bottom}");
 
     let mut h = tall_trace_harness();
     h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": bottom - start / 2.0})).unwrap();
@@ -2393,14 +2416,16 @@ fn a_new_float_grows_down_from_the_top_it_is_given() {
     assert_eq!(float_rect(&h, "imageTrace").height(), start, "a window past the bottom keeps its height");
 }
 
-/// The window grows once, as it opens: settings that need more room later leave the height alone.
+/// The window grows once, as it opens: it opens in English, whose content fits the default height, and a language and
+/// settings that need more room later leave the height alone.
 #[test]
 fn a_float_that_has_opened_keeps_its_height_as_its_settings_change() {
     let mut h = Harness::new();
-    h.app.session.prefs.interface_language = "de".into();
     h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
     h.frames(4);
     let opened = float_rect(&h, "imageTrace");
+    assert_eq!(opened.height(), floating_size("imageTrace").y, "the content fits as it opens");
+    h.app.session.prefs.interface_language = "de".into();
     trace_in_color(&mut h);
     h.frames(4);
     assert_eq!(float_rect(&h, "imageTrace"), opened);

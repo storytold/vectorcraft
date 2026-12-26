@@ -117,7 +117,8 @@ pub(crate) struct Runtime {
     panel_layers: Vec<egui::Id>,
     /// The layers panel bodies show in during this pass, which become `panel_layers` once the dock area is drawn.
     drawing_layers: Vec<egui::Id>,
-    /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has grown to its content.
+    /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has been drawn and has grown
+    /// where its content needs more.
     float_growth: Option<FloatGrowth>,
 }
 
@@ -1461,18 +1462,21 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         _ if p.group => DragUnit::Group(panel.clone()),
         _ => DragUnit::Panel(panel.clone()),
     };
-    // A panel this floats at its default height: no height is given or remembered, and it does not float alone already. A
+    // Whether this floats the panel alone in a new window at its default height: no height is given or remembered. A
     // panel that was closed comes back at the height it had. A tab split off a floating window opens at the default
-    // height too: what is remembered for it is the window it shared.
-    let shares_window = |layout: &Layout<String>| floating_window(layout, &panel).is_some_and(|window| window.panels().count() > 1);
+    // height whatever is remembered for it, which is the rect of the window it shared.
+    let joins = extra.legacy.is_some();
+    let one_panel = matches!(unit, DragUnit::Panel(_));
+    let shown_with = floating_window(layout, &panel).map_or(0, |window| window.panels().count());
     let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
-    let splits = id == "window.panel.float" && extra.legacy.is_none() && matches!(unit, DragUnit::Panel(_)) && shares_window(layout);
-    let floats_new = remembered.is_none() && (floating_window(ws.layout(), &panel).is_none() || shares_window(ws.layout()));
+    let floats_new = remembered.is_none() && !reopens && floating_window(ws.layout(), &panel).is_none();
     let grows = MEASURED_FLOATS.contains(&panel.as_str())
-        && matches!(id, "window.panel.float" | "window.panel.activate")
-        && !reopens
         && p.height.is_none()
-        && (splits || floats_new);
+        && match id {
+            "window.panel.activate" => floats_new && shown_with == 1,
+            "window.panel.float" => !joins && ((one_panel && shown_with > 1) || (floats_new && (one_panel || shown_with == 1))),
+            _ => false,
+        };
     let dock_error = |e: craft::behavior::dock::DockError| e.to_string();
     let mut more = match (id, &extra.legacy) {
         ("window.panel.float" | "window.panel.dock", Some(legacy)) => legacy.actions(layout, &panel, p.group)?,
@@ -1522,7 +1526,7 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     let growing = app.dock_rt.float_growth.as_ref().is_some_and(|growth| growth.panel == panel);
     let reveal = (!matches!(id, "window.panel.close" | "window.panel.minimize")).then_some(panel);
     let value = run(app, actions, reveal)?;
-    if grows || (growing && p.height.is_some()) {
+    if grows || (growing && (joins || p.height.is_some())) {
         app.dock_rt.float_growth = growth;
     } else if growing
         && p.y.is_some()
