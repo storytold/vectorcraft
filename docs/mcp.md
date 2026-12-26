@@ -18665,11 +18665,14 @@ isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its
 A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
 Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
 layer that has a visible effect, or a fill or stroke that draws, comes in with its art beside the artboard too, since
-that art can change what the look draws. From any other layer that does not clip, such as one with only an opacity or a
-hidden effect, only the objects directly in it that reach the artboard come in; a group that reaches it comes in whole.
+that art can change what the look draws; when the bounds of that layer do not reach the artboard, the whole layer is
+left out. From any other layer that does not clip, such as one with only an opacity or a hidden effect, only the objects
+directly in it that reach the artboard come in; a group that reaches it comes in whole.
 With `crop: "bounding"` that holds for every layer that does not clip, and the layer's own effect measures the objects
 that come in. With either, a clipping layer whose bounds reach the artboard comes in whole, with its objects beside the
-artboard. `links.embed` and Object › Expand warn when the copy nests too deep and is merged. The art's
+artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
+its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
 bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
 draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
