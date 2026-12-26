@@ -2613,13 +2613,8 @@ mod tests {
         // The fastest compression makes a file longer than a filter may be.
         let best = PngEncoder::new_with_quality(&mut wide, CompressionType::Best, FilterType::NoFilter);
         image::GrayImage::new(4097, 4096).write_with_encoder(best).unwrap();
-        let served = [
-            ("a.png", png()),
-            ("half.png", noise(90, 50)),
-            ("big.png", noise(130, 130)),
-            ("wide.png", wide),
-            ("b.svg", linking(&["a.png"])),
-        ];
+        let served =
+            [("a.png", png()), ("half.png", noise(90, 50)), ("big.png", noise(130, 130)), ("wide.png", wide), ("b.svg", linking(&["a.png"]))];
         assert!(data("image/png", &served[3].1).len() < SvgFilter::MAX_XML - 100, "only its pixels are too many");
         let fe = |hrefs: &[&str]| -> String { hrefs.iter().map(|h| format!(r#"<feImage href="{h}"/>"#)).collect() };
         let filter = |hrefs: &[&str]| doc(&format!(r#"<filter id="f">{}</filter>"#, fe(hrefs)));
