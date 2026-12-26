@@ -776,7 +776,6 @@ use tests::{
 
 mod command_sets;
 mod doc_state;
-mod error;
 mod history;
 mod interaction;
 mod prefs;
@@ -793,7 +792,6 @@ pub use command_sets::{
     waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
-pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{
@@ -809,5 +807,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 mod tests;
