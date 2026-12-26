@@ -130,7 +130,7 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
         let mut calls = 0;
         let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
             calls += 1;
-            crate::flatten_raster_effects(d)
+            crate::cmd::rasterfx::flatten_raster_effects_noting(d)
         });
         (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
     };
@@ -189,6 +189,38 @@ fn images_that_cant_be_decoded_give_the_raster_note_once() {
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(w.iter().filter(|w| **w == NOTE).count(), 1, "{format}: {w:?}");
         assert!(!w.iter().any(|w| keys.iter().any(|k| w.contains(k.as_str()))), "{format}: {w:?}");
+    }
+}
+
+/// Raster effects are images in an EMF, WMF or PICT, made for every artboard. One that lacks a
+/// damaged image gives the note raster exports give, once, also beside another damaged image, and
+/// only in a picture that shows it.
+#[test]
+fn metafiles_note_an_image_missing_from_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, cut, (boards[1].x0 + 20.0, boards[1].y0 + 20.0), &blur);
+    let notes = |s: &mut Session, format: &str, pick: &Value| {
+        let mut p = pick.clone();
+        p["format"] = json!(format);
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    for format in ["emf", "wmf", "pict"] {
+        for (pick, count) in [(json!({"artboard": 0}), 0), (json!({"artboard": 1}), 1), (json!({"useArtboards": true}), 1)] {
+            assert_eq!(notes(&mut s, format, &pick), count, "{format} {pick}");
+        }
+    }
+    // The writer misses this one itself.
+    let plain = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 36, 9);
+    let at = s.doc().unwrap().doc.node(plain).and_then(|n| n.geometric_bounds()).unwrap();
+    let (dx, dy) = (boards[1].x0 + 55.0 - at.x0, boards[1].y0 + 70.0 - at.y0);
+    s.execute("object.move", &json!({"ids": [plain.0], "dx": dx, "dy": dy})).unwrap();
+    for format in ["emf", "wmf", "pict"] {
+        assert_eq!(notes(&mut s, format, &json!({"artboard": 1})), 1, "{format} with a second damaged image");
     }
 }
 

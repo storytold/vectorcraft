@@ -216,6 +216,37 @@ fn linked_images_are_written_next_to_the_svg() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Radial Blur is an image in an SVG, made for every artboard. One that lacks a damaged image gives
+/// the note raster exports give, once, only in a file that shows it. A blur that SVG draws itself
+/// keeps the damaged image as it is stored and gives no note.
+#[test]
+fn svg_notes_an_image_missing_from_an_effect_made_into_an_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let live = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 26, 13);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, live, (boards[0].x0 + 100.0, boards[0].y0 + 20.0), &blur);
+    let made = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    super::tests_pdf::image_in_effect(&mut s, made, (boards[1].x0 + 80.0, boards[1].y0 + 30.0), &radial);
+    let dir = tmp_dir("lost-in-effect");
+    let path = dir.join("pic.svg").to_string_lossy().to_string();
+    for (pick, count) in [
+        (json!({"artboard": 0}), 0),
+        (json!({"artboard": 1}), 1),
+        (json!({"artboard": 0, "images": "link"}), 0),
+        (json!({"artboard": 1, "images": "link"}), 1),
+        (json!({"useArtboards": false}), 1),
+    ] {
+        let mut p = pick;
+        p["path"] = json!(path);
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count(), count, "{p}: {}", r["warnings"]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn preserve_editing_reopens_the_native_document() {
     let mut s = session(2);
