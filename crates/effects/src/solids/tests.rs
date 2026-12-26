@@ -3194,6 +3194,19 @@ fn a_stroke_counts_its_outline_before_it_is_built() {
     assert!(steps(&stroke(1.0, vec![2.0, 2.0])) > 10 * narrow, "{narrow}");
     // Four million dashes are drawn as a solid line.
     assert_eq!(steps(&stroke(1.0, vec![0.001, 0.001])), narrow);
+    // About 1.4 of these patterns fit on each line, more than 200,000 entries in all. Aligned to
+    // corners, one is drawn on each: 160,400 entries.
+    let mut fine = vec![0.0; 4_008];
+    fine.extend([70.0, 1.4]);
+    let counted = |align_corners: bool| {
+        let mut s = StrokeLayer::new(Paint::solid(RED), 1.0);
+        s.dash = Some(vectorcraft_doc::Dash { pattern: fine.clone(), offset: 0.0, align_corners });
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(crate::geometry::spend_stroke_work(&path, &s));
+        vectorcraft_three_d::geometry_work() - before
+    };
+    assert_eq!(counted(false), narrow);
+    assert!(counted(true) >= 160_400 * 64);
     let mut long = vec![0.0; 1_000];
     long.extend([1e6, 1.0]);
     assert!(steps(&stroke(1.0, long)) >= 40 * 1_000, "the pattern is followed on every subpath");

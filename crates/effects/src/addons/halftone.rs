@@ -1414,10 +1414,20 @@ impl Halftone {
 
     /// Counts the steps of sampling the art over `region` at `scale` ([`Self::plan`]) and making its
     /// dots, as steps of 3D geometry ([`spend_geometry_work`]): each pixel, and each cell of each
-    /// screen.
+    /// screen's grid, which covers the box around the region turned by the screen's angle. Scattered
+    /// dots have no grid, and about one cell each.
     pub fn count_work(&self, region: Rect, scale: f64) {
-        let area = region.area();
-        let cells = area / (self.cell() * self.cell()) * self.screens().len() as f64;
+        let (area, cell) = (region.area(), self.cell());
+        let scattered = matches!(self.screening, Screening::Scattered { .. });
+        let grid = |sc: &Screen| {
+            if scattered {
+                return area;
+            }
+            let (sin, cos) = sc.angle.to_radians().sin_cos();
+            let (sin, cos) = (sin.abs(), cos.abs());
+            (region.width() * cos + region.height() * sin) * (region.width() * sin + region.height() * cos)
+        };
+        let cells = self.screens().iter().map(grid).sum::<f64>() / (cell * cell);
         spend_geometry_work((area * scale * scale + cells * CELL_WORK) as usize);
     }
 
@@ -3671,18 +3681,27 @@ mod tests {
         }
     }
 
-    /// Each pixel sampled is a step of 3D geometry, and each cell of each screen 256.
+    /// Each pixel sampled is a step of 3D geometry, and each cell of each screen 256. A screen at an
+    /// angle has the cells of the box around the turned region, scattered dots those of the region.
     #[test]
     fn a_halftone_counts_its_pixels_and_cells() {
-        let steps = |params: Value| {
+        let within = |region: Rect, params: Value| {
             let h = Halftone::of(&effect(params)).unwrap();
             let before = vectorcraft_three_d::geometry_work();
-            h.count_work(Rect::new(0.0, 0.0, 40.0, 40.0), 2.0);
+            h.count_work(region, 2.0);
             vectorcraft_three_d::geometry_work() - before
         };
+        let steps = |params: Value| within(Rect::new(0.0, 0.0, 40.0, 40.0), params);
         // Cells of 4 pt: 100 of them.
-        assert_eq!(steps(json!({"frequency": 18})), 80 * 80 + 100 * 256);
-        assert_eq!(steps(json!({"frequency": 18, "mode": "cmyk"})), 80 * 80 + 4 * 100 * 256);
+        assert_eq!(steps(json!({"frequency": 18, "angle": 0})), 80 * 80 + 100 * 256);
+        assert_eq!(steps(json!({"frequency": 18, "screening": "scattered"})), 80 * 80 + 100 * 256);
+        assert_eq!(steps(json!({"frequency": 18, "mode": "cmyk", "screening": "scattered"})), 80 * 80 + 4 * 100 * 256);
+        // The grids of the four inks at 0°, 15°, 45° and 75°.
+        assert!(steps(json!({"frequency": 18, "mode": "cmyk"})) > 80 * 80 + 550 * 256);
+        // A strip of 100 cells lies across a grid of about 5,100 at 45°.
+        let strip = Rect::new(0.0, 0.0, 400.0, 4.0);
+        assert_eq!(within(strip, json!({"frequency": 18, "angle": 0})), 800 * 8 + 100 * 256);
+        assert!(within(strip, json!({"frequency": 18, "angle": 45})) > 5_000 * 256);
     }
 
     #[test]

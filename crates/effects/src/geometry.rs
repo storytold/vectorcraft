@@ -554,7 +554,8 @@ pub(crate) fn spend_outline_work(path: &PathData, reach: f64, dashes: usize) -> 
 /// Its dashes are measured along the control points, which are no shorter than the curves. Each
 /// subpath, and each corner where the dashes are aligned to corners, takes the whole pattern once more.
 /// A pattern without a length, or with more than [`MAX_DASHES`] dashes between the ends of the
-/// segments, draws a solid line and counts none.
+/// segments, draws a solid line and counts none. Dashes aligned to corners are fitted to each run in
+/// whole patterns, which leaves at least two thirds of them.
 pub(crate) fn spend_stroke_work(path: &PathData, s: &StrokeLayer) -> bool {
     let dashes = s.dash.as_ref().map_or(0, |d| {
         let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |i| sp.segment(i)));
@@ -564,7 +565,8 @@ pub(crate) fn spend_stroke_work(path: &PathData, s: &StrokeLayer) -> bool {
             shortest += c.p0.distance(c.p3);
         }
         let per_point = d.pattern.len() as f64 / d.pattern.iter().sum::<f64>();
-        if !(per_point > 0.0 && shortest * per_point <= MAX_DASHES) {
+        let fewest = shortest * per_point * if d.align_corners { 2.0 / 3.0 } else { 1.0 };
+        if !(per_point > 0.0 && fewest <= MAX_DASHES) {
             return 0;
         }
         // An odd pattern repeats with dashes and gaps swapped.
