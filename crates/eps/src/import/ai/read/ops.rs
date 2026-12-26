@@ -3418,7 +3418,7 @@ mod tests {
         let still = format!("{narrowed}0 /Bool (transformObjects) ,\n");
         let [halved, mirrored, narrowed, still] = [&halved, &mirrored, &narrowed, &still].map(|keys| ("Adobe Transform", keys.as_str()));
         let b = "blur.gaussian";
-        let cases: [(Filters, &[&str], bool, bool); 13] = [
+        let cases: [(Filters, &[&str], bool, bool); _] = [
             (&[blur, moved], &[b, t], true, false),
             (&[blur, copied], &[b, t], true, false),
             (&[blur, halved, moved], &[b, t, t], true, false),
