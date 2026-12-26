@@ -354,8 +354,9 @@ impl Measure<'_, '_> {
                 Some(art)
             } else {
                 let make = || effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n)));
-                // Effects of the instance evaluate the live objects in its art.
-                let art = if has_object_fx(n) { self.made(make)? } else { make() };
+                // Effects evaluate the live objects in the instance's art. Outlining type can
+                // evaluate live objects in its inline graphics even for an instance without effects.
+                let art = if has_object_fx(n) { self.made(make)? } else { self.made_counting(make, |_| 0)? };
                 art.map(|mut art| {
                     if reads_templates(n) {
                         show_templates(&mut art);
@@ -974,6 +975,26 @@ mod tests {
             assert!(vectorcraft_doc::live::generation_refusals() > refusals, "{what}: the evaluation refuses its copies");
             assert!((10..17).contains(&left.get()), "{what}: refused work takes a little of the budget: {}", left.get());
         }
+    }
+
+    /// An instance without effects shows type whose inline graphic is a repeat with nine copies, which
+    /// count 18. They are not made in a budget of 17.
+    #[test]
+    fn an_instances_inline_repeat_reserves_its_copies_before_measuring_brush_art() {
+        let mut doc = dots_doc();
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: Arc::new(dots_grid(1.0)) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 50.0), "", style.clone());
+        text.runs = vec![TextRun::inline(InlineArt::new("Grid"), style)];
+        let art = Arc::new(Node::new(NodeId(4), NodeKind::Text(Box::new(text))));
+        doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art });
+        let symbols = doc.symbol_boxes();
+        let n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+
+        assert!(made_brush_art_bounds(&symbols, &n, &Cell::new(60)).is_some_and(|b| b.is_some()));
+        let refusals = vectorcraft_doc::live::generation_refusals();
+        assert_eq!(made_brush_art_bounds(&symbols, &n, &Cell::new(17)), None);
+        assert!(vectorcraft_doc::live::generation_refusals() > refusals, "the inline repeat refuses its copies");
     }
 
     /// Trap keeps the brushed operand and adds no pieces when there is only one operand.

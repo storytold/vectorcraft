@@ -800,6 +800,29 @@ fn nib_grid(d: &mut Document, source: Vec<Arc<Node>>, side: u32) -> Node {
     Node::new(d.alloc_id(), NodeKind::Repeat(spec))
 }
 
+/// The brushed line in a repeat is only in an inline graphic of its type. The bounds end with the
+/// letters and that brush art.
+#[test]
+fn drawn_bounds_of_a_repeat_end_with_the_letters_and_inline_brush_art() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 60.0), "A", style.clone());
+    t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let repeat = nib_grid(&mut d, vec![Arc::new(text)], 2);
+    let (drawn, brush) = {
+        let symbols = d.symbol_boxes();
+        (drawn_bounds(&symbols, &repeat).unwrap(), fx::brush_art_bounds(&symbols, &repeat).unwrap())
+    };
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = None;
+    let plain = drawn_bounds(&d.symbol_boxes(), &repeat).unwrap();
+    let want = brush.union(plain);
+    assert!(drawn.inflate(1e-6, 1e-6).contains_rect(want), "{drawn:?} holds the letters and brush art: {want:?}");
+    assert!(want.inflate(0.999, 0.999).contains_rect(drawn), "{drawn:?} ends with the letters and brush art: {want:?}");
+}
+
 /// Is `b` the box `want`, to within half a point?
 fn is_box(b: Rect, want: Rect) -> bool {
     [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().fold(0.0, |most: f64, off| most.max(off.abs())) < 0.5

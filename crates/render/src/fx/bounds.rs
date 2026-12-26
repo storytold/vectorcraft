@@ -1667,11 +1667,24 @@ fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, wanted: &dyn Fn
     false
 }
 
+/// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
+/// `wanted` accepts? The art of each referenced symbol is searched once per `kind` for `symbols`.
+fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    let holds = |name: &str| {
+        symbols.measured_width(kind, name, || Some(if symbol_art_holds(symbols, name, wanted) { 1.0 } else { 0.0 })).is_some_and(|v| v > 0.0)
+    };
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => holds(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| holds(&i.symbol)),
+        _ => false,
+    }
+}
+
 /// Does `n` draw a blend, envelope or repeat, or an Intertwine group with effects, that holds a
-/// brushed stroke, in it or in the art of the symbols its instances show? Not one that a clip group
-/// or a clipped Repeater clips, whose brush art stays inside the clip, and not while
-/// [`crate::brush_fx::without_brush_art`] measures. The members of an Intertwine group without
-/// effects count as those of a group do. The art of each symbol is searched once for `symbols`.
+/// brushed stroke, in it or in the art of the symbols its instances and inline graphics show?
+/// A clip group or clipped Repeater keeps the brush art inside its clip. This check also returns
+/// false while [`crate::brush_fx::without_brush_art`] measures. The members of an Intertwine group
+/// without effects count as those of a group do.
 fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
     if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
         return false;
@@ -1682,8 +1695,11 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         _ => false,
     };
     if live {
+        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
         let mut brushed = false;
-        n.walk(&mut |c| brushed = brushed || crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c));
+        n.walk(&mut |c| {
+            brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
+        });
         return brushed;
     }
     match &n.kind {
@@ -1713,13 +1729,7 @@ fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, paint
     let keeps_room = |c: &Node| sizes_image(c) || matches!(c.kind, NodeKind::PlacedDocument(_));
     let mut kept = false;
     n.walk(&mut |c| {
-        kept = kept
-            || keeps_room(c)
-            || match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => symbol_art_holds(symbols, symbol, &keeps_room),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| symbol_art_holds(symbols, &i.symbol, &keeps_room)),
-                _ => false,
-            };
+        kept = kept || keeps_room(c) || shown_symbol_art_holds(symbols, c, "live brush room", &keeps_room);
     });
     if kept {
         return None;
@@ -2111,7 +2121,7 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
-        if vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
+        if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
             let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
@@ -3969,6 +3979,28 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    /// While brush art is left out, a brushed line beside type is measured as the same line without a
+    /// brush.
+    #[test]
+    fn letters_bounds_measures_only_stroke_width_without_brush_art() {
+        use vectorcraft_color::{Color, Paint};
+
+        let doc = Document::new(200.0, 100.0);
+        let symbols = doc.symbol_boxes();
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut line = Node::path(NodeId(1), shapes::line(craft_geom::Point::new(150.0, 40.0), craft_geom::Point::new(150.0, 60.0)), look);
+        let text = Arc::new(stroked_type(2, "A"));
+        let measure = |line| {
+            let n = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![text.clone(), Arc::new(line)] });
+            let work = OutputWork::measuring(true);
+            work.letters.set(true);
+            crate::brush_fx::without_brush_art(|| letters_bounds(&symbols, &n, true, false, &work)).flatten().unwrap()
+        };
+        let plain = measure(line.clone());
+        line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        assert_eq!(measure(line), plain);
+    }
 
     /// A hard drop shadow `x` pt to the right.
     fn shadow(x: f64) -> Effect {
