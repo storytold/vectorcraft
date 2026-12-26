@@ -996,23 +996,33 @@ pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Op
     warp_piece_reads(doc, pieces, under, false).any(|unread| unread.is_none())
 }
 
-/// Which warp pieces may show what is below them because their image alpha is unknown, the
-/// piece's opacity mask fails to paint an opaque white triangle, or the image inside a clip
-/// group piece has an enabled opacity mask. `None` when any piece is translucent by
-/// [`warp_pieces_translucent`]'s criteria. JPEG bytes can establish opacity without decoding.
+/// Which warp pieces may show what is below them because their image alpha is unknown or their
+/// masks, effects, appearance items or clip group contents can leave their knockout outline
+/// partly uncovered. `None` when any piece is translucent by [`warp_pieces_translucent`]'s
+/// criteria. JPEG bytes can establish opacity without decoding.
 pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node]) -> Option<Vec<bool>> {
     warp_piece_reads(doc, pieces, None, true)
         .zip(pieces)
-        .map(|(unread, piece)| {
-            unread.map(|unread| {
-                unread
-                    || piece.extras().mask.as_deref().is_some_and(|mask| !mask.disabled && !opaque_warp_mask_art(&mask.art))
-                    || piece.warp_piece_image().is_some_and(|image| {
-                        !std::ptr::eq(image, *piece) && image.extras().mask.as_deref().is_some_and(|mask| !mask.disabled)
-                    })
-            })
-        })
+        .map(|(unread, piece)| unread.map(|unread| unread || !covers_warp_outline(piece)))
         .collect()
+}
+
+/// Whether the piece's masks, appearance and children let an opaque image cover its knockout outline.
+fn covers_warp_outline(piece: &Node) -> bool {
+    let plain_appearance = |n: &Node| {
+        !n.appearance.effects.iter().any(|e| e.visible)
+            && !n.appearance.items.iter().any(|i| !i.paint().is_none() || i.effects().iter().any(|e| e.visible))
+    };
+    if !plain_appearance(piece) || piece.extras().mask.as_deref().is_some_and(|mask| !mask.disabled && !opaque_warp_mask_art(&mask.art)) {
+        return false;
+    }
+    match &piece.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: true } if children.len() == 2 => piece
+            .warp_piece_image()
+            .is_some_and(|image| plain_appearance(image) && image.extras().mask.as_deref().is_none_or(|mask| mask.disabled)),
+        _ => false,
+    }
 }
 
 /// Whether the mask art is a plain triangle filled with opaque white.

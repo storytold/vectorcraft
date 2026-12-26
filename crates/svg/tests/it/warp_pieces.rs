@@ -6,7 +6,7 @@ use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::mesh_warp_image;
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeKind};
 use vectorcraft_svg::{ExportOptions, export_full};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -372,6 +372,21 @@ fn warp_clip_groups_with_masked_images_knock_out_the_fill_of_their_clipping_path
     });
     let svg = export_full(&d, &ExportOptions::default(), None).svg;
     assert_eq!(masks_around_the_fill(&svg), 1, "{svg}");
+}
+
+/// Opaque warp pieces beside another object need a knockout mask for the clipping path's fill when
+/// Feather softens the pieces or their images.
+#[test]
+fn feathered_warp_pieces_knock_out_the_fill_of_their_clipping_path() {
+    for on_image in [false, true] {
+        let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+        clip_warp_pieces(&mut d, true, |piece| {
+            let target = if on_image { std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]) } else { piece };
+            target.appearance.effects.push(Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": 4 }), visible: true });
+        });
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert!(masks_around_the_fill(&svg) >= 1, "Feather on image {on_image}: {svg}");
+    }
 }
 
 /// Opaque warp pieces with a blend mode need a knockout mask for the clipping path's fill.
