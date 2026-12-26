@@ -253,7 +253,10 @@ impl SymbolBoxes<'_> {
         let blends = answer(&file);
         let at = file.reads_files.get().then_some(revision);
         FILE_ANSWERS.with_borrow_mut(|kept| {
-            kept.retain(|_, (doc, at, _)| doc.strong_count() > 0 && holds(*at));
+            // Not at every answer: each search goes through all of the kept ones.
+            if kept.len().is_power_of_two() {
+                kept.retain(|_, (doc, at, _)| doc.strong_count() > 0 && holds(*at));
+            }
             kept.insert(key, (Arc::downgrade(doc), at, blends));
         });
         blends
