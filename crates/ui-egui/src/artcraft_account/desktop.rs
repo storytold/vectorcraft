@@ -429,7 +429,7 @@ pub struct Runtime {
     listed: Option<bool>,
     /// The identifier of the account on the shared list when `account` was read.
     listed_id: Option<String>,
-    /// The window got the focus while a reading ran: the shared list is looked at once that is over.
+    /// The window got the focus while a reading or a sign-in ran: the shared list is looked at once that is over.
     look_at_list: bool,
     sign_in: Option<SignIn>,
     /// The person pressed Sign In elsewhere in the window: the page starts the sign-in when it is next drawn.
@@ -1299,13 +1299,13 @@ fn clear_copied_link(app: &mut VectorcraftApp) {
 
 /// Forgets the account that was read when the shared list has another one now, or none: until the page reads it again,
 /// the list says whether somebody is signed in ([`access`], [`signed_out`]). An account whose password storage is locked
-/// stays, since reading it again can ask for the password. A sign-in that runs brings its own answer. A reading that runs
-/// can have loaded the account from before the change, so the list is looked at again after it ([`tick`]).
+/// stays, since reading it again can ask for the password. A sign-in that runs can be canceled, and a reading that runs can
+/// have loaded the account from before the change, so the list is looked at again after them ([`tick`]).
 fn forget_if_changed(app: &mut VectorcraftApp) {
     let Some(host) = host(app) else { return };
     let runtime = &mut app.artcraft_account;
-    runtime.look_at_list = runtime.read.is_some();
-    if runtime.read.is_some() || runtime.sign_in.is_some() || matches!(runtime.account, None | Some(Account::Locked(_))) {
+    runtime.look_at_list = runtime.read.is_some() || runtime.sign_in.is_some();
+    if runtime.look_at_list || matches!(runtime.account, None | Some(Account::Locked(_))) {
         return;
     }
     // A list that can't be read says nothing about who is signed in.
@@ -1338,7 +1338,8 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
         while let Ok(update) = app.artcraft_account.updates.1.try_recv() {
             take(app, nested.as_deref_mut(), ctx, update);
         }
-        if app.artcraft_account.look_at_list && app.artcraft_account.read.is_none() {
+        let runtime = &app.artcraft_account;
+        if runtime.look_at_list && runtime.read.is_none() && runtime.sign_in.is_none() {
             forget_if_changed(app);
         }
         if let Some(action) = app.artcraft_account.wanted.take()
