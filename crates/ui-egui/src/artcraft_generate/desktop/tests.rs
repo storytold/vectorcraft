@@ -1230,6 +1230,24 @@ fn a_canceled_submission_saves_no_permission() {
     let sent = submit(&open.following.generator, &open.records, open.quote.as_ref().unwrap(), DESCRIPTION, Some(Permission::Always), &unsent);
     assert!(matches!(sent, Err(NotSent::Cancelled)));
     assert!(open.records.permission(SystemTime::now()).is_none());
+
+    // The person turned the permission off while it was being saved.
+    assert!(matches!(allow(&open.records, Permission::Always, &unsent), Err(NotSent::Cancelled)));
+    assert!(open.records.permission(SystemTime::now()).is_none());
+    assert!(allow(&open.records, Permission::Always, &CancelToken::new()).is_ok());
+    assert!(open.records.permission(SystemTime::now()).is_some());
+}
+
+/// Quitting does not ask about it, since waiting does not change it.
+#[test]
+fn a_picture_that_could_not_be_made_private_is_told_of_at_sign_out() {
+    let (mut rig, _state) = Rig::making();
+    let jobs = &mut rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs;
+    (jobs[0].state, jobs[0].private) = (JobState::Ready { file: PathBuf::from("picture.png") }, Privacy::Failed);
+    assert!(leaves_visible(&rig.app));
+    assert_eq!(unfinished(&rig.app), (false, 0));
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs[0].private = Privacy::Private;
+    assert!(!leaves_visible(&rig.app));
 }
 
 #[test]

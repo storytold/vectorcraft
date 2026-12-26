@@ -1500,8 +1500,9 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
         AccountAction::UseAnother => begin_sign_in(app, nested, ctx, true),
         AccountAction::SignOut => {
             if app.artcraft_account.sign_out.is_none() {
-                let (running, not_private) = crate::artcraft_generate::unfinished(app);
-                let dialog = SignOutDialog::new(crate::os_window::name(), installation).picture_running(running).not_private(not_private > 0);
+                let running = crate::artcraft_generate::unfinished(app).0;
+                let visible = crate::artcraft_generate::leaves_visible(app);
+                let dialog = SignOutDialog::new(crate::os_window::name(), installation).picture_running(running).not_private(visible);
                 let dialog = nested.open(dialog);
                 let shown = app.artcraft_account.shown.clone();
                 app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None, shown, tried: None, forget: false });

@@ -648,10 +648,15 @@ fn is_unsure(job: &Job) -> bool {
     job.state == JobState::Unsure
 }
 
-/// The picture is made, and other people may still see it.
+/// The picture is made, and the app has not made it private yet.
 fn is_not_private(job: &Job) -> bool {
     let made = matches!(job.state, JobState::Finished { .. } | JobState::Ready { .. } | JobState::FileMissing { .. });
     made && job.private == Privacy::NotYet
+}
+
+/// The picture is made, and other people may still see it, also because marking it private did not work.
+fn is_visible(job: &Job) -> bool {
+    is_not_private(job) || job.private == Privacy::Failed
 }
 
 /// Opens the records of the account that is signed in now, and leaves those of the one before.
@@ -728,8 +733,7 @@ fn leave(app: &mut VectorcraftApp, ctx: &Context, signed_out: bool) {
     runtime.work = CancelToken::new();
     let gone = runtime.open.take();
     if signed_out {
-        let visible = |job: &Job| is_not_private(job) || job.private == Privacy::Failed;
-        runtime.left_visible = gone.is_some_and(|open| open.list.jobs.iter().any(visible));
+        runtime.left_visible = gone.is_some_and(|open| open.list.jobs.iter().any(is_visible));
     }
     runtime.key = None;
     runtime.opening += 1;
@@ -1198,13 +1202,24 @@ fn submit(
     let once = match permission {
         Some(Permission::Once) => permission,
         Some(lasting) => {
-            records.allow(lasting, SystemTime::now(), Actor::Person).map_err(NotSent::Record)?;
+            allow(records, lasting, unsent)?;
             None
         }
         None => None,
     };
     let approval = quote.approve(description, once, Actor::Person)?;
     generator.submit(approval, unsent)
+}
+
+/// Saves the permission `lasting`, and takes it back when `unsent` was cancelled meanwhile: the person can have turned the
+/// permission off before it was written.
+fn allow(records: &Records, lasting: Permission, unsent: &CancelToken) -> Result<(), NotSent> {
+    records.allow(lasting, SystemTime::now(), Actor::Person).map_err(NotSent::Record)?;
+    if unsent.is_cancelled() {
+        records.forbid().map_err(NotSent::Record)?;
+        return Err(NotSent::Cancelled);
+    }
+    Ok(())
 }
 
 fn take_sent(app: &mut VectorcraftApp, ctx: &Context, sent: Result<Submitted, NotSent>) {
@@ -1527,7 +1542,13 @@ pub(crate) fn finishing(app: &VectorcraftApp) -> u64 {
     runtime.following.len() as u64 + u64::from(runtime.sending)
 }
 
-/// Whether a picture is being made, and how many finished ones other people may still see.
+/// Whether other people may still see a finished picture of the open account.
+pub(crate) fn leaves_visible(app: &VectorcraftApp) -> bool {
+    app.artcraft_generate.open.as_ref().is_some_and(|open| open.list.jobs.iter().any(is_visible))
+}
+
+/// Whether a picture is being made, and how many finished ones the app has not made private yet. One that it could not make
+/// private is not counted: waiting does not change it.
 pub(crate) fn unfinished(app: &VectorcraftApp) -> (bool, u32) {
     let runtime = &app.artcraft_generate;
     let Some(open) = &runtime.open else { return (finishing(app) > 0, 0) };
