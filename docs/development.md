@@ -654,6 +654,12 @@ Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]`
 
 The rule does not report a list of numbers and characters, such as a matrix or the bytes of a file, a length that is a constant, or a list whose length an assertion compares with the same number (`assert_eq!(CASES.len(), 12)`). When the number of rows is fixed for another reason, write `// test-lint: allow counted-rows <reason>` above the declaration. The rule does not read code that ships, where the same merge can happen.
 
+### Words copied from a message
+
+A test that looks for `"keep the colors they were read with"` repeats a part of the constant that holds the warning. When another change rewords the constant, the test fails after the merge. A test that asserts the words are absent goes on passing without checking anything. The lint also fails on a hit of `copied-message`, which reports `contains`, `starts_with` and `ends_with` in test code with a text of 3 or more words and 18 or more bytes that is a part of a `const` or `static` `&str` in the shipped code of the same crate. Compare with the constant: `w.contains(INKS_KEPT)`.
+
+The rule does not find a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
+
 ### Searches repeated in a loop
 
 Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
