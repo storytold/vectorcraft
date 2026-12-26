@@ -1185,14 +1185,10 @@ impl<'p> Builder<'p> {
                 break;
             }
             let joins = of_object && !masked && groups.get(i) == Some(&group);
-            let first_art = own.is_some_and(|(_, first)| first);
-            // Join the existing knockout group without measuring its members again.
-            if joins && own.is_some() && n.knockout == Knockout::On {
-                from = Some(i);
-                first |= first_art;
-                continue;
-            }
-            let Some(left) = looks_left.checked_sub(line.map_or(1, |line| line.ink.len().max(1))) else {
+            // Each glyph of type is measured, also in a group.
+            let looks = |n: &Arc<Node>| self.lines.get(&n.id).map_or(1, |line| line.ink.len().max(1));
+            let looks: usize = looks(n) + n.children().into_iter().flatten().map(looks).sum::<usize>();
+            let Some(left) = looks_left.checked_sub(looks) else {
                 complete = false;
                 break;
             };
@@ -1204,7 +1200,7 @@ impl<'p> Builder<'p> {
             }
             if below {
                 from = Some(i);
-                first |= first_art || line.is_some();
+                first |= line.is_some() || own.is_some_and(|(_, first)| first);
             }
         }
         self.replaced_looks_left = looks_left;
