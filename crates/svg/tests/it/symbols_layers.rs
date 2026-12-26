@@ -2138,6 +2138,247 @@ fn top_level_groups_become_named_layers() {
     assert_eq!(import(&loose).unwrap().layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), [Some("Layer 1")]);
 }
 
+/// An SVG of `body` with a triangle beside it, so that no group in it is a layer.
+fn beside_art(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">{body}<path d="M90 90H95V95Z"/></svg>"#)
+}
+
+/// The hidden objects of `outline`, and the outline as if they were shown.
+fn split_hidden(outline: &[String]) -> (Vec<String>, Vec<String>) {
+    let hidden = outline.iter().filter_map(|l| l.strip_suffix(" (hidden)")).map(|l| l.trim().to_string()).collect();
+    (hidden, outline.iter().map(|l| l.replace(" (hidden)", "")).collect())
+}
+
+/// Hidden art in a nested `<svg>`, a hidden nested `<svg>` and a hidden `<switch>` import as the same art
+/// does when it is shown, hidden: at the same place, with the clip of the `<svg>`'s viewport and the one
+/// child the `<switch>` chooses.
+#[test]
+fn hidden_nested_svgs_and_switches_import_hidden() {
+    const ART: &str = r##"<rect width="10" height="10" fill="#f00"/><circle cx="5" cy="5" r="2"/>"##;
+    let viewport = r#"x="20" y="10" width="40" height="20" viewBox="0 0 10 10" preserveAspectRatio="xMinYMin meet""#;
+    let chosen = format!(
+        r#"<g requiredExtensions="urn:example:none"><path d="M1 1H9V9Z"/></g><g id="b" transform="translate(20 10) scale(2)">{ART}</g><path d="M0 0H9V9Z"/>"#
+    );
+    let nested_switch = r#"<switch><path d="M0 0H9V9Z" systemLanguage="ja"/>SVG<path d="M0 0H9V9Z"/></switch>"#;
+    let in_switch = |more: &str| nested_switch.replace("SVG", &format!(r#"<svg {viewport} systemLanguage="en" {more}>{ART}</svg>"#));
+    let off = r#"display="none""#;
+    for (what, shown, hidden, hides) in [
+        (
+            "a group in a nested svg",
+            format!(r#"<svg {viewport}><g id="a">{ART}</g></svg>"#),
+            format!(r#"<svg {viewport}><g id="a" {off}>{ART}</g></svg>"#),
+            "Group a",
+        ),
+        ("a nested svg", format!("<svg {viewport}>{ART}</svg>"), format!("<svg {viewport} {off}>{ART}</svg>"), "Clip Group -"),
+        (
+            "a nested svg that doesn't clip",
+            format!(r#"<svg {viewport} overflow="visible">{ART}</svg>"#),
+            format!(r#"<svg {viewport} overflow="visible" style="display:none">{ART}</svg>"#),
+            "Group -",
+        ),
+        (
+            "a nested svg with an id",
+            format!(r#"<svg id="n" {viewport}>{ART}</svg>"#),
+            format!(r#"<svg id="n" {viewport} {off}>{ART}</svg>"#),
+            "Clip Group n",
+        ),
+        ("a nested svg a switch chooses", in_switch(""), in_switch(off), "Clip Group -"),
+        ("a switch", format!("<switch>{chosen}</switch>"), format!("<switch {off}>{chosen}</switch>"), "Group b"),
+        (
+            "a switch hidden by a rule",
+            format!("<switch>{chosen}</switch>"),
+            format!(r#"<style>.off{{display:none}}</style><switch class="off">{chosen}</switch>"#),
+            "Group b",
+        ),
+    ] {
+        let [shown, hidden] = [shown, hidden].map(|body| import(&beside_art(&body)).unwrap());
+        let (hidden_objects, otherwise) = split_hidden(&outline(&hidden));
+        assert_eq!(hidden_objects, [hides], "{what}");
+        let as_shown = outline(&shown);
+        assert_eq!(otherwise, as_shown, "{what}");
+        for d in [&shown, &hidden] {
+            let mut reds = vec![];
+            d.walk(|n| {
+                if n.path_data().is_some() && n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(Color::rgb(1.0, 0.0, 0.0))) {
+                    reds.push(n.geometric_bounds().unwrap());
+                }
+            });
+            assert_eq!(reds, [Rect::new(20.0, 10.0, 40.0, 30.0)], "{what}");
+        }
+    }
+}
+
+/// Hidden `<svg>`s in one another are each hidden, and prefixes and namespaces may differ between them.
+#[test]
+fn hidden_svgs_in_a_hidden_svg_are_hidden_themselves() {
+    let two = r#"<rect width="9" height="9"/><rect x="20" width="9" height="9"/>"#;
+    let expected = ["Layer Layer 1", "  Group - (hidden)", "    Path", "    Path", "    Group - (hidden)", "      Path", "      Path", "  Path"];
+    let body = format!(r#"<svg display="none">{two}<svg display="none">{two}</svg></svg>"#);
+    let plain = beside_art(&body);
+    let prefixed = format!(
+        r#"<s:svg xmlns:s="http://www.w3.org/2000/svg" width="200" height="100">{}<s:path d="M90 90H95V95Z"/></s:svg>"#,
+        body.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1)
+    );
+    for svg in [plain, prefixed] {
+        assert_eq!(outline(&import(&svg).unwrap()), expected, "{svg}");
+    }
+}
+
+/// A hidden object alone in a hidden group, `<svg>` or `<switch>` stays hidden by itself: showing the group
+/// doesn't show it. A shown one is the hidden object itself.
+#[test]
+fn a_hidden_object_alone_in_hidden_art_stays_in_a_group() {
+    for tag in ["g", "svg", "switch"] {
+        let of = |more: &str| {
+            let body = format!(r#"<{tag} display="none"><rect width="9" height="9" {more}/></{tag}>"#);
+            outline(&import(&beside_art(&body)).unwrap())
+        };
+        assert_eq!(of(r#"display="none""#), ["Layer Layer 1", "  Group - (hidden)", "    Path (hidden)", "  Path"], "{tag}");
+        assert_eq!(of(""), ["Layer Layer 1", "  Path (hidden)", "  Path"], "{tag}");
+    }
+}
+
+/// Art that `!important` hides, in the `style` of an element or in a rule, imports hidden like other hidden art.
+#[test]
+fn art_hidden_with_important_imports_hidden() {
+    for tag in ["g", "svg", "switch"] {
+        let rule = format!("<style>svg>{tag}{{display:none!important}}</style>");
+        for (sheet, own) in [
+            ("", r#"style="display:none!important""#),
+            (rule.as_str(), ""),
+            (rule.as_str(), r#"style="fill:#f00;display:none !important""#),
+        ] {
+            let body = format!(r#"{sheet}<{tag} {own}><rect width="9" height="9"/></{tag}>"#);
+            let expected = ["Layer Layer 1", "  Path (hidden)", "  Path"];
+            assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag} {sheet} {own}");
+        }
+    }
+}
+
+/// What a hidden nested `<svg>` or `<switch>` takes from its parent by `inherit` is what it takes when it is
+/// shown.
+#[test]
+fn hidden_nested_art_inherits_from_its_parent() {
+    for tag in ["svg", "switch"] {
+        let opacities = |more: &str| {
+            let art = format!(r#"<{tag} opacity="inherit" {more}><rect width="9" height="9"/></{tag}>"#);
+            let body = beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#));
+            let mut opacities = vec![];
+            import(&body).unwrap().walk(|n| opacities.push(n.opacity));
+            opacities
+        };
+        // The layer, the group and its two objects, and the art beside them.
+        let expected = [1.0, 0.5, 1.0, 0.5, 1.0];
+        assert_eq!(opacities(""), expected, "{tag}");
+        assert_eq!(opacities(r#"display="none""#), expected, "{tag}");
+    }
+}
+
+/// A hidden `<svg>` of another namespace is no art: a `<switch>` passes it over.
+#[test]
+fn a_hidden_svg_of_another_namespace_is_not_imported() {
+    let other = r#"<e:svg xmlns:e="urn:example" display="none"><e:rect width="9" height="9"/><rect width="9" height="9"/></e:svg>"#;
+    let body = format!(r#"<switch>{other}<circle cx="9" cy="9" r="5"/></switch>"#);
+    assert_eq!(outline(&import(&beside_art(&body)).unwrap()), ["Layer Layer 1", "  Path", "  Path"]);
+}
+
+/// Hidden flowed text (`<flowRoot>`) imports hidden, by itself and in a hidden nested `<svg>`.
+#[test]
+fn hidden_flowed_text_imports_hidden() {
+    let flow = |more: &str| {
+        format!(r#"<flowRoot {more}><flowRegion><rect width="80" height="40"/></flowRegion><flowPara>Flowed</flowPara></flowRoot>"#)
+    };
+    for body in [flow(r#"display="none""#), format!(r#"<svg display="none">{}</svg>"#, flow(""))] {
+        let d = import(&beside_art(&body)).unwrap();
+        let mut texts = vec![];
+        for n in d.layers[0].children().unwrap() {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push((t.plain_text(), n.visible));
+            }
+        }
+        assert_eq!(texts, [("Flowed".to_string(), false)], "{body}");
+    }
+}
+
+/// Where the style sheet can't move into the elements, as with text or art from an XML entity or with too
+/// many rules for the elements, a hidden nested `<svg>` is left out with a warning, and the visible art keeps
+/// its look.
+#[test]
+fn a_hidden_nested_svg_is_left_out_where_the_style_sheet_cannot_move() {
+    let hidden = r#"<svg display="none"><circle cx="9" cy="9" r="5"/></svg><rect width="9" height="9"/>"#;
+    let red = "svg+rect{fill:#f00}";
+    let entity = beside_art(&format!("<style>{red}</style>{hidden}&dot;"));
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY dot "<path d='M50 50H60V60Z'/>">]>{entity}"#);
+    let rules = beside_art(&format!("<style>{red}{}</style>{hidden}{}", "line{fill:#00f}".repeat(1000), "<g/>".repeat(1000)));
+    for (what, svg, paths) in [("an entity", entity, 3), ("many rules", rules, 2)] {
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(w, ["hidden art was left out: the style sheet can't be kept when it is shown"], "{what}");
+        let mut fills = vec![];
+        d.walk(|n| fills.extend(n.path_data().and(n.appearance.fill()).map(|f| f.paint.clone())));
+        assert_eq!((fills.len(), &fills[0]), (paths, &Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{what}");
+    }
+}
+
+/// The style sheets match the art of a hidden nested `<svg>` as they do when it is shown: by its place
+/// among the elements, and with no rule for groups on it.
+#[test]
+fn style_rules_apply_to_a_hidden_nested_svg_as_to_a_shown_one() {
+    let sheet = "<style>g{fill:#f00}svg>svg{opacity:.5}svg>svg>rect{fill:#00f}</style>";
+    let nested = |more: &str| beside_art(&format!(r#"{sheet}<svg {more}><rect width="9" height="9"/><circle cx="20" cy="5" r="4"/></svg>"#));
+    let looks = |svg: &str| {
+        let d = import(svg).unwrap();
+        let mut looks = vec![];
+        d.walk(|n| looks.push((n.opacity, n.appearance.fill().map(|f| f.paint.clone()))));
+        looks
+    };
+    let shown = looks(&nested(""));
+    assert_eq!(looks(&nested(r#"display="none""#)), shown);
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(shown.iter().any(|(_, fill)| *fill == blue) && shown.iter().any(|(opacity, _)| *opacity == 0.5), "{shown:?}");
+}
+
+/// A hidden nested `<svg>` beside the named groups joins the layer below it, and they stay layers.
+#[test]
+fn a_hidden_nested_svg_beside_layers_joins_one() {
+    let nested = r#"<svg display="none"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#;
+    let d = import(&EXPORTED_LAYERS.replace("  <g id=\"Second\"", &format!("{nested}<g id=\"Second\""))).unwrap();
+    let main = ["Layer Main", "  Path", "  Path (hidden)", "  Group HiddenSub (hidden)", "    Path", "  Group - (hidden)", "    Path", "    Path"];
+    assert_eq!(outline(&d), [&main[..], &["Layer Second (hidden)", "  Path"]].concat());
+}
+
+/// Hidden art that only defines something, that a link names, or that an XML entity holds stays out, and so
+/// does the art of a hidden outermost `<svg>`.
+#[test]
+fn hidden_svgs_that_are_not_imported_stay_out() {
+    let rect = r#"<rect width="9" height="9"/>"#;
+    let hidden = format!(r#"<svg display="none">{rect}</svg>"#);
+    let entity = |value: &str, body: &str| format!(r#"<!DOCTYPE svg [<!ENTITY u "{value}">]>{}"#, beside_art(body));
+    for (what, svg) in [
+        ("symbols", beside_art(&format!(r#"<svg display="none" width="9" height="9"><symbol id="s">{rect}</symbol><defs>{rect}</defs></svg>"#))),
+        ("definitions", beside_art(&format!(r#"<defs>{hidden}</defs><symbol id="s">{hidden}</symbol><clipPath id="c">{hidden}</clipPath>"#))),
+        ("a template", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href="#s"/>"##))),
+        ("an entity", entity(&hidden.replace('"', "'"), "&u;&u;")),
+        ("an entity in a nested svg", entity("<g display='none'><rect width='9' height='9'/></g>", "<svg>&u;&u;</svg>")),
+    ] {
+        assert_eq!(outline(&import(&svg).unwrap()), ["Layer Layer 1", "  Path"], "{what}");
+    }
+    let outermost = beside_art(&format!(r#"<svg>{rect}</svg>{hidden}"#)).replacen("<svg", r#"<svg display="none""#, 1);
+    assert_eq!(outline(&import(&outermost).unwrap()), ["Layer Layer 1"]);
+}
+
+/// Each hidden `<svg>` around another nests its art one deeper. Past the limit on depth, the art is left out
+/// with a warning, and the file still opens.
+#[test]
+fn hidden_svgs_nested_too_deeply_are_left_out_with_a_warning() {
+    let nested = |n: usize| beside_art(&format!(r#"{}<rect width="9" height="9"/>{}"#, r#"<svg display="none">"#.repeat(n), "</svg>".repeat(n)));
+    let (d, w) = vectorcraft_svg::import_with_report(&nested(20)).unwrap();
+    let hidden = outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count();
+    assert_eq!((hidden, w), (20, vec![]));
+    let (d, w) = vectorcraft_svg::import_with_report(&nested(200)).unwrap();
+    let warning = "hidden art was left out: it is nested too deeply".to_string();
+    assert_eq!((outline(&d), w), (["Layer Layer 1", "  Path"].map(String::from).to_vec(), vec![warning]));
+}
+
 /// The named top-level groups of a file whose root has a `background-color` are still its layers,
 /// with the color in a layer of its own below them, wherever the color is set.
 #[test]

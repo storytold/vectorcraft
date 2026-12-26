@@ -1,4 +1,4 @@
-use super::{Edits, UNCLIPPED, XNode, css_transform, roxmltree};
+use super::{Edits, SHOWN, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
 use crate::import::budget;
 
@@ -75,6 +75,16 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
     Ok(out)
 }
 
+/// Can [`preserve_matches`] move the style sheets of `xml` (the text `svg`)? Not when that takes too much
+/// matching or text, and not with elements or text from an XML entity, whose value what is written would be in.
+pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
+    let root = xml.root_element();
+    let mut warnings = vec![];
+    root.descendants().all(|n| n.range().start >= root.range().start)
+        && preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok()
+        && warnings.is_empty()
+}
+
 /// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
     let mut remaining = MAX_STYLES;
@@ -108,15 +118,21 @@ pub(super) fn preserve_within(
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
         // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
-        let is_marked = edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(UNCLIPPED));
-        let is_kept = |declaration: &simplecss::Declaration<'_>| !is_marked || declaration.name != "clip-path";
+        // So does the `display` that shows an undisplayed object.
+        let writes = |what: &str| edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(what));
+        let (is_marked, is_shown) = (writes(UNCLIPPED), writes(SHOWN));
+        let is_kept = |declaration: &simplecss::Declaration<'_>| match declaration.name {
+            "clip-path" => !is_marked,
+            "display" => !is_shown,
+            _ => true,
+        };
         let style = node.attribute("style").unwrap_or_default();
         for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(node))) {
             for declaration in rule.declarations.iter().filter(|d| is_kept(d)) {
                 append(&mut declarations, declaration, remaining)?;
             }
         }
-        if declarations.is_empty() && !(is_marked && style.contains("important")) {
+        if declarations.is_empty() && !((is_marked || is_shown) && style.contains("important")) {
             continue;
         }
         for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {

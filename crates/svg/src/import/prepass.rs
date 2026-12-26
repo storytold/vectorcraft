@@ -1,8 +1,8 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
-    server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files,
+    roxmltree, server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
@@ -17,6 +17,10 @@ pub(super) struct Found {
     pub(super) links: HashMap<String, String>,
     /// Ids of the undisplayed objects shown for usvg: they come back hidden.
     pub(super) hidden: HashSet<String>,
+    /// Those of the `<g>`s that undisplayed nested `<svg>`s and `<switch>`es were put in ([`hidden_objects`]).
+    pub(super) hidden_wraps: HashSet<String>,
+    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown?
+    moves_rules: bool,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
     /// Ids of the `<use>`s of an `<image>` our export put in the `<defs>` for several of them
@@ -58,7 +62,7 @@ pub(super) struct Found {
 #[derive(Clone, Default)]
 pub(crate) struct Edits {
     list: Vec<(std::ops::Range<usize>, String)>,
-    /// These edits assign tracking IDs.
+    /// These edits assign tracking IDs, and put elements in groups with one ([`Wrap`]).
     id_edits: Vec<(std::ops::Range<usize>, String)>,
     /// The ids made up so far, by element.
     ids: HashMap<roxmltree::NodeId, String>,
@@ -240,7 +244,9 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * every `<a href>` and every `<use>` of a `<symbol>` gets an id when it has none
 ///   ([`MADE_UP_ID`]…), recorded with its URL or symbol;
 /// * undisplayed objects (`display: none`, as Save writes hidden layers) are shown and recorded,
-///   to come back hidden; one something links to (a `<use>` template) stays as it is;
+///   to come back hidden; one something links to (a `<use>` template) stays as it is; an undisplayed
+///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
+///   `room` of them in one another;
 /// * shapes with a non-scaling stroke get an id when they have none, recorded ([`vector_effect`]);
 /// * objects with event attributes get an id when they have none, recorded with them
 ///   ([`user_events`]), and the `<script>` links are recorded ([`linked_scripts`]);
@@ -267,6 +273,7 @@ pub(super) fn prepass<'s>(
     xml: &roxmltree::Document,
     opts: &ImportOptions,
     intact: bool,
+    room: usize,
 ) -> Result<(Cow<'s, str>, Found), crate::SvgError> {
     let mut found = Found::default();
     // (`:` for prefixed elements such as `<svg:image>`.)
@@ -359,7 +366,7 @@ pub(super) fn prepass<'s>(
             not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
-            hidden_objects(svg, xml, &css, &mut edits, &mut found.hidden);
+            hidden_objects(svg, xml, &css, &mut edits, &mut found, room);
         }
         if non_scaling {
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
@@ -375,7 +382,7 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing) {
+    if rules_must_move(xml, attribute_selectors, &edits, &found) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
@@ -546,28 +553,205 @@ pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mu
 }
 
 /// The elements that are objects (what [`hidden_objects`] shows).
-const OBJECTS: &[&str] = &["g", "a", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text", "use"];
+const OBJECTS: &[&str] = &["g", "a", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text", "flowRoot", "use"];
+
+/// Is `n` one of the elements that hold objects?
+fn is_holder(n: XNode) -> bool {
+    is_drawn(n) && matches!(n.tag_name().name(), "g" | "a" | "svg" | "switch")
+}
+
+/// Is `n` in a namespace whose elements usvg draws?
+fn is_drawn(n: XNode) -> bool {
+    matches!(n.tag_name().namespace(), None | Some(SVG_NS))
+}
 
 /// Show the undisplayed objects outside `<defs>` (and the like) for usvg, recording their ids. The
-/// objects in a `<switch>` count too (some apps wrap all their layers in one).
-fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, ids: &mut HashSet<String>) {
+/// objects in a `<switch>` count too (some apps wrap all their layers in one), and so do those in a
+/// nested `<svg>`. An undisplayed `<svg>` or `<switch>` with objects in it is put in a hidden `<g>`
+/// ([`Showing::wrap`]): at most `room` in one another, which is how much deeper the elements may nest.
+fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, found: &mut Found, room: usize) {
     let linked: HashSet<&str> = xml.descendants().filter_map(href).filter_map(|h| h.strip_prefix('#')).collect();
-    let mut todo: Vec<XNode> = xml.root_element().children().filter(XNode::is_element).collect();
-    while let Some(n) = todo.pop() {
+    let root = xml.root_element();
+    let is_hidden = |n: XNode| css.own(n, "display").as_deref() == Some("none");
+    let mut showing = Showing::new(svg, xml, css);
+    // With each element, the room left for the `<g>`s in it, and whether it is in a nested `<svg>`.
+    let mut todo: Vec<(XNode, usize, bool)> = root.children().filter(XNode::is_element).map(|n| (n, room, false)).collect();
+    while let Some((n, mut room, nested)) = todo.pop() {
         let tag = n.tag_name().name();
-        if n.attribute("id").is_some_and(|id| linked.contains(id)) {
+        if !is_drawn(n) || n.attribute("id").is_some_and(|id| linked.contains(id)) {
             continue;
         }
-        if matches!(tag, "g" | "a" | "switch") {
-            todo.extend(n.children().filter(XNode::is_element));
-        }
-        if !OBJECTS.contains(&tag) || css.own(n, "display").as_deref() != Some("none") {
+        // In an entity's value, where an element is written once for every place that shows it, and what
+        // is added could end the value.
+        let in_entity = n.range().start < root.range().start;
+        if in_entity && (nested || tag == "svg") {
             continue;
         }
-        ids.insert(edits.id(svg, n));
-        // A `style` declaration wins over the attribute and style sheet rules.
-        edits.style(svg, n, "display:inline");
+        if matches!(tag, "svg" | "switch") && is_hidden(n) {
+            if in_entity {
+                continue;
+            }
+            let Some(inner) = showing.wrap(n, room, edits, found) else { continue };
+            room = inner;
+        }
+        if is_holder(n) {
+            todo.extend(n.children().filter(XNode::is_element).map(|c| (c, room, nested || tag == "svg")));
+        }
+        if OBJECTS.contains(&tag) && is_hidden(n) && showing.show(n, edits, found) {
+            found.hidden.insert(edits.id(svg, n));
+        }
     }
+    if showing.too_deep {
+        found.warnings.push("hidden art was left out: it is nested too deeply".into());
+    }
+    if showing.unstyled {
+        found.warnings.push("hidden art was left out: the style sheet can't be kept when it is shown".into());
+    }
+    // The ends first: that of an element can be where the next one starts.
+    let wraps = showing.wraps;
+    edits.id_edits.extend(wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
+    edits.id_edits.extend(wraps.into_iter().map(|w| (w.range.start..w.range.start, w.open)));
+}
+
+/// How [`hidden_objects`] shows undisplayed elements.
+struct Showing<'a> {
+    svg: &'a str,
+    css: &'a css::Styles,
+    /// For each rule, does it set `display` with `!important`?
+    important: Vec<bool>,
+    has_sheet: bool,
+    /// Can the rules go in the elements' `style` attributes? Found out once something needs it.
+    can_move_rules: Option<bool>,
+    /// The [`drawing_holders`], found once something needs them.
+    drawing: Option<HashSet<roxmltree::NodeId>>,
+    wraps: Vec<Wrap>,
+    /// Was something left out that would nest too deeply?
+    too_deep: bool,
+    /// Was something left out as the rules can't move?
+    unstyled: bool,
+}
+
+impl<'a> Showing<'a> {
+    fn new(svg: &'a str, xml: &roxmltree::Document, css: &'a css::Styles) -> Self {
+        let has_text = |n: XNode| n.children().filter(XNode::is_text).any(|t| t.text().is_some_and(|t| !t.trim().is_empty()));
+        let has_sheet = xml.descendants().any(|n| n.tag_name().name() == "style" && has_text(n));
+        let (important, _) = css.of_rules(sets_display_important);
+        Self { svg, css, important, has_sheet, can_move_rules: None, drawing: None, wraps: vec![], too_deep: false, unstyled: false }
+    }
+
+    fn can_move_rules(&mut self, xml: &roxmltree::Document) -> bool {
+        let (svg, has_sheet) = (self.svg, self.has_sheet);
+        *self.can_move_rules.get_or_insert_with(|| !has_sheet || id_styles::can_preserve(svg, xml))
+    }
+
+    /// Shows element `n`, unless that takes moving rules that can't move. A `style` declaration wins over the
+    /// attribute and style sheet rules, but for an `!important` one, which [`id_styles::preserve_matches`]
+    /// leaves out.
+    fn show(&mut self, n: XNode, edits: &mut Edits, found: &mut Found) -> bool {
+        let is_important = css::style(n).is_some_and(|s| sets_display_important(&css::parse_decls(s)))
+            || self.css.matches_any(n, |rule| self.important.get(rule) == Some(&true));
+        if is_important && !self.can_move_rules(n.document()) {
+            self.unstyled = true;
+            return false;
+        }
+        found.moves_rules |= is_important;
+        edits.style(self.svg, n, if is_important { "display:inline!important" } else { SHOWN });
+        true
+    }
+
+    /// Shows the nested `<svg>` or `<switch>` `n` in a hidden `<g>` ([`Wrap`]), as usvg drops its id. The
+    /// part of `room` left for those in it, or `None` where it is left out. The rules move, as the `<g>`
+    /// would change what they match.
+    fn wrap(&mut self, n: XNode, room: usize, edits: &mut Edits, found: &mut Found) -> Option<usize> {
+        if !self.drawing.get_or_insert_with(|| drawing_holders(n.document())).contains(&n.id()) {
+            return None;
+        }
+        let Some(inner) = room.checked_sub(1) else {
+            self.too_deep = true;
+            return None;
+        };
+        if !self.can_move_rules(n.document()) {
+            self.unstyled = true;
+            return None;
+        }
+        let wrap = Wrap::of(self.svg, n, edits)?;
+        if !self.show(n, edits, found) {
+            return None;
+        }
+        self.inherit(n, edits);
+        found.moves_rules |= self.has_sheet;
+        found.hidden.insert(wrap.id.clone());
+        found.hidden_wraps.insert(wrap.id.clone());
+        self.wraps.push(wrap);
+        Some(inner)
+    }
+
+    /// Sets the properties that element `n` inherits from its parent only by `inherit` to their values, which
+    /// the `<g>` around it doesn't have.
+    fn inherit(&self, n: XNode, edits: &mut Edits) {
+        for name in ["clip-path", "filter", "mask", "opacity", "overflow"] {
+            if self.css.own(n, name).as_deref() != Some("inherit") {
+                continue;
+            }
+            let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| self.css.own(a, name));
+            if let Some(value) = set.find(|value| value.as_deref() != Some("inherit")).flatten() {
+                edits.style(self.svg, n, &crate::xml_escape(&format!("{name}:{value}")));
+            }
+        }
+    }
+}
+
+/// The declaration that shows an undisplayed element.
+const SHOWN: &str = "display:inline";
+
+/// Do these declarations set `display` with `!important`?
+fn sets_display_important(declarations: &[(String, String, bool)]) -> bool {
+    declarations.iter().any(|(name, _, important)| *important && name == "display")
+}
+
+/// The elements that hold objects other than groups, themselves or in the holders in them.
+fn drawing_holders(xml: &roxmltree::Document) -> HashSet<roxmltree::NodeId> {
+    let mut found = HashSet::new();
+    for n in xml.descendants().filter(|n| n.is_element() && is_drawn(*n) && !is_holder(*n) && OBJECTS.contains(&n.tag_name().name())) {
+        for holder in n.ancestors().skip(1) {
+            if !is_holder(holder) || !found.insert(holder.id()) {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The `<g>` that [`Showing::wrap`] puts an element in.
+struct Wrap {
+    id: String,
+    /// Where the element is.
+    range: std::ops::Range<usize>,
+    open: String,
+    close: String,
+}
+
+impl Wrap {
+    /// The `<g>` for element `n` of `svg`, with a made-up id. It has the conditions of `n`, which a
+    /// `<switch>` around it chooses by. `None` where the text has no tag to take the namespace from.
+    fn of(svg: &str, n: XNode, edits: &mut Edits) -> Option<Self> {
+        let q = super::text::qualifier(svg, n.parent_element()?)?;
+        let id = edits.made_up(n.document());
+        let mut open = format!("<{q}g id=\"{id}\"");
+        for name in ["requiredExtensions", "requiredFeatures", "systemLanguage"] {
+            if let Some(value) = n.attribute(name) {
+                open.push_str(&format!(" {name}=\"{}\"", crate::xml_escape(value)));
+            }
+        }
+        open.push('>');
+        Some(Self { id, range: n.range(), open, close: format!("</{q}g>") })
+    }
+}
+
+/// Do style rules have to go in the elements' `style` attributes ([`id_styles::preserve_matches`]), so
+/// that the ids and elements written here change nothing about what the selectors match?
+fn rules_must_move(xml: &roxmltree::Document, attribute_selectors: bool, edits: &Edits, found: &Found) -> bool {
+    found.moves_rules || attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing)
 }
 
 /// Where the start tag of element `n` ends its name (where an attribute can go).

@@ -252,7 +252,7 @@ pub(crate) fn import_finding(
     let original = written.as_ref().unwrap_or(&xml);
     let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
     let moves = budget::moves(original);
-    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
+    let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact, depth::MAX_ELEMENT_DEPTH - height)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
@@ -390,8 +390,10 @@ pub(crate) fn import_finding(
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
-    let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
-    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || is_text(im, c));
+    // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
+    let hidden_wraps = found.hidden_wraps;
+    let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
+    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || joins(im, c));
     let (background, art) = layers::root_background(&xml, top)?;
     let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).

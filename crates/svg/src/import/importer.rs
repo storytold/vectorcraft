@@ -124,6 +124,15 @@ impl Importer {
         matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
     }
 
+    /// Whether `g`, which has no name, stays a group around its one object, of `children`: with `data-*`
+    /// or event attributes of its own, as a knockout group, or when both are hidden, each by itself.
+    fn stays_a_group(&self, g: &usvg::Group, children: &[Arc<Node>]) -> bool {
+        self.data.contains_key(g.id())
+            || self.events.contains_key(g.id())
+            || self.knocks_out(g)
+            || self.hidden.contains(g.id()) && children.iter().any(|c| !c.visible)
+    }
+
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
     /// group, which export can isolate in the file without that setting.
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
@@ -708,10 +717,8 @@ impl Importer {
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object (unless the object
             // blends or masks before the effects, or the wrapper limits what it blends with). A text
-            // takes its own mask too. A group with `data-*` or event attributes of its own stays a
-            // group, and keeps them, and so does a knockout group.
-            let own = self.data.contains_key(g.id()) || self.events.contains_key(g.id()) || self.knocks_out(g);
-            if (is_text || id.is_empty() && mask.is_none() && !own)
+            // takes its own mask too.
+            if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, &children))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
