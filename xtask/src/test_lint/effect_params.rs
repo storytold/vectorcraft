@@ -83,7 +83,7 @@ fn maker<'a>(m: &[u8], closure: &'a Callable) -> Option<Maker<'a>> {
 
 /// The keys of the text and of the defaults, or `None` when one of them is not read whole.
 fn keys_of(code: &Code, codes: &[Code], common: &Texts, params: Span, defaults: Span) -> Option<BTreeSet<String>> {
-    let defaults = object(code.src.as_bytes(), &code.m, defaults, true).filter(|object| object.whole)?;
+    let defaults = object(code.src.as_bytes(), &code.m, defaults, true).filter(|object| object.unread.is_none())?;
     let mut keys = listed_keys(&text(code, codes, common, params)?)?;
     keys.extend(defaults.fields.into_iter().map(|field| field.name));
     Some(keys)

@@ -34,11 +34,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::command_specs::{self, Spec};
-use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, is_method, path_start, receiver, source, unborrowed, unnamed};
-use super::shared_process::use_tree;
+use super::flow::{
+    Callable, Source, Span, arguments, binding, callables, calls_of, holder, is_method, path_start, receiver, source, unborrowed, unnamed,
+};
+use super::shared_process::{Scope, scope_at, use_tree};
 use super::{
-    File, Hit, Rule, calls_at, contains, effect_params, enclosing_open, in_regions, is_ident, mask, matching, norm, parallel, skip_turbofish,
-    skip_ws, split_args, statement_end, statement_start, unescape, words,
+    File, Hit, Rule, brace_depths, calls_at, closure_body_start, closure_params_end, contains, effect_params, enclosing_open, in_regions, is_ident,
+    loops, mask, matching, name_scopes, norm, parallel, skip_turbofish, skip_ws, split_args, statement_end, statement_start, unescape, words,
 };
 
 /// The engine's own reader of a params text.
@@ -66,19 +68,50 @@ pub struct Known {
     commands: Params,
     /// The keys of the `params` of each effect.
     effects: Params,
-    /// The functions of other files that run a command for each file, by the name it calls them by.
-    helpers: HashMap<String, Vec<Helper>>,
+    /// What each file gets from other files, when a function that runs a command is among it.
+    brought: HashMap<String, Brought>,
+}
+
+/// What a file gets from the files that it includes and from the other crates that it imports.
+#[derive(Default)]
+struct Brought {
+    /// The functions that run a command, each by the name that the file calls it by.
+    helpers: Vec<(Home, Helper)>,
+    /// The items that an `include!` brings in: the scope of the `include!`, and the name.
+    included: Vec<Vec<String>>,
+}
+
+/// Where a function of another file is.
+#[derive(Clone, PartialEq, Eq)]
+enum Home {
+    /// One of [`Brought::included`].
+    Included(Vec<String>),
+    /// Its path from its crate, whose name comes first.
+    Crate(Vec<String>),
 }
 
 /// A function that runs a command, or adds an effect, with one of its parameters, and that panics when
 /// it is refused.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Helper {
     name: String,
     of: Of,
+    /// The parameter that holds the id of the command that adds the effect, as in [`Run::command`].
+    command: Option<usize>,
     id: Given<String>,
     /// The parameter that holds the keys.
     keys: usize,
+    /// The parameters that hold the command of another run of the function, which adds another effect
+    /// with the same keys. The function counts only for a command that adds none.
+    rivals: Vec<usize>,
+}
+
+/// What another file can call or import of a file.
+struct Shared {
+    /// The functions that run a command, each with the modules of the file around it.
+    helpers: Vec<(Vec<String>, Helper)>,
+    /// Its functions, and its imports outside any module: the modules around each, and its name.
+    names: BTreeSet<Vec<String>>,
 }
 
 /// What takes the keys.
@@ -105,8 +138,8 @@ type Keys = Vec<(usize, String)>;
 /// An object written in the code.
 pub(super) struct Object {
     pub(super) fields: Vec<Field>,
-    /// Whether each of its keys is a string literal.
-    pub(super) whole: bool,
+    /// Where the last key that is not a string literal is.
+    pub(super) unread: Option<usize>,
 }
 
 /// A key of an [`Object`], where it is, and the code of its value.
@@ -127,6 +160,7 @@ enum Fails {
 }
 
 /// A call that runs a command.
+#[derive(Clone)]
 struct Call {
     at: usize,
     /// Whether what it calls panics when the command is refused.
@@ -134,11 +168,22 @@ struct Call {
     way: Vec<Step>,
 }
 
+/// What a run gives its keys to.
+struct Taker {
+    of: Of,
+    /// The function and its parameter that hold the id of the command, as in [`Run::command`].
+    command: Option<(usize, usize)>,
+    id: Held<String>,
+}
+
 /// A run of a command in a function that is given the id or the keys, by the function's index.
 struct Run {
     call: Call,
     callee: usize,
     of: Of,
+    /// For an effect, the parameter that holds the id of the command. The run adds the effect only when
+    /// that is one of [`EFFECT_COMMANDS`]. `None` when it is known to be one.
+    command: Option<usize>,
     id: Given<String>,
     keys: Given<Keys>,
     fails: Fails,
@@ -190,26 +235,11 @@ impl Known {
         let named = parallel::map(users, |(path, src)| named_files(path, src));
         let paths: BTreeSet<&str> = named.iter().flatten().map(|named| named.path.as_str()).collect();
         let files: Vec<(String, String)> = paths.into_iter().filter_map(|path| Some((path.to_owned(), read(path)?))).collect();
-        let shared: HashMap<&str, Vec<Helper>> =
+        let shared: HashMap<&str, Shared> =
             files.iter().map(|(path, _)| path.as_str()).zip(parallel::map(&files, |(path, src)| shared(path, src))).collect();
-        let mut helpers = HashMap::new();
-        for ((path, _), named) in users.iter().zip(&named) {
-            let given = |named: &NamedFile| -> Vec<(String, Helper)> {
-                let all = shared.get(named.path.as_str()).into_iter().flatten();
-                let as_named = |helper: &Helper| match &named.item {
-                    None => Some(helper.clone()),
-                    Some((name, item)) => (helper.name == *item).then(|| Helper { name: name.clone(), ..helper.clone() }),
-                };
-                all.filter_map(as_named).map(|helper| (named.path.clone(), helper)).collect()
-            };
-            let found: Vec<(String, Helper)> = named.iter().flat_map(given).collect();
-            let one = |(path, helper): &&(String, Helper)| found.iter().all(|(other, seen)| seen.name != helper.name || other == path);
-            let own: Vec<Helper> = found.iter().filter(one).map(|(_, helper)| helper.clone()).collect();
-            if !own.is_empty() {
-                helpers.insert(path.clone(), own);
-            }
-        }
-        Known { commands: listed(declaring), effects: effect_params::listed(declaring), helpers }
+        let brought = users.iter().zip(&named).map(|((path, _), named)| (path.clone(), Brought::of(named, &shared)));
+        let brought = brought.filter(|(_, brought)| !brought.helpers.is_empty()).collect();
+        Known { commands: listed(declaring), effects: effect_params::listed(declaring), brought }
     }
 
     /// How many effects have keys that the rule checks.
@@ -219,7 +249,7 @@ impl Known {
 
     /// Whether the file can run a command.
     pub(super) fn concerns(&self, path: &str, src: &str) -> bool {
-        self.helpers.contains_key(path) || runs_commands(src.as_bytes())
+        self.brought.contains_key(path) || runs_commands(src.as_bytes())
     }
 
     fn keys(&self, of: Of, id: &str) -> Option<&BTreeSet<String>> {
@@ -230,10 +260,48 @@ impl Known {
     }
 }
 
-/// A file whose functions another one can call by their name: all of them, or one item by a name of its own.
+impl Brought {
+    /// What the files `named` bring in, from what each of them holds.
+    fn of(named: &[NamedFile], shared: &HashMap<&str, Shared>) -> Brought {
+        let mut brought = Brought::default();
+        for named in named {
+            let Some(shared) = shared.get(named.path.as_str()) else { continue };
+            let found: Vec<(Home, Helper)> = match &named.item {
+                Item::Every(scope) => {
+                    brought.included.extend(shared.names.iter().map(|path| [&scope[..], path].concat()));
+                    let place = |(modules, helper): &(Vec<String>, Helper)| [&scope[..], modules, std::slice::from_ref(&helper.name)].concat();
+                    shared.helpers.iter().map(|helper| (Home::Included(place(helper)), helper.1.clone())).collect()
+                }
+                Item::One(name, path) => {
+                    let own = shared.helpers.iter().filter(|(modules, helper)| modules.is_empty() && path.last() == Some(&helper.name));
+                    own.map(|(_, helper)| (Home::Crate(path.clone()), Helper { name: name.clone(), ..helper.clone() })).collect()
+                }
+            };
+            for helper in found {
+                if !brought.helpers.contains(&helper) {
+                    brought.helpers.push(helper);
+                }
+            }
+        }
+        // Two files that give one scope a function of the same name are not told apart.
+        let Brought { helpers, included } = &mut brought;
+        helpers.retain(|(home, _)| !matches!(home, Home::Included(place) if included.iter().filter(|other| *other == place).count() > 1));
+        brought
+    }
+}
+
+/// A file whose functions another one can call by their name.
 struct NamedFile {
     path: String,
-    item: Option<(String, String)>,
+    item: Item,
+}
+
+/// What a file can call of a [`NamedFile`].
+enum Item {
+    /// All of it, in the scope of the `include!`.
+    Every(Vec<String>),
+    /// The item of a `use`: the name it has in the file, and its path.
+    One(String, Vec<String>),
 }
 
 /// The files that `src` includes, and those of the workspace's other crates that it imports an item of.
@@ -258,38 +326,60 @@ fn named_files(path: &str, src: &str) -> Vec<NamedFile> {
                 part => parts.push(part),
             }
         }
-        found.push(NamedFile { path: parts.join("/"), item: None });
+        found.push(NamedFile { path: parts.join("/"), item: Item::Every(scope_at(&m, at)) });
     }
     for at in words(&m, b"use", 0, m.len()) {
         let mut items = vec![];
         use_tree(&m, (at + "use".len(), statement_end(&m, at)), &[], &mut items);
         for (name, item) in items {
-            let [first, modules @ .., last] = &item[..] else { continue };
+            let [first, modules @ .., _] = &item[..] else { continue };
             let Some(library) = first.strip_prefix("vectorcraft_").filter(|_| name != "*" && !modules.is_empty()) else { continue };
             let path = format!("crates/{}/src/{}.rs", library.replace('_', "-"), modules.join("/"));
-            found.push(NamedFile { path, item: Some((name, last.clone())) });
+            found.push(NamedFile { path, item: Item::One(name, item) });
         }
     }
     found
 }
 
-/// The functions of the file that run a command for the files that include it or import them.
-fn shared(path: &str, src: &str) -> Vec<Helper> {
+/// What the files that include the file or import from it can use of it.
+fn shared(path: &str, src: &str) -> Shared {
     let file = File::new(path, src);
-    let all = callables(&file.m);
-    let runs = Walk::of(&file, &all, &[]).runs;
+    let m = &file.m;
+    let all = callables(m);
+    let runs = Walk::of(&file, &all, &Brought::default()).runs;
+    let depths = brace_depths(m);
+    // The modules around a function, and `None` for one in a block, which other files cannot name.
+    let modules = |at: usize| {
+        let scope = if depths[at] == 0 { vec![] } else { scope_at(m, at) };
+        scope.iter().all(|part| !part.starts_with('{')).then_some(scope)
+    };
     let alone = |callee: usize| all.iter().filter(|c| c.scope.is_none() && c.name == all[callee].name).count() == 1;
-    let mut found: Vec<Helper> = vec![];
+    let mut helpers = vec![];
     for run in runs.iter().filter(|run| run.fails == Fails::Test && all[run.callee].scope.is_none() && !is_method(&all[run.callee])) {
         let Given::Param(keys) = run.keys else { continue };
         let others = runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys);
-        let one = others.clone().all(|other| other.of == run.of && other.id == run.id);
-        let name = &all[run.callee].name;
-        if one && alone(run.callee) && !found.iter().any(|seen| seen.name == *name && seen.of == run.of && seen.id == run.id && seen.keys == keys) {
-            found.push(Helper { name: name.clone(), of: run.of, id: run.id.clone(), keys });
+        let others = others.filter(|other| (other.of, other.command, &other.id) != (run.of, run.command, &run.id));
+        // `None` when another run always takes the keys too.
+        let Some(rivals) = others.map(|other| other.command).collect::<Option<Vec<usize>>>() else { continue };
+        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, rivals };
+        let Some(modules) = modules(all[run.callee].span.0).filter(|_| alone(run.callee)) else { continue };
+        if !helpers.contains(&(modules.clone(), helper.clone())) {
+            helpers.push((modules, helper));
         }
     }
-    found
+    let functions = all.iter().filter(|c| c.scope.is_none());
+    let mut names: BTreeSet<Vec<String>> = functions.filter_map(|c| Some([modules(c.span.0)?, vec![c.name.clone()]].concat())).collect();
+    for at in words(m, b"use", 0, m.len()).into_iter().filter(|&at| depths[at] == 0) {
+        let mut items = vec![];
+        use_tree(m, (at + "use".len(), statement_end(m, at)), &[], &mut items);
+        names.extend(items.into_iter().map(|(name, _)| vec![name]));
+    }
+    Shared { helpers, names }
+}
+
+/// Whether the command adds the effect that its parameters name.
+fn adds_effect(id: &str) -> bool {
+    EFFECT_COMMANDS.contains(&id)
 }
 
 /// The runs of a file, from the calls that take the id and the parameters to the ones that write them.
@@ -302,28 +392,31 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn of(file: &'a File<'a>, all: &'a [Callable], helpers: &[Helper]) -> Walk<'a> {
+    fn of(file: &'a File<'a>, all: &'a [Callable], brought: &Brought) -> Walk<'a> {
         let m = &file.m;
         let mut walk = Walk { file, all, calls: Calls::new(), runs: vec![], ready: vec![] };
-        let helpers: Vec<&Helper> = helpers.iter().filter(|helper| !all.iter().any(|c| c.name == helper.name)).collect();
+        let mut scopes = HashMap::new();
         for (at, name, method) in calls_at(m, 0, m.len()) {
             let direct = method && RUNS.contains(&name.as_str());
-            let called: Vec<&&Helper> = helpers.iter().filter(|helper| !method && helper.name == name && path_start(m, at) == at).collect();
-            if !direct && called.is_empty() || !in_regions(&file.regions, at) {
+            let named = !method && brought.helpers.iter().any(|(_, helper)| helper.name == name);
+            if !direct && !named || !in_regions(&file.regions, at) {
                 continue;
             }
             let args = arguments(m, at);
             if direct {
                 let [id, given] = args[..] else { continue };
-                walk.give(Call { at, panics: false, way: vec![] }, Of::Command, walk.id(id), given);
+                let Some(id) = walk.id(id) else { continue };
+                walk.give(Call { at, panics: false, way: vec![] }, Taker { of: Of::Command, command: None, id }, given);
+                continue;
             }
-            for helper in called {
-                let id = match &helper.id {
-                    Given::Written(id) => Some((None, Given::Written(id.clone()))),
-                    Given::Param(index) => args.get(*index).and_then(|&arg| walk.id(arg)),
-                };
+            for helper in walk.called(brought, &mut scopes, &name, at) {
+                let other = |index: &usize| args.get(*index).and_then(|&arg| walk.text(arg)).is_none_or(|id| adds_effect(&id));
+                if helper.rivals.iter().any(other) {
+                    continue;
+                }
+                let Some(taker) = walk.taker(helper.of, helper.command, &helper.id, &args) else { continue };
                 let Some(&given) = args.get(helper.keys) else { continue };
-                walk.give(Call { at, panics: true, way: vec![] }, helper.of, id, given);
+                walk.give(Call { at, panics: true, way: vec![] }, taker, given);
             }
         }
         let mut next = 0;
@@ -334,16 +427,63 @@ impl<'a> Walk<'a> {
         walk
     }
 
+    /// The functions of other files that the call of `name` at `at` runs. The modules and the imports of
+    /// the file lead from the call to one: another function of the name can be in scope there.
+    fn called<'b>(&self, brought: &'b Brought, scopes: &mut HashMap<String, Scope>, name: &str, at: usize) -> Vec<&'b Helper> {
+        let (file, m) = (self.file, &self.file.m);
+        if path_start(m, at) != at || binding(m, self.all, name, at).is_some() {
+            return vec![];
+        }
+        let new = || Scope::of_functions(file, name).including(name, &brought.included);
+        let scope = scopes.entry(name.to_owned()).or_insert_with(new);
+        let Some(led) = scope.leads_to(file, name, at) else { return vec![] };
+        if self.all.iter().any(|c| c.scope.is_none() && c.name == name && scope.declared(file, name, c.span.0) == led) {
+            return vec![];
+        }
+        let home = |home: &Home| match home {
+            Home::Included(place) => scope.crate_path(place) == led,
+            Home::Crate(path) => *path == led,
+        };
+        brought.helpers.iter().filter(|(place, helper)| helper.name == name && home(place)).map(|(_, helper)| helper).collect()
+    }
+
+    /// What a run gives its keys to when its function gets `args`. `None` when the code does not show it,
+    /// or when the run is for an effect and the command adds none.
+    fn taker(&self, of: Of, command: Option<usize>, id: &Given<String>, args: &[Span]) -> Option<Taker> {
+        let held = |index: usize| args.get(index).and_then(|&arg| self.id(arg));
+        let command = match command.map(held) {
+            None => None,
+            Some(Some((_, Given::Written(id)))) if adds_effect(&id) => None,
+            Some(Some((Some(own), Given::Param(index)))) => Some((own, index)),
+            Some(_) => return None,
+        };
+        let id = match id {
+            Given::Written(id) => (None, Given::Written(id.clone())),
+            Given::Param(index) => held(*index)?,
+        };
+        Some(Taker { of, command, id })
+    }
+
     /// Adds the runs that the call makes with the parameters `given`: the command itself, and the effect
     /// that it adds.
-    fn give(&mut self, call: Call, of: Of, id: Option<Held<String>>, given: Span) {
-        let Some(id) = id else { return };
-        if of == Of::Command && matches!(&id.1, Given::Written(id) if EFFECT_COMMANDS.contains(&id.as_str())) {
-            let fields = self.object(given).map_or(vec![], |object| object.fields);
-            let value = |name: &str| fields.iter().find(|field| field.name == name).map(|field| field.value);
-            if let (Some(effect), Some(params)) = (value("effect").or_else(|| value("id")), value("params")) {
-                let call = Call { at: call.at, panics: call.panics, way: call.way.clone() };
-                self.give(call, Of::Effect, self.id(effect), params);
+    fn give(&mut self, call: Call, taker: Taker, given: Span) {
+        // The command of the effect, when this one can add one: known, or the parameter that holds it.
+        let command = match &taker.id {
+            _ if taker.of == Of::Effect => None,
+            (_, Given::Written(id)) => adds_effect(id).then_some(None),
+            (own, Given::Param(index)) => own.map(|own| Some((own, *index))),
+        };
+        if let Some(command) = command
+            && let Some(object) = self.object(given)
+        {
+            let last = |name: &str| object.fields.iter().rfind(|field| field.name == name);
+            // `json!` keeps the last value of a key, and a key that is not a literal can be any of these.
+            let value = |name: &str| last(name).filter(|field| object.unread.is_none_or(|unread| unread < field.at)).map(|field| field.value);
+            let effect = if last("effect").is_some() || object.unread.is_some() { "effect" } else { "id" };
+            if let (Some(effect), Some(params)) = (value(effect), value("params"))
+                && let Some(id) = self.id(effect)
+            {
+                self.give(call.clone(), Taker { of: Of::Effect, command, id }, params);
             }
         }
         let keys = match self.object(given) {
@@ -353,12 +493,14 @@ impl<'a> Walk<'a> {
                 None => return,
             },
         };
-        self.add(call, of, id, keys);
+        self.add(call, taker, keys);
     }
 
-    fn add(&mut self, call: Call, of: Of, (of_id, id): Held<String>, (of_keys, keys): Held<Keys>) {
+    fn add(&mut self, call: Call, taker: Taker, (of_keys, keys): Held<Keys>) {
         let (m, at) = (&self.file.m, call.at);
-        let Some(callee) = of_keys.or(of_id) else {
+        let Taker { of, command, id: (of_id, id) } = taker;
+        let owners = [of_keys, of_id, command.map(|(own, _)| own)];
+        let Some(callee) = owners.into_iter().flatten().next() else {
             let (Given::Written(id), Given::Written(keys)) = (id, keys) else { return };
             let followed = if call.panics { Some(vec![]) } else { must_succeed(self.file, self.all, &mut self.calls, at) };
             if let Some(followed) = followed {
@@ -366,7 +508,7 @@ impl<'a> Walk<'a> {
             }
             return;
         };
-        if of_id.is_some_and(|of_id| of_id != callee) {
+        if owners.into_iter().flatten().any(|own| own != callee) {
             return;
         }
         let fails = match holder(self.all, at).filter(|&own| own == callee) {
@@ -374,7 +516,7 @@ impl<'a> Walk<'a> {
             Some(own) if gives_error(m, self.all, own, at) => Fails::Caller,
             _ => Fails::Neither,
         };
-        self.runs.push(Run { call, callee, of, id, keys, fails });
+        self.runs.push(Run { call, callee, of, command: command.map(|(_, index)| index), id, keys, fails });
     }
 
     /// Adds what the callers of the function around a run give it.
@@ -383,22 +525,20 @@ impl<'a> Walk<'a> {
         if run.fails == Fails::Neither || run.call.way.len() >= MAX_WAY {
             return;
         }
-        let (of, id, keys, panics, way) = (run.of, run.id.clone(), run.keys.clone(), run.fails == Fails::Test, run.call.way.clone());
+        let (of, command, id, keys) = (run.of, run.command, run.id.clone(), run.keys.clone());
+        let (panics, way) = (run.fails == Fails::Test, run.call.way.clone());
         let (file, all, callee) = (self.file, self.all, run.callee);
         let callers = self.calls.entry(callee).or_insert_with(|| calls_of(file, all, callee)).clone();
         for (at, args) in callers {
-            let id = match &id {
-                Given::Written(id) => Some((None, Given::Written(id.clone()))),
-                Given::Param(index) => args.get(*index).and_then(|&arg| self.id(arg)),
-            };
+            let Some(taker) = self.taker(of, command, &id, &args) else { continue };
             let given = match &keys {
                 Given::Param(index) => args.get(*index).copied(),
                 Given::Written(_) => None,
             };
             let call = Call { at, panics, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
-            match (&keys, given, id) {
-                (Given::Written(keys), _, Some(id)) => self.add(call, of, id, (None, Given::Written(keys.clone()))),
-                (Given::Param(_), Some(given), id) => self.give(call, of, id, given),
+            match (&keys, given) {
+                (Given::Written(keys), _) => self.add(call, taker, (None, Given::Written(keys.clone()))),
+                (Given::Param(_), Some(given)) => self.give(call, taker, given),
                 _ => {}
             }
         }
@@ -425,15 +565,30 @@ impl<'a> Walk<'a> {
         object(src, m, arg, inside).or_else(|| object(src, m, local(m, self.all, arg)?, false))
     }
 
+    /// The text that the first call of `way` gives the parameter `index`, also when the function around
+    /// that call only passes on what the next call gives it.
+    fn written(&self, way: &[Step], index: usize) -> Option<String> {
+        let (step, outer) = way.split_first()?;
+        let arg = *step.args.get(index)?;
+        self.text(arg).or_else(|| {
+            let (own, index) = parameter(&self.file.m, self.all, arg)?;
+            self.written(outer, index).filter(|_| self.runs[outer[0].run].callee == own)
+        })
+    }
+
     /// The keys of a run that no other run of the functions on its way takes. A function can give the
     /// parameters to the command that takes them: `match kind { … }`.
     fn untaken(&self, known: &Known, ready: &Ready) -> Keys {
         let mut keys = ready.keys.clone();
-        for step in &ready.call.way {
+        for (place, step) in ready.call.way.iter().enumerate() {
             let run = &self.runs[step.run];
             let same = |other: &Run| matches!((&other.keys, &run.keys), (Given::Param(a), Given::Param(b)) if a == b);
             let others = self.runs.iter().enumerate().filter(|&(i, other)| i != step.run && other.callee == run.callee && same(other));
             for (_, other) in others {
+                let command = other.command.and_then(|index| self.written(&ready.call.way[place..], index));
+                if command.is_some_and(|id| !adds_effect(&id)) {
+                    continue;
+                }
                 let id = match &other.id {
                     Given::Written(id) => Some(id.clone()),
                     Given::Param(index) => step.args.get(*index).and_then(|&arg| self.text(arg)),
@@ -447,12 +602,13 @@ impl<'a> Walk<'a> {
 }
 
 pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
-    let helpers = known.helpers.get(file.path).map(Vec::as_slice).unwrap_or_default();
-    if known.commands.is_empty() || !runs_commands(&file.m) && helpers.is_empty() {
+    let nothing = Brought::default();
+    let brought = known.brought.get(file.path).unwrap_or(&nothing);
+    if known.commands.is_empty() || !runs_commands(&file.m) && brought.helpers.is_empty() {
         return vec![];
     }
     let all = callables(&file.m);
-    let walk = Walk::of(file, &all, helpers);
+    let walk = Walk::of(file, &all, brought);
     // One key can reach several runs: a change of any of them counts.
     let mut hits: Vec<(usize, Hit)> = vec![];
     for ready in &walk.ready {
@@ -638,19 +794,51 @@ fn unwraps(m: &[u8], at: usize) -> bool {
     let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
     match &m[from..to] {
         b"unwrap" | b"expect" => true,
-        b"unwrap_or_else" => arguments(m, from).first().is_some_and(|&(from, to)| contains(&m[from..to], b"panic!")),
+        b"unwrap_or_else" => arguments(m, from).first().is_some_and(|&(from, to)| {
+            let from = skip_ws(m, from);
+            let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
+            let list = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|');
+            list.is_some_and(|list| always_panics(m, closure_body_start(m, list, to)))
+        }),
         _ => false,
     }
 }
 
-/// Whether the block at `open` is a `match` on the call at `at` that panics in its only `Err(…)` arm.
+/// Whether the expression at `from` always panics: a `panic!`, or a block with one as a statement of its
+/// own that no `return`, `?`, `break` or `continue` before it can skip. One in an `if` is for some errors
+/// only.
+fn always_panics(m: &[u8], from: usize) -> bool {
+    let is_panic = |at: usize| m.get(skip_ws(m, at + "panic".len())) == Some(&b'!');
+    let from = skip_ws(m, from);
+    let Some(close) = matching(m, from).filter(|_| m[from] == b'{') else {
+        let end = from + m[from..].iter().take_while(|&&c| is_ident(c) || c == b':').count();
+        return (&m[from..end] == b"panic" || m[from..end].ends_with(b"::panic")) && is_panic(end - "panic".len());
+    };
+    words(m, b"panic", from, close).into_iter().filter(|&at| is_panic(at) && enclosing_open(m, at) == Some(from)).any(|at| {
+        let path = path_start(m, at);
+        let before = &m[from..path];
+        // A `break` without a label ends only the loop around it.
+        let loops = loops::loops(before);
+        let local = |at: usize, word: &[u8]| {
+            before.get(skip_ws(before, at + word.len())) != Some(&b'\'') && loops.iter().any(|l| l.open < at && at < l.close)
+        };
+        let jumps = |word: &[u8]| words(before, word, 0, before.len()).into_iter().any(|at| !local(at, word));
+        let leaves = before.contains(&b'?') || !words(before, b"return", 0, before.len()).is_empty() || jumps(b"break") || jumps(b"continue");
+        matches!(before.trim_ascii_end().last(), Some(b'{' | b';' | b'}')) && !leaves
+    })
+}
+
+/// Whether the block at `open` is a `match` on the call at `at` that always panics in its only `Err(…)` arm.
 fn panics_on_error(m: &[u8], at: usize, open: usize) -> bool {
     let start = statement_start(m, 0, at);
     let on_call = |from: &usize| m[from + "match".len()..at].iter().all(|&c| is_ident(c) || c == b'.' || c.is_ascii_whitespace());
     let Some(close) = words(m, b"match", start, at).last().filter(|from| on_call(from)).and_then(|_| matching(m, open)) else { return false };
-    let arms = split_args(m, open + 1, close).into_iter().map(|(from, to)| m[from..to].trim_ascii_start());
-    let errors: Vec<&[u8]> = arms.filter(|arm| !arm.starts_with(b"Ok(") && !arm.is_empty()).collect();
-    matches!(errors[..], [error] if error.starts_with(b"Err(") && contains(error, b"panic!"))
+    let body = &m[open..=close];
+    let binders = name_scopes::binders(body);
+    let arms = binders.arms().iter().filter(|arm| arm.owner.is_some_and(|(open, _)| open == 0));
+    let arms = arms.map(|arm| (body[arm.start..].trim_ascii_start(), arm.arrow + "=>".len()));
+    let errors: Vec<(&[u8], usize)> = arms.filter(|(arm, _)| !arm.starts_with(b"Ok(")).collect();
+    matches!(errors[..], [(error, value)] if error.starts_with(b"Err(") && always_panics(body, value))
 }
 
 /// The function whose parameter `arg` is, and the index of the parameter.
@@ -708,8 +896,8 @@ pub(super) fn object(src: &[u8], m: &[u8], arg: Span, inside: bool) -> Option<Ob
         (m.get(colon) == Some(&b':')).then_some(Field { at, name, value: (colon + 1, to) })
     };
     let entries: Vec<Span> = split_args(m, from + 1, close).into_iter().filter(|&(from, to)| skip_ws(m, from) < to).collect();
-    let fields: Vec<Field> = entries.iter().filter_map(|&entry| field(entry)).collect();
-    Some(Object { whole: fields.len() == entries.len(), fields })
+    let unread = entries.iter().rfind(|&&entry| field(entry).is_none()).map(|&(from, _)| from);
+    Some(Object { fields: entries.into_iter().filter_map(field).collect(), unread })
 }
 
 /// The keys that a text lists in its object, without the ones that a `…` entry stands for.
@@ -964,6 +1152,120 @@ pub fn specs() -> Vec<CommandSpec> {
             let others: Vec<(&str, &str)> = others.iter().map(|(path, src)| (*path, src.as_str())).collect();
             assert!(hits_beside(&src, &others).is_empty(), "{what}: {src}");
         }
+    }
+
+    #[test]
+    fn a_function_of_another_file_counts_only_where_the_call_reaches_it() {
+        let run = "pub fn run(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).unwrap();\n}\n";
+        let (fixtures, support) = ("crates/testkit/src/fixtures.rs", "crates/y/src/tests/support.rs");
+        let import = "use vectorcraft_testkit::fixtures::run;";
+        let include = "include!(\"../../y/src/tests/support.rs\");";
+        let call = "run(&mut s, \"text.setFormat\", json!({\"tracking\": 1}));";
+        let test = |name: &str, head: &str| format!("#[test]\nfn {name}() {{\n    {head}\n    {call}\n}}\n");
+        let own = "fn run(s: &mut Session, id: &str, p: Value) {\n    record(id, p);\n}\n";
+        for (src, path, tests, what) in [
+            (format!("use super::quiet::run;\n{}{}", test("t", import), test("u", "")), fixtures, "t", "an import of the test"),
+            (format!("{}{}", test("t", import), test("u", "use super::quiet::run;")), fixtures, "t", "each test has an import"),
+            (format!("{import}\n{}", test("t", "let run = quiet();")), fixtures, "", "a local"),
+            (format!("{import}\n#[test]\nfn t() {{\n    each(|run| {{\n        {call}\n    }});\n}}\n"), fixtures, "", "a parameter"),
+            (format!("{import}\n{}mod near {{\n{own}{}}}\n", test("t", ""), test("u", "")), fixtures, "t", "a function of a module"),
+            (format!("use super::quiet::run;\n{}mod near {{\n{include}\n{}}}\n", test("t", ""), test("u", "")), support, "u", "an `include!`"),
+            (format!("{include}\nmod near {{\n    use super::*;\n{}}}\n", test("t", "")), support, "t", "a `*` of the module around it"),
+        ] {
+            let found = hits_beside(&src, &[(path, run)]);
+            assert_eq!(found.iter().map(|h| h.test.as_str()).collect::<Vec<_>>().join(" "), tests, "{what}: {src}");
+        }
+        let both = format!("{import}\nmod near {{\n    use super::*;\n{include}\n{}}}\n", test("t", ""));
+        let quiet = run.replace("unwrap()", "unwrap_err()");
+        assert!(hits_beside(&both, &[(fixtures, run), (support, &quiet)]).is_empty(), "the function of the nearer `include!`: {both}");
+        let nested = format!("mod kit {{\n{run}}}\n");
+        let named = format!("{include}\nuse kit::run;\n{}", test("t", ""));
+        assert_eq!(hits_beside(&named, &[(support, &nested)]).len(), 1, "a function of a module that the `include!` brings in: {named}");
+    }
+
+    #[test]
+    fn a_run_that_adds_no_effect_does_not_take_its_keys() {
+        let both = "let both = |s: &mut Session, id: &str, p: Value| {\n    \
+                    s.execute(\"effect.apply\", &json!({\"effect\": \"threeD.extrude\", \"params\": p})).unwrap();\n    \
+                    s.execute(id, &json!({\"effect\": \"warp.arc\", \"params\": p})).unwrap();\n};\n";
+        for (id, count) in [("text.made", 1), ("effect.apply", 0)] {
+            let body = format!("{both}both(&mut s, \"{id}\", json!({{\"bend\": 1}}));");
+            assert_eq!(notes(&body).len(), count, "{body}");
+            let more = "let more = |s: &mut Session, p: Value, id: &str| both(s, id, p);\n";
+            let body = format!("{both}{more}more(&mut s, json!({{\"bend\": 1}}), \"{id}\");");
+            assert_eq!(notes(&body).len(), count, "through one more function: {body}");
+            let shared = both.replace("let both = |", "pub fn both(").replace("Value| {", "Value) {").replace("};\n", "}\n");
+            let src =
+                format!("use vectorcraft_testkit::fixtures::both;\n#[test]\nfn t() {{\n    both(&mut s, \"{id}\", json!({{\"bend\": 1}}));\n}}\n");
+            assert_eq!(hits_beside(&src, &[("crates/testkit/src/fixtures.rs", &shared)]).len(), count, "a function of another file: {src}");
+        }
+    }
+
+    #[test]
+    fn a_panic_for_some_of_the_errors_does_not_need_the_run_to_succeed() {
+        let run = "s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))";
+        let matched = |error: &str| format!("let v = match {run} {{\n    Ok(v) => v,\n    Err(e) => {error}\n}};");
+        let given = |error: &str| format!("let v = {run}.unwrap_or_else(|e| {error});");
+        for error in [
+            "{\n        if !e.to_string().contains(\"tracking\") {\n            panic!(\"{e}\");\n        }\n        Value::Null\n    }",
+            "if expected(&e) { Value::Null } else { panic!(\"{e}\") }",
+            "{\n        if expected(&e) {\n            return;\n        }\n        panic!(\"{e}\");\n    }",
+            "expected(e, || panic!(\"{e}\"))",
+        ] {
+            for body in [matched(error), given(error)] {
+                assert_eq!(notes(&body), [""; 0], "{body}");
+            }
+        }
+        let after = "{\n        if long(&e) {\n            log(&e);\n        }\n        panic!(\"{e}\");\n    }";
+        let looped = "{\n        for item in items() {\n            if item == e {\n                break;\n            }\n        }\n        panic!(\"{e}\");\n    }";
+        let again = matched(&looped.replace("break;", "continue 'again;"));
+        assert_eq!(notes(&again), [""; 0], "a jump to a loop around the match: {again}");
+        for error in ["panic!(\"{e}\")", "std::panic!(\"{e}\")", after, looped] {
+            for body in [matched(error), given(error)] {
+                assert_eq!(notes(&body).len(), 1, "{body}");
+            }
+        }
+        let blocks = format!("match {run} {{\n    Ok(_) => {{}}\n    Err(e) => panic!(\"{{e}}\"),\n}}");
+        assert_eq!(notes(&blocks).len(), 1, "an arm without a `,` before the one with the error: {blocks}");
+    }
+
+    #[test]
+    fn a_function_can_take_the_command_that_adds_the_effect_it_writes() {
+        let position = "the effect `threeD.extrude` does not take `position`";
+        let written = "let add = |s: &mut Session, id: &str| s.execute(id, &json!({\"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}})).unwrap();\n";
+        let passed =
+            "let add = |s: &mut Session, id: &str, effect: &str, p: Value| s.execute(id, &json!({\"effect\": effect, \"params\": p})).unwrap();\n";
+        let through = "let more = |s: &mut Session, id: &str| add(s, id);\n";
+        for (body, call) in [
+            (written.to_owned(), "add(&mut s, \"effect.apply\");"),
+            (format!("{written}{through}"), "more(&mut s, \"effect.apply\");"),
+            (passed.to_owned(), "add(&mut s, \"effect.apply\", \"threeD.extrude\", json!({\"position\": 1}));"),
+        ] {
+            assert_eq!(notes(&format!("{body}{call}")), [position], "{body}{call}");
+            let other = call.replace("effect.apply", "text.made");
+            assert_eq!(notes(&format!("{body}{other}")), [""; 0], "a command that adds no effect: {body}{other}");
+        }
+        let shared = "pub fn add(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &json!({\"effect\": \"threeD.extrude\", \"params\": p})).unwrap();\n}\n";
+        for (id, count) in [("effect.apply", 1), ("text.made", 0)] {
+            let src =
+                format!("use vectorcraft_testkit::fixtures::add;\n#[test]\nfn t() {{\n    add(&mut s, \"{id}\", json!({{\"position\": 1}}));\n}}\n");
+            assert_eq!(hits_beside(&src, &[("crates/testkit/src/fixtures.rs", shared)]).len(), count, "{src}");
+        }
+    }
+
+    #[test]
+    fn the_last_value_of_a_key_that_is_written_twice_counts() {
+        let run = |object: &str| notes(&format!("s.execute(\"effect.apply\", &json!({object})).unwrap();"));
+        let twice = "{\"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}, \"params\": {\"depth\": 1}}";
+        assert_eq!(run(twice), [""; 0], "the first `params` are not given");
+        let other = "{\"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}, \"effect\": \"made.up\"}";
+        assert_eq!(run(other), [""; 0], "the first `effect` is not given");
+        let last = "{\"effect\": \"made.up\", \"params\": {\"depth\": 1}, \"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}}";
+        assert_eq!(run(last), ["the effect `threeD.extrude` does not take `position`"]);
+        let unread = "{\"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}, (KEY): {\"depth\": 1}}";
+        assert_eq!(run(unread), [""; 0], "a key that is not a literal");
+        let before = "{(KEY): {\"depth\": 1}, \"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}}";
+        assert_eq!(run(before).len(), 1, "one that the literal keys come after");
     }
 
     #[test]
