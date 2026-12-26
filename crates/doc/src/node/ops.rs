@@ -709,15 +709,23 @@ impl Node {
                     }
                 });
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                let bounds = match symbols {
+                    Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
+                    _ => bounds,
+                };
                 self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
-            NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
+            NodeKind::Envelope { content, kind, frame, options, .. } => match symbols {
+                Some(symbols) if symbols.measures_drawn_envelopes() => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                _ => crate::live::envelope_bounds(content, kind, **frame, *options),
+            },
             NodeKind::Mesh(m) => m.bounds(),
             // Measure copies where the repeat draws them. Template also uses these symbol
             // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if symbols.measures_drawn_envelopes() => r.drawn_copies_bounds(symbols),
                 Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
                 Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
@@ -1008,8 +1016,8 @@ impl Node {
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
-    /// graph's art is drawn square to, and the boxes a path stands for between 9-slice guides and in
-    /// a repeat.
+    /// graph's art is drawn square to, the boxes a path stands for between 9-slice guides and in a
+    /// repeat, and the box and the art that its gradients follow.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph
@@ -1026,8 +1034,11 @@ impl Node {
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
+        }
+        if let Some(art) = &mut e.gradient_art {
+            Arc::make_mut(art).transform(a, true);
         }
     }
 
@@ -1052,6 +1063,21 @@ impl Node {
         let mut extras = self.extras_mut();
         extras.port_frame = Some(next);
         extras.port_segment_delta = delta;
+    }
+
+    /// Drop a port frame that is back on the page's axes, within rounding, while the bounding box is square to the
+    /// page: the node has the same ports without it, so a transform and its inverse leave the node as it was. A frame
+    /// under a turned box stays. Call it once the box angle is final, since a node without a frame takes its ports from
+    /// its box.
+    pub fn drop_plain_port_frame(&mut self) {
+        const ROUNDING: f64 = 1e-12;
+        if self.bbox_angle != 0.0 || self.extras().port_segment_delta.is_some() {
+            return;
+        }
+        let Some(frame) = self.extras().port_frame else { return };
+        if frame.as_coeffs().into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(is, plain)| (is - plain).abs() <= ROUNDING) {
+            self.extras_mut().port_frame = None;
+        }
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
@@ -1592,9 +1618,17 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending.
+    /// a paint), directly or through children that don't isolate their own blending. The art of the
+    /// symbols that instances and inline graphics show is left out: [`Self::blends_through_in`]
+    /// counts it.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
+    }
+
+    /// [`Self::blends_through`] in the document of `symbols`, where an instance and an inline graphic
+    /// blend as their symbols' art does ([`SymbolBoxes::shown_art_blends`]).
+    pub fn blends_through_in(&self, symbols: &SymbolBoxes) -> bool {
+        self.blends_through_with(&mut |c| c.blends_through_in(symbols)) || symbols.shown_art_blends(self)
     }
 
     /// [`Self::blends_through`], with `inner` answering it for the children (e.g. from a cache).

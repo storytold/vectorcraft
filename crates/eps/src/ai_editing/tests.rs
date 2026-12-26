@@ -14,6 +14,7 @@ use super::*;
 
 mod copies;
 mod on_path;
+mod read_symbols;
 mod v14;
 mod v15_v16;
 
@@ -2535,9 +2536,9 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
-/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
-/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
-/// own that no effect reads makes no copy.
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance while
+/// the editing data is baked, as on the pages, and both keep the art of their template sublayers. An
+/// instance on its own that no effect reads makes no copy.
 #[test]
 fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
     let mut doc = Document::new(100.0, 80.0);
@@ -5339,9 +5340,10 @@ fn a_pattern_with_a_brushed_stroke_is_defined_by_its_tile_only_when_the_brushs_a
 }
 
 /// A pattern whose tile holds a brushed stroke of as many pieces as may be placed to check it is
-/// written as a definition; one of one more piece is written as its tiles, with the warning.
+/// defined by its tile; one of one more piece is defined by one repeat of its tiling, cut at its
+/// edge, with the warning.
 #[test]
-fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_its_tiles() {
+fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_one_repeat() {
     let mut doc = Document::new(200.0, 100.0);
     let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), LEAF);
     let scatter = vectorcraft_brush::Scatter {
@@ -5366,13 +5368,14 @@ fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_its_tiles() {
     let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
     let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
     put(&mut doc, n);
-    for (limit, defined) in [(pieces, true), (pieces - 1, false)] {
+    for (limit, by_tile) in [(pieces, true), (pieces - 1, false)] {
         writer::TILE_CHECK_LIMIT.with(|c| c.set(limit));
         let (written, out) = (program(&doc), export_ai_editing(&doc, &opts()).unwrap());
         writer::TILE_CHECK_LIMIT.with(|c| c.set(writer::MAX_TILE_CHECKS));
-        assert_eq!(written.contains("%AI3_BeginPattern"), defined, "limit {limit}");
-        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERNS), !defined, "limit {limit}: {:?}", out.warnings);
-        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "limit {limit}: {:?}", out.warnings);
+        assert!(written.contains("%AI3_BeginPattern"), "limit {limit}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERN_FOLDED), !by_tile, "limit {limit}: {:?}", out.warnings);
+        let as_tiles = |w: &String| w == writer::PATTERNS || w == writer::PATTERN_TILES;
+        assert!(!out.warnings.iter().any(as_tiles), "limit {limit}: {:?}", out.warnings);
     }
 }
 
@@ -6595,16 +6598,129 @@ fn swatches_the_data_cant_hold_are_left_out() {
     assert_eq!(names(&read_back(&doc)), ["Dawn", "Brick", "Dots 2"]);
 }
 
-/// A pattern swatch that moves, turns or scales its pattern is written with its pattern, and the
-/// placement is reported left out.
+/// A swatch `name` of pattern `pattern` placed by `xf`.
+fn placed_swatch(name: &str, pattern: &str, xf: Affine) -> Swatch {
+    Swatch { name: name.into(), paint: Paint::Pattern { pattern: pattern.into(), xf }, global: false, spot: false }
+}
+
+/// The placement of pattern swatch `name` of `doc`, and the pattern it paints with.
+fn swatch_placement(doc: &Document, name: &str) -> ([f64; 6], String) {
+    match doc.swatch(name).map(|s| &s.paint) {
+        Some(Paint::Pattern { pattern, xf }) => (xf.as_coeffs(), pattern.clone()),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// A new rectangle filled with pattern swatch `name` of `doc`, alone in a document with its patterns.
+fn drawn_with(doc: &Document, name: &str) -> Document {
+    let paint = doc.swatch(name).unwrap().paint.clone();
+    let mut drawn = one_object(shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+    drawn.patterns.clone_from(&doc.patterns);
+    drawn
+}
+
+/// A pattern swatch that moves or scales its pattern is written with that placement as its `p`'s
+/// matrix, in the tile's space (10 high, y up from its lower left): twice as large from the upper
+/// left corner, the lower left one lands 10 below. A swatch of the same pattern without a placement
+/// has the identity.
 #[test]
-fn a_pattern_swatchs_own_placement_is_reported_left_out() {
+fn a_pattern_swatchs_own_placement_is_its_matrix() {
     let mut doc = gradients_and_patterns();
-    let moved = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(2.0) };
-    swatches_plus(&mut doc, vec![Swatch { name: "Big Dots".into(), paint: moved, global: false, spot: false }]);
+    let moved = Affine::translate((3.0, 4.0));
+    swatches_plus(&mut doc, vec![placed_swatch("Big Dots", "Dots", Affine::scale(2.0)), placed_swatch("Moved Dots", "Dots", moved)]);
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(out.warnings, [writer::SWATCH_PLACEMENT]);
-    assert!(program(&doc).contains("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Big Dots) Pc\n"));
+    assert_eq!(out.warnings, Vec::<String>::new());
+    let text = program(&doc);
+    for (matrix, name) in [("[1 0 0 1 0 0]", "Dots"), ("[2 0 0 2 0 -10]", "Big Dots"), ("[1 0 0 1 3 -4]", "Moved Dots")] {
+        assert!(text.contains(&format!("(Dots) 0 0 1 1 0 0 0 0 0 {matrix} p\n({name}) Pc\n")), "{name}: {text}");
+    }
+    assert_eq!(text.matches("%AI3_BeginPattern: (Dots)").count(), 1);
+}
+
+/// Pattern swatches read back placed as they were: moved, scaled, mirrored, turned and slanted, two
+/// or more of one pattern, in a color group, of a pattern written as one repeat of its bricks, and
+/// on a large canvas, whose art is written at a tenth of its size. The unplaced swatch of the same
+/// pattern stays unplaced.
+#[test]
+fn pattern_swatches_read_back_with_their_own_placements() {
+    let mut doc = gradients_and_patterns();
+    let dot = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Brick", vec![Arc::new(dot)])
+    });
+    let turned = Affine::translate((5.0, -2.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale_non_uniform(1.5, 0.5);
+    let placed = [
+        placed_swatch("Moved", "Dots", Affine::translate((3.0, 4.0))),
+        placed_swatch("Scaled", "Dots", Affine::scale(2.0)),
+        placed_swatch("Mirrored", "Dots", Affine::scale_non_uniform(-1.0, 1.0)),
+        placed_swatch("Turned", "Dots", turned),
+        placed_swatch("Slanted", "Checks", Affine::new([1.0, 0.0, 0.25, 1.0, 0.0, 0.0])),
+        placed_swatch("Turned bricks", "Brick", turned),
+    ];
+    swatches_plus(&mut doc, placed.to_vec());
+    // Tiles are drawn at the next power of two of the placement's scale: 1.5 is well between two,
+    // where a plain turn's 1 could be drawn at 2 once its written numbers are rounded.
+    let grouped = placed_swatch("Grouped", "Dots", Affine::rotate(-45f64.to_radians()) * Affine::scale(1.5));
+    doc.swatch_groups = vec![SwatchGroup { name: "Placed".into(), swatches: vec![grouped.clone()] }].into();
+    for (canvas, doc) in [("a canvas", doc.clone()), ("a large canvas", on_large_canvas(doc))] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::SWATCH_PLACEMENT), "{canvas}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        for swatch in placed.iter().chain([&grouped]) {
+            let ((got, pattern), (want, of)) = (swatch_placement(&back, &swatch.name), swatch_placement(&doc, &swatch.name));
+            assert_eq!(pattern, of, "{canvas}: {}", swatch.name);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-6, "{canvas}: {}: {got:?}, not {want:?}", swatch.name);
+            }
+            assert_eq!(drawn_apart(&drawn_with(&doc, &swatch.name), &drawn_with(&back, &swatch.name)), 0, "{canvas}: {}", swatch.name);
+        }
+        assert_eq!(swatch_placement(&back, "Dots"), (Affine::IDENTITY.as_coeffs(), "Dots".to_string()), "{canvas}");
+        let group = back.swatch_groups.iter().find(|g| g.name == "Placed").unwrap();
+        assert_eq!(group.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Grouped"], "{canvas}");
+    }
+}
+
+/// The box of a pattern's definition is written with four decimals: a swatch and a fill that enlarge
+/// a tile 10.00004 high, written as 10, go by the written height and read back where they were.
+#[test]
+fn a_pattern_is_placed_by_its_tiles_written_height() {
+    let mut doc = gradients_and_patterns();
+    let dots = doc.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+    dots.tile = Rect::new(0.0, 0.0, 10.0, 10.00004);
+    let big = Affine::scale(100.0);
+    swatches_plus(&mut doc, vec![placed_swatch("Big Dots", "Dots", big)]);
+    let text = program(&doc);
+    assert!(text.contains("%AI3_BeginPattern: (Dots)\n(Dots) 0 -10 10 0\n"), "{text}");
+    assert!(text.contains("(Dots) 0 0 1 1 0 0 0 0 0 [100 0 0 100 0 -990] p\n(Big Dots) Pc\n"), "{text}");
+    let near = |got: [f64; 6]| got.iter().zip(big.as_coeffs()).all(|(g, w)| (g - w).abs() < 1e-6);
+    let (swatch, _) = swatch_placement(&read_back(&doc), "Big Dots");
+    assert!(near(swatch), "{swatch:?}");
+    let drawn = read_back(&drawn_with(&doc, "Big Dots"));
+    let filled = drawn.layers[0].children().and_then(|c| c.first()).and_then(|n| n.appearance.items.first()).map(AppearanceItem::paint);
+    let Some(Paint::Pattern { xf, .. }) = filled else { panic!("{filled:?}") };
+    assert!(near(xf.as_coeffs()), "{xf:?}");
+}
+
+/// A pattern swatch whose placement flattens its pattern to a line, or has numbers that can't be
+/// written or are too large or too small, is written unplaced, and the placement is reported left out.
+#[test]
+fn a_pattern_swatch_that_places_nothing_is_reported_left_out() {
+    let odd = [
+        ("flat", Affine::scale_non_uniform(1.0, 0.0)),
+        ("not a number", Affine::translate((f64::NAN, 0.0))),
+        ("too large", Affine::scale(1e200)),
+        ("too small", Affine::scale(1e-7)),
+    ];
+    for (what, xf) in odd {
+        let mut doc = gradients_and_patterns();
+        swatches_plus(&mut doc, vec![placed_swatch("Odd Dots", "Dots", xf)]);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::SWATCH_PLACEMENT], "{what}");
+        assert!(program(&doc).contains("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Odd Dots) Pc\n"), "{what}");
+        assert_eq!(swatch_placement(&read_back(&doc), "Odd Dots"), (Affine::IDENTITY.as_coeffs(), "Dots".to_string()), "{what}");
+    }
 }
 
 // ---------- images and placed files ----------
@@ -13836,6 +13952,17 @@ fn a_symbol_whose_root_is_hidden_still_draws() {
     assert!(back.symbols[0].art.visible && shown > 0, "{:?}", back.symbols[0].art);
 }
 
+/// The symbols of the instances in `n` and its subtree, the art of opacity masks included.
+fn instance_symbols(n: &Node) -> Vec<String> {
+    let mut symbols = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
+            symbols.push(symbol.clone());
+        }
+    });
+    symbols
+}
+
 /// The number of symbol instances in `n` and its subtree.
 fn instances(n: &Node) -> usize {
     let mut count = 0;
@@ -19008,7 +19135,8 @@ fn a_transformed_image_with_room_for_its_drawn_images_alone_is_those_images() {
 
 /// An image with a Transform keeps it when a second one, above it, is written moved for the image in
 /// its opacity mask: written once, the second one has room for its mask, and no image is missing. A
-/// small shadowed image in the mask then has room for its shadow too.
+/// small shadowed image in the mask then has room for its shadow too, also beside a symbol, whose
+/// definition stays.
 #[test]
 fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_transforms() {
     let copy = SPECKLED_WHOLE - 2;
@@ -19017,12 +19145,16 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
         n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
         n
     };
-    // The image in the mask, `None` for the image below, by its seed and its size, and its effects;
-    // then a limit with no room for the second image's mask beside its Transform.
-    for (what, inside, effects, short) in [
-        ("a copy", None, 0, 5 * copy - 1),
-        ("another image", Some((3, 64)), 0, 5 * copy - 1),
-        ("a small image with a shadow", Some((3, 16)), 1, 4 * copy),
+    // The image in the mask, `None` for the image below, by its seed and its size, its effects, and
+    // whether a symbol is under it; then a limit with no room for the second image's mask beside its
+    // Transform.
+    for (what, inside, effects, symbol, short) in [
+        ("a copy", None, 0, false, 5 * copy - 1),
+        ("another image", Some((3, 64)), 0, false, 5 * copy - 1),
+        ("a small image with a shadow", Some((3, 16)), 1, false, 4 * copy),
+        // GUARDS: the definition kept the first try's count of the small image, so the first image
+        // lost its Transform.
+        ("a small image with a shadow and a symbol", Some((3, 16)), 1, true, 4 * copy),
     ] {
         let mut doc = photo_doc(moved);
         let n = moved(&mut doc);
@@ -19034,6 +19166,12 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
             None => speckled_photo(&mut doc),
         };
         art.appearance.effects = vec![drop_shadow(); effects];
+        if symbol {
+            let dot = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+            doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+            let dot = instance(&mut doc, "Dot", Affine::translate((30.0, 20.0)));
+            art = group(&mut doc, vec![dot, art], false);
+        }
         put(&mut doc, with_mask(n, art));
         for (limit, fits) in [(5 * copy, true), (short, false)] {
             let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
@@ -19047,6 +19185,10 @@ fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_trans
             let mask = art[1].extras().mask.as_ref().expect("the opacity mask");
             let inside: Vec<usize> = images_under(&mask.art).iter().map(|n| n.appearance.effects.len()).collect();
             assert_eq!(inside, [effects], "{what}, {limit}: {:?}", mask.art);
+            let want = if symbol { vec!["Dot"] } else { vec![] };
+            assert_eq!(instance_symbols(&mask.art), want, "{what}, {limit}: {:?}", mask.art);
+            let defined: Vec<String> = back.symbols.iter().map(|s| s.name.clone()).collect();
+            assert_eq!(defined, want, "{what}, {limit}: {:?}", back.symbols);
         }
     }
 }
@@ -19075,7 +19217,7 @@ fn a_symbol_in_a_transformed_images_mask_takes_its_check_first() {
         assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{left} left: {notes:?}");
         let photo = back.layers[0].children().unwrap().last().unwrap();
         assert_eq!(photo.appearance.effects.len(), usize::from(live), "{left} left: {photo:?} {notes:?}");
-        assert_eq!(instances(photo), 1, "{left} left: {photo:?}");
+        assert_eq!(instance_symbols(photo), ["Bent"], "{left} left: {photo:?}");
         let symbol = back.symbols.iter().find(|s| s.name == "Bent").expect("the symbol in the mask");
         let mut envelopes = 0;
         symbol.art.walk(&mut |n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
@@ -23044,8 +23186,8 @@ fn objects_with_crop_marks_keep_their_variables() {
 }
 
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
-/// the object limit, keeps its visibility variable only: its graph variable is left out with the
-/// warning, and the reader isn't given a binding it can't make.
+/// the object limit, stays bound to its visibility variable only: its binding to the graph variable
+/// is left out with the warning, so the reader isn't given a binding it can't make.
 #[test]
 fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
     use crate::ai_graph::sample;
@@ -23054,10 +23196,14 @@ fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
         // The visibility variable's binding.
         assert_eq!(String::from_utf8_lossy(&out.program).matches("/XMLUIDREF").count(), 1);
     };
-    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Pie)));
-    left_out(&export_ai_editing(&doc, &opts()).unwrap());
+    // A graph type the records have no code for.
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Radar)));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    left_out(&out);
     let back = read_back(&doc);
-    assert_eq!(back.variables.objects_of("show").len(), 1);
+    let art = back.layers[0].children().unwrap()[0].id;
+    assert_eq!(back.variables.objects_of("show"), [art], "the group of the graph's art");
     assert!(back.variables.objects_of("chart").is_empty());
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 
@@ -26536,9 +26682,10 @@ fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art(
     assert_eq!(faded, 1, "the group of the axis lines");
 }
 
-/// Type with a stroke of its own in a graph is written as its outlines, and those of an E are level and
+/// Type with a stroke of its own in a live graph is written as its outlines, and those of an E are level and
 /// upright lines, as axis lines are: the reader would find two strokes for painted axis lines, so the graph
-/// is written as its art. The outlines of an O are curves, and the graph stays live.
+/// gets no records and is written as its art from the start, where the E stays type with its stroke. The
+/// outlines of an O are curves, and the graph stays live.
 #[test]
 fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_reads_back_so() {
     use crate::ai_graph::sample;
@@ -26549,10 +26696,25 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
         let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
         doc.insert(Some(axes), usize::MAX, n).unwrap();
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{text}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), live, "{text}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{text}: {:?}", out.warnings);
         assert_eq!(program(&doc).contains("%_Gs"), live, "{text}");
-        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{text}");
+        let read = read_back(&doc);
+        assert_eq!(sample::graphs(&read).len(), usize::from(live), "{text}");
+        // The strokes of each type object with the text.
+        let mut typed = vec![];
+        read.walk(|n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            if t.runs.iter().map(|r| r.text.as_str()).collect::<String>() == text {
+                let strokes = n.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Stroke(s) if s.visible => Some((s.paint.clone(), s.width)),
+                    _ => None,
+                });
+                typed.push(strokes.collect::<Vec<_>>());
+            }
+        });
+        let expected = if live { vec![] } else { vec![vec![(solid(Color::BLACK), 1.0)]] };
+        assert_eq!(typed, expected, "{text}: type with its stroke");
     }
 }
 

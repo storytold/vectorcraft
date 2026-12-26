@@ -181,7 +181,8 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
-    pub canvas: CanvasCache,
+    /// What the canvas keeps between frames. Boxed: it is large, and this struct can lie on the stack.
+    pub canvas: Box<CanvasCache>,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
@@ -459,6 +460,10 @@ pub struct VectorcraftApp {
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
     pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
+    /// The files File › Open asks import options for: the one asked about and those that wait for
+    /// its dialog to close. Kept out of [`UiState`], which the preferences saver copies: it holds
+    /// whole files.
+    pub(crate) import_opens: dialogs::import_opens::ImportOpens,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,
@@ -503,7 +508,8 @@ impl VectorcraftApp {
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
-    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// Options, the import options of a file that waits for another one's) wait their turn while this is true, so they
+    /// open while a panel shows in a flyout (#11411). The startup
     /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
     /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
     /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts

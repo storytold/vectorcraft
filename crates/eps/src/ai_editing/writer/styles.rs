@@ -333,9 +333,9 @@ fn warped_copies(orig: &Node) -> usize {
 }
 
 /// The objects and the images that [`Writer::styled_object`] writes in the group of a drawn look of
-/// `n`, an image as baking left it: its copies, each in its clipping path, or the pieces that its
-/// Warps cut it and its copies into.
-/// `None` for art that isn't made of those.
+/// `n`, an image as baking left it: its copies in their clipping path, a compound path of a frame for
+/// each copy of a Transform, or the pieces that its Warps cut it and its copies into. `None` for art
+/// that isn't made of those.
 fn look_size(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
         NodeKind::Group { children, clip: false } => members_size(children, 0),
@@ -357,8 +357,9 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
         NodeKind::Image(_) if !n.is_distorted_image() => Some((1, 1)),
         NodeKind::Group { children, clip } if depth < MAX_LOOK_DEPTH => {
             let (own, members) = if *clip {
-                let (path, rest) = children.split_first()?;
-                let subpaths: Vec<_> = path.path_data()?.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                let (clip, rest) = children.split_first()?;
+                let (path, _) = super::clip_path(clip)?;
+                let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
                 (1 + super::clip_object_count(&subpaths, None, None), rest)
             } else {
                 (1, children.as_slice())
@@ -1417,12 +1418,15 @@ impl Writer<'_> {
             }
             let Some(bytes) = self.style_image_bytes(orig, &shown) else { return false };
             let twice = ImageRoom { objects: 3, bytes: bytes.saturating_mul(2) };
-            if self.has_room(twice.objects) && self.payload_bytes.saturating_add(twice.bytes) <= super::images::max_image_data() {
+            let past = self.payload_bytes.saturating_add(twice.bytes) > super::images::max_image_data();
+            if !past && self.has_room(twice.objects) {
                 return true;
             }
-            if !self.image_effects_short && self.room_without_shapes(twice) {
+            if self.room_without_shapes(twice) {
                 let whole = twice.plus(self.mask_room(orig));
-                self.image_effects_short = self.room_without_shapes(whole) && self.style_holds(n, orig);
+                if self.room_without_shapes(whole) && self.style_holds(n, orig) {
+                    self.count_short(past);
+                }
             }
             return false;
         }
@@ -1789,7 +1793,7 @@ impl Writer<'_> {
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
         let mut own_bytes = 0;
-        let (images, shortfalls) = ((self.image_left_out, self.image_effects_short), self.shortfalls);
+        let (images, shortfalls) = (self.image_left_out, self.shortfalls);
         self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -1917,7 +1921,8 @@ impl Writer<'_> {
             }
             return Styling::Written;
         }
-        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(self.missing_since(charges));
+        let missing = self.missing_since(charges);
+        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(missing);
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
@@ -1938,7 +1943,9 @@ impl Writer<'_> {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
             self.image_effects_back(orig, charges, images, shortfalls);
-            self.image_effects_short |= crowded;
+            if crowded {
+                self.count_short(past || missing.bytes > 0);
+            }
             return Styling::Cut;
         }
         self.forget_left_out(charges);
@@ -1950,18 +1957,19 @@ impl Writer<'_> {
 
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
-    /// then no longer count, and the warning about images goes. A definition written since stays, and has
-    /// all of its art, but an image in one may have had no room for its shadow. Not when one fell short,
-    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out,
-    /// `effects_short` whether Transforms and Warps took the room of another image's effects
-    /// ([`Self::image_effects_short`]), and `shortfalls` how often definitions fell short.
-    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, (image_left_out, effects_short): (bool, bool), shortfalls: usize) {
+    /// then no longer count, nor do the objects written without their effects since
+    /// ([`Self::effects_left_out`]), and the warnings about them go. A definition written since stays,
+    /// and has all of its art, but the objects in it still count. Not when one fell short, which may
+    /// not be tried again. At `c`, `image_left_out` was whether an image was left out, and `shortfalls`
+    /// how often definitions fell short.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
         if !live_effects_image(orig) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
-        if self.definition_objects == c.kept_objects {
-            self.image_effects_short = effects_short;
+        self.effects_left_out = c.effects_left_out + (self.definition_effects_left_out - c.kept_effects_left_out);
+        if self.effects_left_out == 0 {
+            self.warnings.retain(|w| w != super::EFFECTS);
         }
         if !image_left_out {
             self.image_left_out = false;

@@ -326,8 +326,9 @@ impl Builder {
         let lut = self
             .working_cmyk
             .get_or_insert_with(|| {
-                Arc::new(vectorcraft_color::cms::CmykLut::build(|[c, m, y, k]| {
-                    let [r, g, b] = Color::cmyk(c, m, y, k).to_rgb();
+                let cms = vectorcraft_doc::source_icc::cmyk_source(None);
+                Arc::new(vectorcraft_color::cms::CmykLut::build(|inks| {
+                    let [r, g, b] = cms.cmyk_to_srgb(inks, false);
                     [r, g, b, 0.0]
                 }))
             })

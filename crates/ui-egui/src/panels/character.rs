@@ -1367,6 +1367,7 @@ pub(crate) fn check_panel_preview_text_range(app: &mut VectorcraftApp) -> Result
 /// [`text_copy`], with a Cut's delete: the clipboard takes the text only once the delete succeeds. Returns the message
 /// the status bar shows when the edit is refused.
 pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bool, String> {
+    app.session.text_used();
     // Validate deferred typing before settling: other commands cancel a failed preview, but
     // Copy and Cut must leave it pending rather than read stale text or formatting.
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
@@ -1473,16 +1474,25 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
         // A clipboard may give line breaks back as CR LF.
         if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
-            app.session.set_tool_option("copy", &json!(*f));
+            let mut copy = json!(*f);
+            // The document gets the resources of the copied characters with them.
+            if app.session.active().is_some_and(|st| app.session.clipboard.type_brings_resources(st)) {
+                copy["clipboard"] = json!(true);
+            }
+            app.session.set_tool_option("copy", &copy);
         }
         let v = app.view_info();
         let result = app.session.tool_text(&s, v);
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
-        if let Err(e) = result {
-            let message = e.to_string();
-            app.status(message.clone());
-            return Err(message);
+        match result {
+            // The warnings of a paste that adds resources go to the status bar.
+            Ok(requests) => crate::canvas::apply_requests(app, Ok(requests)),
+            Err(e) => {
+                let message = e.to_string();
+                app.status(message.clone());
+                return Err(message);
+            }
         }
     }
     Ok(())

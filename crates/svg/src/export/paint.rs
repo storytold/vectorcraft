@@ -1,4 +1,4 @@
-use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
@@ -404,7 +404,9 @@ impl Writer<'_> {
         let nest = self.pattern_nest;
         if let Some((id, nesting)) = self.patterns.get(&key).and_then(|defs| defs.iter().find(|(_, nesting)| nesting.serves(nest))) {
             self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
-            return Some(id.clone());
+            let id = id.clone();
+            self.warn_shared_blends(&id, true);
+            return Some(id);
         }
         // Only a pattern that paints nothing gets here this deep.
         if nest >= MAX_TILE_DEPTH {
@@ -432,12 +434,17 @@ impl Writer<'_> {
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
-        for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
-            self.xf = def.instance_xf(o);
-            for a in &def.art {
-                self.node(a);
+        self.shared_art(&id, true, |w| {
+            let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
+            // Another object or copy in the tile can be below the art.
+            w.lowest = offsets.len() == 1 && def.art.iter().filter(|a| !paints_nothing(a)).count() == 1;
+            for o in offsets {
+                w.xf = def.instance_xf(o);
+                for a in &def.art {
+                    w.node(a);
+                }
             }
-        }
+        });
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
@@ -963,8 +970,8 @@ impl Writer<'_> {
     /// filters have no SVG equivalent: they are left out with a warning (exports from the app turn
     /// such objects into images first). An SVG filter (Effect › SVG Filters) that is the last
     /// effect is written as its own `<filter>` element; elsewhere in the stack it is left out
-    /// like them.
-    pub(super) fn filtered(&mut self, n: &Node) {
+    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn filtered(&mut self, n: &Node, isolated: bool) {
         let mut inner = n.clone();
         // The Transform effects left keep the reference points they have with the raster effects.
         vectorcraft_effects::pin_transforms(&mut inner);
@@ -997,9 +1004,12 @@ impl Writer<'_> {
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
+            // The filter's group isolates what is in it.
+            self.warn_lost_blends(n, isolated);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
+        self.wrapped = isolated || fade.is_none();
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
@@ -1318,9 +1328,10 @@ const MAX_BOX_OBJECTS: usize = 65_536;
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
 /// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
-/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
-/// nested in them included, may expand to. The boxes of the first one that needs more and of all
-/// after it grow by the conservative reach instead. Type itself uses none of them.
+/// clipping path counts, and of a compound shape what its area shows; the box of one that holds a clip
+/// grows by the reach. `left` is how many more objects symbol instances and live objects, those nested
+/// in them included, may expand to. The boxes of the first one that needs more and of all after it
+/// grow by the conservative reach instead. Type itself uses none of them.
 ///
 /// With `to`, the box in the space its map takes the document to, and only of the objects that hold
 /// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
@@ -1337,6 +1348,14 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
         };
     }
     let base = if to.is_some() { None } else { visual };
+    let united = vectorcraft_effects::united_type(symbols.document(), n, false);
+    let n: &Node = &united;
+    // The strokes of type in a clip group can join the area around it.
+    let mut clips = false;
+    n.walk_art(&mut |c| clips |= c.clips());
+    if clips && vectorcraft_effects::has_pathfinder(n) {
+        return visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
+    }
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
             let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);

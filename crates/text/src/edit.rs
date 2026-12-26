@@ -284,6 +284,30 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
     }
 }
 
+/// Whether text stands before and after bytes `a..b` of `t` (plain text `plain`) in the paragraphs
+/// they start and end in. `continues`: as [`paste_range`].
+fn joins(t: &TextObject, plain: &str, a: usize, b: usize, continues: bool) -> (bool, bool) {
+    let before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
+    let after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    (before, after)
+}
+
+/// For each paragraph of the text `pasted`, whether it takes the attributes of the paragraph it
+/// joins, with text that stands `before` and `after` it ([`joins`]), and not its own.
+fn joined(pasted: &str, (before, after): (bool, bool)) -> Vec<bool> {
+    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
+    let last = after || (paragraphs > 1 && pasted.ends_with('\n'));
+    (0..paragraphs).map(|i| (i == 0 && before) || (i + 1 == paragraphs && last)).collect()
+}
+
+/// For each paragraph of the copied text `pasted`, whether [`paste_range`] over bytes `start..end`
+/// of `t` leaves its own attributes out.
+pub fn joined_paragraphs(t: &TextObject, start: usize, end: usize, pasted: &str, continues: bool) -> Vec<bool> {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    joined(pasted, joins(t, &plain, a, b, continues))
+}
+
 /// Replace bytes `start..end` of `t`'s text with the copied `f`. A pasted paragraph keeps its own
 /// attributes unless it joins text of the paragraph it is pasted into, which keeps that
 /// paragraph's: the first pasted one when text stands before it, the last one when text stands
@@ -293,8 +317,7 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
 pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragment, continues: bool) -> usize {
     let plain = t.plain_text();
     let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
-    let joins_before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
-    let joins_after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    let (joins_before, joins_after) = joins(t, &plain, a, b, continues);
     // Text after a replaced range that reaches into a later paragraph keeps that paragraph's
     // attributes, unless the paste joins it to text before the range.
     let replaced = t.paragraphs_in(a, b);
@@ -302,13 +325,12 @@ pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragmen
     let pasted = f.text();
     let caret = replace_text(t, a, b, "", Some(&f.runs));
     // One entry per paragraph of the pasted text; any other number is not this text's.
-    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
-    if f.paras.len() == paragraphs {
+    let joined = joined(&pasted, (joins_before, joins_after));
+    if f.paras.len() == joined.len() {
         let first = t.paragraphs_in(a, a).start;
         let mut styles = t.paragraph_styles();
-        for (i, (own, copied)) in styles.iter_mut().skip(first).zip(&f.paras).enumerate() {
-            let last = i + 1 == paragraphs;
-            let joins = (i == 0 && joins_before) || (last && (joins_after || (i > 0 && pasted.ends_with('\n'))));
+        for (i, ((own, copied), &joins)) in styles.iter_mut().skip(first).zip(&f.paras).zip(&joined).enumerate() {
+            let last = i + 1 == joined.len();
             if !joins {
                 own.clone_from(copied);
             } else if let Some(after) = after.as_ref().filter(|_| last && (i > 0 || !joins_before)) {
