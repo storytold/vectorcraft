@@ -2,6 +2,7 @@ use crate::import_scan::{ImageScope, Walked};
 use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
+use super::actual_text::Change;
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
@@ -10,8 +11,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    ImageData, MaskSpec, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -143,6 +144,49 @@ impl Builder<'_> {
         }
     }
 
+    /// Make `change`, which waited with the glyphs of a span drawn before it, now that they are placed.
+    pub(super) fn change(&mut self, change: Change) {
+        match change {
+            Change::Blend(blend) => self.use_blend(blend),
+            Change::Mask(mask) => self.use_mask(mask),
+            Change::Clip { clip, .. } => self.push_clip_path(&clip),
+            Change::EndClip => self.pop_clip_path(),
+            Change::Group { opacity, mask, blend } => self.open_group(opacity, mask, blend),
+            Change::EndGroup => self.pop_transparency_group(),
+            Change::Ask => self.open_groups.ask(),
+            Change::Knockout => self.set_knockout(),
+            Change::Isolated => self.set_isolated(),
+        }
+    }
+
+    /// What is drawn next has blend mode `blend`.
+    fn use_blend(&mut self, blend: BlendMode) {
+        self.flush_text();
+        self.blend = blend;
+    }
+
+    /// What is drawn next goes through the soft mask `mask`, or none.
+    fn use_mask(&mut self, mask: Option<Arc<MaskSpec>>) {
+        self.flush();
+        self.mask = mask;
+    }
+
+    /// A transparency group begins, drawn with `opacity` and `blend` through `mask`.
+    fn open_group(&mut self, opacity: f32, mask: Option<Arc<MaskSpec>>, blend: BlendMode) {
+        self.flush();
+        self.open_groups.push();
+        self.stack.push(Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false }));
+        // Blend mode applies to the group as a whole, not to its children.
+        self.blend = BlendMode::Normal;
+    }
+
+    /// Does a clip to `path` contain the whole page? Only a polygon that really covers it counts: a
+    /// diamond touching the page edges has the page as its bounding box but cuts its corners away
+    /// (#1542).
+    fn covers_page(&self, path: &BezPath) -> bool {
+        path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01)
+    }
+
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
     /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its open
     /// sides moved to the artboard's. A side is open when nothing bounds it but a form's box past
@@ -197,22 +241,20 @@ impl Builder<'_> {
 impl<'a> Device<'a> for Builder<'_> {
     fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
         let spec = mask.map(|m| self.soft_mask(&m));
-        let same = match (&spec, &self.mask) {
+        let same = match (&spec, self.next_mask()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        if !same {
-            self.flush();
-            self.mask = spec;
+        if !same && !self.waits(0, || Change::Mask(spec.clone())) {
+            self.use_mask(spec);
         }
     }
 
     fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
-        if b != self.blend {
-            self.flush_text();
-            self.blend = b;
+        if b != self.next_blend() && !self.waits(0, || Change::Blend(b)) {
+            self.use_blend(b);
         }
     }
 
@@ -382,19 +424,20 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        let path = &clip_path.path;
+        // Clips that contain the whole page do nothing visible; don't create groups for them. In a
+        // `.ai`, whose art past the artboard opens, only a clip to a box of the page does nothing:
+        // another one is kept where it cuts art (#14127).
+        let covers = self.covers_page(path);
+        let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
+        if self.waits(std::mem::size_of_val(path.elements()), || Change::Clip { clip: clip_path.clone(), to_box }) {
+            return;
+        }
         if self.open_groups.begins_layerless() {
             let clips = self.clips.len();
             self.open_groups.layerless.push(clips);
             self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
         }
-        let path = &clip_path.path;
-        // Clips that contain the whole page do nothing visible; don't create groups for them. Only
-        // a polygon that really covers it counts: a diamond touching the page edges has the page
-        // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
-        // artboard opens, only a clip to a box of the page does nothing: another one is kept
-        // where it cuts art (#14127).
-        let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
-        let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
         let rule = fill_rule(clip_path.fill);
@@ -425,13 +468,14 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
-        self.flush();
+        if self.actual.waiting_len() == 0 {
+            self.flush();
+        }
         let mask = mask.map(|m| self.soft_mask(&m));
-        let opacity = opacity_in_range(opacity);
-        self.open_groups.push();
-        self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
-        // Blend mode applies to the group as a whole, not to its children.
-        self.blend = BlendMode::Normal;
+        let (opacity, blend) = (opacity_in_range(opacity), blend(blend_mode));
+        if !self.waits(0, || Change::Group { opacity, mask: mask.clone(), blend }) {
+            self.open_group(opacity, mask, blend);
+        }
     }
 
     fn draw_glyph(
@@ -719,6 +763,9 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
+        if self.waits(0, || Change::EndClip) {
+            return;
+        }
         self.close_clip();
         if self.open_groups.layerless.last() == Some(&self.clips.len()) {
             self.open_groups.layerless.pop();
@@ -729,12 +776,17 @@ impl<'a> Device<'a> for Builder<'_> {
     // The interpreter draws a group that adds nothing to the page straight onto its parent, without
     // pushing it. In a knockout group it is one element all the same, so it gets a frame of its own.
     fn knockout_erase_wanted(&mut self) -> bool {
-        self.open_groups.ask();
+        if !self.waits(0, || Change::Ask) {
+            self.open_groups.ask();
+        }
         false
     }
 
     // The interpreter tells the flags of a form's group right after pushing it.
     fn set_knockout(&mut self) {
+        if self.waits(0, || Change::Knockout) {
+            return;
+        }
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
             *knockout = true;
             self.open_groups.set_knockout();
@@ -742,12 +794,18 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn set_isolated(&mut self) {
+        if self.waits(0, || Change::Isolated) {
+            return;
+        }
         if let Some(Frame { kind: FrameKind::Group { isolate, .. }, .. }) = self.stack.last_mut() {
             *isolate = true;
         }
     }
 
     fn pop_transparency_group(&mut self) {
+        if self.waits(0, || Change::EndGroup) {
+            return;
+        }
         self.flush();
         self.pop_frame();
     }

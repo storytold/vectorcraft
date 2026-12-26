@@ -971,7 +971,8 @@ fn a_see_through_stroke_over_letter_spaced_type_reads_no_more_spaces() {
 
 /// See-through strokes at one opacity that touch across a glyph without one are one object, so neither
 /// shows through the other: it has the text of the line, with paint where the file strokes it. Apart,
-/// each has the text it goes over alone, also where a mitered corner could reach the other.
+/// each has the text it goes over alone, also where a mitered corner within the miter limit could reach
+/// the other but doesn't.
 #[test]
 fn see_through_strokes_that_touch_across_a_glyph_are_one_object() {
     const HALF: f32 = 128.0 / 255.0;
@@ -982,6 +983,23 @@ fn see_through_strokes_that_touch_across_a_glyph_are_one_object() {
     ] {
         let content = in_span("AiB", &format!("/G gs {width} w 2 Tr (A) Tj 0 Tr (i) Tj 2 Tr (B) Tj"));
         let want: Vec<_> = std::iter::once((1.0, vec![drawn("AiB", true, None)])).chain(over).collect();
+        assert_eq!(drawn_types(&with_states("/G << /ca 1 /CA 0.5 >>", &content)), want, "{content}");
+    }
+}
+
+/// The mitered corners at the feet of two `A`s, about 14 points past the glyphs for a stroke 20 points
+/// wide, meet where the glyphs are about 22 points apart, so the two see-through strokes are one object
+/// there. About 38 points apart, they are one each.
+#[test]
+fn see_through_strokes_whose_mitered_corners_meet_are_one_object() {
+    const HALF: f32 = 128.0 / 255.0;
+    let stroke = |text: &str| drawn(text, false, Some((false, 20.0)));
+    for (x, over) in [
+        (73.5, vec![(HALF, vec![stroke("A"), drawn("i", false, None), stroke("A")])]),
+        (90.0, vec![(HALF, vec![stroke("A")]), (HALF, vec![stroke("A")])]),
+    ] {
+        let content = in_span("AiA", &format!("/G gs 20 w 2 Tr (A) Tj 0 Tr (i) Tj 2 Tr 1 0 0 1 {x} 80 Tm (A) Tj"));
+        let want: Vec<_> = std::iter::once((1.0, vec![drawn("AiA", true, None)])).chain(over).collect();
         assert_eq!(drawn_types(&with_states("/G << /ca 1 /CA 0.5 >>", &content)), want, "{content}");
     }
 }
@@ -1003,8 +1021,8 @@ fn strokes_over_part_of_a_line_leave_the_paragraph_after_it_whole() {
 fn many_see_through_strokes_on_a_line_have_the_text_of_their_glyphs() {
     const PAIRS: usize = 150;
     let show = "2 Tr (A) Tj 0 Tr (B) Tj ".repeat(PAIRS);
-    // Thin enough that no stroke touches the next one.
-    let content = format!("/G gs 0.5 w BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
+    // Thin enough that no stroke touches the next one, its mitered corners included.
+    let content = format!("/G gs 0.2 w BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
     let types = type_looks(&with_states("/G << /ca 1 /CA 0.5 >>", &content));
     let texts: Vec<&str> = types.iter().map(|look| look.0.as_str()).collect();
     let line = "AB".repeat(PAIRS);
@@ -1161,6 +1179,17 @@ fn a_stroke_of_another_glyph_at_the_origin_of_a_fill_comes_in_as_an_outline() {
         d.walk(|n| paths |= n.path_data().and_then(|p| p.bounds()).is_some());
         assert_eq!(paths, outlined, "{content}: an outline of the stroke");
     }
+}
+
+/// A stroked letter of a span, in another blend mode than a space filled before it at its origin and
+/// turned another way, is no stroke of the space: it is type of its own with the text.
+#[test]
+fn a_stroked_letter_at_the_origin_of_a_space_is_type_of_its_own() {
+    let content = "BT /F1 48 Tf /Span << /ActualText (A) >> BDC 0 Tr 1 0 0 1 100 80 Tm ( ) Tj \
+         /M gs 1 Tr 0 1 -1 0 100 80 Tm (A) Tj EMC 0 Tr ET";
+    let mut looks = type_looks(&with_states("/M << /BM /Multiply >>", content));
+    looks.retain(|look| !look.0.trim().is_empty());
+    assert_eq!(looks, [("A".to_string(), 1.0, (false, true), vec![])]);
 }
 
 /// The letters stroked at each opacity ([`letters_stroked`]).
