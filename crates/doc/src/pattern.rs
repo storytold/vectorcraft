@@ -959,12 +959,15 @@ fn has_area(path: &BezPath) -> bool {
 /// copied or written one by one. VectorCraft's own limit.
 pub const MAX_TILE_WORK: usize = 10_000_000;
 
-/// The objects, anchor points, mesh points and bytes of text `n` holds, with the art of its opacity
-/// masks, the paths its objects keep (the frame or path of type, the spine of a blend, the shape of an
-/// envelope) and its Intertwine areas.
+/// The objects, anchor points, mesh points and bytes of text `n` holds (the readings of ruby included),
+/// with the art of its opacity masks, the paths its objects keep (the frame or path of type, the spine
+/// of a blend, the shape of an envelope) and its Intertwine areas.
 pub fn art_size(n: &Node) -> usize {
     let text = match &n.kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).fold(0, usize::saturating_add),
+        NodeKind::Text(t) => {
+            let readings = t.ruby.iter().map(|r| r.text.len());
+            t.runs.iter().map(|r| r.text.len()).chain(readings).fold(0, usize::saturating_add)
+        }
         _ => 0,
     };
     let areas = crate::intertwine::tier_areas(n).map(|(_, area)| area.anchor_count()).fold(0, usize::saturating_add);
@@ -6742,6 +6745,9 @@ mod tests {
             Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
         };
         assert_eq!(art_size(&text(None)), 2, "the type and its one byte");
+        let mut read = TextObject::point(Point::ZERO, "A", CharStyle::default());
+        read.ruby.push(crate::RubySpan::new(0, 1, "reading"));
+        assert_eq!(art_size(&Node::new(NodeId(1), NodeKind::Text(Box::new(read)))), 2 + 7, "and the bytes of its ruby");
         // The type, its one byte and the frame's points: 100 tiles hold exactly the limit.
         let mut def = PatternDef::new("p", vec![Arc::new(text(Some(TextKind::Area { frame: line(99_998) })))]);
         def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
