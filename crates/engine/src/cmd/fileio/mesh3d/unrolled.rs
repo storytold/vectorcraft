@@ -80,9 +80,10 @@ impl<'a> Layout<'a> {
 
     /// Take from `budget` what [`Self::pixels`] takes for a picture of `w` × `h` pixels over `frame` at
     /// `scale` pixels a point: the lines of the paint outlines, the pixels of the flat paint and of the
-    /// side, and the steps between them. When `paint.area` is present, its outline is drawn over the
-    /// flat paint's pixels and counts for another picture of the same size. False past the budget's
-    /// limits and when the paint has no picture.
+    /// side, and the steps between them. For a gradient with transparent stops or freeform points,
+    /// the flat and side pictures count once as drawn and once with the gradient made opaque. When
+    /// `paint.area` is present, its outline counts once as a picture the size of the flat paint.
+    /// False past the budget's limits and when the paint has no picture.
     /// In either case the budget records the reason and takes nothing.
     pub fn take(&self, budget: &mut TextureBudget, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> bool {
         let Some(flat) = self.flat(scale, w.max(h)) else {
@@ -90,7 +91,10 @@ impl<'a> Layout<'a> {
             return false;
         };
         let flat_count = u64::from(flat.size.0) * u64::from(flat.size.1);
-        let pixels = u64::from(w) * u64::from(h) + flat_count * (1 + u64::from(self.paint.area.is_some()));
+        let side_count = u64::from(w) * u64::from(h);
+        let pictures = 1 + u64::from(opaque_paint(&self.paint.paint).1.is_some());
+        let area_count = flat_count * u64::from(self.paint.area.is_some());
+        let pixels = flat_count.saturating_add(side_count).saturating_mul(pictures).saturating_add(area_count);
         let lines = budget.lines;
         let outlined = self.paint.traced.iter().chain(&self.paint.area).all(|art| budget.trace(art, flat.scale));
         let taken = outlined && budget.lay(self.steps((frame, scale)), pixels);

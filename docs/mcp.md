@@ -22020,8 +22020,10 @@ graphics take at most half of each limit; past that, or when the graphics or lib
 says so. A gradient or pattern under the graphics or the mapped art of a side is first drawn flat and then laid out on the
 side's triangles. When the art has a separate outline for the paint, that outline is drawn over the flat paint's pixels to
 mark coverage. The flat paint, its outline picture and the laid-out paint all count toward the gradient and pattern half
-of the pixel limit. Laying out takes at most 67,108,864 steps in one export, about one for each pixel that a triangle
-covers (VectorCraft's own value). Past either limit the graphics lie over the side's one color, and `warnings` says so.
+of the pixel limit. For a gradient with transparent stops or freeform points, both the original and opaque versions of
+the flat and laid-out paint count. The outline picture counts once. Laying out takes at most 67,108,864 steps in one
+export, about one for each pixel that a triangle covers (VectorCraft's own value). Past either limit the graphics lie
+over the side's one color, and `warnings` says so.
 Graphics on Revolve's side are a texture of the side unrolled as the canvas lays it out (around the axis, the angle
 times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's

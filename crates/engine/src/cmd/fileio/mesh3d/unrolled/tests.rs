@@ -70,6 +70,19 @@ fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     }
 }
 
+#[test]
+fn a_half_opaque_ramp_takes_twice_the_pixels_of_an_opaque_ramp() {
+    let on = corners(100.0, 100.0);
+    let triangles = [[0, 1, 2], [0, 2, 3]];
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (opacity, expected) in [(1.0, 32_768), (0.5, 65_536)] {
+        let paint = ramp(false, opacity, on.clone());
+        let mut budget = TextureBudget::default();
+        assert!(layout(&on, &paint, &triangles).take(&mut budget, (frame, 1.28), (128, 128)));
+        assert_eq!(budget.painted.0, expected);
+    }
+}
+
 /// A side thinner than a pixel of its picture shows its gradient from end to end.
 #[test]
 fn a_side_thinner_than_a_pixel_shows_its_gradient() {
