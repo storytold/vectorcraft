@@ -134,6 +134,68 @@ fn nothing_to_clip_by_hides_the_art() {
     assert_eq!(r.pixel(50, 50), CLEAR);
 }
 
+/// Crop Marks on the frame of area type draw around it though nothing paints the frame, behind type
+/// that clips and behind type that does not, on the canvas and in the art an export writes. Geometry
+/// effects on the type or its group move the marks with the frame, and the art bounds hold them.
+/// The same frame with the effect hidden draws nothing.
+#[test]
+fn crop_marks_of_an_unpainted_type_frame_are_drawn_and_measured() {
+    use vectorcraft_doc::marks::{CROP_MARKS, MarkStyle, TrimMarks};
+
+    let frame = Rect::new(60.0, 60.0, 140.0, 140.0);
+    let reach = TrimMarks::of(MarkStyle::Roman).reach();
+    let effect = |id: &str, params, visible| vectorcraft_doc::Effect { id: id.into(), params, visible };
+    for case in 0..9_u8 {
+        let (clips, marked, offset) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let grouped = case == 8;
+        let marked = marked || grouped;
+        let what = format!("clips: {clips}, marks: {marked}, offset: {offset}, group transform: {grouped}");
+        let mut d = Document::new(200.0, 200.0);
+        let style = CharStyle { fill: Paint::None, ..CharStyle::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "H", style);
+        t.kind = vectorcraft_doc::TextKind::Area { frame: rect(frame) };
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.effects.push(effect(CROP_MARKS, serde_json::json!({}), marked));
+        t.type_path_paint = Some(Box::new(look));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        if offset {
+            n.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 0.1}), true));
+        }
+        if clips {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 200.0, 200.0)), look);
+            n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(art)], clip: true });
+        } else if grouped {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            n.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5}), true));
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+
+        let baked = vectorcraft_effects::bake_document(&d);
+        assert!(baked.is_some() || !marked, "{what}: an export makes the marks art");
+        for (output, d) in [("canvas", &d), ("export", baked.as_ref().unwrap_or(&d))] {
+            let image = Renderer::new().render(d, 200, 200, Affine::IDENTITY, &RenderOptions::default());
+            let inside = 58..142_u32;
+            let outside = (0..200_u32).flat_map(|y| (0..200_u32).map(move |x| (x, y))).filter(|(x, y)| !inside.contains(x) || !inside.contains(y));
+            let drawn = outside.filter(|&(x, y)| image.pixel(x, y)[3] > 0).count();
+            assert_eq!(drawn > 0, marked, "{what}, {output}: {drawn} pixels drawn around the frame");
+        }
+
+        let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+        for bounds in [crate::encode::art_bounds_on(&d, page), Renderer::new().art_bounds_on(&d, page)] {
+            if marked {
+                let (b, want) = (bounds.expect("the marks have bounds"), frame.inflate(reach, reach));
+                let want = if grouped { want + craft_geom::Vec2::new(5.0, 0.0) } else { want };
+                let past = [(b.x0, want.x0), (b.y0, want.y0), (b.x1, want.x1), (b.y1, want.y1)].map(|(a, b)| (a - b).abs());
+                assert!(past.into_iter().fold(0.0, f64::max) < 2.0, "{what}: {b:?}, want {want:?}");
+            } else {
+                assert!(bounds.is_none_or(|b| frame.inflate(1.0, 1.0).contains_rect(b)), "{what}: {bounds:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_clipping_paths_geometry_effects_shape_the_clip() {
     // A Transform effect moving the left half 50 pt right: the right half shows instead.

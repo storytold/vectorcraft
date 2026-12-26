@@ -2157,6 +2157,68 @@ fn color_glyph_art_adds_nothing_to_the_region_of_type_with_a_geometry_effect() {
     assert_extent(extent(&moved), (region + craft_geom::Vec2::new(30.0, 0.0), area), "with the effect");
 }
 
+/// Clipping type clips by its glyphs alone: its underline, its strikethrough and the art of its color
+/// glyphs widen the region neither in an envelope that bends nothing nor under an offset of 0.1 pt,
+/// on the canvas and in an export.
+#[test]
+fn clipping_type_has_one_region_flat_in_an_envelope_and_under_an_effect() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let enveloped = |text: &Node| {
+        Node::new(
+            NodeId(10),
+            NodeKind::Envelope {
+                content: vec![Arc::new(clip_group(2, text.clone()))],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: EnvelopeOptions::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        )
+    };
+    let offset = |text: &Node| {
+        let mut n = text.clone();
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 0.1})));
+        n
+    };
+    let with_runs = |change: &dyn Fn(&mut vectorcraft_doc::TextRun)| {
+        let mut n = painted_type(3, false, false);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs.iter_mut().for_each(change);
+        }
+        n
+    };
+    let plain = with_runs(&|_| {});
+    let barred = with_runs(&|r| (r.style.underline, r.style.strikethrough) = (true, true));
+    let color = with_runs(&|r| {
+        r.text = format!("{COLOUR_CHAR}I");
+        (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+    });
+    let letters = extent(&plain);
+    assert_extent(extent(&barred), letters, "underlined and struck through, flat");
+    assert_extent(extent(&offset(&barred)), extent(&offset(&plain)), "underlined and struck through, offset");
+    for (what, text, want) in [("underlined and struck through", &barred, letters), ("a color glyph", &color, extent(&color))] {
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, enveloped(text)).unwrap();
+        let canvas = crate::expanded_live_group(Some(&d), &enveloped(text));
+        let clip = &canvas.children().unwrap()[0];
+        assert!(clip.clips(), "{what}: the envelope's art is the clip group");
+        assert_extent(extent(&clip.children().unwrap()[0]), want, &format!("{what}, in an envelope on the canvas"));
+        assert_extent(extent(&baked_clip(&d)), want, &format!("{what}, in an envelope in an export"));
+
+        // The region grows by the offset on each side, and no farther.
+        let grown = want.0.inflate(0.1, 0.1);
+        let text = offset(text);
+        for (output, (got, _)) in [("on the canvas", extent(&text)), ("in an export", extent(&exported_clip(&text).1))] {
+            let past = [(got.x0, grown.x0), (got.y0, grown.y0), (got.x1, grown.x1), (got.y1, grown.y1)].map(|(a, b)| (a - b).abs());
+            assert!(past.into_iter().fold(0.0, f64::max) < 0.05, "{what}, with an offset {output}: {got:?}, want {grown:?}");
+        }
+    }
+}
+
 /// An Outline Stroke effect without a width gives clipping type the region of its characters'
 /// strokes, 2 pt wide here, in print artwork as on the canvas, and the print outlines paint nothing.
 #[test]

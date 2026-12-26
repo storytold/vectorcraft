@@ -264,12 +264,11 @@ fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
     }
 }
 
-/// An envelope bends clipping type as its glyphs and bars together, so the unpainted underline of
-/// the clipping path in it counts, in a symbol instance too, though the same symbol measured outside
-/// an envelope leaves the bar out. An envelope that is the clipping path keeps its bars, as the box
-/// of its contents places its shape.
+/// An envelope bends clipping type as its glyphs without their bars, so the unpainted underline of
+/// the clipping path in it does not count, in a symbol instance either, as outside an envelope. An
+/// envelope that is the clipping path keeps its bars, as the box of its contents places its shape.
 #[test]
-fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
+fn an_unpainted_underline_of_clipping_type_does_not_count_in_an_envelope() {
     let style = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
     let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(barred("nnn", style).0))));
     let envelope = |content: Arc<Node>| {
@@ -290,11 +289,13 @@ fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
     d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
     let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
     let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &envelope(text.clone()));
+    assert!(alone > 2.0, "type that clips nothing draws its bar in an envelope: {alone}");
     for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
         let flat = type_reach_within(&symbols, &n);
         assert!(flat < 1.0, "{what}: {flat}");
         let bent = type_reach_within(&symbols, &envelope(Arc::new(n)));
-        assert!(bent > 2.0, "{what} in an envelope: {bent}");
+        assert!(bent < 1.0, "{what} in an envelope: {bent}");
     }
     let bent = envelope(text);
     let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent.clone())], 10.0, 10.0)));

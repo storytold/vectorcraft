@@ -11,11 +11,14 @@ use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
-    /// paint behind the characters.
+    /// paint behind the characters. One with effects that apply through its art, such as Crop Marks,
+    /// draws that art, as any path does ([`Self::draw_object_fx`]).
     pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
-        if let Some(shape) = n.type_path_shape()
-            && let NodeKind::Path { path, rule, .. } = &shape.kind
-        {
+        let Some(shape) = n.type_path_shape() else { return };
+        if fx::has_object_fx(&shape) {
+            return self.draw_object_fx(ctx, f, &Arc::new(shape), false);
+        }
+        if let NodeKind::Path { path, rule, .. } = &shape.kind {
             self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
         }
     }

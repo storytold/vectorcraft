@@ -70,7 +70,7 @@ impl Node {
     /// The type path of type `self` as the path object it draws as, behind the characters: its
     /// frame or path in document space, with the type path's own fills and strokes
     /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
-    /// for type in perspective, and for a type path without stored paint.
+    /// for type in perspective, and for a type path without stored paint or visible Crop Marks.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {

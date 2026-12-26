@@ -10,6 +10,9 @@ use vectorcraft_color::{Color, Paint};
 
 use crate::{Appearance, CharStyle, Node, NodeId, NodeKind, TextObject};
 
+/// The id of the Crop Marks effect.
+pub const CROP_MARKS: &str = "cropMarks";
+
 /// Trim mark style (the preference `japaneseCropMarks` picks Japanese).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

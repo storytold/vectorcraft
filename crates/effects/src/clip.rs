@@ -467,10 +467,6 @@ fn members_cut(n: &Node) -> Option<Node> {
 pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
     clear_paint_beside_glyphs(&mut n);
-    let NodeKind::Text(t) = &mut n.kind else { return None };
-    for r in &mut t.runs {
-        (r.style.underline, r.style.strikethrough) = (false, false);
-    }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);

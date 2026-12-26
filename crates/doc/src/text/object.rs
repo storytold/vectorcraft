@@ -701,13 +701,14 @@ impl TextObject {
     pub fn type_path_outline(&self) -> Option<PathData> {
         self.area_frame().or_else(|| self.type_path())
     }
-    /// The type path's own fills and strokes ([`Self::type_path_paint`]) when one of them has paint:
-    /// None for point type, and for a type path whose fills and strokes have none.
+    /// The type path's own fills and strokes ([`Self::type_path_paint`]) when one of them has paint
+    /// or the path has visible Crop Marks, which draw around it without paint: None for point type,
+    /// and for any other type path.
     pub fn type_path_appearance(&self) -> Option<&crate::Appearance> {
         if matches!(self.kind, TextKind::Point) {
             return None;
         }
-        self.type_path_paint.as_deref().filter(|a| a.items.iter().any(|i| !i.paint().is_none()))
+        self.type_path_paint.as_deref().filter(|a| a.has_crop_marks() || a.items.iter().any(|i| !i.paint().is_none()))
     }
     /// How far the type path's strokes paint past it, in document space (0 without any).
     pub fn type_path_outset(&self) -> f64 {

@@ -5,14 +5,12 @@
 use std::sync::Arc;
 
 use vectorcraft_doc::Node;
+pub use vectorcraft_doc::marks::CROP_MARKS;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
-
-/// The effect id.
-pub const CROP_MARKS: &str = "cropMarks";
 
 /// Does `n` carry a visible Crop Marks effect?
 pub fn has_crop_marks(n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible && e.id == CROP_MARKS)
+    n.appearance.has_crop_marks()
 }
 
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of

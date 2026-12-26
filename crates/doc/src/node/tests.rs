@@ -1885,6 +1885,33 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().stroke.is_none());
 }
 
+/// Crop Marks draw around a type frame that nothing paints, so such a frame is drawn, behind
+/// clipping type too. Hidden Crop Marks and other effects draw nothing of an unpainted frame.
+#[test]
+fn crop_marks_alone_make_a_type_frame_drawn() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let marks = crate::marks::CROP_MARKS;
+    let cases = [
+        ("no effect", vec![], false),
+        ("hidden Crop Marks", vec![effect(marks, false)], false),
+        ("a drop shadow", vec![effect("stylize.dropShadow", true)], false),
+        ("Crop Marks", vec![effect(marks, true)], true),
+    ];
+    for (what, effects, drawn) in cases {
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.effects = effects;
+        let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+        t.type_path_paint = Some(Box::new(look));
+        assert!(t.type_path_appearance().is_none(), "{what}: point type has no frame");
+        t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+        assert_eq!(n.type_path_shape().is_some(), drawn, "{what}");
+        assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
+        n.visible = false;
+        assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+    }
+}
+
 /// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
 /// Outline Stroke effect takes its settings from them.
 #[test]
