@@ -789,7 +789,8 @@ pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> 
 }
 
 /// [`try_outline_region`] for a stroke that `placed` places, as close to the stroke there as
-/// [`outline_region_placed`] makes it, with the inner lobes trimmed that the stroke loses at its own size.
+/// [`outline_region_placed`] makes it. Of a stroke without a width profile, the inner lobes that it loses at
+/// its own size are trimmed.
 pub fn try_outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, TooComplex> {
     let Some((large, st, back)) = enlarged(&path.to_bezpath(), st, placed) else { return try_outline_region(path, rule, st) };
     let region = with_enlarged_lobe_cutoff(max_stretch(placed), || try_outline_region(&PathData::from_bezpath(&large), rule, &st))?;

@@ -785,17 +785,15 @@ fn placement_scale(t: &Track, along: AlongMap, cross: f64, width: &WidthVariatio
         .then_some(scale)
 }
 
-/// Can stroke row `row` be drawn as a fill of its outline: a visible one with a width and a paint
-/// that a fill draws alike, without a brush or effects?
+/// Does stroke row `row` paint: is it visible, with a width, a paint and an opacity above 0?
+fn row_paints(row: &StrokeLayer) -> bool {
+    row.visible && row.opacity > 0.0 && row.width > 0.0 && !row.paint.is_none()
+}
+
+/// Can stroke row `row` be drawn as a fill of its outline: one that paints ([`row_paints`]) what a
+/// fill draws alike, without a brush or effects?
 fn can_outline(row: &StrokeLayer, one_width: bool) -> bool {
-    row.visible
-        && row.opacity > 0.0
-        && row.width.is_finite()
-        && row.width > 0.0
-        && !row.paint.is_none()
-        && row.brush.is_none()
-        && !needs_stroke_line(row, one_width)
-        && row.effects.is_empty()
+    row_paints(row) && row.width.is_finite() && row.brush.is_none() && !needs_stroke_line(row, one_width) && row.effects.is_empty()
 }
 
 /// Would child paths for the fills and strokes of `node`, or of what it holds, change its effects or
@@ -812,7 +810,7 @@ fn hides_art(node: &Node) -> bool {
 
 /// The fill rule of `node` when its painted strokes are drawn as outlines ([`outline_profile_art`]):
 /// it is a non-guide path that doesn't clip or a compound path, and [`can_outline`] holds for every
-/// stroke with positive opacity. An advanced row stays on its original object to preserve paint
+/// stroke that paints ([`row_paints`]). An advanced row stays on its original object to preserve paint
 /// coordinates and compositing.
 fn outlined_rule(node: &Node, one_width: bool) -> Option<FillRule> {
     if hides_art(node) {
@@ -823,11 +821,11 @@ fn outlined_rule(node: &Node, one_width: bool) -> Option<FillRule> {
         _ => return None,
     };
     let rows = &node.appearance;
-    let mut strokes = rows.painted_strokes().filter(|row| row.opacity > 0.0);
+    let mut strokes = rows.painted_strokes().filter(|row| row_paints(row));
     let outlined = !keeps_rows(node)
         && strokes.next().is_some_and(|row| can_outline(row, one_width))
         && strokes.all(|row| can_outline(row, one_width))
-        && rows.items.iter().all(|item| matches!(item, AppearanceItem::Stroke(st) if st.opacity <= 0.0) || item.effects().is_empty());
+        && rows.items.iter().all(|item| matches!(item, AppearanceItem::Stroke(st) if !row_paints(st)) || item.effects().is_empty());
     outlined.then_some(rule)
 }
 
@@ -864,7 +862,7 @@ fn least_unclamped_head_weight(node: &Node, one_width: bool, outer: MaskScope) -
     }
     node.appearance
         .painted_strokes()
-        .filter(|st| st.opacity > 0.0)
+        .filter(|st| row_paints(st))
         .flat_map(|st| {
             [(st.start_arrow.as_ref(), st.arrow_scale.0), (st.end_arrow.as_ref(), st.arrow_scale.1)]
                 .into_iter()
@@ -898,7 +896,7 @@ fn outline_work(node: &Node, one_width: bool, outer: MaskScope) -> usize {
         }
     });
     let pieces = segments.saturating_add(subpaths);
-    node.appearance.painted_strokes().filter(|st| st.opacity > 0.0).fold(masked, |sum, st| {
+    node.appearance.painted_strokes().filter(|st| row_paints(st)).fold(masked, |sum, st| {
         let dashes = st.dash.as_ref().filter(|d| d.is_drawn()).map_or(0.0, |d| {
             let period: f64 = d.pattern.iter().sum();
             // Dashes fitted to corners take at least one round of the pattern between two of them.
@@ -952,7 +950,7 @@ fn stroke_may_draw(node: &Node) -> bool {
     !node.is_guide()
         && node.appearance.items.iter().any(|item| {
             matches!(item, AppearanceItem::Stroke(st)
-                if st.opacity > 0.0 && !st.paint.is_none() && (crate::marks_a_point(st) || !crate::points_alone(node)))
+                if row_paints(st) && (crate::marks_a_point(st) || !crate::points_alone(node)))
         })
 }
 

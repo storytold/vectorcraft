@@ -4933,6 +4933,26 @@ fn round_cap_dots_count_toward_the_art_brush_outline_limit() {
     assert!(!strokes_bend(&art));
 }
 
+/// A stroke that paints nothing, as it is hidden or has no width, leaves the stroke beside it to
+/// stretch with the art, also when it has an effect.
+#[test]
+fn a_stroke_that_paints_nothing_leaves_the_others_to_stretch() {
+    let doc = Document::new(100.0, 100.0);
+    let shadow = || vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+    let cases = [("hidden", false, 1.0), ("no width", true, 0.0)];
+    for (name, visible, width) in cases {
+        let mut art = stroked_art(&line(0.0, 0.0, 10.0, 0.0), 2.0, |_| {});
+        let mut idle = art.appearance.stroke().unwrap().clone();
+        (idle.visible, idle.width) = (visible, width);
+        idle.effects.push(shadow());
+        art.appearance.items.push(AppearanceItem::Stroke(idle));
+        assert!(warp::strokes_bend(&art), "{name}");
+        // The art is drawn ten times as long as it is and as wide, with its 2 pt stroke as a fill.
+        let pieces = stroke_pieces(&doc, &art_brush(art, ArtScale::Stretch), &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0));
+        assert!(in_a_fill(&pieces, Point::new(50.0, 0.4)), "{name}: {pieces:#?}");
+    }
+}
+
 /// Undashed subpaths each count the width profile toward the Art brush outline limit.
 #[test]
 fn undashed_subpaths_each_count_the_width_profile() {
