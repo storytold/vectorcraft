@@ -84,7 +84,7 @@ pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insert
 pub use invoke::{click_target, invoke};
 pub(crate) use invoke::{graph_dialog, story_start};
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
-pub(crate) use labels::{effect_item_label, flip_actions, flip_state, shows_a_name};
+pub(crate) use labels::{action_state, actions, effect_item_label, flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub use run::{check_params, run_ui_command};

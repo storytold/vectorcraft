@@ -57,6 +57,27 @@ const FLIPS: &[Flip] = &[
     (option_rows::INDIC, "Hide Indic Options", "Show Indic Options", |app| app.session.prefs.show_indic_options),
 ];
 
+/// The other items whose label names what choosing them does now. They have no check, so their label switches in
+/// checkmark mode too.
+const SWITCHES: &[Flip] = &[
+    ("select.globalEdit", "Stop Global Edit", "Start Global Edit", |app| app.session.active().is_some_and(|d| d.global_edit.is_some())),
+    // Edit Contents reads Edit Envelope while an envelope's contents are being edited.
+    ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
+        app.session.active().is_some_and(|st| {
+            st.selection
+                .objects
+                .first()
+                .and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))
+                .is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
+        })
+    }),
+];
+
+/// The [`FLIPS`] or [`SWITCHES`] entry of item `id`.
+fn action(id: &str) -> Option<&'static Flip> {
+    flip(id).or_else(|| SWITCHES.iter().find(|f| f.0 == id))
+}
+
 /// The [`FLIPS`] entry of item `id`.
 fn flip(id: &str) -> Option<&'static Flip> {
     FLIPS.iter().find(|f| f.0 == id)
@@ -73,10 +94,15 @@ pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
     flip(id).map(|f| (f.3)(app))
 }
 
-/// The two English labels of item `id` of [`FLIPS`], each naming what choosing the item does: the one while its state is
-/// on (Hide Rulers), then the one while it is off (Show Rulers). `None` for any other item.
-pub(crate) fn flip_actions(id: &str) -> Option<[&'static str; 2]> {
-    flip(id).map(|&(_, on, off, _)| [on, off])
+/// The state that says what choosing item `id` of [`FLIPS`] or [`SWITCHES`] does now; `None` for any other item.
+pub(crate) fn action_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
+    action(id).map(|f| (f.3)(app))
+}
+
+/// The two English labels of item `id` of [`FLIPS`] or [`SWITCHES`], each naming what choosing the item does: the one
+/// while its state is on (Hide Rulers), then the one while it is off (Show Rulers). `None` for any other item.
+pub(crate) fn actions(id: &str) -> Option<[&'static str; 2]> {
+    action(id).map(|&(_, on, off, _)| [on, off])
 }
 
 /// The label item `id` of [`FLIPS`] shows now.
@@ -153,27 +179,16 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
             Some(name) => format!("{name}…"),
             None => label.into(),
         },
-        // Edit Contents reads Edit Envelope while an envelope's contents are being edited.
-        "object.envelope.editContents" => {
-            let editing = app.session.active().is_some_and(|st| {
-                st.selection
-                    .objects
-                    .first()
-                    .and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))
-                    .is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
-            });
-            if editing { "Edit Envelope" } else { "Edit Contents" }.into()
-        }
-        "select.globalEdit" => {
-            if app.session.active().is_some_and(|d| d.global_edit.is_some()) { "Stop Global Edit" } else { "Start Global Edit" }.into()
-        }
         "edit.undo" => {
             app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.described())).unwrap_or_else(|| "Undo".into())
         }
         "edit.redo" => {
             app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
         }
-        _ => return None,
+        _ => {
+            let &(_, on, off, state) = SWITCHES.iter().find(|f| f.0 == id)?;
+            if state(app) { on } else { off }.into()
+        }
     };
     Some(text)
 }

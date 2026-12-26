@@ -515,7 +515,7 @@ fn home_text(app: &VectorcraftApp, d: &Draft, home: Option<&Home>) -> String {
         return tool_home(app, tool);
     }
     match home {
-        Some(h) if !h.item.is_empty() && h.item != d.label && menus::flip_actions(&d.id).is_none() => {
+        Some(h) if !h.item.is_empty() && h.item != d.label && menus::actions(&d.id).is_none() => {
             format!("{} › {}", h.path, item_label(lang, &d.id, &h.item))
         }
         Some(h) => h.path.clone(),
@@ -582,7 +582,7 @@ fn tool_of(e: &HelpEntry) -> Option<&str> {
 }
 
 /// A result whose command shows or hides something, or switches between two states
-/// ([`menus::flip_actions`]). A pick reverses the state, so the palette's row for it has the label
+/// ([`menus::actions`]). A pick reverses the state, so the palette's row for it has the label
 /// that names what the pick does now, as its menu item has.
 #[derive(Clone)]
 struct Toggle {
@@ -596,7 +596,7 @@ struct Toggle {
 
 /// The state of each of `toggles`, in their order.
 fn toggle_states(app: &VectorcraftApp, toggles: &[Toggle]) -> Vec<bool> {
-    toggles.iter().map(|t| menus::flip_state(app, &t.id).unwrap_or(false)).collect()
+    toggles.iter().map(|t| menus::action_state(app, &t.id).unwrap_or(false)).collect()
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
@@ -623,7 +623,7 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
             // The labels of a [`Toggle`] while its state is on and off, then its item's label while it is off, which
             // differs for one result: Show Perspective Grid keeps that name, and its item, Show Grid, leaves the name of
             // its submenu out.
-            let actions = menus::flip_actions(&d.id).map(|[on, off]| [on, if d.label == on { off } else { d.label.as_str() }, off]);
+            let actions = menus::actions(&d.id).map(|[on, off]| [on, if d.label == on { off } else { d.label.as_str() }, off]);
             // The entry of `d`, or of `d` with the other label of a [`Toggle`].
             let entry_of = |d: &Draft| {
                 let shown = d.name(lang);
@@ -3115,6 +3115,41 @@ mod tests {
                 assert_eq!(ranked(&built, shown).first().map(String::as_str), Some(id), "{shown} finds {id} first");
                 fire(&mut window.app, &window.ctx, crate::keymap::command_of(id), FireSource::Palette);
                 assert_eq!(menus::flip_state(&window.app, id), Some(!on), "{id}: the pick does what the row says");
+            }
+        }
+    }
+
+    /// The rows of Start Global Edit and of an envelope's Edit Contents, whose menu items have no check, name what a pick
+    /// does now, with and without checkmarks for menu toggles, and both labels find them.
+    #[test]
+    fn a_start_or_stop_row_names_what_a_pick_does() {
+        for checkmarks in [false, true] {
+            let mut window = Window::new();
+            window.app.session.prefs.menu_toggle_checkmarks = checkmarks;
+            for (id, before, after) in [
+                ("select.globalEdit", "Start Global Edit", "Stop Global Edit"),
+                ("object.envelope.editContents", "Edit Contents", "Edit Envelope"),
+            ] {
+                window.app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 40, "height": 40})).unwrap();
+                if id == "object.envelope.editContents" {
+                    window.app.run("object.envelope.makeWithWarp", json!({})).unwrap();
+                }
+                for (on, label) in [(false, before), (true, after), (false, before)] {
+                    window.app.ui.palette_open = true;
+                    window.frame(vec![]);
+                    let built = window.built();
+                    let case = format!("{id}, on: {on}, checkmarks: {checkmarks}");
+                    assert_eq!(menus::action_state(&window.app, id), Some(on), "{case}");
+                    let row = entry(&built.rows, id).label().as_str().to_string();
+                    // The path that tells this Edit Contents from a clipping mask's can stand before the label.
+                    assert_eq!(row.rsplit(" › ").next(), Some(label), "{case}: the row");
+                    for query in [before, after] {
+                        assert!(ranked(&built, query).iter().any(|found| found == id), "{case}: {query} finds it");
+                    }
+                    fire(&mut window.app, &window.ctx, crate::keymap::command_of(id), FireSource::Palette);
+                }
+                // The last pick turned it on again.
+                window.app.run(id, json!({})).unwrap();
             }
         }
     }
