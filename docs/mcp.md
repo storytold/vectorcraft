@@ -8064,13 +8064,16 @@ unmarked group comes back with Isolate Blending on. A marked group in a symbol c
 
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
-members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
-and put the objects of a knockout layer in one knockout group, without its guides and template sublayers. Place also
-makes a group of a layer with another look of its own (see Place).
-That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
-When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
-groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
-left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.
+members come back as elements of the group around it. Place and the `clipboard.import*` commands leave the layers of a
+file out, and put the objects of a knockout layer in one knockout group, without its template sublayers and ruler guides
+(Place leaves out the paths made into guides too). Both also make a group of a layer with another look of its own (see
+Place). `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
+`clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
+That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
+When editable art of any file nests too deep where `file.place` or a paste after `clipboard.import*` puts it (inside an
+isolated group, or in place of an object in groups), the deepest objects are merged into the group around them, and
+symbol instances and pattern paints drawn too deep are left out; `warnings` reports both. A place where the art's group
+fits but nothing in it does is still refused.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.
@@ -19891,6 +19894,10 @@ lists them all, unless another message has replaced the Copy or Cut's while the 
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
 replies still list every note of their own format.
+
+The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
+group with that look, which is hidden when the layer is. The objects of other layers come in loose, as described below.
+Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every

@@ -10,6 +10,8 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(feature = "craft-objects")]
 pub mod objects;
 mod private;
@@ -55,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask or other look of its own come in as one group with it; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -100,12 +102,16 @@ fn process_tag() -> u64 {
     *TAG
 }
 
-/// Whether `layer` changes how its art draws: hidden, clipping, transparent, masked, or with fills,
-/// strokes or effects of its own.
+/// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).
 pub(super) fn layer_looks(layer: &Node) -> bool {
+    !layer.visible || layer_has_look(layer)
+}
+
+/// Whether `layer`, hidden or not, has a look of its own: clipping, transparent, masked, or with
+/// fills, strokes or effects.
+pub(super) fn layer_has_look(layer: &Node) -> bool {
     let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
-    !layer.visible
-        || matches!(layer.kind, NodeKind::Layer { clip: true, .. })
+    matches!(layer.kind, NodeKind::Layer { clip: true, .. })
         || layer.opacity != plain.opacity
         || layer.blend != plain.blend
         || layer.isolate != plain.isolate
@@ -942,7 +948,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fonts = super::fonts::generation();
     let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    super::place::group_knockout_layers(&mut src, false, &mut warnings);
+    super::place::group_styled_layers(&mut src, false, &mut warnings);
     for note in Clipboard::measure_read(&mut src, fonts) {
         if !warnings.contains(&note) {
             warnings.push(note);

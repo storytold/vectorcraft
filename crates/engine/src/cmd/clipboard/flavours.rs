@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 
 use crate::EngineError;
 
-use super::super::place::{adopt::leave_planes, pt_per_px};
+use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
 use super::private::PRIVATE;
 use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
@@ -330,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load PDF into Clipboard",
             [],
             None,
-            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
+            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order, those of a layer that clips or has an opacity, effect or other look of its own as one group with it, and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
             has_doc,
             import_pdf
         ),
@@ -348,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load EPS into Clipboard",
             [],
             None,
-            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
+            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; the objects of a layer that clips or has an opacity, effect or other look of its own as one group with it; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
             has_doc,
             import_eps
         ),
@@ -652,7 +652,7 @@ impl Session {
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
     /// artboard's centre), under a new [`Clipboard::import`] → the number of objects. Pattern tiles
-    /// move with the objects, here and when they are pasted.
+    /// and unlinked opacity masks move with the objects, here and when they are pasted.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
         clip.foreign = true;
         let center = match point_param(p, "center") {
@@ -662,7 +662,7 @@ impl Session {
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
             for n in &mut clip.nodes {
-                n.transform(xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
             }
         }
         let count = clip.nodes.len();
@@ -1056,7 +1056,7 @@ fn art_of(cmd: &'static str, mut loaded: fileio::Loaded, fonts: u64) -> Result<A
 }
 
 /// Removes the paths of one anchor that paint nothing ([`shows_a_point`]) from `nodes`, and the
-/// groups and sublayers that leaves with nothing to show: legacy `.ai` programs mark the center of
+/// groups and layers that leaves with nothing to show: legacy `.ai` programs mark the center of
 /// an ellipse with a filled one. Guides, clipping paths, the members of compound paths and those of
 /// a group or layer with an appearance of its own, which can paint them, stay.
 fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
@@ -1104,11 +1104,7 @@ fn read_eps(bytes: &[u8]) -> Result<ArtRead> {
     let mut loaded = load_picture(IMPORT_EPS, "Clipboard.eps", bytes)?;
     // An EPS that carries VectorCraft's own document has no such marks: each point in it was drawn.
     if !loaded.restored {
-        for layer in &mut loaded.doc.layers {
-            if let Some(children) = Arc::make_mut(layer).children_mut() {
-                drop_center_marks(children);
-            }
-        }
+        drop_center_marks(&mut loaded.doc.layers);
     }
     art_of(IMPORT_EPS, loaded, fonts)
 }
@@ -1160,10 +1156,12 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
 }
 
 /// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
-/// had count `fonts`. The layers and the perspective grid are left out: the objects of a hidden
-/// layer come in hidden, and those on a plane of the grid on none.
+/// had count `fonts`. The layers and the perspective grid are left out: the objects of a layer with
+/// a look of its own come in one group with that look ([`group_styled_layers`]), those of a hidden
+/// layer hidden, and those on a plane of the grid on none.
 fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clipboard> {
     loaded.doc.drop_edit_modes();
+    group_styled_layers(&mut loaded.doc, false, &mut loaded.warnings);
     for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
         if !loaded.warnings.contains(&note) {
             loaded.warnings.push(note);

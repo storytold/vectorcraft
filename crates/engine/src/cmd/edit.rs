@@ -2141,7 +2141,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
                     // So does art read from another app's data.
-                    c.transform(xf, sc);
+                    move_pasted(&mut c, xf, sc, clip.foreign);
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
@@ -2218,6 +2218,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             d.text_threads
                 .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
         }
+        limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
@@ -2269,6 +2270,54 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         "renamed": imported.renamed,
         "warnings": imported.warnings,
     }))
+}
+
+/// Moves pasted object `node` by `xf`. The unlinked opacity masks of art read from another app's data
+/// (`foreign`) move with it, as those of placed art do.
+fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, foreign: bool) {
+    if foreign {
+        vectorcraft_doc::pattern::place_art(node, xf, scaling);
+    } else {
+        node.transform(xf, scaling);
+    }
+}
+
+/// Brings the objects `ids`, pasted from `clip` into `parents`, within the caps for nesting when they
+/// were read from another app's data. That art fits in a layer, 2 deep, as it was read. What nests
+/// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
+/// becomes what is left of the objects. An error when that shows no art.
+fn limit_pasted(
+    d: &mut Document,
+    clip: &Clipboard,
+    parents: impl Iterator<Item = NodeId>,
+    ids: &mut Vec<NodeId>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    if !clip.foreign {
+        return Ok(());
+    }
+    for parent in parents {
+        let depth = d.ancestry(parent).map_or(1, |up| up.len() + 1);
+        // Nothing an object holds fits below the cap: the edit refuses a group there.
+        if !(3..vectorcraft_doc::MAX_DEPTH).contains(&depth) {
+            continue;
+        }
+        let all: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut children = std::mem::take(d.children_mut(Some(parent))?);
+        let (pasted, others): (std::collections::HashSet<_>, std::collections::HashSet<_>) =
+            children.iter().map(|c| c.id).partition(|id| all.contains(id));
+        let changed = d.limit_art_noting(&mut children, depth, notes);
+        let left = children.iter().filter(|c| !others.contains(&c.id));
+        if changed && !left.clone().any(|n| super::place::holds_art(n)) {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        }
+        if changed {
+            ids.retain(|id| !pasted.contains(id));
+            ids.extend(left.map(|c| c.id));
+        }
+        *d.children_mut(Some(parent))? = children;
+    }
+    Ok(())
 }
 
 /// Pair source and pasted area text frames before placement changes their parent.

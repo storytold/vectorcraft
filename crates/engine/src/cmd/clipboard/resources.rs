@@ -1484,7 +1484,8 @@ pub(crate) struct Imported {
     /// `{kind, from, to}` for every resource the pasted objects now know under another name: added
     /// renamed, or a copy added renamed by an earlier paste.
     pub renamed: Vec<Value>,
-    /// File-font resources refused while binding pasted type.
+    /// File-font resources refused while binding pasted type, and what of another app's art was
+    /// merged or left out because it nested too deep where it was pasted.
     pub warnings: Vec<String>,
     /// The graph designs the pasted graphs draw with that the document has under the same name
     /// and that would draw them otherwise than the art they were pasted with: the document keeps
