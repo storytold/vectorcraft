@@ -301,6 +301,32 @@ fn guides_are_not_layers() {
     assert_eq!(parse(&export(&b.build(), &o)).count, -3, "the group and the square");
 }
 
+/// A 1 pt line down from `x`, `y` to 20 pt below it, whose nib paints 10 pt past it on every side.
+fn nib_line(d: &mut Document, x: f64, y: f64) -> Node {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 20.0;
+    vectorcraft_brush::store(d, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    Node::path(d.alloc_id(), craft_geom::shapes::line((x, y).into(), (x, y + 20.0).into()), look)
+}
+
+/// The layer of a brushed stroke holds all of its brush art: the nib of a line from 50, 40 to 50, 60
+/// paints from 40, 30 to 60, 70.
+#[test]
+fn a_layer_holds_the_brush_art_of_its_strokes() {
+    let mut d = Document::new(100.0, 100.0);
+    let line = nib_line(&mut d, 50.0, 40.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, line).unwrap();
+    let f = export(&d, &opts(PsdOptions::default()));
+    let rect = parse(&f).records[0].rect;
+    assert!(rect.iter().zip([30, 40, 70, 60]).all(|(got, want)| (got - want).abs() <= 1), "{rect:?}");
+}
+
 /// Ruler guides on a layer and a sublayer change nothing in the export: the same file with and
 /// without Maximum Editability, the same drawn bounds and the same cached size of each layer.
 #[test]
@@ -375,6 +401,33 @@ fn the_profile_and_the_size_limit() {
     let o = RasterExportOptions { ppi: 72.0 * 301.0, ..RasterExportOptions::default() };
     let err = Renderer::new().export_region(&doc, doc.artboards[0].rect, RasterFormat::Psd, &o).unwrap_err();
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
+}
+
+/// The XMP packet is image resource 1060 as UTF-8, its length without the padding of an odd one,
+/// layered or flat and in every color model. The rest of the file is what it is without the packet.
+#[test]
+fn an_xmp_packet_is_image_resource_1060() {
+    let doc = doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    // 11 bytes and one of padding.
+    let padded = [&b"8BIM\x04\x24\0\0\0\0\0\x0b"[..], packet.as_bytes(), &[0]].concat();
+    for (color_model, layers) in [(ColorModel::Rgb, true), (ColorModel::Rgb, false), (ColorModel::Cmyk, true), (ColorModel::Gray, false)] {
+        let plain = opts(PsdOptions { color_model, layers, ..PsdOptions::default() });
+        let with = RasterExportOptions { xmp: Some(packet.into()), ..plain.clone() };
+        let (without, file) = (export(&doc, &plain), export(&doc, &with));
+        let (p, q) = (parse(&without), parse(&file));
+        assert_eq!(q.resources, [p.resources, &padded].concat(), "{color_model:?}, layers {layers}");
+        // The layers' section comes after the resources, and ends where the merged image starts.
+        assert_eq!(file.len(), without.len() + padded.len(), "{color_model:?}, layers {layers}");
+        assert_eq!(file[q.image..], without[p.image..], "{color_model:?}, layers {layers}");
+        let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+        assert_eq!(psd.resource(1060).map(|r| r.data.as_slice()), Some(packet.as_bytes()), "{color_model:?}, layers {layers}");
+        assert_eq!(psd.layers().len(), p.records.len(), "{color_model:?}, layers {layers}");
+    }
+    // A flat file of a rendered image holds it too.
+    let o = RasterExportOptions { xmp: Some(packet.into()), ..opts(PsdOptions { layers: false, ..PsdOptions::default() }) };
+    let img = Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 1.0, &o.render_options(RasterFormat::Psd));
+    assert_eq!(o.encode(&img, RasterFormat::Psd).unwrap(), export(&doc, &o));
 }
 
 /// The limit is given, so the test needs no picture of 4 GB.
@@ -808,6 +861,19 @@ fn art_that_blends_with_the_layers_below_is_a_layer_of_its_own() {
     assert_eq!(rows(&file), want.map(|(n, b, d)| (n.to_string(), b, d)), "the art under it, the square, the art over it");
     assert!(lost.is_empty(), "{lost:?}");
     assert_eq!(merged(&file), merged(&export(&doc, &opts(PsdOptions { max_editability: true, ..PsdOptions::default() }))));
+}
+
+/// A blending line beside the orange, whose nib alone paints over it, is a layer of its own too.
+#[test]
+fn brush_art_that_blends_with_the_layer_below_is_a_layer_of_its_own() {
+    let doc = shaded(|b| {
+        let line = nib_line(&mut b.doc, 57.0, 20.0);
+        b.add(multiply(named(line, "Shade")));
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    let layers: Vec<_> = rows(&file).into_iter().filter(|r| r.2 != Some(3)).map(|(n, b, _)| (n, b)).collect();
+    assert_eq!(layers, [("Layer 1", *b"norm"), ("Shade", *b"mul "), ("Shading", *b"pass")].map(|(n, b)| (n.to_string(), b)));
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 #[test]

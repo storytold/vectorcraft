@@ -293,6 +293,7 @@ fn enclosing_lasso_cancels_an_overlong_gesture_instead_of_silently_truncating_it
 #[test]
 #[ignore = "manual large-document selection timing"]
 fn enclosing_lasso_dense_document_timing() {
+    // test-lint: allow env-gate-unset a timing run by hand, which picks the number of objects with it
     let count = std::env::var("ENCLOSING_LASSO_BENCH_OBJECTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000).clamp(1, 50_000);
     let d = Document::new(1000.0, 1000.0);
     let symbols = d.symbol_boxes();

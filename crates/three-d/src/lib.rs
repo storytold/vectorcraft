@@ -14,21 +14,23 @@ mod solid;
 mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
-    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate, inflate_each,
-    inflate_together, plane, plane_face_map, plane_lines, plane_mesh_face,
+    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_art, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate,
+    inflate_each, inflate_mesh_art, inflate_together, plane, plane_face_map, plane_lines, plane_mesh_art, plane_mesh_face, revolve_mesh_art,
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;
 pub use lights::{Light, Lights, MAX_LIGHTS};
+mod environment;
+pub use environment::{Environment, EnvironmentLevel, EnvironmentSource};
 mod material;
 pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
-    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, NumberedMesh, SurfaceMesh, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh,
+    plane_meshed, revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
 pub use shadow::{
@@ -113,6 +115,10 @@ pub struct Revolve {
     /// The surface's Roughness and Metallic. [`Material::DEFAULT`] shades as before they existed;
     /// any other material adds its specular light ([`Highlight`]).
     pub material: Material,
+    /// The surroundings the surface reflects, scaled by [`Revolve::ambient`]. With
+    /// [`Environment::DEFAULT`] a surface of [`Material::DEFAULT`] reflects nothing; any other
+    /// environment is reflected by every material.
+    pub environment: Environment,
     /// Interpolate profile normals using vector gradients. Enabled by default.
     pub smooth_shading: bool,
     /// Close circular endpoint rings of open profiles (sectors on a partial sweep), and the two
@@ -157,6 +163,7 @@ impl Default for Revolve {
             ambient: 0.25,
             shade: true,
             material: Material::DEFAULT,
+            environment: Environment::DEFAULT,
             smooth_shading: true,
             cap_ends: true,
             fill_rule: FillRule::NonZero,
@@ -330,6 +337,13 @@ impl Revolve {
                 softness: o.light_softness,
             }],
         }
+    }
+
+    /// Whether the surface shades with its material and environment, which needs RGB shading for its
+    /// highlight ([`Highlight`]) and a metal's tint: Shading is on, and the material is not
+    /// [`Material::DEFAULT`] or an environment other than [`Environment::DEFAULT`] gives light.
+    pub fn shades_material(&self) -> bool {
+        material::shades(self)
     }
 
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.
@@ -1240,9 +1254,21 @@ fn keep_profile(
 /// each piece of its profile ([`along_profile`]) and the surface angle at each end of a step.
 type SurfaceLayout<'a> = (&'a [[f64; 2]], &'a dyn Fn(usize) -> [f64; 2]);
 
-/// Where the corners of the faces of Revolve's mesh lie on its side surface: the index of a face
-/// among the faces kept, and the surface point of each of its four corners, in order.
+/// Where the corners of the faces of the mesh of Revolve or Extrude & Bevel lie on its side
+/// unrolled: the index of a face among the faces kept, and the surface point of each of its four
+/// corners, in order.
 pub(crate) type SurfaceQuads = Vec<(usize, [Point; 4])>;
+
+/// Where the corners of the faces of Extrude & Bevel's mesh lie on its surfaces laid out flat.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaidOut {
+    /// On the side unrolled, with [`Extrude::map_surface`].
+    pub(crate) side: SurfaceQuads,
+    /// On the numbered walls and bevels, with [`Extrude::map_surfaces`].
+    pub(crate) numbered: SurfaceQuads,
+    /// The surface each of `numbered` lies on, as [`MapCell::surface`] counts them.
+    pub(crate) surfaces: Vec<usize>,
+}
 
 /// Twice the signed area of the polygon `ring`.
 fn ring_area(ring: &[Point]) -> f64 {
