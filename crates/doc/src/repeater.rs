@@ -2953,6 +2953,7 @@ mod tests {
         let mut boundary = BezPath::new();
         boundary.move_to((0.0, 0.0));
         boundary.line_to((50.0, 80.0));
+        boundary.line_to((120.0, 80.0));
         let whole = 90.0 * 2f64.powi(55);
         for (angle, guide_art_angle) in [(whole, 0.0), (whole, whole.next_up())] {
             let mut huge =
