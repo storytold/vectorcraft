@@ -46,12 +46,21 @@ fn moved_fill_image(d: &mut Document) -> Node {
     n
 }
 
-const PIECES: [(&str, Make); 4] =
-    [("path", copied_path), ("compound path", copied_compound), ("type", copied_type), ("fill image", moved_fill_image)];
+const COPIED: [(&str, Make); 3] = [("path", copied_path), ("compound path", copied_compound), ("type", copied_type)];
+
+/// How many pieces `group` holds: its members, or those of the group that is its only member, as the
+/// copies of a path are in the art export writes.
+fn pieces(group: &Node) -> usize {
+    match group.children().map(Vec::as_slice) {
+        Some([only]) if matches!(only.kind, NodeKind::Group { .. }) => pieces(only),
+        Some(members) => members.len(),
+        None => 0,
+    }
+}
 
 #[test]
 fn an_object_written_as_pieces_has_its_attributes_once() {
-    for (what, make) in PIECES {
+    for (what, make) in COPIED.into_iter().chain([("fill image", moved_fill_image as Make)]) {
         let (mut s, id) = session(|d| marked(make(d), "sun"));
         let doc = document(&s);
         // The art PDF export writes: raster effects as images, then geometry effects as paths.
@@ -59,7 +68,7 @@ fn an_object_written_as_pieces_has_its_attributes_once() {
         let baked = vectorcraft_render::effects::bake_document(&flat).unwrap_or(flat);
         assert_eq!(holders(&baked), (vec![id], vec![id]), "{what}");
         let group = baked.node(id).unwrap();
-        assert_eq!(group.children().map(|pieces| pieces.len()), Some(2), "{what}");
+        assert_eq!(pieces(group), 2, "{what}: {group:?}");
         assert_eq!(group.extras().attrs, doc.node(id).unwrap().extras().attrs, "{what}");
         let text = svg(&mut s);
         assert_eq!(written(&text), [1; 4], "{what}: {text}");
@@ -69,7 +78,7 @@ fn an_object_written_as_pieces_has_its_attributes_once() {
 
 #[test]
 fn expand_appearance_leaves_the_attributes_on_the_group_of_pieces() {
-    for (what, make) in PIECES {
+    for (what, make) in COPIED {
         let (mut s, id) = session(|d| marked(make(d), "sun"));
         let before = document(&s);
         s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
@@ -80,6 +89,21 @@ fn expand_appearance_leaves_the_attributes_on_the_group_of_pieces() {
         assert_eq!(group.extras().attrs, before.node(id).unwrap().extras().attrs, "{what}");
         assert_eq!(doc.object_slices().len(), 1, "{what}: one slice");
     }
+}
+
+/// Expand Appearance makes one image of a path whose fill has a moved image and whose stroke paints
+/// too. The image has the path's attributes and its one slice.
+#[test]
+fn a_path_expanded_to_one_image_keeps_its_attributes() {
+    let (mut s, id) = session(|d| marked(moved_fill_image(d), "sun"));
+    let before = document(&s);
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    let doc = document(&s);
+    let image = doc.node(id).unwrap();
+    assert!(matches!(image.kind, NodeKind::Image(_)), "{:?}", image.kind);
+    assert_eq!(holders(&doc), (vec![id], vec![id]));
+    assert_eq!(image.extras().attrs, before.node(id).unwrap().extras().attrs);
+    assert_eq!(doc.object_slices().len(), 1, "one slice");
 }
 
 /// Data that a tool reads from a path itself, such as its fold angle, stays on the paths the object

@@ -121,8 +121,8 @@ fn mapped(n: &Node) -> Option<(&str, ImageMap)> {
 
 /// Adds the areas of `n` and the objects in it to `out`, in paint order. An area covers the object's
 /// visual bounds, with symbol instances measured by their symbol's art from `symbols`, or with the
-/// Polygon shape each of its outlines ([`polygons`]). An object
-/// whose URL a map doesn't link to ([`may_link`]) adds none and sets `left_out`.
+/// Polygon shape each of its outlines ([`polygons`]). An object whose URL a map doesn't link to
+/// ([`may_link`]) adds none and sets `left_out`.
 fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut Vec<Area>, left_out: &mut bool) {
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return;
