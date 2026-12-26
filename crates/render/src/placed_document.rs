@@ -1259,11 +1259,18 @@ fn any_read(files: &Unread) -> bool {
     files.iter().any(|(key, needs_bytes)| can_show(key, *needs_bytes))
 }
 
-/// Is a tile that shows `files` without having them read out of date? It is once one of them can be
-/// shown ([`any_read`]), and once a pause has ended since `pauses` had ([`pauses_ended`]), when
-/// drawing it asks for the files again.
-pub(crate) fn out_of_date(files: &Unread, pauses: u64) -> bool {
-    !files.is_empty() && (any_read(files) || pauses != pauses_ended())
+/// The read mode and number of ended pauses when a pattern tile starts drawing.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TileReads(bool, u64);
+
+/// The [`TileReads`] of a tile whose draw begins now.
+pub(crate) fn tile_reads() -> TileReads {
+    TileReads(reads_later(), pauses_ended())
+}
+
+/// A tile with unread files is out of date when a file can be shown, a pause ends, or the read mode changes.
+pub(crate) fn out_of_date(files: &Unread, reads: TileReads) -> bool {
+    !files.is_empty() && (any_read(files) || reads != tile_reads())
 }
 
 /// What came of reading a file for the art that effects and live objects make of it.

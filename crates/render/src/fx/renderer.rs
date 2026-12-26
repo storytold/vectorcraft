@@ -1570,6 +1570,7 @@ impl Renderer {
     fn fx_art_found(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> crate::live::Found {
         let mut found = self.live_found(symbols, a);
         if effects::addons::halftone::has_halftone(a) {
+            crate::addons::halftone::hash_placed_reads(&mut found);
             let brushes = self.brushes.library_key(symbols.document(), self.stamp);
             let mut hash = DefaultHasher::new();
             (found.0, brushes).hash(&mut hash);

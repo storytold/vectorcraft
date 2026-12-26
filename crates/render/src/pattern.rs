@@ -132,8 +132,8 @@ struct TileEntry {
     /// ([`crate::placed_document::with_unread`]): it is drawn again once one is read, or can be tried
     /// again ([`crate::placed_document::out_of_date`]).
     unread: crate::placed_document::Unread,
-    /// [`crate::placed_document::pauses_ended`] when the draw of the tile began.
-    pauses: u64,
+    /// [`crate::placed_document::tile_reads`] when the draw of the tile began.
+    reads: crate::placed_document::TileReads,
     /// The color settings the tile was drawn through, held weakly as [`Deps`] holds its values.
     cms: Weak<Cms>,
     params: (Rect, TileType, Overlap),
@@ -855,7 +855,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
             && e.nesting.serves(depth)
             && e.deps.as_ref().is_none_or(|d| d.current(doc))
-            && !crate::placed_document::out_of_date(&e.unread, e.pauses)
+            && !crate::placed_document::out_of_date(&e.unread, e.reads)
             && !e.failed.has_more_room()
     };
     // The band pixels of a kept tile, whether or not the pass has room for them.
@@ -968,7 +968,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
-            let (previews, pauses) = (crate::placed_document::stand_ins(), crate::placed_document::pauses_ended());
+            let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
             let view_sensitive = view_can_change(doc, &def.art);
             let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
@@ -1040,7 +1040,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     art: def.art.clone(),
                     deps,
                     unread,
-                    pauses,
+                    reads,
                     cms: Arc::downgrade(&cms),
                     params,
                     sx,

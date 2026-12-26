@@ -689,6 +689,72 @@ fn kept_tiles_and_rasters_show_a_nested_file_that_can_be_read_after_the_pause() 
     }
 }
 
+#[test]
+fn an_exact_render_reads_a_nested_file_during_the_canvas_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    can_read(false);
+    let inner = "later-back-exact";
+    let d = tiled_placed("nested-back-exact", "places later-back-exact");
+    let opts = exact_canvas_opts();
+    let mut r = Renderer::new();
+    let mut frame = || r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+    assert_eq!(frame(), [255; 4], "the preview while the worker tries the file");
+    settle();
+    assert_eq!(frame(), [255; 4], "the preview during the pause");
+    let reads = later_reads(inner);
+    let here = std::thread::current().id();
+    assert_eq!(reads.len(), 1);
+    assert_ne!(reads[0], here, "a worker tried the file");
+    let tiles = crate::pattern::tiles_drawn();
+    can_read(true);
+    assert_eq!(frame(), [255; 4], "the canvas still shows the preview");
+    assert_eq!(crate::pattern::tiles_drawn(), tiles, "the canvas reuses the tile");
+
+    let exact = RenderOptions { progressive_placed: false, ..opts };
+    assert_ne!(r.render(&d, 100, 100, Affine::IDENTITY, &exact).pixel(50, 30), [255; 4], "the exact render shows the file's art");
+    assert_eq!(later_reads(inner), [reads[0], here], "the exact render reads the file on this thread");
+}
+
+#[test]
+fn kept_halftone_dots_show_a_nested_file_that_can_be_read_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    can_read(false);
+    let inner = "later-back-dots";
+    let mut d = tiled_placed("nested-back-dots", "places later-back-dots");
+    let filled = d.layers[0].children().and_then(|c| c.first()).expect("the rectangle").id;
+    d.node_mut(filled).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+        params: serde_json::json!({"frequency": 18, "fromArt": true}),
+        visible: true,
+    });
+    let opts = exact_canvas_opts();
+    let mut r = Renderer::new();
+    let mut frame = || {
+        let picture = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        picture.pixels
+    };
+    frame();
+    let before = frame();
+    let tried = later_reads(inner).len();
+    assert_ne!(tried, 0, "a worker tried the file");
+    can_read(true);
+    assert!(frame() == before, "the dots still show the preview during the pause");
+    assert_eq!(later_reads(inner).len(), tried, "the file is not tried again during the pause");
+
+    placed_document::end_pauses();
+    frame();
+    assert!(later_reads(inner).len() > tried, "a worker tries the file again after the pause");
+    let after = frame();
+    assert!(after != before, "the dots show the nested file's art");
+    let exact = RenderOptions { progressive_placed: false, ..opts };
+    assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &exact).pixels, "the dots match an exact render");
+}
+
 /// Pattern tiles and effect rasters made with the preview of a nested file are made again once the
 /// file has been read.
 #[test]
