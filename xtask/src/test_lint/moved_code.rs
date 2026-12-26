@@ -795,7 +795,9 @@ mod tests {
         let edited = WAITS.replace("n.count(), 1", "n.count(), 2");
         assert_eq!(since(&[(A, WAITS)], &[(A, &edited), (B, WAITS)]), [sleep(B, 4)], "the code stays and is edited");
         let rewritten = "#[test]\nfn waits() {\n    let mut list = read();\n    list.sort();\n    list.dedup();\n    assert_eq!(list, [1, 2]);\n}\n";
-        assert_eq!(since(&[(A, WAITS)], &[(A, rewritten), (B, WAITS)]), [sleep(B, 4)], "the code stays with another body");
+        // Only three of the nine lines are kept.
+        let long = WAITS.replace("    let n = start();\n", "    let n = start();\n    n.add(1);\n    n.add(2);\n    n.add(3);\n");
+        assert_eq!(since(&[(A, &long)], &[(A, rewritten), (B, &long)]), [sleep(B, 7)], "the code stays with another body");
         let beside = format!("{edited}mod old {{\n    use super::*;\n\n    {}\n}}\n", WAITS.trim_end().replace('\n', "\n    "));
         assert_eq!(since(&[(A, WAITS)], &[(A, &beside)]), [sleep(A, 13)], "in a module below the edited code");
         let c = "crates/c/src/tests.rs";
