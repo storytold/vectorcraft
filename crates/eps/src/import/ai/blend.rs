@@ -696,6 +696,21 @@ fn contours_draw_one_point(contours: &[&SubPath]) -> bool {
     })
 }
 
+/// The minimum number of anchors in a pair of existing contours, including the open contour's return leg.
+fn paired_anchors(a: &SubPath, b: &SubPath) -> usize {
+    let (na, nb) = (a.anchors.len(), b.anchors.len());
+    if na == 0 || nb == 0 {
+        return 0;
+    }
+    let max = na.max(nb);
+    if a.closed != b.closed && na > 1 && nb > 1 && !contours_draw_one_point(&[a]) && !contours_draw_one_point(&[b]) {
+        let open = if a.closed { nb } else { na };
+        max.max(open.saturating_add(open - 2))
+    } else {
+        max
+    }
+}
+
 /// The minimum work a step between two keys holds, counting paired members and contours.
 fn least_step_work(a: &Node, b: &Node) -> usize {
     if let Some(pairs) = member_pairs_of(a, b) {
@@ -714,14 +729,14 @@ fn least_step_work(a: &Node, b: &Node) -> usize {
     let count = |sp: Option<&&SubPath>| sp.map_or(0, |sp| sp.anchors.len());
     let anchors = if contours_draw_one_point(&a) != contours_draw_one_point(&b) {
         // A point paired with a non-point can lose later contours. Count only the first pair.
-        match [count(a.first()), count(b.first())] {
-            [0, _] | [_, 0] => 0,
-            [a, b] => a.max(b),
+        match (a.first(), b.first()) {
+            (Some(a), Some(b)) => paired_anchors(a, b),
+            _ => 0,
         }
     } else {
         // Missing contours grow to match their partners, but an existing empty contour stays empty.
         let paired = |i: usize| match (a.get(i), b.get(i)) {
-            (Some(a), Some(b)) if a.anchors.is_empty() || b.anchors.is_empty() => 0,
+            (Some(a), Some(b)) => paired_anchors(a, b),
             (a, b) => count(a).max(count(b)),
         };
         (0..a.len().max(b.len())).map(paired).fold(0, usize::saturating_add)
@@ -3338,19 +3353,45 @@ mod tests {
         assert_eq!((result, budget, STEP_PAIRS_PREPARED.get()), (None, 2, before), "the second contour puts the steps over budget");
     }
 
-    /// Folded open members add anchors to the samples. A refusal charges for samples it prepares.
+    /// Open contours of six anchors paired with closed ones count as the ten they fold out to, so a blend
+    /// that they put over the budget is refused before its keys are prepared.
+    #[test]
+    fn folded_contours_count_before_a_pair_is_prepared() {
+        let group = |id: u64, x: f64, closed: bool| {
+            let mut member = zigzag(id + 100, x, 6);
+            Arc::make_mut(&mut member).path_data_mut().expect("member path").subpaths[0].closed = closed;
+            Arc::new(Node::group(NodeId(id), vec![member; 25]))
+        };
+        let keys = [group(1, 0.0, false), group(2, 100.0, true)];
+        let drawn = vec![zigzag(3, 50.0, 4); 5];
+        let (mut exact, mut short) = (35, 34);
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut exact), Some(()));
+        assert_eq!(exact, 0);
+        let before = STEP_PAIRS_PREPARED.get();
+        assert_eq!(paths_cost(&keys, &[3], &drawn, &mut short), None);
+        assert_eq!((short, STEP_PAIRS_PREPARED.get()), (24, before));
+    }
+
+    /// The lower bound counts each live shape pair as a member. The samples also count its anchors,
+    /// and a refusal charges for the samples it prepares.
     #[test]
     fn refused_group_blends_spend_the_budget_on_samples() {
         let (mut edit, drawn, roles) = two_keys();
         for (key, x) in edit.children_mut().into_iter().flatten().zip([0.0, 100.0]) {
             let mut member = zigzag(key.id.0 + 100, x, 6);
-            Arc::make_mut(&mut member).path_data_mut().expect("member path").subpaths[0].closed = x != 0.0;
+            let NodeKind::Path { path, live, .. } = &mut Arc::make_mut(&mut member).kind else {
+                panic!("member path");
+            };
+            path.subpaths[0].closed = false;
+            if x == 0.0 {
+                *live = Some(Box::new(vectorcraft_doc::LiveShape::Path { base: path.clone(), radii: vec![], kinds: vec![], radii_relative: false }));
+            }
             *key = Arc::new(Node::group(key.id, vec![member; 25]));
         }
         let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-        let mut budget = 33;
+        let mut budget = 31;
         let before = STEP_PAIRS_PREPARED.get();
-        for (remaining, prepared) in [(21, 1), (11, 1), (1, 1), (1, 1)] {
+        for (remaining, prepared) in [(20, 1), (10, 1), (0, 1), (0, 1)] {
             assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none());
             assert_eq!((budget, STEP_PAIRS_PREPARED.get() - before), (remaining, prepared));
         }
