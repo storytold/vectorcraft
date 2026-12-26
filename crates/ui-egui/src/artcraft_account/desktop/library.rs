@@ -251,6 +251,16 @@ impl Shelf {
         self.next = page.next;
     }
 
+    /// Takes back what automation did in the panel in this pass: a picture it selected, and what `pressed` controls changed.
+    /// `before` is the state before the pass. A selected picture that left the list stays unselected.
+    fn undo_presses(&mut self, before: LibraryState, pressed: bool) {
+        let (was, is) = (before.selected(), self.state.selected());
+        let is_listed = was.is_none_or(|id| self.pictures.contains_key(id));
+        if pressed || (was != is && (is.is_some() || is_listed)) {
+            self.state = before;
+        }
+    }
+
     fn name_folders(&mut self, folders: Vec<Folder>) -> LibraryFolders {
         let named = folders.into_iter().map(|folder| {
             let next = self.folder_keys.len();
@@ -279,6 +289,16 @@ impl Shelf {
     /// The last pass had injected input.
     pub(super) fn note_injected_input(&mut self) {
         self.lead.injected = true;
+    }
+
+    /// Has the panel stand at `rect` of `layer` until it is drawn again.
+    pub(super) fn stand_at(&mut self, layer: LayerId, rect: Rect) {
+        self.body = Some((layer, rect));
+    }
+
+    /// The title of the selected picture.
+    pub(super) fn selected_title(&self) -> Option<&str> {
+        self.pictures.get(self.state.selected()?)?.title.as_deref()
     }
 
     /// Whether the whole list was read.
@@ -519,8 +539,17 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
     // Another panel can lie over this one, whose words then stay in the tree.
     let is_below =
         |key: NodeKey| app.artcraft_account.library.body.zip(tree.bounds_of(key)).is_some_and(|((_, body), rect)| body.contains(rect.center()));
-    let names_picture = |key: NodeKey, name: &str| (is_row(key) || is_below(key)) && is_listed(app, name);
-    let is_hidden = |key: NodeKey| is_part(key) || name(&tree, key).is_some_and(|name| names_account(app, name) || names_picture(key, name));
+    // A tooltip of the panel can reach past its edge. It shows for the control under the pointer or the one with the focus.
+    let has_tooltip = ctx.input(|input| input.pointer.hover_pos()).is_some_and(|at| lies_in_panel(app, ctx, at))
+        || ctx.memory(|memory| memory.focused()).is_some_and(|id| is_part(NodeKey::from_raw(id.accesskit_id().0)));
+    let in_tooltip = |key: NodeKey| {
+        let is_tooltip = |key: NodeKey| tree.role_of(key) == Some(Role::Node(NodeRole::Tooltip));
+        std::iter::successors(Some(key), |above| tree.parent_of_key(*above)).take(DEEPEST).any(is_tooltip)
+    };
+    let shows_library = |key: NodeKey| is_row(key) || is_below(key) || (has_tooltip && in_tooltip(key));
+    // A control elsewhere can have the name of a picture or of the account by chance.
+    let names_own = |name: &str| names_account(app, name) || is_listed(app, name);
+    let is_hidden = |key: NodeKey| is_part(key) || name(&tree, key).is_some_and(|name| names_own(name) && shows_library(key));
     let text = |field: &str| target[field].as_str();
     let is_named = |key: NodeKey, wanted: &str| name(&tree, key).is_some_and(|name| plain(name) == plain(wanted));
     let has_role =
@@ -606,6 +635,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     read_when_due(app, &ctx, Place::Library);
     load_first(app, &ctx);
     let (document_open, can_generate) = (app.session.active().is_some(), crate::artcraft_generate::listed(app));
+    let automated = !by_person(app);
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
         let unread = runtime.unread;
@@ -616,8 +646,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let shelf = &mut runtime.library;
     (shelf.view.document_open, shelf.view.can_generate) = (document_open, can_generate);
+    let before = automated.then(|| shelf.state.clone());
     let action = LibraryPanel::new(crate::os_window::name(), account, &shelf.view, &mut shelf.state, &mut runtime.notices).show(ui);
-    if !by_person(app) {
+    if let Some(before) = before {
+        shelf.undo_presses(before, action.is_some());
         return;
     }
     app.artcraft_account.load_small(&ctx);
@@ -771,6 +803,8 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<Librar
                 if let Some(opened) = &mut shelf.opened {
                     opened.id.clone_from(&who.id);
                 }
+                // Whoever asks with the sign-in read before would ask for the other account.
+                runtime.login.take_if(|login| login.person.id != who.id);
                 runtime.shown = Some(who.id);
                 runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Unknown(None))));
             }
