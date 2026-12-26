@@ -22998,10 +22998,10 @@ the new art would take too much work, so text wrap options were removed from it"
 `object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
 `brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
 it apart from their other warnings in `warningDetails`. `imageTrace.expand` has it for
-the options that this limit left on the hidden image, and not for ones set on that image after tracing. On an Image
-Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
-an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
-Trace object and leaves those of the image. These rules are VectorCraft's own.
+the options that this limit left on the hidden image, and not for ones set on that image after tracing, unless tracing
+again leaves those there too. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and
+`object.textWrap.options` with an `offset` or `invert` take them off that image. `object.textWrap.options` with neither
+reads the options of the Image Trace object and leaves those of the image. These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
 type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has

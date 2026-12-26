@@ -3119,16 +3119,29 @@ mod cmyk_tests {
 
     /// Expanding a tracing past the outline limit warns about the options that the limit leaves on its
     /// hidden image. It skips the warning when Make or Options sets replacement options on the image,
-    /// including when Release first clears wrap from the image or the tracing. Expand measures the
-    /// outline when the tracing has no record of what the limit leaves on the image.
+    /// including when Release first clears wrap from the image or the tracing. It warns about those
+    /// too when tracing again leaves them on the image. Expand measures the outline when the tracing
+    /// has no record of what the limit leaves on the image.
     #[test]
     fn expanding_a_large_tracing_warns_only_about_the_wrap_the_limit_left() {
         use vectorcraft_doc::{TextWrap, trace::TRACE_WRAP_LEFT};
 
-        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+        // Traces the image or the tracing `id` into art past the limit, and gives the tracing's id.
+        let trace_past_limit = |s: &mut Session, id: u64| {
+            let params = json!({"ids": [id], "params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+            let prepared = prepare(s, "imageTrace.make", &params).unwrap();
+            let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+            let path = traced.res.paths[0].clone();
+            let copies = MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
+            traced.res.paths = vec![path; copies];
+            traced.res.parents.clear();
+            traced.hand_in(s);
+            s.execute("imageTrace.make", &params).unwrap()["id"].as_u64().unwrap()
+        };
         let make = "object.textWrap.make";
         let options = "object.textWrap.options";
         let release = "object.textWrap.release";
+        let retrace = "imageTrace.make";
         let replacement = TextWrap { offset: 12.0, ..TextWrap::default() };
         // Whether the image has options before tracing, what sets the options after it (on the image or
         // on the tracing), whether the tracing records what the limit left, and whether Expand warns.
@@ -3140,6 +3153,7 @@ mod cmyk_tests {
             (true, vec![(options, true)], true, false),
             (true, vec![(release, true), (make, true)], true, false),
             (true, vec![(release, false), (make, true)], true, false),
+            (false, vec![(make, true), (retrace, false)], true, true),
         ] {
             let case = format!("before={before}, {steps:?}, recorded={recorded}");
             let mut s = session(true);
@@ -3151,17 +3165,13 @@ mod cmyk_tests {
                 })
                 .unwrap();
             }
-            let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
-            let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
-            let path = traced.res.paths[0].clone();
-            let copies = MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
-            traced.res.paths = vec![path; copies];
-            traced.res.parents.clear();
-            traced.hand_in(&mut s);
-            let made = s.execute("imageTrace.make", &params).unwrap();
-            let trace = made["id"].as_u64().unwrap();
+            let mut trace = trace_past_limit(&mut s, source.0);
             let expected = if steps.is_empty() { TextWrap::default() } else { replacement };
             for (command, on_image) in steps {
+                if command == retrace {
+                    trace = trace_past_limit(&mut s, trace);
+                    continue;
+                }
                 let id = if on_image { source.0 } else { trace };
                 let params =
                     if command == make || command == options { json!({"ids": [id], "offset": replacement.offset}) } else { json!({"ids": [id]}) };
@@ -3169,8 +3179,7 @@ mod cmyk_tests {
             }
             if !recorded {
                 s.edit("Forget", |d, _| {
-                    let settings = d.node_mut(NodeId(trace)).unwrap().extras_mut().trace.as_mut().unwrap();
-                    settings.as_object_mut().unwrap().remove(TRACE_WRAP_LEFT);
+                    d.node_mut(NodeId(trace)).unwrap().extras_mut().trace.as_deref_mut().unwrap().as_object_mut().unwrap().remove(TRACE_WRAP_LEFT);
                     Ok(())
                 })
                 .unwrap();

@@ -980,7 +980,7 @@ mod tests {
                 s.edit("Add", |d, sel| {
                     let mut clip = filled(d, count);
                     let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
-                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1);
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1).into();
                     clip.appearance.effects = vec![zig_zag.clone()];
                     clip.extras_mut().wrap = Some(NEAR);
                     let content = filled(d, 1);
