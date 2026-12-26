@@ -753,7 +753,7 @@ mod tests {
         let field = f.model_field(spread_scale(b)).padded(b, (32, 32));
         let p = Point::new(4.5, 28.0);
         let (rgb, _) = field.display_sample(p);
-        assert!(rgb.iter().all(|v| (v - 0.5).abs() < 0.005), "{rgb:?}");
+        assert_eq!(rgb.map(|v| (v * 100.0).round()), [50.0; 3], "{rgb:?}");
         let (Color::Lab { l, .. }, _) = field.sample(p) else { panic!("a Lab color") };
         assert!((l - 50.0).abs() < 0.01, "{l}");
     }
