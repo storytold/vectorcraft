@@ -971,6 +971,62 @@ fn an_envelope_of_a_symbol_instance_of_type_maps_from_the_instance_s_bounds() {
     assert_box(src_of(&s, e), own, "symbol instance");
 }
 
+/// Expand bends type and a symbol instance as their plane draws them, on a flat warp where the plane
+/// has them, and Release gives each back unchanged with its perspective.
+#[test]
+fn expand_and_release_keep_the_perspective_of_type_and_of_a_symbol_instance() {
+    use craft_geom::Homography;
+    let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.002, 0.0, 1.0]]);
+    let place_type = |s: &mut Session| id_of(&s.execute("text.create", &json!({"x": 300, "y": 300, "text": "HH", "size": 60})).unwrap());
+    let place_instance = |s: &mut Session| {
+        rect(s, 300.0, 300.0, 80.0, 40.0);
+        s.execute("symbol.new", &json!({"name": "Plate"})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        id_of(&s.execute("symbol.place", &json!({"name": "Plate", "x": 300, "y": 300})).unwrap())
+    };
+    type Place<'a> = &'a dyn Fn(&mut Session) -> NodeId;
+    let kinds: [(&str, Place); 2] = [("type", &place_type), ("instance", &place_instance)];
+    for (what, place) in kinds {
+        let mut s = session();
+        // The box the envelope maps from is that of this frame.
+        let frame = rect(&mut s, 0.0, 0.0, 800.0, 600.0);
+        s.execute("select.none", &json!({})).unwrap();
+        let member = place(&mut s);
+        s.edit("perspective", |d, _| {
+            let n = d.node_mut(member).unwrap();
+            n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+                projection: Some(h.to_array()),
+                ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)
+            }));
+            Ok(())
+        })
+        .unwrap();
+        let before = node(&s, member);
+        let doc = s.doc().unwrap().doc.clone();
+        let flat = vectorcraft_render::effects::outline_object(Some(&doc), &before).unwrap();
+        let mut drawn = flat.clone();
+        vectorcraft_render::effects::project_leaves(&mut drawn, &h, Some(&doc));
+        let (flat, drawn) = (flat.geometric_bounds().unwrap(), drawn.geometric_bounds().unwrap());
+        assert!(flat.x1 - drawn.x1 > 10.0, "{what}: {flat:?} {drawn:?}");
+
+        sel(&mut s, &[frame, member]);
+        let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
+        s.execute("object.envelope.expand", &json!({})).unwrap();
+        let expanded = node(&s, e);
+        let [_, art] = expanded.children().unwrap().as_slice() else { panic!("{what}: the frame and the art: {expanded:?}") };
+        let art = art.geometric_bounds().unwrap();
+        let off = [art.x0 - drawn.x0, art.y0 - drawn.y0, art.x1 - drawn.x1, art.y1 - drawn.y1];
+        assert!(off.iter().fold(0.0f64, |m, d| m.max(d.abs())) < 0.05, "{what}: {art:?}, not {drawn:?}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.release", &json!({})).unwrap();
+        let after = node(&s, member);
+        assert_eq!(after.projection().map(|p| p.to_array()), Some(h.to_array()), "{what}");
+        assert_eq!(after.kind, before.kind, "{what}");
+    }
+}
+
 /// Type inside a blend or a repeat is measured as before: the envelope maps from the object's own
 /// bounds, not from the type's glyphs.
 #[test]

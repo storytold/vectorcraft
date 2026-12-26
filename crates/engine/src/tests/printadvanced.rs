@@ -1737,6 +1737,217 @@ fn simulated_character_outlines_warp_placed_symbols_in_envelopes() {
     assert!(refused == before, "a refused placement leaves the input unchanged");
 }
 
+/// Print bends a symbol instance in perspective in an envelope where the canvas does: drawn on its
+/// plane once, then bent. A Repeat in its symbol, which print does not outline first, is on the plane
+/// too, also when the instance is in the symbol of another one.
+#[test]
+fn simulated_character_outlines_bend_a_projected_instance_where_the_canvas_does() {
+    for (repeated, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let side = if repeated { 12.0 } else { 40.0 };
+        let mut chip = patch(&mut doc, "Envelope chip", Color::BLACK, Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side));
+        if repeated {
+            let grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(chip)], 2.0, 2.0);
+            chip = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+        }
+        define(&mut doc, "Chip", chip);
+        let mut placed_chip = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        attach_projection(&mut placed_chip, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        if nested {
+            let held = Node::group(doc.alloc_id(), vec![Arc::new(placed_chip)]);
+            define(&mut doc, "Outer", held);
+            placed_chip = instance(&mut doc, "Outer instance", "Outer", Affine::IDENTITY);
+        }
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(0.0, 0.0, 200.0, 80.0));
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed_chip)], 55.0);
+        let canvas = vectorcraft_render::effects::expanded_live_group(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        // The effect on the placed artwork's fill moves it 3 pt to the right.
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        // The last chip of the Repeat is the one on its far side.
+        let chip = |art: &Node| named(art, "Envelope chip").expect("the symbol art").geometric_bounds().unwrap();
+        let (shown, printed) = (chip(&canvas), chip(&doc.layers[0]));
+        for (what, off) in [
+            ("left", printed.x0 - 3.0 - shown.x0),
+            ("right", printed.x1 - 3.0 - shown.x1),
+            ("top", printed.y0 - shown.y0),
+            ("bottom", printed.y1 - shown.y1),
+        ] {
+            assert!(off.abs() < 0.05, "{what}, repeated: {repeated}, nested: {nested}: {printed:?} in print, {shown:?} on the canvas");
+        }
+    }
+}
+
+/// A symbol instance in perspective straight in an envelope on the page: print fits its gradients to the
+/// bent art, as the canvas does.
+#[test]
+fn simulated_character_outlines_fit_the_gradients_of_a_projected_instance_to_the_bent_art() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut chip = patch(&mut doc, "Gradient chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    chip.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+    define(&mut doc, "Chip", art);
+    let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+    let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(-200.0, -200.0, 300.0, 300.0));
+    let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+    insert(&mut doc, envelope);
+
+    // Where the gradient starts and ends in what the envelope draws.
+    let ends = |doc: &Document| {
+        let envelope = &doc.layers[0].children().unwrap()[0];
+        let drawn = vectorcraft_render::effects::expanded_live_group(Some(doc), envelope);
+        let chip = named(&drawn, "Gradient chip").expect("the symbol art");
+        let bounds = chip.geometric_bounds().unwrap();
+        let Some(Paint::Gradient(gradient)) = chip.appearance.fill().map(|fill| &fill.paint) else { panic!("a gradient") };
+        let geom = gradient.resolve(bounds);
+        (bounds, geom.start, geom.end)
+    };
+    let (shown, start, end) = ends(&doc);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert!(named(&doc.layers[0], "Gradient chip").is_some(), "print replaces the instance with its art");
+    let (printed, from, to) = ends(&doc);
+    assert!((printed.x0 - shown.x0).abs() < 0.05 && (printed.y1 - shown.y1).abs() < 0.05, "{printed:?} in print, {shown:?} on the canvas");
+    assert!(from.distance(start) < 0.05 && to.distance(end) < 0.05, "{from:?} to {to:?} in print, {start:?} to {end:?} on the canvas");
+}
+
+/// A symbol of overprinting type beside a Repeat of `side` by `side` chips, 14 pt apart from (20, 20), and
+/// an instance of it in perspective, in an envelope when `bent`. The box of the last chip comes with it.
+fn projected_type_and_repeat(side: u32, bent: bool) -> (Document, Rect) {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 32.0, 32.0));
+    let mut grid = RepeatSpec::grid(vec![Arc::new(chip)], 2.0, 2.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (side, side);
+    }
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(repeat)]);
+    define(&mut doc, "Chips", art);
+    let mut placed = instance(&mut doc, "Chips instance", "Chips", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    if bent {
+        // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(-200.0, -200.0, 300.0, 300.0));
+        placed = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+    }
+    insert(&mut doc, placed);
+    let last = 20.0 + 14.0 * f64::from(side - 1);
+    (doc, Rect::new(last, last, last + 12.0, last + 12.0))
+}
+
+/// The art of a symbol instance in perspective that print outlines for its overprinting type is on its
+/// plane with the Repeat beside that type, on the page and in an envelope.
+#[test]
+fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
+    for bent in [false, true] {
+        let (mut doc, flat) = projected_type_and_repeat(2, bent);
+        let drawn = |doc: &Document| {
+            let object = doc.layers[0].children().unwrap()[0].as_ref();
+            let art = if bent { vectorcraft_render::effects::expanded_live_group(Some(doc), object) } else { object.clone() };
+            named(&art, "Repeated chip").expect("the symbol art").geometric_bounds().unwrap()
+        };
+        let (left, right) = if bent {
+            let shown = drawn(&doc);
+            (shown.x0, shown.x1)
+        } else {
+            (flat.x0 / (1.0 + 0.005 * flat.x0), flat.x1 / (1.0 + 0.005 * flat.x1))
+        };
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let printed = drawn(&doc);
+        assert!(
+            (printed.x0 - left).abs() < 0.05 && (printed.x1 - right).abs() < 0.05,
+            "bent: {bent}: {printed:?} in print, {left} to {right} on the canvas"
+        );
+    }
+}
+
+/// A blend of symbol instances beside that type is on the plane with its steps, and so is a gradient mesh
+/// beside the blend, which stays a mesh.
+#[test]
+fn simulated_character_outlines_project_the_instances_of_a_blend_and_a_mesh_beside_the_type() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, GradientMesh};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let dot = patch(&mut doc, "Dot", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+    define(&mut doc, "Dot", dot);
+    let keys = [20.0, 120.0].map(|x| Arc::new(instance(&mut doc, "Key", "Dot", Affine::translate((x, 40.0)))));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let point = |u: f64, v: f64| Point::new(40.0 + 20.0 * u, 60.0 + 20.0 * v);
+    let shades = |u: f64, _: f64| Color::rgb(u as f32, 0.5, 0.5);
+    let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh::from_surface(2, 2, &point, &shades)));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(blend), Arc::new(mesh)]);
+    define(&mut doc, "Artwork", art);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    insert(&mut doc, placed);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+    let (mut dots, mut meshes) = (vec![], vec![]);
+    doc.layers[0].walk(&mut |n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot" => dots.push(n.projection().is_some()),
+        NodeKind::Mesh(mesh) => meshes.push(mesh.bounds().unwrap().x1),
+        _ => {}
+    });
+    assert_eq!(dots, [true; 3], "the two keys and the step");
+    // The plane takes the right side to 60 / 1.3.
+    assert!(matches!(meshes[..], [right] if (right - 60.0 / 1.3).abs() < 0.05), "{meshes:?}");
+}
+
+/// The copies that print makes of a Repeat to project it count toward the artwork limit.
+#[test]
+fn simulated_character_outlines_charge_the_live_objects_they_project() {
+    let (mut doc, _) = projected_type_and_repeat(320, false);
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, 100_000).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "the refusal leaves the document unchanged");
+}
+
+/// A symbol instance in perspective with a 3D effect draws the solid of its flat art, so print keeps the
+/// art flat, on the page and in an envelope.
+#[test]
+fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    for (bent, solid) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Solid chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(&mut doc, "Chip", art);
+        let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        if solid {
+            placed.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+        }
+        if bent {
+            placed = print_envelope(&mut doc, vec![Arc::new(placed)], 55.0);
+        }
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let chip = named(&doc.layers[0], "Solid chip").expect("the symbol art").geometric_bounds().unwrap();
+        // The plane takes the right side to 60 / 1.3.
+        let right = if solid { 60.0 } else { 60.0 / 1.3 };
+        assert!((chip.x1 - right).abs() < 0.05, "bent: {bent}, solid: {solid}: {chip:?}");
+    }
+}
+
 #[test]
 fn simulated_character_outlines_distort_envelope_appearance() {
     let fixture = |distort| {

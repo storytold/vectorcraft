@@ -1195,7 +1195,7 @@ fn holds_placed(n: &Node) -> bool {
 }
 
 /// Whether `n` shows a symbol instance, in its opacity masks included.
-fn holds_instance(n: &Node) -> bool {
+pub(crate) fn holds_instance(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
     found

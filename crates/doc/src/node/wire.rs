@@ -560,6 +560,7 @@ impl From<NodeWire> for Node {
             measured_by_last: false,
             inside_symbols: None,
             kept_shape: false,
+            flat_of: None,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,

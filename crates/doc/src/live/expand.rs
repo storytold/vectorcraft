@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::ops::Range;
 
+use craft_geom::Homography;
+
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
 use super::warp::{map_nonlinear, mapped_anchors};
@@ -40,6 +42,9 @@ pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any
 
 /// A value held while art that does not draw is evaluated (see [`Hooks::enter_hidden`]).
 pub type EnterHiddenHook<'a> = &'a dyn Fn() -> Box<dyn std::any::Any>;
+
+/// Whether the outline hooks draw an object on its plane already (see [`Hooks::on_plane`]).
+pub type OnPlaneHook<'a> = &'a dyn Fn(&Node, bool) -> bool;
 
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
@@ -137,6 +142,18 @@ pub struct Hooks<'a> {
     /// that is disabled or masks such an object. What it
     /// returns is dropped once that art is evaluated.
     pub enter_hidden: Option<EnterHiddenHook<'a>>,
+    /// Do the outline hooks give the art of this type or symbol instance in perspective as the page
+    /// shows it: drawn on its plane ([`Node::projection`]) already, or of an object that draws without
+    /// its perspective? The flag is set for art that supplies a clipping region. An envelope draws all
+    /// other art on its plane before it bends it, and the art of every object without this hook.
+    pub on_plane: Option<OnPlaneHook<'a>>,
+    /// A path or compound path in flat art with the fills and strokes that their own effects make
+    /// objects of (Transform effects that move patterns or scale strokes among them) as those objects,
+    /// before an envelope draws it on its plane. `None` when it stays one object.
+    pub item_pieces: Outliner<'a>,
+    /// Distort Appearance: the group of [`Self::item_pieces`], drawn on the plane, with the geometry
+    /// effects of the object baked into it. `None` when it has none to bake.
+    pub piece_group_effects: Outliner<'a>,
     /// The anchors of art that a repeat or blend is about to copy, for a caller that evaluates more
     /// than the live objects in the copies, such as the symbol instances. Without this hook, the live
     /// objects alone are evaluated to count them ([`copy_anchors`]).
@@ -234,6 +251,102 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 /// the rest is left as it is: a file can make a symbol contain itself.
 pub const MAX_HOOK_DEPTH: u32 = 16;
 
+/// The perspective plane that flat art of type or a symbol instance is drawn on before an envelope
+/// bends it.
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    /// From the flat art to the page, through the planes of the instances around it too.
+    map: Homography,
+    /// Longest piece a segment of the flat art is cut into before mapping.
+    piece: f64,
+}
+
+impl Plane {
+    /// The plane `own` of an object whose flat art is `art`, inside art on the plane `around`. An
+    /// object whose two maps do not make one together keeps its own.
+    fn of(own: Homography, art: &Node, around: Option<Self>) -> Self {
+        let map = around.and_then(|p| p.map.checked_then_after(&own)).and_then(|map| Homography::from_array(map.to_array())).unwrap_or(own);
+        Self { map, piece: art.geometric_bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25)) }
+    }
+
+    /// Mark `n`, flat art on this plane, as such ([`crate::NodeExtras::flat_of`]), for a group on the page.
+    fn mark(&self, n: &mut Node) {
+        let map = n.extras().flat_of.as_deref().map_or(self.map, |own| Self::of(*own, n, Some(*self)).map);
+        n.extras_mut().flat_of = Some(Box::new(map));
+    }
+
+    /// Where the plane has `p`. A point past its horizon stays where it is.
+    fn at(&self, p: Point) -> Point {
+        self.map.apply(p).unwrap_or(p)
+    }
+
+    /// Where the plane has the triangle `t`, whose sides stay straight. `None` with a corner past the
+    /// horizon.
+    fn triangle(&self, t: [Point; 3]) -> Option<[Point; 3]> {
+        let [a, b, c] = t.map(|p| self.map.apply(p));
+        Some([a?, b?, c?])
+    }
+
+    /// `n` drawn on this plane, without its opacity mask, when it is a path, compound path, gradient
+    /// mesh or image. `None` for an object that is drawn by drawing its members or its art. A gradient
+    /// that `n` fits to its box fits the box of what it becomes, turned as the plane turns it, so it
+    /// goes with the art through effects and envelopes.
+    fn draw(&self, n: &Node) -> Option<Node> {
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) | NodeKind::Image(_)) {
+            return None;
+        }
+        let mut out = n.clone();
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            out.pin_gradients();
+            out.appearance.warp_gradients(&|p| self.map.affine_at(p).unwrap_or(Affine::IDENTITY));
+            out.appearance.refit_gradients_of(&n.appearance);
+        }
+        self.move_shape(&mut out);
+        Some(out)
+    }
+
+    /// Draw the shape of `n` on this plane: its path or those of its contours, its points or its corners.
+    fn move_shape(&self, n: &mut Node) {
+        match &mut n.kind {
+            NodeKind::Path { path, live, .. } => {
+                *path = map_nonlinear(path, self.piece, |p| self.at(p));
+                *live = None;
+            }
+            NodeKind::Compound { children, .. } => children.iter_mut().for_each(|c| self.move_shape(Arc::make_mut(c))),
+            NodeKind::Mesh(m) => m.map(&|p| self.at(p)),
+            // An image with a corner past the horizon keeps its place.
+            NodeKind::Image(_) => {
+                if let Some([Some(a), Some(b), Some(c), Some(d)]) = n.image_corners().map(|q| q.map(|p| self.map.apply(p))) {
+                    let _ = n.set_image_corners([a, b, c, d]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Draw `n`, a path, a compound path or a group of them, on this plane.
+    fn draw_pieces(&self, n: &mut Node) {
+        if let Some(drawn) = self.draw(n) {
+            *n = drawn;
+        } else {
+            n.children_mut().into_iter().flatten().for_each(|c| self.draw_pieces(Arc::make_mut(c)));
+        }
+    }
+
+    /// Clip group `n`, flat art on this plane, as a group on the page: its clipping path, or the pieces
+    /// that is made of ([`crate::NodeExtras::clip_pieces`]), drawn on the plane, so that geometry
+    /// effects reshape its region and its paint alike, and the art it clips still flat ([`Self::mark`]).
+    fn with_drawn_clip(&self, n: &Node) -> Node {
+        let mut out = n.clone();
+        for (index, c) in out.children_mut().into_iter().flatten().enumerate() {
+            let c = Arc::make_mut(c);
+            let drawn = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.extras().clip_pieces;
+            if index == 0 && drawn { self.draw_pieces(c) } else { self.mark(c) }
+        }
+        out
+    }
+}
+
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
 pub(super) struct Warper<'a> {
@@ -246,8 +359,8 @@ pub(super) struct Warper<'a> {
     pub(super) cells: usize,
     /// The corners of the triangle that clips the image piece ([`warp_piece_corners`]) whose art is
     /// being mapped, before the bend: an image in it is cut only where it reaches into the box of the
-    /// triangle in its pixels. `None` also when an effect between the clip and the art can show more
-    /// of it.
+    /// triangle in its pixels. They are where the art is: flat with [`Self::plane`], else on the page.
+    /// `None` also when an effect between the clip and the art can show more of it.
     pub(super) shown: Option<[Point; 3]>,
     pub(super) hooks: Hooks<'a>,
     pub(super) options: EnvelopeOptions,
@@ -265,12 +378,25 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// The plane the art being mapped is drawn on first. `None` for art that is on the page.
+    pub(super) plane: Option<Plane>,
+    /// The plane of the opacity mask of the object being mapped, when the mask bends with it. The mask
+    /// of type or a symbol instance is outside the plane of its art.
+    pub(super) mask_plane: Option<Plane>,
+    /// The plane of the masks of the object's members, when the members are on the page.
+    pub(super) member_mask_plane: Option<Plane>,
 }
 
 impl Warper<'_> {
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
+    }
+
+    /// This warper for art that [`Self::plane`] has drawn on the page, whose members' masks are still
+    /// flat, without the flat triangle of [`Self::shown`].
+    fn on_page(&self) -> Self {
+        Self { plane: None, member_mask_plane: self.plane, shown: None, ..*self }
     }
 
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
@@ -402,11 +528,12 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
     !items.is_empty() && piece.path_data().is_some() && painted.len() == items.len() && painted.iter().zip(items).all(|(a, b)| same(a, b))
 }
 
-/// Give `to`, the group of the flat pieces of `from`, the effects of `from`
-/// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
+/// Give `to`, the group of the flat pieces of `from`, the effects of `from`: all of them with a
+/// visible 3D effect on `from` itself, otherwise the ones that go on its art. A Pathfinder effect
+/// never combines the flat pieces. With a 3D effect only on a fill or stroke of `from`, each piece
 /// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
 /// those pieces and combine the faces of each.
-fn dress_pieces(from: &Node, to: &mut Node) {
+pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
     if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
@@ -450,6 +577,46 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // The art generated from `n` below bends in the scope of `n`.
     let w = &Warper { scope: w.scope.at(n), ..*w };
+    // Flat art that stands for an instance in perspective is on the instance's plane. The art made
+    // from it below is on that plane too, without the mark.
+    let flat = n.extras().flat_of.as_deref().map(|own| {
+        let mut art = n.clone();
+        art.extras_mut().flat_of = None;
+        (art, Warper { plane: Some(Plane::of(*own, n, w.plane)), shown: None, ..*w })
+    });
+    let (n, w) = flat.as_ref().map_or((n, w), |(art, w)| (art, w));
+    // The effects of fills and strokes that make objects of them run on the plane, as on the page.
+    let before = PlacementBudget::left();
+    if let Some(plane) = &w.plane
+        && !(w.hidden || w.hooks.clipping || w.hooks.skips(n))
+        && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && let Some(d) = w.deeper()
+        && let Some(mut pieces) = w.hooks.item_pieces.and_then(|h| h(n))
+    {
+        let mut d = d;
+        // The object's own effects run on what the plane draws, and bend with it.
+        if w.options.distort_appearance
+            && let Some(bake) = w.hooks.piece_group_effects
+        {
+            plane.draw_pieces(&mut pieces);
+            // The solid that a 3D effect builds comes between the geometry effects around it. Without
+            // one, they all reshape the flat pieces.
+            let solid = w.hooks.appearance.and_then(|h| h(&pieces));
+            pieces = solid.or_else(|| bake(&pieces)).unwrap_or(pieces);
+            d = d.on_page();
+        }
+        let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
+        let _charging = RepeaterCharging::enter(n);
+        return if Generating::charge_unplaced(added) { d.map_generated(&pieces, before) } else { None };
+    }
+    // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
+    // the envelope bends it, as the page shows it.
+    // The plane takes the triangle that clips an image piece along with the image.
+    let drawn = w.plane.and_then(|plane| {
+        let shown = w.shown.and_then(|corners| plane.triangle(corners));
+        Some((plane.draw(n)?, Warper { shown, ..w.on_page() }))
+    });
+    let (n, w) = drawn.as_ref().map_or((n, w), |(drawn, on_page)| (drawn, on_page));
     if w.hidden {
         return map_plain_node(n, w);
     }
@@ -496,19 +663,35 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
-    if w.clip_paint_bends(n)
-        && let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n))
-    {
-        return w.map_separated(n, &separated);
+    if w.clip_paint_bends(n) {
+        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
+        let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
+        if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
+            return w.map_separated(n, &separated);
+        }
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
     let before = PlacementBudget::left();
     if w.options.distort_appearance
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
+        && let Some(bake) = w.hooks.appearance
     {
-        return d.map_generated(&o, before);
+        // The hook draws the art of a group on the plane when it makes a solid of it. What it makes
+        // of a path is on the plane, as the path was above.
+        let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
+        let group = effects && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let flat = w.plane.filter(|_| group).map(|plane| {
+            let mut n = n.clone();
+            plane.mark(&mut n);
+            n
+        });
+        if let Some(o) = bake(flat.as_ref().unwrap_or(n)) {
+            // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
+            // are on it already.
+            let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
+            return Warper { plane, member_mask_plane, shown, ..*d }.map_generated(&o, before);
+        }
     }
     if PlacementBudget::refused() {
         return None;
@@ -519,7 +702,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         && let Some(d) = &deeper
         && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles))
     {
-        let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
+        // The tiles lie over the object on the page, with any masks of their own.
+        let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, member_mask_plane: None, ..*d };
         return inner.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -540,7 +724,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 // out, as the canvas leaves it out.
                 let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
                 let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
-                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
+                let region = w.hooks.clipping && !w.hooks.clipped_art;
+                let own = n.projection().filter(|_| !w.hooks.on_plane.is_some_and(|on_plane| on_plane(n, region)));
+                let plane = own.map(|own| Plane::of(own, &o, w.plane)).or(w.plane);
+                let type_outlines = d.type_outlines || matches!(n.kind, NodeKind::Text(_));
+                let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
@@ -598,7 +786,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, ..*w })? });
+        let mask = Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, plane: w.mask_plane, member_mask_plane: None, ..*w };
+        m.art = Arc::new(Node { visible, ..map_node(&art, &mask)? });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -622,6 +811,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
+            let mask_plane = w.plane.or(w.member_mask_plane);
             let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
             // An effect on the clip, or on what it clips, can show the image outside the clip.
             let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
@@ -633,7 +823,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.members_of(n).member(index == 0 && clips);
                 let shown = shown.filter(|_| !has_effects(c));
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, ..*w })?);
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, mask_plane, ..*w })?);
             }
         }
         NodeKind::Mesh(m) => {
@@ -692,15 +882,21 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
 type Cells = (Range<usize>, Range<usize>);
 
 /// The cells of image `n` (`im`), cut into `k`² cells, that reach into the box, in its pixels, of
-/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image is
-/// distorted ([`Node::image_quad`]) or its placement has no inverse.
+/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image's
+/// placement or distortion ([`Node::image_map`]) has no inverse or does not reach a corner of `shown`.
 fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: [Point; 3]) -> Option<Cells> {
-    let det = im.xf.determinant();
-    if n.is_distorted_image() || !det.is_finite() || det == 0.0 {
-        return None;
-    }
-    let to_pixels = im.xf.inverse();
-    let [p, q, r] = shown.map(|p| to_pixels * p);
+    let [p, q, r] = if n.is_distorted_image() {
+        let to_pixels = n.image_map()?.inverse()?;
+        let [p, q, r] = shown.map(|p| to_pixels.apply(p));
+        [p?, q?, r?]
+    } else {
+        let det = im.xf.determinant();
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
+        let to_pixels = im.xf.inverse();
+        shown.map(|p| to_pixels * p)
+    };
     let b = Rect::from_points(p, q).union_pt(r);
     if !b.is_finite() {
         return None;
@@ -1610,7 +1806,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 /// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
-    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+    // `text` gives the shapes that type clips to, which are on the plane of type in perspective.
+    let hooks = Hooks { outline: text, on_plane: Some(&|_, _| true), clipping: true, ..Default::default() };
+    let Some(mut art) = expanded_clip_group(n, hooks) else {
         return Node::group(n.id, vec![]);
     };
     if let Some(framed) = art.placed_frames_pass(text, region_only) {
@@ -1680,6 +1878,12 @@ std::thread_local! {
 /// whether the art is complete.
 pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
+}
+
+/// Count art that a hook left out for a limit of its own among the [`generation_refusals`]. Takes
+/// nothing from the budget.
+pub fn note_generation_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
 }
 
 /// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
@@ -2260,6 +2464,11 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         };
         if let NodeKind::Text(t) = &c.kind {
             o = o.max(t.char_paint_outset());
+            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
+            if c.projection().is_some() {
+                let strokes = c.char_stroke_outsets();
+                o = o.max(t.outlined_char_paint_outset()).max(strokes.x).max(strokes.y);
+            }
             if c.extras().perspective.is_none() {
                 o = o.max(t.type_path_outset());
             }
@@ -3176,6 +3385,84 @@ mod tests {
         assert_eq!(group.blend, BlendMode::Normal);
         assert!(!group.extras().pattern_tiles);
         assert_ne!(group.children().unwrap()[1].kind, tile.kind, "the mask's tile bends with the art");
+    }
+
+    /// A piece of a warped image in flat art shows the same cells of the image in an envelope as the
+    /// same piece placed on the page by the affine map of the plane: those that its triangle reaches
+    /// into. A plane that distorts the image leaves the same cells.
+    #[test]
+    fn an_image_piece_on_a_plane_is_cut_where_its_clip_shows_it() {
+        let triangle = [(22.0, 12.0), (43.0, 12.0), (43.0, 33.0)].map(Point::from);
+        let piece = || {
+            let clip = Node::path(NodeId(3), PathData::single(SubPath::polyline(&triangle, true)), Appearance::default());
+            let xf = Affine::IDENTITY;
+            let image = ImageObject { key: "image".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+            let image = Node::new(NodeId(4), NodeKind::Image(Box::new(image)));
+            let mut piece = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+            piece.extras_mut().warp_piece = true;
+            piece
+        };
+        let on_plane = |mut n: Node, map: Homography| {
+            n.extras_mut().flat_of = Some(Box::new(map));
+            n
+        };
+        // The corners and the image placement of each piece that the envelope makes of the image.
+        let pieces = |n: Node| {
+            // The box of the envelope, the same around each piece.
+            let around = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default());
+            let envelope = Node::new(
+                NodeId(2),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(around), Arc::new(n)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 30.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 50.0,
+                    options: EnvelopeOptions::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            );
+            let mut pieces = vec![];
+            for n in expand_live(&envelope) {
+                n.walk(&mut |n| {
+                    if let Some(corners) = warp_piece_corners(n)
+                        && let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|image| &image.kind)
+                    {
+                        pieces.push((corners, im.xf));
+                    }
+                });
+            }
+            pieces
+        };
+        // Drawn 1.5 times as large at (60, 40), away from where the piece is flat.
+        let placed = {
+            let mut n = piece();
+            n.transform(Affine::new([1.5, 0.0, 0.0, 1.5, 60.0, 40.0]), false);
+            pieces(n)
+        };
+        // The triangle reaches into 3 columns and 3 rows of the 10 of each, two pieces a cell.
+        assert_eq!(placed.len(), 18);
+        let map = Homography([[1.5, 0.0, 60.0], [0.0, 1.5, 40.0], [0.0, 0.0, 1.0]]);
+        for (what, n) in [("the piece", on_plane(piece(), map)), ("its group", on_plane(Node::group(NodeId(6), vec![Arc::new(piece())]), map))] {
+            let drawn = pieces(n);
+            assert_eq!(drawn.len(), placed.len(), "{what}");
+            for ((corners, xf), (want, want_xf)) in drawn.iter().zip(&placed) {
+                for (p, q) in corners.iter().zip(want) {
+                    assert!(p.distance(*q) < 1e-6, "{what}: {corners:?}, not {want:?}");
+                }
+                let off = xf.as_coeffs().iter().zip(want_xf.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
+            }
+        }
+        // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
+        let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
+        assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
     }
 
     #[test]

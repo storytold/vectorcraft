@@ -1357,6 +1357,483 @@ fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
     }
 }
 
+/// A group of `count` instances of the symbol, each on a perspective plane.
+fn instances_on_planes(symbol: &str, count: u64) -> Node {
+    let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let member = |i: u64| {
+        let mut n = instance(1000 + i, symbol, Affine::IDENTITY);
+        let perspective = vectorcraft_doc::PerspectiveAttachment { projection: Some(plane.to_array()), ..Default::default() };
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        Arc::new(n)
+    };
+    Node::group(NodeId(999), (0..count).map(member).collect())
+}
+
+/// What a 3D effect on [`instances_on_planes`] gives, and the objects it visited or made for that.
+fn resolved_on_planes(d: &Document, symbol: &str, count: u64) -> (Result<(), String>, usize) {
+    let out = source::resolve(Some(d), &instances_on_planes(symbol, count), "Extrude & Bevel").map(|_| ());
+    (out, source::WORK.with(std::cell::Cell::get))
+}
+
+/// The symbol instances in perspective that a 3D effect builds from share its limit on objects: the one
+/// whose blend or Repeat would pass it is refused before the steps or copies are made for it.
+#[test]
+fn instances_in_perspective_past_the_object_limit_are_refused_before_their_live_art_is_made() {
+    let mut d = document();
+    let grid = |rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(rect(21, 0.0, 0.0, 10.0, 10.0, 0.0))], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        repeat(spec)
+    };
+    // 512 objects each: two keys and 510 steps, and 16 by 32 copies.
+    for (name, live) in [("Blend", blend(30, 510)), ("Repeat", grid(16, 32))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(live)])) });
+        let (fits, work) = resolved_on_planes(&d, name, 8);
+        assert_eq!(fits, Ok(()), "{name}: {MAX_MEMBERS} objects");
+        assert!(work >= MAX_MEMBERS, "{name}: what the planes draw is counted: {work}");
+        let (past, more) = resolved_on_planes(&d, name, 9);
+        assert!(past.is_err_and(|e| e.contains("takes at most 4096 objects")), "{name}");
+        assert_eq!(more, work + 2, "{name}: the ninth instance is only visited");
+    }
+}
+
+/// The objects made to draw symbol instances in perspective, hidden ones included, share the work limit
+/// of the 3D effect, up to the last instance that fits.
+#[test]
+fn instances_in_perspective_share_the_work_limit() {
+    let mut d = document();
+    let hidden = |i: u64| {
+        let mut c = rect(31 + i, 0.0, 0.0, 10.0, 10.0, 0.0);
+        c.visible = i == 0;
+        Arc::new(c)
+    };
+    let mut spec = RepeatSpec::grid(vec![Arc::new(Node::group(NodeId(30), (0..300).map(hidden).collect()))], 1.0, 1.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (4, 5);
+    d.symbols.push(Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(repeat(spec))])) });
+    let work = |count: u64| {
+        let (out, work) = resolved_on_planes(&d, "Hidden", count);
+        assert_eq!(out, Ok(()), "{count} instances");
+        work
+    };
+    let one = work(1);
+    let each = work(2) - one;
+    assert!(each >= 20 * 300, "every copied object is counted: {each}");
+    let most = 1 + (source::MAX_WORK - one) / each;
+    assert_eq!(work(most as u64), one + (most - 1) * each);
+    let (past, made) = resolved_on_planes(&d, "Hidden", most as u64 + 1);
+    assert!(past.is_err_and(|e| e.contains("hold too many objects")));
+    assert!(made <= source::MAX_WORK + 1, "{made}");
+}
+
+/// The copies that the Transform effects of a symbol instance in perspective, or of a group in its symbol,
+/// ask for are counted before any is made.
+#[test]
+fn transform_copies_in_perspective_past_the_work_limit_are_refused_before_any_is_made() {
+    use crate::distort::COPIES_MADE;
+    let pair = || {
+        let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+        Node::group(NodeId(30), squares.into_iter().map(Arc::new).collect())
+    };
+    // Two effects of `copies` copies each.
+    let copied = |n: Node, copies: u32| {
+        let params = json!({"moveH": 1, "copies": copies});
+        with(with(n, "distort.transform", params.clone()), "distort.transform", params)
+    };
+    // What a 3D effect on the instance gives, and how many copies were made for it.
+    let made = |art: Node, effects: &dyn Fn(Node) -> Node| {
+        let mut d = document();
+        d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(art) });
+        let mut group = instances_on_planes("Pair", 1);
+        for c in group.children_mut().unwrap() {
+            *c = Arc::new(effects((**c).clone()));
+        }
+        COPIES_MADE.with(|n| n.set(0));
+        let out = source::resolve(Some(&d), &group, "Extrude & Bevel").map(|_| ());
+        (out, COPIES_MADE.with(std::cell::Cell::get))
+    };
+    let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
+    for copies in [3, 1000] {
+        let own = made(pair(), &|n| copied(n, copies));
+        let inside = made(Node::group(NodeId(29), vec![Arc::new(copied(pair(), copies))]), &offset);
+        for (what, (out, count)) in [("the instance's effects", own), ("effects in the symbol", inside)] {
+            if copies == 3 {
+                assert_eq!(out, Ok(()), "{what}");
+                assert!(count >= 6, "{what}: {count}");
+            } else {
+                assert!(out.is_err_and(|e| e.contains("hold too many objects")), "{what}");
+                assert_eq!(count, 0, "{what}: no copy is made");
+            }
+        }
+    }
+}
+
+/// A 3D effect on a group builds from the flat art of a symbol instance in perspective that has a 3D
+/// effect of its own, as the instance draws the solid of its flat art outside the group. The geometry
+/// effects of that instance stay on the member, which has not run them; those of a member drawn on its
+/// plane are in its art.
+#[test]
+fn a_member_in_perspective_with_its_own_three_d_effect_builds_from_its_flat_art() {
+    let d = document();
+    // The box of the resolved art, and the effects left on its one member.
+    let resolved = |on_plane: bool, effects: &[&str]| {
+        let mut group = instances_on_planes("Box", 1);
+        let member = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        if !on_plane {
+            member.extras_mut().perspective = None;
+        }
+        for id in effects {
+            *member = with(member.clone(), id, json!({}));
+        }
+        let art = source::resolve(Some(&d), &group, "Extrude & Bevel").unwrap();
+        let members = art.children().unwrap();
+        assert_eq!(members.len(), 1);
+        (art.geometric_bounds().unwrap(), members[0].appearance.effects.clone())
+    };
+    let (flat, _) = resolved(false, &[]);
+    assert!(flat.x1 - resolved(true, &[]).0.x1 > 5.0, "the plane moves the art of a plain member");
+    let (own, _) = resolved(true, &[EXTRUDE]);
+    assert!(close(own, flat, 1e-6), "{own:?}, not {flat:?}");
+
+    let offset = "path.offsetPath";
+    assert!(resolved(true, &[offset]).1.is_empty(), "the art on the plane has the offset");
+    let (want_box, want) = resolved(false, &[offset, EXTRUDE]);
+    assert_eq!(want.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [offset, EXTRUDE]);
+    let (own, left) = resolved(true, &[offset, EXTRUDE]);
+    assert!(close(own, want_box, 1e-6), "{own:?}, not {want_box:?}");
+    assert_eq!(left, want, "the member still has its offset to run");
+}
+
+/// Symbols that hold several instances of others multiply at each level: the art of one in perspective
+/// is refused at the work limit, not made in full.
+#[test]
+fn nested_symbols_in_perspective_are_refused_at_the_work_limit() {
+    let mut d = document();
+    let mut add = |level: u64, members: Vec<Node>| {
+        let art = Node::group(NodeId(29), members.into_iter().map(Arc::new).collect());
+        d.symbols.push(Symbol { dynamic: false, name: format!("Level {level}"), art: Arc::new(art) });
+    };
+    add(0, vec![blend(30, 3)]);
+    for level in 1..=8 {
+        let below = format!("Level {}", level - 1);
+        let instances = (0..8).map(|i| instance(40 + i, &below, Affine::IDENTITY));
+        add(level, std::iter::once(blend(30, 3)).chain(instances).collect());
+    }
+    assert_eq!(resolved_on_planes(&d, "Level 1", 1).0, Ok(()));
+    let (past, made) = resolved_on_planes(&d, "Level 8", 1);
+    assert!(past.is_err_and(|e| e.contains("hold too many objects")));
+    assert!(made <= source::MAX_WORK + 1, "{made}");
+}
+
+/// The flat art that an envelope draws on the planes shares one limit: the art that passes it is empty,
+/// as is the art after it, never half drawn.
+#[test]
+fn flat_art_on_planes_shares_one_limit() {
+    let marked = |i: u64| {
+        let mut n = Node::group(NodeId(50 + i), vec![Arc::new(blend(30, 20))]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        Arc::new(n)
+    };
+    let group = Node::group(NodeId(49), (0..3).map(marked).collect());
+    let drawn = |mut left: usize| {
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(None, &group);
+            ((), 0)
+        });
+        let sizes: Vec<usize> = art.unwrap().children().unwrap().iter().map(|c| c.count_with_masks()).collect();
+        (fits.is_some(), room - left, sizes)
+    };
+    let (fits, used, sizes) = drawn(10_000);
+    assert!(fits);
+    assert!(sizes.len() == 3 && sizes[0] > 22 && sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
+    assert!(used >= 3 * 20, "every step is counted: {used}");
+    assert_eq!(drawn(used), (true, used, sizes.clone()));
+    let (fits, _, short) = drawn(used - 1);
+    assert!(!fits);
+    assert_eq!(short, [sizes[0], sizes[0], 1]);
+    let (fits, _, none) = drawn(5);
+    assert!(!fits);
+    assert_eq!(none, [1, 1, 1]);
+}
+
+/// The linked opacity mask of a symbol instance in flat art goes on the plane with the instance. An
+/// unlinked one stays on the page.
+#[test]
+fn the_linked_mask_of_an_instance_goes_on_the_plane_with_it() {
+    let d = document();
+    let mask_box = |linked: bool| {
+        let mut nested = instance(51, "Box", Affine::IDENTITY);
+        nested.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(rect(52, 0.0, 0.0, 100.0, 100.0, 0.0), true) }));
+        let mut n = Node::group(NodeId(50), vec![Arc::new(nested)]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]])));
+        let art = crate::reshape::flat_art_drawn(Some(&d), &Node::group(NodeId(49), vec![Arc::new(n)])).unwrap();
+        let mut boxes = vec![];
+        art.walk(&mut |c| boxes.extend(c.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds())));
+        let [mask] = boxes[..] else { panic!("one mask: {boxes:?}") };
+        mask
+    };
+    // The plane divides 100 by 1.5.
+    let linked = mask_box(true);
+    assert!((linked.x1 - 100.0 / 1.5).abs() < 0.05, "{linked:?}");
+    let unlinked = mask_box(false);
+    assert!((unlinked.x1 - 100.0).abs() < 1e-6, "{unlinked:?}");
+}
+
+/// The characters of type in a linked opacity mask, also in a mask of that mask and in the copies of a
+/// Repeat, are counted before the plane outlines them: without room for them, they take nothing from the
+/// limit. Type in an unlinked mask stays type.
+#[test]
+fn type_in_a_mask_on_a_plane_is_counted_before_it_is_outlined() {
+    let masked = |mut n: Node, art: Node, linked: bool| {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art, true) };
+        n.extras_mut().mask = Some(Box::new(mask));
+        n
+    };
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let text = || {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), &"x".repeat(1000), Default::default());
+        Node::new(NodeId(60), NodeKind::Text(Box::new(t)))
+    };
+    // What the limit of `left` gives, what it is charged and whether type is left in the masks.
+    let drawn = |member: &Node, mut left: usize| {
+        let mut n = Node::group(NodeId(50), vec![Arc::new(member.clone())]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(None, &group);
+            ((), 0)
+        });
+        let (art, mut typed) = (art.unwrap(), false);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| typed |= matches!(n.kind, NodeKind::Text(_)));
+        (fits.is_some(), room - left, art.children().unwrap()[0].count_with_masks(), typed)
+    };
+    let inside = masked(square(51), text(), true);
+    for (what, member) in [("a mask", inside.clone()), ("a mask of a mask", masked(square(52), inside, true))] {
+        let (fits, used, size, typed) = drawn(&member, 10_000);
+        assert!(fits && used >= 1000 && size > 2 && !typed, "{what}: {fits} {used} {size} {typed}");
+        assert_eq!(drawn(&member, 100), (false, 0, 1, false), "{what}: refused before the type is outlined");
+    }
+    // The type of all 20 copies of a Repeat, before any copy is made.
+    let mut spec = RepeatSpec::grid(vec![Arc::new(text())], 1.0, 1.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (4, 5);
+    let repeated = masked(square(51), repeat(spec), true);
+    assert_eq!(drawn(&repeated, 10_000), (false, 0, 1, false), "a Repeat");
+    let (fits, used, _, typed) = drawn(&repeated, 100_000);
+    assert!(fits && used >= 20 * 1000 && !typed, "a Repeat: {fits} {used} {typed}");
+    let unlinked = masked(square(51), text(), false);
+    assert_eq!(drawn(&unlinked, 100), (true, 0, 3, true), "an unlinked mask");
+}
+
+/// A distorted Repeater in a linked opacity mask, also in a mask of that mask, is expanded on the plane
+/// without taking anything from what an export lets distorted Repeaters generate. With room for one
+/// Repeater, the one outside the mask fits.
+#[test]
+fn a_repeater_in_a_mask_on_a_plane_leaves_the_allowance_to_the_others() {
+    let repeater = |id: u64| {
+        let shape = |id: u64, side: f64| Arc::new(rect(id, 0.0, 0.0, side, side, 0.0));
+        let mut spec = RepeatSpec::repeater(vec![shape(id + 1, 10.0)], shape(id + 2, 100.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![crate::new_effect("distort.transform", &json!({"moveH": 20})).unwrap()];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        Node { id: NodeId(id), ..repeat(spec) }
+    };
+    let masked = |id: u64, art: Node| {
+        let mut n = rect(id, 0.0, 0.0, 100.0, 100.0, 0.0);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
+    // Whether the Repeaters fit in `room`, and what they take from it. No Repeater that fits stays live.
+    let drawn = |members: Vec<Node>, room: usize| {
+        let mut n = Node::group(NodeId(50), members.into_iter().map(Arc::new).collect());
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let mut left = room;
+        let art = vectorcraft_doc::live::with_distorted_repeater_work(
+            &mut left,
+            |_| false,
+            false,
+            || crate::reshape::flat_art_drawn(None, &group).expect("flat art to draw"),
+        );
+        if let Some(art) = &art {
+            let mut live = false;
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| live |= matches!(n.kind, NodeKind::Repeat(_)));
+            assert!(!live, "every Repeater is expanded: {art:?}");
+        }
+        (art.is_some(), room - left)
+    };
+    let room = vectorcraft_doc::live::MAX_GENERATED;
+    let (fits, alone) = drawn(vec![repeater(60)], room);
+    assert!(fits && alone > 0, "{fits} {alone}");
+    assert!(!drawn(vec![repeater(60)], alone - 1).0);
+    for (what, member) in [("a mask", masked(70, repeater(80))), ("a mask of a mask", masked(71, masked(70, repeater(80))))] {
+        assert_eq!(drawn(vec![member.clone()], room), (true, 0), "{what}");
+        assert_eq!(drawn(vec![member, repeater(60)], alone), (true, alone), "{what}, beside another Repeater");
+    }
+}
+
+/// The type that the geometry effects of an instance on a plane outline, and the type that an envelope,
+/// a Repeat, a blend or an Intertwine in its symbol outlines or copies, is counted before it is
+/// outlined: without room for it, it takes nothing from the limit. So is the type in the linked opacity
+/// masks that an envelope, an effect or the plane of a nested instance takes along, each once.
+#[test]
+fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
+    let words = |id: u64, y: f64, count: usize| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, y), &"x".repeat(count), Default::default());
+        Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
+    };
+    let text = |id: u64, y: f64| words(id, y, 100);
+    // Type of 10 characters under a ruby reading of 90.
+    let read = || {
+        let mut n = words(87, 10.0, 10);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 10, "x".repeat(90))];
+        n
+    };
+    let masked = |id: u64, art: Node| {
+        let mut n = rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
+    let mut d = document();
+    for (name, art) in [("Words", text(60, 10.0)), ("Masked", masked(65, text(66, 10.0)))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(art)])) });
+    }
+    // What the limit of `left` gives, what it is charged and whether type is left.
+    let drawn = |member: &Node, offset: bool, mut left: usize| {
+        let mut n = Node::group(NodeId(50), vec![Arc::new(member.clone())]);
+        if offset {
+            n = with(n, "path.offsetPath", json!({"offset": 1}));
+        }
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(Some(&d), &group);
+            ((), 0)
+        });
+        let (art, mut typed) = (art.unwrap(), false);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| typed |= matches!(n.kind, NodeKind::Text(_)));
+        (fits.is_some(), room - left, art.children().unwrap()[0].count_with_masks(), typed)
+    };
+    let envelope = |member: Node| {
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(member)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(70), kind)
+    };
+    let grid = |source: Node| {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (2, 5);
+        repeat(grid)
+    };
+    // An Intertwine of one member, which is raised in one area.
+    let woven = |mut member: Node| {
+        member.extras_mut().intertwine_tiers = vec![shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0))];
+        Node::new(NodeId(71), NodeKind::Intertwine { children: vec![Arc::new(member)] })
+    };
+    let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+    let blended = NodeKind::Blend { children: vec![Arc::new(text(63, 10.0)), Arc::new(text(64, 60.0))], spec: Box::new(spec) };
+    // The first of the three steps draws the type once for each of the ten paths.
+    let paths = (0..10).map(|i| Arc::new(rect(90 + i, 20.0 * i as f64, 50.0, 20.0 * i as f64 + 10.0, 60.0, 0.0))).collect();
+    let shared = NodeKind::Blend {
+        children: vec![Arc::new(Node::group(NodeId(88), vec![Arc::new(text(63, 10.0))])), Arc::new(Node::group(NodeId(89), paths))],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() }),
+    };
+    let mask = || masked(65, text(66, 10.0));
+    // Beside live art, the nested instance is drawn on its own plane first.
+    let beside = Node::group(NodeId(69), vec![Arc::new(blend(80, 1)), Arc::new(instances_on_planes("Masked", 1))]);
+    let cases = [
+        ("an effect", text(62, 10.0), true, 100),
+        ("an effect on type with a ruby reading", read(), true, 100),
+        ("an envelope around type with a ruby reading", envelope(read()), false, 100),
+        ("a Repeat of type with a ruby reading", grid(read()), false, 1000),
+        ("an effect on a mask", mask(), true, 100),
+        ("an effect on a Repeat", grid(text(61, 10.0)), true, 1000),
+        ("an effect on an instance with an effect", offset(instance(67, "Words", Affine::IDENTITY)), true, 100),
+        ("an envelope", envelope(text(62, 10.0)), false, 100),
+        ("an envelope around an instance", envelope(instance(67, "Words", Affine::IDENTITY)), false, 100),
+        ("an envelope around a mask", envelope(mask()), false, 100),
+        ("an envelope around a mask in a symbol", envelope(instance(67, "Masked", Affine::IDENTITY)), false, 100),
+        ("a mask with an envelope around a mask", masked(81, envelope(mask())), false, 100),
+        ("a Repeat", grid(text(61, 10.0)), false, 1000),
+        ("a mask in a Repeat with an effect", offset(grid(mask())), false, 1000),
+        ("an envelope around an Intertwine", envelope(woven(text(62, 10.0))), false, 200),
+        ("a mask in an Intertwine with an effect", offset(woven(mask())), false, 200),
+        ("a mask in a nested instance in perspective", beside, false, 100),
+        ("a blend", Node::new(NodeId(68), blended), false, 500),
+        ("an envelope around a blend of type to ten paths", envelope(Node::new(NodeId(68), shared)), false, 1100),
+    ];
+    for (what, member, offset, characters) in cases {
+        let (fits, used, size, typed) = drawn(&member, offset, 100_000);
+        assert!(fits && used >= characters && size > 1 && !typed, "{what}: {fits} {used} {size} {typed}");
+        assert_eq!(drawn(&member, offset, characters - 1), (false, 0, 1, false), "{what}: refused before the type is outlined");
+    }
+    // The type in the mask in the envelope counts before the evaluation, that in the mask beside it after.
+    let both = Node::group(NodeId(84), vec![Arc::new(envelope(mask())), Arc::new(masked(85, words(86, 10.0, 3000)))]);
+    let (fits, used, _, typed) = drawn(&both, false, 100_000);
+    assert!(fits && !typed, "{fits} {typed}");
+    assert!((3100..6000).contains(&used), "the type in each mask counts once: {used}");
+    assert!(!drawn(&both, false, 3099).0, "the type in both masks counts");
+}
+
+/// Art on a plane that is left out for its number of copies is told to the evaluation around it.
+#[test]
+fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
+    use vectorcraft_doc::live::generation_refusals;
+    let refused = |copies: u32| {
+        let params = json!({"moveH": 1, "copies": copies});
+        let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+        let mut n = Node::group(NodeId(50), squares.into_iter().map(Arc::new).collect());
+        n = with(with(n, "distort.transform", params.clone()), "distort.transform", params);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let before = generation_refusals();
+        let art = crate::reshape::flat_art_drawn(None, &Node::group(NodeId(49), vec![Arc::new(n)])).unwrap();
+        (generation_refusals() > before, art.children().unwrap()[0].count_with_masks() == 1)
+    };
+    assert_eq!(refused(3), (false, false));
+    assert_eq!(refused(1000), (true, true));
+}
+
+/// Art on a plane that a limit leaves out of a group with a 3D effect stays out of what an envelope bends:
+/// the baked art is there without it, so the envelope does not bend the source art in its place.
+#[test]
+fn flat_art_left_out_of_a_solid_is_left_out_of_the_baked_art() {
+    let d = document();
+    let extruded_with = |copies: u32, visible: bool| {
+        let params = json!({"moveH": 1, "copies": copies});
+        let mut n = Node::group(NodeId(50), vec![Arc::new(rect(31, 0.0, 0.0, 10.0, 10.0, 0.0))]);
+        n = with(with(n, "distort.transform", params.clone()), "distort.transform", params);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        n.visible = visible;
+        with(Node::group(NodeId(49), vec![Arc::new(n)]), EXTRUDE, json!({}))
+    };
+    let extruded = |copies| extruded_with(copies, true);
+    let baked = |copies: u32| {
+        let art = crate::bake::bake_appearance(Some(&d), &extruded(copies)).expect("art to bend instead of the group");
+        let mut paths = 0;
+        art.walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        paths
+    };
+    assert!(baked(3) > 0, "the solid of the copies");
+    assert_eq!(baked(1000), 0, "nothing is left to make a solid of");
+    let whole = |n: Node| crate::try_whole_effects(|| crate::bake::bake_appearance(Some(&d), &n)).is_ok();
+    assert_eq!((whole(extruded(3)), whole(extruded(1000))), (true, false), "an edit that expands the art fails instead of losing it");
+    assert!(whole(extruded_with(1000, false)), "hidden art draws nothing to lose");
+}
+
 /// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
 /// few pieces and a uniform one a single piece, all with the paint of the mesh there.
 #[test]

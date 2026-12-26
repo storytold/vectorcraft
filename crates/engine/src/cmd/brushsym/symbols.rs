@@ -829,7 +829,8 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
         return expand_in_place(d, id).map(Some);
     }
     let faces = crate::cmd::flatten::shows_faces(d, &inst);
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let Some(mut art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::cmd::flatten::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
@@ -1822,6 +1823,37 @@ fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The art stored for an instance in perspective has no mark that a document does not save: the
+    /// Pathfinder effect of a path in pieces stays only to combine the faces of its 3D effect.
+    #[test]
+    fn a_drawn_instance_is_stored_as_it_draws_after_the_file_is_opened_again() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        look.items[0].effects_mut().push(effect("distort.transform", json!({"moveH": 5, "strokes": true})));
+        look.effects = vec![effect("threeD.extrude", json!({"depth": 5})), effect("pathfinder.add", json!({}))];
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(-5.0, -5.0, 5.0, 5.0));
+        let art = Node::group(NodeId(900), vec![Arc::new(Node::path(NodeId(901), square, look))]);
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "Raised".into(), dynamic: false, art: Arc::new(art) });
+        let id = doc.alloc_id();
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Raised".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+            projection: Some([1.0, 0.0, 50.0, 0.0, 1.0, 50.0, 0.001, 0.0, 1.0]),
+            ..Default::default()
+        }));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, instance).unwrap();
+
+        assert_eq!(expand_drawn_instance(&mut doc, id, &mut 1_000).unwrap(), Some(true));
+        let mut combining = 0;
+        doc.node(id).unwrap().walk(&mut |n| {
+            assert!(!n.extras().object_pieces, "{n:?}");
+            combining += usize::from(n.appearance.effects.iter().any(|e| e.id == "pathfinder.add"));
+        });
+        assert_eq!(combining, 1);
+    }
 
     #[test]
     fn over_budget_placement_skips_later_cost_estimates() {

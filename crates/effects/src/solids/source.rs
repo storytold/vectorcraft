@@ -184,7 +184,8 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         return Ok(without_originals(n));
     }
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
-    let resolver = |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, cuts: 0, apart: false, shown: None };
+    let resolver =
+        |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, nodes: Default::default(), cuts: 0, apart: false, shown: None };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
     let charges = PlacementCharges::now();
     let mut r = resolver(room);
@@ -271,6 +272,8 @@ struct Resolver<'a> {
     leaves: usize,
     /// The objects visited or made so far, counted against [`MAX_WORK`].
     work: usize,
+    /// The symbol art in the members drawn on a plane ([`Self::draw_on_plane`]).
+    nodes: crate::reshape::SymbolNodes,
     /// The image frames cut to clipping paths so far, counted against [`MAX_IMAGE_CUTS`].
     cuts: usize,
     /// Was a Transform effect's copy cut as a shape of its own?
@@ -360,6 +363,27 @@ impl Resolver<'_> {
         Ok(false)
     }
 
+    /// Draw `member`, a group of the flat art of a symbol instance with the instance's geometry
+    /// effects, on the plane of `h`. The live art and symbol art in it are counted before they are made,
+    /// as [`Self::content`] counts those of a member that is on no plane, out of what [`MAX_WORK`] has
+    /// left, and an error is given for art past a limit.
+    fn draw_on_plane(&mut self, member: &mut Node, h: craft_geom::Homography) -> Result<(), String> {
+        // Its geometry effects may leave fewer objects, so only without them do these count.
+        if !has_effects(member) {
+            let fewest = fewest_objects(self.doc, kids(member), 0, false).0;
+            if self.leaves.saturating_add(fewest) > MAX_MEMBERS {
+                return Err(self.too_many());
+            }
+        }
+        let mut left = MAX_WORK.saturating_sub(self.work);
+        self.nodes.restart_with(left as u64);
+        let nodes = &self.nodes;
+        let drawn =
+            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(self.doc, member, h, nodes), 0));
+        self.work = MAX_WORK - left;
+        if drawn.is_some_and(|(complete, _)| complete) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
     /// The art `n`, an object that [`resolves`] takes or a group holding one, shows, as the members
     /// of a plain group. Type that an envelope bends is one object in it ([`bent_type::joined`]). The
     /// copies of a blend and of a repeat hold their envelopes as they are, and each is bent when it is
@@ -386,7 +410,16 @@ impl Resolver<'_> {
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
                     return Err(self.too_much_work());
                 }
-                let placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                let mut placed = doc.place_symbol_art(symbol, &art, *xf).ok_or_else(missing)?;
+                // A member in perspective shows on its plane, its own geometry effects applied first
+                // ([`Self::list`] leaves them out). An instance with a 3D effect of its own, a member or
+                // the one the solid is made for, has the solid of its flat art.
+                if let Some(h) = n.projection().filter(|_| depth > 0 && !crate::live::makes_solid(n)) {
+                    let mut member = Node::group(n.id, vec![Arc::new(placed)]);
+                    member.appearance.effects = crate::reshape::geometry_effects(n).into_iter().cloned().collect();
+                    self.draw_on_plane(&mut member, h)?;
+                    placed = member;
+                }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
             }
             NodeKind::Blend { children, spec } => {
@@ -502,7 +535,12 @@ impl Resolver<'_> {
             }
             if resolves(c) {
                 let kids = self.inside(c, |r| r.content(c, depth))?;
-                out.push(Arc::new(with_effects(wrap(c, kids), c)));
+                let mut shown = with_effects(wrap(c, kids), c);
+                if c.projection().is_some() && !crate::live::makes_solid(c) {
+                    // Its art is on its plane, with its geometry effects applied.
+                    shown.appearance.effects.retain(|e| !is_geometry(&e.id));
+                }
+                out.push(Arc::new(shown));
                 changed = true;
                 continue;
             }
