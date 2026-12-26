@@ -248,8 +248,9 @@ pub fn path_gradient_boxes(row: &AppearanceItem, path: &BezPath, fit: Option<Rec
 /// [`gradient_lines`] of each fill and stroke that paints `n`, a path, a compound path or type. A brushed
 /// stroke and one whose gradient runs along or across it count none: they are written as art of their own.
 /// A stroke counts only when its width is positive and finite.
+/// Guides are written as geometry alone and count no paint lines.
 pub fn paint_lines(n: &Node) -> usize {
-    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+    if n.is_guide() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
         return 0;
     }
     let lines = |i: &AppearanceItem| {
@@ -376,8 +377,11 @@ mod tests {
         let paint = Paint::Gradient(Box::new(paint));
         assert_eq!(gradient_lines(&paint, None), MOST_STOPS - 2);
         let look = Appearance::basic(paint, Paint::None, 1.0);
-        let n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), look);
+        let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), look);
         assert_eq!(paint_lines(&n), 10 * 2 - 2);
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("expected a path") };
+        *guide = true;
+        assert_eq!(paint_lines(&n), 0);
         // A conic one repeats around its center. Each run has the end stops that the gradient leaves out.
         let stops = vec![GradientStop::new(0.25, Color::BLACK), GradientStop::new(0.75, Color::WHITE)];
         let conic = Gradient { spread: GradientSpread::Repeat, repeats: 2, ..Gradient::new(GradientKind::Conic, stops) };
