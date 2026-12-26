@@ -6,6 +6,60 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/effectcmd/tests.rs");
 
+/// Art of a placed file needs the file's images, patterns and material textures, on type paths as
+/// well, until the document holds them.
+#[test]
+fn detects_missing_placed_resources() {
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, PatternDef, TextKind, TextObject};
+
+    let mut d = Document::new(100.0, 100.0);
+    let image_key = format!("{RESOURCE_PREFIX}file/image");
+    let image = Node::new(
+        NodeId(1),
+        NodeKind::Image(Box::new(ImageObject {
+            key: image_key.clone(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    assert!(super::needs_placed_resources(&d, &image));
+    d.images.insert(image_key, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &image));
+
+    let shape = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let pattern = format!("{RESOURCE_PREFIX}file/pattern");
+    let fill = Paint::Pattern { pattern: pattern.clone(), xf: Affine::IDENTITY };
+    let patterned = Node::path(NodeId(2), shape.clone(), Appearance::basic(fill, Paint::None, 0.0));
+    assert!(super::needs_placed_resources(&d, &patterned));
+    d.patterns.push(PatternDef::new(&pattern, vec![]));
+    assert!(!super::needs_placed_resources(&d, &patterned));
+
+    let texture = format!("{RESOURCE_PREFIX}file/texture");
+    let mut appearance = Appearance::default_art();
+    appearance.effects.push(Effect {
+        id: "threeD.extrude".into(),
+        params: json!({"material": {"maps": {"baseColor": {"key": texture.as_str()}}}}),
+        visible: true,
+    });
+    let textured = Node::path(NodeId(3), shape.clone(), appearance.clone());
+    let mut text = TextObject::point(Point::ZERO, "Hi", Default::default());
+    text.kind = TextKind::Area { frame: shape };
+    text.type_path_paint = Some(Box::new(appearance));
+    let text = Node::new(NodeId(4), NodeKind::Text(Box::new(text)));
+    assert!(super::needs_placed_resources(&d, &textured));
+    assert!(super::needs_placed_resources(&d, &text));
+    d.images.insert(texture, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &textured));
+    assert!(!super::needs_placed_resources(&d, &text));
+}
+
 /// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of
 /// the symbol, off the artboard, and it does not clip. With that art in its mask, the instance keeps its
 /// own effects live in the art of the group around it.

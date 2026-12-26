@@ -2136,8 +2136,8 @@ fn copies_carrying_raster(
     Ok(CopiedArt::Replaced)
 }
 
-/// Does `n`, art made from a live object, use an image, symbol, pattern or brush of a placed file
-/// ([`vectorcraft_doc::placed_document::RESOURCE_PREFIX`]) that `d` does not hold?
+/// Does `n`, art made from a live object, use an image, material texture, symbol, pattern or brush
+/// of a placed file ([`vectorcraft_doc::placed_document::RESOURCE_PREFIX`]) that `d` does not hold?
 fn needs_placed_resources(d: &Document, n: &Node) -> bool {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::AppearanceItem;
@@ -2159,6 +2159,7 @@ fn needs_placed_resources(d: &Document, n: &Node) -> bool {
             _ => (false, None),
         };
         missing = named
+            || c.appearance.material_texture_keys().chain(type_path.into_iter().flat_map(|a| a.material_texture_keys())).any(missing_image)
             || node_paints(c)
                 .chain(override_paints(c))
                 .any(|p| matches!(p, Paint::Pattern { pattern, .. } if pattern.starts_with(RESOURCE_PREFIX) && d.pattern(pattern).is_none()))
