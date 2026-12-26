@@ -7,7 +7,7 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, RepeatSpec, Symbol};
 
 use crate::*;
 
@@ -187,29 +187,92 @@ fn expand_outlines_strokes_made_from_group_paint_in_repeat_copies() {
 
         run(&mut s, "object.expand", json!({"fill": false, "stroke": stroke}));
 
-        let mut stroked_path = false;
+        // A square has a stroke without a paint, which does not count.
+        let mut red_strokes = false;
         s.doc().unwrap().doc.walk(|n| {
-            stroked_path |= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.stroke().is_some();
+            let red = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.paint == Paint::solid(Color::rgb8(255, 0, 0)));
+            red_strokes |= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.items.iter().any(red);
         });
-        assert_eq!(stroked_path, !stroke);
+        assert_eq!(red_strokes, !stroke, "the group's stroke is on paths, and Stroke outlines it");
         assert_eq!(live_objects(&s), (0, 0));
     }
 }
 
-/// Outline Stroke on a live object draws the outline of the object's own stroke.
-#[test]
-fn expand_keeps_a_stroke_that_an_effect_of_the_live_object_reads() {
+/// A live object of blue squares, by name, and the commands that expand it.
+type Expandable = (&'static str, Node, &'static [&'static str]);
+
+fn live_objects_of_squares() -> [Expandable; 3] {
     let members = || vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)];
     let intertwined = Node::new(NodeId(100), NodeKind::Intertwine { children: members() });
-    for (what, mut n) in [("blend", blend(100, members())), ("Intertwine group", intertwined)] {
-        n.appearance.effects.push(effect("path.outlineStroke", json!({})));
-        let thin = render(&holding(vec![n.clone()], &[100]));
-        let effects = n.appearance.effects.clone();
-        n.appearance = Appearance { effects, ..red_stroke() }.into();
-        let mut s = holding(vec![n], &[100]);
-        assert!(differing(&thin, &render(&s), 32) > 100, "{what}: the effect reads the stroke");
+    let repeated = Node::new(NodeId(100), NodeKind::Repeat(RepeatSpec::radial(vec![square(101, 85.0, 20.0)], 3, Some(50.0))));
+    [
+        ("blend", blend(100, members()), &["object.blend.expand", "object.expand"]),
+        ("Intertwine group", intertwined, &["object.expand"]),
+        ("Repeat", repeated, &["object.repeat.expand", "object.expand"]),
+    ]
+}
+
+/// `n` with `effects` and a red stroke of its own.
+fn with_red_stroke(mut n: Node, effects: &[Effect]) -> Node {
+    n.appearance = Appearance { effects: effects.to_vec(), ..red_stroke() }.into();
+    n
+}
+
+/// Outline Stroke on a live object outlines the strokes of the paths that it draws, and not a stroke
+/// of the object's own.
+#[test]
+fn expand_drops_an_own_stroke_that_outline_stroke_does_not_read() {
+    let effects = [effect("path.outlineStroke", json!({}))];
+    for (what, n, commands) in live_objects_of_squares() {
+        for &command in commands {
+            let mut bare = n.clone();
+            bare.appearance.effects.extend_from_slice(&effects);
+            let mut s = holding(vec![with_red_stroke(n.clone(), &effects)], &[100]);
+            let before = render(&s);
+            assert_eq!(differing(&render(&holding(vec![bare], &[100])), &before, 0), 0, "{what}: the canvas does not show the stroke");
+            run(&mut s, command, json!({}));
+            assert_eq!(differing(&before, &render(&s), 32), 0, "{what}: pixels that {command} changed");
+            assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
+        }
+    }
+}
+
+/// With a 3D effect after it, Outline Stroke outlines the object's own stroke, and the faces show that.
+#[test]
+fn expand_keeps_an_own_stroke_that_shapes_the_faces_of_a_3d_effect() {
+    let turn = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let effects = [effect("path.outlineStroke", json!({})), effect("threeD.rotate", turn)];
+    for (what, n, commands) in live_objects_of_squares() {
+        for &command in commands {
+            let mut bare = n.clone();
+            bare.appearance.effects.extend_from_slice(&effects);
+            let mut s = holding(vec![with_red_stroke(n.clone(), &effects)], &[100]);
+            let before = render(&s);
+            assert!(differing(&render(&holding(vec![bare], &[100])), &before, 32) > 100, "{what}: the faces follow the stroke");
+            run(&mut s, command, json!({"fill": false, "stroke": false}));
+            let changed = differing(&before, &render(&s), 32);
+            assert!(changed < 40, "{what}: {command} changed {changed} pixels");
+            assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
+        }
+    }
+}
+
+/// The step between an Intertwine group and a square is one square, also after Expand. Steps between a
+/// group and a square have an object for each member of the group.
+#[test]
+fn a_blend_of_an_intertwine_group_expands_to_the_steps_it_draws() {
+    let steps = || {
+        let key = Node::new(NodeId(110), NodeKind::Intertwine { children: vec![square(111, 20.0, 60.0), square(112, 30.0, 70.0)] });
+        blend(105, vec![Arc::new(key), square(113, 140.0, 60.0)])
+    };
+    let nested = Node::new(NodeId(100), NodeKind::Intertwine { children: vec![Arc::new(steps()), square(114, 20.0, 140.0)] });
+    for (what, n, squares) in [("blend", steps(), 4), ("blend in an Intertwine group", nested, 5)] {
+        let id = n.id.0;
+        let mut s = holding(vec![n], &[id]);
         expand_keeps_look(&mut s, what);
-        assert_eq!(live_objects(&s), (0, 0), "{what}");
+        let mut paths = 0;
+        s.doc().unwrap().doc.walk(|c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        assert_eq!((paths, live_objects(&s)), (squares, (0, 0)), "{what}");
     }
 }
 

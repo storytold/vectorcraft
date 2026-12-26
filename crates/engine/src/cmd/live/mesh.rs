@@ -1790,7 +1790,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
         g.knockout = vectorcraft_doc::Knockout::Off;
     }
-    keep_own_look(n, &mut g);
+    keep_own_look(d, n, &mut g);
     fix_ids(d, &mut g);
     Ok(g)
 }

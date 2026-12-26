@@ -1366,7 +1366,7 @@ fn past_expansion_limit(label: &str) -> EngineError {
 /// own ids, and what the copy records by id (the objects on a path, a connector's ends) names them.
 fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-    super::live::keep_own_look(n, &mut group);
+    super::live::keep_own_look(d, n, &mut group);
     for copy in group.children_mut().into_iter().flatten() {
         *copy = Arc::new(d.reid_with_connectors(copy));
     }
@@ -1521,7 +1521,7 @@ impl<'a> RepeatExpansion<'a> {
         tracked: &mut HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-        super::live::keep_own_look(n, &mut group);
+        super::live::keep_own_look(d, n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }

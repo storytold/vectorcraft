@@ -491,8 +491,8 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself but its visible Pathfinder effects, which
-/// do nothing on an Intertwine group and would combine its art, and the fills and strokes of its own
-/// that none of its effects reads, which it does not draw; the generated art gets ids of its own.
+/// do nothing on an Intertwine group and would combine its art, and the fills and strokes of its own,
+/// which it does not draw ([`super::expand::drop_unused_paint`]); the generated art gets ids of its own.
 /// The objects of the blends that expand in the copies are taken from `left`.
 fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
@@ -504,7 +504,7 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     };
     let children = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
-    super::expand::drop_unused_paint(&mut g);
+    super::expand::drop_unused_paint(d, &mut g);
     g.appearance.effects = g.effects_as_group();
     g.kind = NodeKind::Group { children, clip: false };
     vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));

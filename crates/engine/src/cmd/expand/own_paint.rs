@@ -6,8 +6,8 @@
 //! Before each step of Expand, a selected group whose own paint reaches an object that the step
 //! replaces gets that paint as art among its members, as the canvas draws it
 //! ([`effects::evaluate_container`]). Where it can't be art, the object that the paint reaches stays
-//! as it is. So does a live object with an effect that reads its own fills or strokes
-//! ([`reads_own_paint`]); Expand Appearance, a later step, makes art of it with its effects.
+//! as it is. So does a live object whose own fills or strokes shape the faces of a 3D effect
+//! ([`reader`]); Expand Appearance, a later step, makes art of it with its effects.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -22,11 +22,11 @@ use super::super::edit::selected_roots;
 use super::super::flatten::in_clipping_path;
 use super::super::live::fix_ids;
 use super::super::{EngineError, Result, Session};
-use super::{Expandable, NOTHING_TO_EXPAND, add_warnings, holds_live_effect, is_clipped_repeater, paints_members, reads_own_paint, seeded_here};
+use super::{Expandable, NOTHING_TO_EXPAND, add_warnings, holds_live_effect, is_clipped_repeater, may_read_own_paint, paints_members, seeded_here};
 
 /// The warning for objects that stay live, and Expand's error when nothing else changes.
 pub(super) const LEFT_LIVE: &str = "Expand left some objects live because expanding them would change what a fill or stroke of a group around \
-     them, or an effect of their own, draws";
+     them, or a 3D effect, draws";
 
 /// Whether a step of Expand replaces an object with other art.
 type Replaced<'a> = dyn Fn(&Node) -> bool + 'a;
@@ -42,6 +42,8 @@ pub(in crate::cmd) struct PaintScope {
     reshaped: bool,
     /// The object is a clipping path or in one, where the own fills and strokes of a group add nothing.
     clipping: bool,
+    /// One of them has a 3D effect.
+    solid: bool,
 }
 
 impl PaintScope {
@@ -76,6 +78,7 @@ impl PaintScope {
             shaped: inside && (paints || (own && compound) || (n.visible && self.shaped)),
             reshaped: self.reshaped || reshapes(n),
             clipping: if n.clips() { index == 0 } else { self.clipping },
+            solid: self.solid || three_d(n),
         }
     }
 }
@@ -85,11 +88,14 @@ fn clips_copies(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec))
 }
 
+fn three_d(n: &Node) -> bool {
+    effects::has_solid(n) || effects::has_revolve(n)
+}
+
 /// Has `n` a geometry, 3D or Pathfinder effect? The operation of a compound shape is none.
 fn reshapes(n: &Node) -> bool {
     effects::has_geometry(&n.appearance.effects)
-        || effects::has_solid(n)
-        || effects::has_revolve(n)
+        || three_d(n)
         || (!n.is_compound_shape() && effects::has_pathfinder(n))
 }
 
@@ -162,9 +168,16 @@ fn paint_reaching(d: &Document, n: &mut Node, scope: PaintScope, replaced: &Repl
     changed
 }
 
-/// Is `n` a live object that Expand turns into a group of its art and whose effects read its own paint?
-fn reader(n: &Node) -> bool {
-    is_replaced_live(n) && reads_own_paint(n)
+/// Is `n`, a live object with `scope` that Expand turns into a group of its art, one whose own paint can
+/// shape the faces that a 3D effect on it or around it builds ([`may_read_own_paint`])? Such an effect
+/// builds none from a placed document.
+fn reader(n: &Node, scope: PaintScope) -> bool {
+    is_replaced_live(n) && !is_placed(n) && (scope.solid || three_d(n)) && may_read_own_paint(n)
+}
+
+/// Whether an object in `n`, itself included, is a [`reader`]. `scope` is the scope of `n`.
+fn holds_reader(n: &Node, scope: PaintScope) -> bool {
+    reader(n, scope) || n.children().into_iter().flatten().enumerate().any(|(i, c)| holds_reader(c, scope.child(n, i)))
 }
 
 fn is_replaced_live(n: &Node) -> bool {
@@ -174,7 +187,7 @@ fn is_replaced_live(n: &Node) -> bool {
 /// Add the objects in `n` that have to stay as they are to `kept`: those [`reached`], and each
 /// [`reader`], with the live objects in them.
 fn add_kept(n: &Node, scope: PaintScope, replaced: &Replaced<'_>, kept: &mut HashSet<NodeId>) {
-    if reader(n) || reached(n, scope, replaced) {
+    if reader(n, scope) || reached(n, scope, replaced) {
         kept.insert(n.id);
         n.walk(&mut |c| {
             if is_replaced_live(c) {
@@ -304,9 +317,7 @@ pub(super) fn before_placed(d: &mut Document, roots: &[NodeId], left: &mut usize
 /// Returns those that stay.
 pub(in crate::cmd) fn before_steps(d: &mut Document, n: &mut Node, scope: PaintScope) -> HashSet<NodeId> {
     let none = |_: &Node| false;
-    let mut readers = false;
-    n.walk(&mut |c| readers |= reader(c));
-    if !readers && !finds(n, scope, true, &none) {
+    if !holds_reader(n, scope) && !finds(n, scope, true, &none) {
         return HashSet::new();
     }
     fix_ids(d, n);
@@ -436,16 +447,15 @@ impl Kept {
         Ok(())
     }
 
-    /// Whether a blend of `roots` that expands holds an object that stays, or an Intertwine group whose
-    /// own paint its steps are made of. The blend becomes its steps before the objects in its keys do.
+    /// Whether a blend of `roots` that expands holds an object that stays, or an Intertwine group. Steps
+    /// between a path and a group pair the path with the group's members, and those between a path and an
+    /// Intertwine group do not. So the blend becomes its steps before the objects in its keys expand.
     pub(super) fn in_blend_keys(&self, d: &Document, roots: &[NodeId]) -> bool {
         let mut found = false;
         for blend in roots.iter().filter_map(|id| d.node(*id)) {
             blend.walk(&mut |n| {
                 if self.on && !found && matches!(n.kind, NodeKind::Blend { .. }) && !self.now.contains(&n.id) {
-                    n.walk(&mut |c| {
-                        found |= self.now.contains(&c.id) || (matches!(c.kind, NodeKind::Intertwine { .. }) && !c.appearance.items.is_empty());
-                    });
+                    n.walk(&mut |c| found |= self.now.contains(&c.id) || matches!(c.kind, NodeKind::Intertwine { .. }));
                 }
             });
         }

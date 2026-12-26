@@ -823,7 +823,7 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
-    let mut g = blend_group(n);
+    let mut g = blend_group(d, n);
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
@@ -831,13 +831,13 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
 }
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
-/// ([`Node::take_effects_as_group`]), and without fills and strokes of its own that none of them
-/// reads: a blend does not draw those, and a group paints its members with them. With a visible 3D
-/// effect the group's Knockout Group is Off, so its solids draw as the blend's do ([`builds_solid`]).
-fn blend_group(n: &Node) -> Node {
+/// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
+/// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
+/// so its solids draw as the blend's do ([`builds_solid`]).
+fn blend_group(d: &Document, n: &Node) -> Node {
     let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
     let mut g = n.clone();
-    drop_unused_paint(&mut g);
+    drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
     if builds_solid(n) {
@@ -854,7 +854,7 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 /// The paint of the keys is available for interpolation.
 /// Those in `kept` stay blends. In the art of the others, a group's own paint becomes art where it would
 /// lose the effects of a live object in it, and what has to stay live does ([`before_steps`]).
-/// Without `kept`, both are errors: when a blend's effects read its own paint, and when a group's own paint
+/// Without `kept`, both are errors: when a blend's effects can read its own paint, and when a group's own paint
 /// would lose the effects of what a blend in it holds ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
@@ -903,7 +903,7 @@ fn expand_blend_tree(d: &mut Document, n: &mut Node, left: &mut usize, kept: Opt
         if kept.is_none() {
             discard_own_paint(n)?;
         }
-        *n = blend_group(n);
+        *n = blend_group(d, n);
         // The live objects in the steps become groups too, some before a group around them can paint.
         refuse_painted(kept.is_none() && paints_around_effects(n, false))?;
         if kept.is_some() {

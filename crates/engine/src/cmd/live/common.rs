@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use vectorcraft_doc::Knockout;
 use vectorcraft_render::effects::builds_solid;
 
+use super::super::expand::reads_own_paint;
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
@@ -130,9 +131,14 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
 /// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
 /// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
 /// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
-/// fills or strokes of its own, so the group gets none. With a visible 3D effect of `n` the group's
+/// fills or strokes of its own, so the group gets none, unless the faces that a 3D effect builds from
+/// `n`, an object of `d`, follow them ([`reads_own_paint`]). With a visible 3D effect of `n` the group's
 /// Knockout Group is Off, so its solids draw as those of `n` ([`builds_solid`]).
-pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
+pub(in super::super) fn keep_own_look(d: &Document, n: &Node, g: &mut Node) {
+    if reads_own_paint(d, n) {
+        g.appearance.items = n.appearance.items.clone();
+        g.appearance.contents_index = n.appearance.contents_index;
+    }
     if builds_solid(n) {
         g.knockout = Knockout::Off;
     }
