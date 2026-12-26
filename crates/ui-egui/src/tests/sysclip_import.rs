@@ -305,8 +305,31 @@ fn text_written_at_once_replaces_the_import() {
     let (mut app, board) = app_with_counter(false);
     copy_text(&board, "10 mm");
     import_square(&mut app);
-    app.copy_text_now("10 mm").unwrap();
+    assert_eq!(app.copy_text_now("10 mm"), Ok(true));
     assert_eq!(paste(&mut app), ["10 mm"]);
+}
+
+/// Text a copy button writes while an earlier Copy's formats are still being made stays on the clipboard once they are
+/// ready. A press by injected input and one the clipboard refuses write nothing, and those formats are written.
+#[test]
+fn text_written_at_once_outlives_a_copy_still_being_made() {
+    for (synthetic, refused) in [(false, false), (true, false), (false, true)] {
+        let (mut app, board, hold) = app_with_busy_worker("");
+        copy_rect(&mut app);
+        app.clipboard.set_synthetic(synthetic);
+        refuse_writes(&board, refused);
+        let copied = app.copy_text_now("10 mm");
+        assert_eq!(copied.is_err(), refused);
+        let written = copied == Ok(true);
+        assert_eq!(written, !synthetic && !refused);
+        app.clipboard.set_synthetic(false);
+        refuse_writes(&board, false);
+        drop(hold);
+        background::wait_all(&mut app);
+        let formats = published(&board);
+        assert_eq!(formats.len() == 1 && formats[0].data == b"10 mm", written);
+        assert!(!formats.is_empty());
+    }
 }
 
 /// Text a command copied before the import, not written yet when the import ran, is older.

@@ -552,9 +552,17 @@ For `effect.apply` and `appearance.addEffect`, the rule also checks the keys of 
 
 Apart from the functions that it takes from an `include!` or an import, the rule reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
-`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param` and of `unknown-command`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
 
 The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
+### Commands that do not exist
+
+`s.execute("object.setStrokeWidth", &json!({"width": 0})).ok()` does nothing, because no command has that id: the test passes without the step. With `unwrap()` it fails. The lint also fails on a hit of `unknown-command`, which reports the id. Use the id that a `cmd!(…)` in `crates/engine/src` declares (`stroke.set`). In a test of the refusal, check the error with `unwrap_err()`.
+
+The rule reads the runs that `unlisted-param` reads, and the ones whose error the code drops: `.ok();`, `.unwrap_or_default();`, `let _ = …;`, `_ = …;` and `drop(…);`, also on a call of a function that gives the error to its caller. The id is a literal, also in a local or in an argument that a function of the file gives to `execute`. In the tests of `crates/ui-egui` the rule also reads `app.run("file.save", …)`. That id can also be a command of the app: one that `crates/mcp/src/ui_catalog.rs` lists (`cargo xtask ui-commands` writes that file), or one in `UNLISTED` of `xtask/src/test_lint/unknown_command.rs`.
+
+The rule does not report a run that the test expects to be refused, a run whose result the test reads, a `replay`, the ids of installed plug-ins (`plugin.<plugin>.<command>`), or in `app.run` the ids that panels put together (`ui.<panel>.<command>`, such as `ui.swatches.…`). To run such an id on purpose, write `// test-lint: allow unknown-command <reason>` on the line above it. `cargo xtask command-params` reports each hit of the workspace, because a renamed command can break a test that the change does not touch.
 
 ### Waits and memory bounds
 
@@ -703,6 +711,15 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
   engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
+  `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
+  `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that
+  only reads goes in `crates/eps-read`.
+- The readers of image files and foreign drawings (PSD, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA,
+  Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity) are in `crates/import`, and a test that needs
+  no session goes beside its reader there. The engine's own tests that open or place such a file stay
+  in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
+  `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
