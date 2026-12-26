@@ -938,8 +938,14 @@ impl SavedPdfPresets {
     /// Takes back this session's changes since the snapshot, the last one first. The file of one that
     /// another change followed stays as it is, and the change that followed now starts from what came
     /// before the one taken back. A file that another program or process changed since stays too; one
-    /// that it changes while this runs can be replaced, as by any save.
+    /// that it changes while this runs can be replaced, as by any save. A deleted link comes back as a
+    /// file with its content, and the file a link leads to stays as the batch saved it.
     pub(crate) fn restore(self) {
+        // The batch can have failed because it was canceled, which would stop these writes too.
+        vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), None, || self.restore_files());
+    }
+
+    fn restore_files(self) {
         let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let first = journal.changes.partition_point(|(number, _, _)| *number <= self.last);
         for i in (first..journal.changes.len()).rev() {
@@ -988,13 +994,17 @@ impl Drop for SavedPdfPresets {
     }
 }
 
-/// The bytes of `dir/file`, `None` when it isn't there. An error (not a plain file, or larger than
-/// [`MAX_PRESET_FILE`]) is logged.
-fn preset_before(dir: &Path, file: &str) -> Result<Option<Vec<u8>>, String> {
+/// The bytes of `dir/file`, `None` when it isn't there. With `linked`, a link is read as
+/// [`load_presets`] reads it. An error (not a plain file, or larger than [`MAX_PRESET_FILE`]) is
+/// logged.
+fn preset_before(dir: &Path, file: &str, linked: bool) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(file);
     let read = match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
+        Ok(_) if linked => {
+            open_regular_for_read(&path).map_err(|e| e.to_string()).and_then(|file| read_opened_capped(file, MAX_PRESET_FILE)).map(Some)
+        }
         Ok(_) => read_capped_plain(&path, MAX_PRESET_FILE).map(Some),
     };
     read.inspect_err(|e| log::warn!("can't read {}: {e}", path.display()))
@@ -1124,7 +1134,7 @@ impl PdfPresetChange {
 /// change goes to the journal while any session keeps a [`SavedPdfPresets`]. A file that can't be read
 /// counts as none there: the store holds no preset in it.
 fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
-    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
+    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file, true).unwrap_or_default());
     let saved = match &after {
         Some(bytes) => put(dir, &file, bytes),
         None => take(dir, &file),
@@ -1146,7 +1156,7 @@ fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal:
 /// Names equal in any case get file names that differ only in case. A file system that ignores case
 /// holds them as one file, which removing the old name would delete.
 fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
-    let Ok(Some(before)) = preset_before(dir, old) else {
+    let Ok(Some(before)) = preset_before(dir, old, false) else {
         change_preset_file(dir, file, Some(bytes), journal, setter);
         return;
     };
@@ -1159,7 +1169,7 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         // one than `old`.
         let original = if let [name] = names.as_slice() { name.clone() } else { old.to_string() };
         if original != file {
-            let replaced = if names.contains(&file) { preset_before(dir, &file).unwrap_or_default() } else { None };
+            let replaced = if names.contains(&file) { preset_before(dir, &file, true).unwrap_or_default() } else { None };
             moved_from = Some((original, replaced));
         }
     }

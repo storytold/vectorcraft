@@ -770,6 +770,50 @@ fn a_preset_too_large_for_the_store_is_refused() {
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
 
+/// A batch that failed because it was canceled still has its preset files put back.
+#[test]
+fn a_canceled_batch_puts_the_preset_files_back() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let root = fresh_dir("rollback-canceled");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let original = std::fs::read(&path).unwrap();
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "changed");
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+
+    let token = CancelToken::new();
+    token.cancel();
+    scope(&token, None, || saved.restore(&mut a));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+/// A preset kept in the store as a link to its file is there again after a batch that saved and deleted
+/// it fails.
+#[cfg(unix)]
+#[test]
+fn a_linked_preset_comes_back_with_its_batch() {
+    let root = fresh_dir("rollback-linked-preset");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let (path, target) = (dir.join(format!("{}.vcpdfpresets", file_stem("Proof"))), root.join("proof.json"));
+    let original = std::fs::read(&path).unwrap();
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "changed");
+    a.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+    assert!(!path.exists());
+    saved.restore(&mut a);
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
 /// A failed batch that saved a preset over a file the store can't read leaves no preset there.
 #[test]
 fn a_preset_saved_over_an_unreadable_file_goes_with_its_batch() {
