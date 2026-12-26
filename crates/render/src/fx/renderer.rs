@@ -1730,7 +1730,7 @@ impl Renderer {
                     .appearance
                     .items
                     .iter()
-                    .find(|i| effects::paints(i))
+                    .find(|i| effects::draws(i))
                     .is_some_and(|i| super::bounds::item_raster(rows, i).iter().any(RasterFx::is_below))
             {
                 self.draw_node(ctx, f, rows, true);

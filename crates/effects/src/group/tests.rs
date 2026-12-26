@@ -1553,9 +1553,10 @@ fn taking_a_paths_rows_apart_keeps_unpainted_open_outlines_and_effect_only_strok
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
     let stroke = look.stroke_mut().unwrap();
     stroke.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
-    assert!(makes_piece(&look.items[0]));
+    // The stroke is above the fill.
+    assert!(makes_piece(&look.items[1]));
     look.stroke_mut().unwrap().effects.clear();
-    assert!(!makes_piece(&look.items[0]));
+    assert!(!makes_piece(&look.items[1]));
 }
 
 /// A member inside a plain group inside the group takes its own effects first too.
