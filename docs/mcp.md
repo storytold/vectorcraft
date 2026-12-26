@@ -216,7 +216,18 @@ filled area after rounding to font units.
    visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
-4. Enter optional kerning pairs such as `AV -60, To -30` on the **Kerning** tab.
+4. Choose **Auto Space and Kern** on the **Kerning** tab to space and kern the
+   whole font in one step. **Margin on each side** sets the space around each
+   glyph. A glyph with custom metrics keeps them. Combining marks, right-to-left
+   characters, Han, kana, Hangul, private-use characters and the underscore get no
+   automatic pairs; enter the pairs that they need yourself. Glyphs on `glyph:`
+   artboards take the margin and get no pairs. The run shows its
+   progress and has a **Cancel** button. Pairs that you added, changed or deleted
+   stay that way in the next run unless you turn off **Keep pairs set by hand**.
+   If a run left pairs, its own or those set by hand, and you then clear the
+   whole list, the next run starts over and can make the deleted pairs again.
+   One undo step takes the result back.
+   You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
    wait when jobs run on worker threads. A drag in progress is drawn when it ends.
@@ -3670,7 +3681,9 @@ name of the file its type was opened from when its family and style don't give t
 family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
 encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
-names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
+burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
@@ -19433,7 +19446,8 @@ and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
-dark pixels before the document's color model and background are applied.
+dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
+uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
 When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
 they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
@@ -19444,6 +19458,18 @@ Transform), for type and
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
+On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
+image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
+list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
+listed after its last other geometry effect, such as Offset Path, come after the effects of its fills and strokes, so
+they move that image too, with the reference point they have on the object. The object's geometry effects up to that
+one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
+effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
+4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
+outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
+each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
+has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
+image, a symbol instance, a group or a layer makes its image of the moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
@@ -19706,7 +19732,12 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
-are left out.
+are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
+adds no tab, and one that `\clvmrg` merges into the cell above it, which has the same edges, is blank. What such a cell
+holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
+numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
+cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
+cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
@@ -19714,6 +19745,13 @@ the font table names with `\cpg` or `\fcharset`, or else in the document's (`\an
 no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
 Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
 437.
+The number or bullet of a paragraph in a list places as a Word document's does (below). It comes from the
+file's list tables (`\ls`), else from the paragraph's `\pn`, counted on from the number in `\pntext`, else from the text in
+`\listtext` or `\pntext`, which places whole, without its hidden characters and line-end codes, and with the tab after it
+going to a hanging paragraph's left indent; `warnings` names what was changed in list markers and says when list
+definitions past 16 MiB of them were not read. The lists of the text, of the footnotes and of the endnotes count apart.
+The list tables are not used in headers and footers, so a marker there comes from the paragraph's `\pn`, `\listtext` or
+`\pntext`. A file whose list markers take more than 4 MB is refused.
 The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
 placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
 are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
@@ -19782,8 +19820,8 @@ whose settings part can't be read is placed too, with a warning when a section h
 which then have none of their own, and one when the document has a page background other than plain white, which its
 pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
-each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
-`format: "docx"`.
+each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
+answers `format: "docx"`.
 
 A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
 names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
@@ -21891,11 +21929,20 @@ Patterns off, the copies are one solid. One Transform makes at most 64 such soli
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
 an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
-paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on art that one of these effects moves, on type that any effect reshapes before the 3D
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
+A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D
+effect leave it, so each copy of a Transform effect with one is a solid of its own, within the same limits. The texture
+shows the gradient as it is drawn on that flat art. On art that a clipping path cuts, they follow the outline of the
+whole art. They are exported in one color when an effect other than a move, a turn or an even scale reshapes art after a
+clipping path cuts it, for a contour gradient on the characters of stretched or sheared type, and when the outline of a
+contour gradient is too complex to draw. The outlines that these gradients follow take at most 262,144 straight lines in
+one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
+counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
+profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
+exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color, the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
@@ -22869,6 +22916,23 @@ from the top down while they hold and make at most 500,000 objects and anchors t
 of all of the object. These limits are VectorCraft's own. The box that the members share can be larger than the overlap,
 so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
+
+The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
+to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
+outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
+the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
+its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
+with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
+whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
+a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
 
 ### Vertical alignment
 

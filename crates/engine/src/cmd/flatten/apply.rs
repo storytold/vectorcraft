@@ -4618,7 +4618,10 @@ fn outline_kept(
                     outlined => outlined,
                 };
                 match outlined {
-                    Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
+                    Ok((Some(mut new), _)) => {
+                        new.take_text_wrap(l);
+                        put(d, l.id, new, &mut root)?;
+                    }
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
                     // A shape hidden, clipped out or outside the output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
