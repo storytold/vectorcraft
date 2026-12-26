@@ -1091,35 +1091,45 @@ fn the_gradient_of_copied_type_stays_on_each_copy() {
     }
 }
 
-/// A Warp moves the gradients of marked and unmarked type outlines with their own paths.
 #[test]
-fn gradients_of_marked_and_unmarked_type_outlines_follow_warp() {
+fn warp_gradients_follow_group_bounds_until_all_painted_outlines_are_marked() {
     let boxes = [Rect::new(0.0, 0.0, 20.0, 30.0), Rect::new(150.0, 0.0, 180.0, 30.0)];
-    let children = boxes
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let Paint::Gradient(mut g) = red_to_blue() else { panic!("no gradient") };
-            g.pin(b);
-            let ap = Appearance::basic(Paint::Gradient(g), Paint::None, 0.0);
-            let mut path = Node::path(NodeId(37 + i as u64), shapes::rectangle(b), ap);
-            path.extras_mut().type_outlines = i == 0;
-            Arc::new(path)
-        })
-        .collect();
-    let mut art = Node::group(NodeId(39), children);
-    art.extras_mut().type_outlines = true;
     let warp = crate::new_effect("warp.arc", &json!({"bend": 40})).unwrap();
-    crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), None);
+    let fractions = |p: Point, b: Rect| ((p.x - b.x0) / b.width(), (p.y - b.y0) / b.height());
+    for both_marked in [false, true] {
+        let children = boxes
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let ap = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+                let mut path = Node::path(NodeId(37 + i as u64), shapes::rectangle(b), ap);
+                path.appearance.pin_gradients(b);
+                path.extras_mut().type_outlines = i == 0 || both_marked;
+                Arc::new(path)
+            })
+            .collect();
+        let mut art = Node::group(NodeId(39), children);
+        art.extras_mut().type_outlines = true;
+        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), None);
 
-    let children = art.children().unwrap();
-    assert_eq!(children.len(), boxes.len());
-    for (path, before) in children.iter().zip(boxes) {
-        let after = path.path_data().unwrap().bounds().unwrap();
-        let Some(Paint::Gradient(g)) = path.appearance.items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
-        let (got, want) = (g.geom.unwrap(), fitted(after).unwrap());
-        assert!(!same_place(g.geom, fitted(before)), "{got:?} stayed in place");
-        assert!(got.start.distance(want.start) < 1e-9 && got.end.distance(want.end) < 1e-9, "{got:?} on {after:?}");
+        let children = art.children().unwrap();
+        assert_eq!(children.len(), boxes.len());
+        let warped = [0, 1].map(|i| children[i].path_data().unwrap().bounds().unwrap());
+        for (i, path) in children.iter().enumerate() {
+            let Some(Paint::Gradient(g)) = path.appearance.items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+            let (original, got) = (fitted(boxes[i]).unwrap(), g.geom.unwrap());
+            assert!(original.start.distance(got.start) > 1e-9 || original.end.distance(got.end) > 1e-9, "{got:?} stayed in place");
+            if both_marked {
+                let want = fitted(warped[i]).unwrap();
+                assert!(got.start.distance(want.start) < 1e-9 && got.end.distance(want.end) < 1e-9, "{got:?} on {:?}", warped[i]);
+            } else {
+                let (before, after) = (boxes[0].union(boxes[1]), warped[0].union(warped[1]));
+                for (p, q) in [(original.start, got.start), (original.end, got.end)] {
+                    let ((x, y), (u, v)) = (fractions(p, before), fractions(q, after));
+                    assert!((x - u).abs() <= 1e-9 && (y - v).abs() <= 1e-9, "{p:?} in {before:?}, {q:?} in {after:?}");
+                }
+            }
+        }
     }
 }
 

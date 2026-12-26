@@ -8468,10 +8468,12 @@ fn is_type_outlines(n: &Node) -> bool {
     n.extras().type_outlines && matches!(n.kind, NodeKind::Group { .. })
 }
 
-/// Does a fill or stroke of `n`, or of an object under it, hold a gradient?
+/// Does a fill or stroke of `n`, or of an object under it outside the inline graphics, hold a gradient?
 fn holds_gradient(n: &Node) -> bool {
     let ap = &n.appearance;
-    ap.has_positioned_gradient() || ap.has_unplaced_gradient() || n.children().into_iter().flatten().any(|c| holds_gradient(c))
+    ap.has_positioned_gradient()
+        || ap.has_unplaced_gradient()
+        || n.children().into_iter().flatten().any(|c| !is_inline_graphic(c) && holds_gradient(c))
 }
 
 /// `n` with the letters of each group of type's outlines that holds them in one path marked as type's
@@ -8514,15 +8516,15 @@ pub(crate) fn mark_lone_letters(n: &Node) -> Option<Node> {
     marked(n, false)
 }
 
-/// Does `n`, a group of type's outlines, hold copies of the type with marks of their own
-/// ([`copy_art`], [`mark_lone_letters`])? Its inline graphics are not looked into.
+/// Does `n` hold type copies? It must have at least one gradient-bearing child, and each
+/// must be marked ([`copy_art`], [`mark_lone_letters`]) or hold type copies. Skip inline graphics.
 fn holds_type_copies(n: &Node) -> bool {
-    n.children().into_iter().flatten().any(|c| !is_inline_graphic(c) && (c.extras().type_outlines || holds_type_copies(c)))
+    let mut painted = n.children().into_iter().flatten().filter(|c| !is_inline_graphic(c) && holds_gradient(c)).peekable();
+    painted.peek().is_some() && painted.all(|c| c.extras().type_outlines || holds_type_copies(c))
 }
 
-/// Run `f` on the art whose bounds the placed gradients of `n`, a group of type's outlines, follow, in
-/// order: `n` itself, or when it holds copies of the type with marks of their own
-/// ([`holds_type_copies`]), each copy and each object beside them. Inline graphics are skipped.
+/// Run `f` on `n` if its gradients follow the whole group's bounds. If it [`holds_type_copies`],
+/// visit each child in order instead. Skip inline graphics.
 fn each_letters<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     if holds_type_copies(n) {
         for c in n.children().into_iter().flatten().filter(|c| !is_inline_graphic(c)) {
