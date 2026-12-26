@@ -30,6 +30,13 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
+//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
+//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
+//!   own. Other fills and strokes, those of type that a reader would set differently and all of
+//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -66,11 +73,18 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted, and `isolated` when an isolated group keeps the art from blending with the
+//!   rectangle that stands for them). A mask's filter that only makes its art white (how cairo
+//!   writes a group's opacity) becomes white art. A group our export marked as a knockout group is
+//!   one again, without the groups that draw its elements through masks (`knockout` in the same
+//!   attribute), unless another app changed the file. Nested clip paths (`<clipPath clip-path>`) are
+//!   clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
@@ -117,7 +131,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
@@ -256,7 +270,7 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
 }
@@ -287,6 +301,12 @@ pub struct ExportOptions {
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -339,10 +359,13 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
     /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses.
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -356,6 +379,7 @@ impl Default for ExportOptions {
         Self {
             editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,
@@ -453,6 +477,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),
@@ -473,9 +501,14 @@ pub enum SvgError {
     #[error("the SVG's styles expand to more than {0} MB")]
     StylesTooLarge(usize),
     /// Matching the style sheets' selectors against the elements the SVG expands to, `<use>`
-    /// copies and SVG images included, takes more tests than the reader allows.
+    /// copies and SVG images included, takes more tests than the reader allows. The rules that later
+    /// style sheets put in order again count as tests too.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -660,16 +693,16 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
 
 pub use glyph::glyph_art;
 pub use import::{
-    MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES, max_elements,
+    DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -707,14 +740,48 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
+    import_noting_placeholders(svg, opts, ids, sizing).map(|r| (r.document, r.warnings, r.found))
+}
+
+/// [`import_finding_with_sizing`], also returning the placeholders the document shows for linked
+/// images that weren't read, so a caller that reads their files itself can take their warnings back.
+pub fn import_noting_placeholders(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
     vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+}
+
+/// What [`import_noting_placeholders`] makes of an SVG.
+#[derive(Debug)]
+pub struct Imported {
+    /// The document the SVG holds.
+    pub document: Document,
+    /// Notes about unsupported or approximated features, those of `placeholders` included.
+    pub warnings: Vec<String>,
+    /// The objects made of the elements looked for.
+    pub found: Found,
+    /// The placeholders the document shows, one for each href that names an unread file.
+    pub placeholders: Vec<LinkPlaceholder>,
+}
+
+/// A placeholder an imported document shows for a linked image that wasn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlaceholder {
+    /// The key of the placeholder in [`Document::images`]. Hrefs that name one file share it.
+    pub key: String,
+    /// Its warning, as [`Imported::warnings`] has it.
+    pub warning: String,
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.
 pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 
 /// Reads a linked file: its bytes and the link to it (absolute path, size, time and hash), or
-/// `None` when there is no readable file at the (absolute) path.
+/// `None` when there is no readable file at the (absolute) path. A file larger than the caller reads
+/// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
 /// How [`import_with`] reads the files an SVG's `<image>` elements link to.

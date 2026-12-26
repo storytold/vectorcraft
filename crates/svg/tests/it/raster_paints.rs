@@ -100,7 +100,8 @@ fn a_freeform_fill_is_an_image_clipped_to_the_shape() {
 
 #[test]
 fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
-    for align in [StrokeAlign::Center, StrokeAlign::Inside] {
+    // An outside stroke's outer half lies past the box the gradient is placed on.
+    for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
         let shape = shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 120.0));
         let mut ap = Appearance::basic(Paint::solid(Color::WHITE), freeform(), 16.0);
         if let Some(AppearanceItem::Stroke(s)) = ap.items.get_mut(1) {
@@ -124,6 +125,30 @@ fn a_freeform_stroke_is_an_image_clipped_to_the_stroke_outline() {
         assert_eq!(clip, region.subpaths.iter().map(|s| s.anchors.len()).collect::<Vec<_>>(), "{align:?}: {svg}");
         assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
     }
+}
+
+/// A centered stroke's miter reaches past the box a freeform gradient is placed on (the path's box
+/// grown by half the weight): the image covers the tip in the colors the canvas gives it, those at
+/// the box's edge, also when a point lies past the box.
+#[test]
+fn a_freeform_stroke_is_painted_to_the_tip_of_its_miter() {
+    let p = |y, c| FreeformPoint::new(Point::new(100.0, y), c);
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    g.freeform = Some(Freeform { points: vec![p(20.0, Color::rgb(0.0, 1.0, 0.0)), p(60.0, Color::rgb(1.0, 0.0, 0.0))], ..Default::default() });
+    let mut ap = Appearance::basic(Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+    for item in &mut ap.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.miter_limit = 10.0;
+        }
+    }
+    // The miter's tip runs up to y 23.5 and the gradient's box starts at y 36, so row 30 of pixel
+    // column 100 is inside the tip and past the box.
+    let peak = craft_geom::SubPath::polyline(&[Point::new(85.0, 100.0), Point::new(100.0, 40.0), Point::new(115.0, 100.0)], false);
+    let d = doc_with(Node::path(NodeId(0), craft_geom::PathData::single(peak), ap));
+    let back = import(&export_full(&d, &ExportOptions::default(), None).svg).unwrap();
+    let (want, got) = (render_artboard(&d).over_white(100, 30), render_artboard(&back).over_white(100, 30));
+    assert!(want[2] < 40, "the canvas paints the tip: {want:?}");
+    assert!(want.iter().zip(got).all(|(w, g)| w.abs_diff(g) <= 16), "{got:?} vs {want:?}");
 }
 
 /// An outside stroke paints the hole of an even-odd path. When the hole is too narrow for the clean

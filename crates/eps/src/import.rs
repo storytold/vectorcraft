@@ -40,6 +40,7 @@ mod ate;
 mod cid;
 mod data;
 mod file_fonts;
+mod font_info;
 mod graphics;
 mod interp;
 mod lex;
@@ -57,6 +58,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cid;
 #[cfg(test)]
+mod tests_color_spaces;
+#[cfg(test)]
 mod tests_composite;
 #[cfg(test)]
 mod tests_fontnames;
@@ -66,6 +69,8 @@ mod tests_generators;
 mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;
+#[cfg(test)]
+mod tests_memory;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
@@ -79,36 +84,39 @@ mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
+pub(crate) use ai::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
-pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
+pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, MAX_COPY_CHECKS, PAINTED_VISITS};
 pub(crate) use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
-    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
-    MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, MAX_TYPED_BLENDS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept,
-    envelope_outline, envelope_upright, holds_type, mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern,
-    pathfinder_command, read_brush_object, read_parsed_style, read_style_list, same_steps_scaled, symbol_art_member, texts_in, turn_brush_art_over,
-    type_as_read, warp_number, wrapped_around,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
+    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,
+    MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED,
+    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, designs_read_within,
+    envelope_outline, envelope_upright, holds_type, image_draws_as, last_copy_shows, mesh_reads, parse_art_style, parsed_moves_with,
+    parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style, read_style_list, same_steps_scaled,
+    symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
-    record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
+    MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
+    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -133,6 +141,8 @@ pub struct Imported {
     pub warnings: Vec<String>,
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
+    /// The strokes of the outlines of lines on the file's page ([`Out::line_strokes`]).
+    pub(crate) line_strokes: HashMap<NodeId, Arc<Node>>,
 }
 
 /// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
@@ -223,6 +233,7 @@ impl Dsc {
 /// and leaves the error's name out.
 pub const POSTSCRIPT_ERRORS: &[(&str, &str)] = &[
     ("dictstackunderflow", "the program ends a dictionary it didn't begin"),
+    ("invalidaccess", "the program writes into a string that is read-only"),
     ("invalidfileaccess", "the program opens a file, which the reader can't do"),
     ("invalidrestore", "the program restores a saved state that was already restored"),
     ("ioerror", "data the program reads is damaged or cut short, or the program asks for a position in a file that has none"),
@@ -402,6 +413,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
+    it.own_file = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let fault = it.fault.take();
@@ -418,7 +430,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
 fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
-        return Ok(Box::new(Imported { document: p.document, warnings, preview: true }));
+        return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
     if !ran.out.drawn.is_empty() {
         ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
@@ -462,7 +474,9 @@ pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when
-/// most process colours were.
+/// most process colours were. An ink with the name of a default swatch takes that swatch's place, as
+/// a named color of an Illustrator file does, so it keeps its name and its plate. None and
+/// Registration, which are reserved, keep theirs.
 fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     let mut doc = out.doc;
     if out.cmyk > out.rgb {
@@ -472,19 +486,28 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     }
     // `taken` holds the names `Document::swatch` finds: each swatch's name, and Registration.
     let mut taken: HashSet<String> = doc.swatches_iter().map(|s| s.name.clone()).chain([REGISTRATION.to_string()]).collect();
+    // The default swatches no ink has taken the place of yet.
+    let mut defaults: HashSet<String> = doc.swatches_iter().filter(|s| !s.is_reserved()).map(|s| s.name.clone()).collect();
     for (name, color) in out.spots {
-        if taken.insert(name.clone()) {
-            doc.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
+        let default = defaults.remove(&name);
+        let swatch = Swatch { name, paint: Paint::solid(color), global: true, spot: true };
+        if taken.insert(swatch.name.clone()) {
+            doc.swatches.push(swatch);
+        } else if default && let Some(place) = doc.swatch_mut(&swatch.name) {
+            *place = swatch;
         }
     }
-    // Tiling patterns are pattern swatches.
-    for name in doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>() {
-        if taken.insert(name.clone()) {
-            doc.swatches.push(Swatch { paint: Paint::Pattern { pattern: name.clone(), xf: Affine::IDENTITY }, name, global: false, spot: false });
+    // Tiling patterns are pattern swatches, numbered when an ink has the pattern's name.
+    drop(taken);
+    if !doc.patterns.is_empty() {
+        let mut names = doc.free_swatch_names();
+        for pattern in doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>() {
+            let name = names.take(&pattern);
+            doc.swatches.push(Swatch { name, paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, global: false, spot: false });
         }
     }
     doc.layers = layers;
     let mut warnings = out.warnings;
     doc.limit_depth_noting(&mut warnings);
-    Imported { document: doc, warnings, preview: false }
+    Imported { document: doc, warnings, preview: false, line_strokes: out.line_strokes }
 }

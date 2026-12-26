@@ -101,6 +101,20 @@ const KEPT: &str = r#"{"justify": "Left", "left_indent": 0.0, "space_before": 7.
     "mojikumi": "lineEndHalf", "list": {"bullet": "dash"}, "hyphenation": {"words_longer_than": 5, "after_first": 3, "before_last": 3,
     "hyphen_limit": 0, "zone": 0.0, "capitalized": true}}"#;
 
+/// OK in Paragraph Style Options, which shows paragraph attributes, keeps the character attributes
+/// the style gives.
+#[test]
+fn an_edit_keeps_the_styles_character_attributes() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "left_indent", json!("12 pt"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, "Body")["left_indent"], json!(12.0));
+    let chars = app.session.doc().unwrap().doc.para_styles[0].char_attrs.clone();
+    assert_eq!(Value::Object(chars), json!({"size": 24.0}));
+}
+
 /// Paragraph Style Options opens on a style's attributes: an attribute the style sets, a default
 /// value included, fills its field, one it leaves out is empty or unset. OK with nothing changed
 /// keeps every attribute, those no section shows and a distance finer than its field shows
