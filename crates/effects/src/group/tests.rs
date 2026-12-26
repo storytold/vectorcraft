@@ -6216,7 +6216,7 @@ fn a_groups_faded_fill_is_one_layer_unless_it_has_a_white_background() {
         let art = evaluate_container(None, &g).unwrap();
         let row = art.children().unwrap().last().unwrap();
         assert_eq!(row.opacity, layer, "{what}");
-        let [a, b] = row.children().unwrap() else { panic!("{what}: two shapes: {row:?}") };
+        let [a, b] = row.children().unwrap().as_slice() else { panic!("{what}: two shapes: {row:?}") };
         for shape in [a, b] {
             assert_eq!(shape.appearance.items[0].opacity(), each, "{what}");
         }

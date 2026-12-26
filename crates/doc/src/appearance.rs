@@ -84,10 +84,10 @@ impl AppearanceItem {
     }
     /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
     /// without painted input ([`Effect::paints_without_input`]), as those of a stroke of no weight have
-    /// to, with an outline that has no area ([`effects_paint_without_input`]). Every SVG filter counts
-    /// as one that can be read.
+    /// to, with an outline that has no area ([`effects_paint_without_input`]). An SVG filter must
+    /// have XML with a plausible opening filter tag. The effect evaluator validates the XML.
     pub fn paints_without_input(&self) -> bool {
-        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), false, |_| true)
+        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), false, has_plausible_filter_xml)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -102,6 +102,22 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => &mut s.overprint,
         }
     }
+}
+
+fn has_plausible_filter_xml(effect: &Effect) -> bool {
+    effect.id != Appearance::SVG_FILTER
+        || effect.params.get("xml").and_then(serde_json::Value::as_str).is_some_and(|xml| {
+            if xml.len() > crate::SvgFilter::MAX_XML {
+                return false;
+            }
+            xml.split('<').skip(1).any(|tag| {
+                let Some((name, _)) = tag.split_once(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')) else { return false };
+                name == "filter"
+                    || name
+                        .split_once(':')
+                        .is_some_and(|(prefix, local)| local == "filter" && !prefix.is_empty() && !prefix.starts_with(['!', '?']))
+            })
+        })
 }
 
 /// Whether the visible ones of `effects`, applied in their order to art without pixels, leave pixels

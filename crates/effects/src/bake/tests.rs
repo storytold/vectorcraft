@@ -612,6 +612,30 @@ fn a_baked_stroke_keeps_its_raster_effects() {
 }
 
 #[test]
+fn expand_keeps_transparency_on_the_row_for_a_drawn_bitmap() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut doc = Document::new(100.0, 100.0);
+    let limit = vectorcraft_doc::appearance::MAX_RASTERIZE;
+    let transparency = (0.4, vectorcraft_doc::color::BlendMode::Multiply);
+    for (following, drawn) in [(limit - 1, true), (limit, false)] {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = transparency;
+        fill.effects = vec![fx("rasterize", json!({"colorModel": "bitmap", "background": "transparent"}))];
+        fill.effects.extend(std::iter::repeat_n(fx("rasterize", json!({})), following));
+        let expanded = expand_leaf(&mut doc, &n, &mut |_, _, _, _| None).unwrap();
+        let [piece, _] = expanded.children().unwrap().as_slice() else { panic!("expanded fill and stroke") };
+        let row = &piece.appearance.items[0];
+        if drawn {
+            assert!(piece.has_default_transparency());
+            assert_eq!((row.opacity(), row.blend()), transparency);
+        } else {
+            assert_eq!((piece.opacity, piece.blend), transparency);
+            assert_eq!((row.opacity(), row.blend()), (1.0, Default::default()));
+        }
+    }
+}
+
+#[test]
 fn a_baked_stroke_leaves_dither_behind() {
     // Strokes ignore dither, so the filled outline goes without it and looks as the stroke did.
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());

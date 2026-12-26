@@ -136,6 +136,24 @@ fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
     }
 }
 
+#[test]
+fn a_weightless_strokes_svg_filter_needs_plausible_xml_to_paint() {
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    let filter = r#"<filter id="f"><feFlood/></filter>"#;
+    let padding = crate::SvgFilter::MAX_XML - filter.len();
+    for (params, paints) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"xml": "<filtering/>"}), false),
+        (serde_json::json!({"xml": filter}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding + 1))}), false),
+    ] {
+        appearance.stroke_mut().unwrap().effects = vec![Effect { id: Appearance::SVG_FILTER.into(), params, visible: true }];
+        assert_eq!(appearance.items.iter().any(AppearanceItem::paints_without_input), paints);
+        assert_eq!(appearance.paints_members(), paints);
+    }
+}
+
 /// With an outline that has an area, Create Clipping Mask keeps the white image inside it, and
 /// without one nothing is left. An effect that is not read paints nothing.
 #[test]

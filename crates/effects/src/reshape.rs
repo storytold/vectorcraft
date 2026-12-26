@@ -980,8 +980,20 @@ fn takes_row_effects(item: &AppearanceItem, fx: &[Effect]) -> bool {
     if crate::draws(item) {
         return true;
     }
-    if !item.visible() || item.paint().is_none() || !fx.iter().any(Effect::paints_without_input) {
+    if !item.visible() || item.paint().is_none() {
         return false;
+    }
+    // Incoming effects can paint without input or push a Rasterize past the limit and let an
+    // existing effect paint without input.
+    if !fx.iter().any(Effect::paints_without_input) {
+        let rasterizes = |effects: &[Effect]| effects.iter().filter(|e| e.visible && e.id == crate::RASTERIZE).count();
+        let incoming = rasterizes(fx);
+        if incoming == 0
+            || incoming + rasterizes(item.effects()) <= vectorcraft_doc::appearance::MAX_RASTERIZE
+            || !item.effects().iter().any(Effect::paints_without_input)
+        {
+            return false;
+        }
     }
     let mut with = item.clone();
     with.effects_mut().extend_from_slice(fx);
@@ -11306,6 +11318,29 @@ mod copy_measure_tests {
 #[cfg(test)]
 mod row_effect_transfer_tests {
     use super::*;
+
+    #[test]
+    fn an_instances_rasterize_effects_can_push_out_a_mask_that_empties_a_stroke() {
+        use serde_json::json;
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        appearance.stroke_mut().unwrap().effects = vec![
+            effect(crate::SVG_FILTER, json!({"xml": r#"<filter id="f"><feFlood flood-color="red"/></filter>"#})),
+            effect(crate::RASTERIZE, json!({"clippingMask": true})),
+        ];
+        let mut art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), appearance);
+        assert!(!art.appearance.items.iter().any(crate::draws));
+
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::None, 0.0);
+        stroke.effects = vec![effect(crate::RASTERIZE, json!({})); vectorcraft_doc::appearance::MAX_RASTERIZE];
+        instance.appearance.items.push(AppearanceItem::Stroke(stroke));
+        add_instance_row_effects(None, &instance, &mut art);
+
+        assert!(art.appearance.items.iter().any(crate::draws));
+    }
 
     #[test]
     fn pattern_row_geometry_respects_transform_order() {
