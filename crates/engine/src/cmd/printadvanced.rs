@@ -93,10 +93,11 @@ pub(crate) struct PreparedNotes {
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
-/// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
-/// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
-/// the printed sheets, and the one on type and strokes the preset's outline options leave there.
-/// When the sheets can't be laid out, a decode failure or such art anywhere counts.
+/// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
+/// missing from an image made by Print as Bitmap or the flattener, the type and strokes the preset's
+/// outline options leave, and what the flattener did to art that nests too deep in placed files.
+/// These notes use the final sheet areas when available. When the sheets cannot be laid out, losses
+/// anywhere in the art count.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -143,8 +144,8 @@ pub(crate) fn prepare_noting(
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image, and art that stays live, are then checked
-    // again on the new sheets.
+    // bounds, which flattening can change: a damaged image, art that stays live and art nested too
+    // deep are then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
     // See-through images over bare paper are not flattened, and neither is a pattern fill that is
@@ -169,7 +170,8 @@ pub(crate) fn prepare_noting(
             (None, None) => true,
             _ => false,
         };
-        if !same_sheets && (notes.undecoded_anywhere || notes.live_anywhere) {
+        if !same_sheets && (notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere) {
+            // Recheck all the losses in one flattening using the new sheet areas.
             notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1;
         }
     }
@@ -177,6 +179,7 @@ pub(crate) fn prepare_noting(
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
+    output.losses.extend(notes.nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 

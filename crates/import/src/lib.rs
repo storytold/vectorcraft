@@ -1,0 +1,70 @@
+//! The readers of files other apps write that need no session: a file's bytes become an image, art or
+//! a document. `vectorcraft-engine`'s Open, Place and Links commands call them and re-export the
+//! modules that other crates use (`vectorcraft_engine::cmd::fileio`).
+//!
+//! - `load`: an image file as an image a document keeps, in the formats its `reads_kind` lists.
+//! - `psdread`: PSD and PSB files' merged image; `psdlayers`, `psdvector`, `psdcomps` and
+//!   `psdslices`: their layers, vector masks, layer comps and slices.
+//! - `pcraftread`: `.pcraft` documents as one image.
+//! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
+//!   each.
+//! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
+//! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
+//! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with 32-bit
+//!   coordinates.
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
+pub mod affinity;
+#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
+mod avifbox;
+pub mod avifread;
+pub mod cdr;
+pub mod freehand;
+pub mod heifread;
+pub mod jp2read;
+pub mod jxlread;
+pub mod load;
+pub mod pcraftread;
+pub mod pcxread;
+pub mod pngtext;
+pub mod ppi;
+pub mod psdcomps;
+pub mod psdlayers;
+pub mod psdread;
+pub mod psdslices;
+mod psdvector;
+pub mod pxrread;
+#[cfg(feature = "test-access")]
+pub mod test_access;
+pub mod tgaread;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_avifread;
+#[cfg(test)]
+mod tests_cdr;
+#[cfg(test)]
+mod tests_freehand;
+#[cfg(all(test, feature = "heif"))]
+mod tests_heifread;
+#[cfg(test)]
+mod tests_jp2read;
+#[cfg(test)]
+mod tests_jxlread;
+#[cfg(test)]
+mod tests_pcraftread;
+#[cfg(test)]
+mod tests_psdlayers;
+#[cfg(test)]
+mod tests_psdread;
+#[cfg(test)]
+mod tests_raster;
+#[cfg(test)]
+mod tests_tiffbmp;
+
+use load::MAX_RASTER_ALLOC;
+use vectorcraft_doc::MAX_COORD;
+use vectorcraft_engine_base::{EngineError, MAX_ARTBOARDS, Result};
+use vectorcraft_zip as zip;

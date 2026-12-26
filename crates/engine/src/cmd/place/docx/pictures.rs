@@ -989,7 +989,7 @@ impl<'a> Drawings<'a> {
         let mut doc = read.doc;
         let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
         let layers = std::mem::take(&mut doc.layers);
-        let nodes = on_artboard(&doc.symbol_boxes(), &layers, frame);
+        let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
         let art = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
         let pixels = doc.images.values().fold(0_u64, |sum, blob| {
             let (w, h) = vectorcraft_doc::header_size(&blob.bytes).unwrap_or_default();

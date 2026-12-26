@@ -36,6 +36,16 @@ fn planar_tiffs_with_more_strips_than_can_be_counted_are_too_large() {
     assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&file), Some((3, 1 << 31 | 1)));
 }
 
+/// `vectorcraft-import` has its own list of the image formats it reads, since [`FORMATS`] is above it.
+#[test]
+fn the_image_reader_reads_the_formats_listed_as_readable_images() {
+    use vectorcraft_import::test_access::load::reads_kind;
+    for kind in craft_image_codecs::Format::ALL {
+        let listed = kind.extensions().iter().find_map(|e| format(e)).is_some_and(|f| f.read && f.raster);
+        assert_eq!(reads_kind(kind), listed, "{kind:?}");
+    }
+}
+
 #[test]
 fn open_exts_cover_every_readable_format() {
     for f in FORMATS.iter().filter(|f| f.read) {

@@ -476,6 +476,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     }
     // The file's type is always written as outlines, so only strokes can stay.
     enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
+    enc.warnings.extend(flat_notes.nested);
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();

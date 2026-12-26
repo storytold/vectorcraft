@@ -10,6 +10,7 @@ use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::cmyk::reserved;
 use vectorcraft_doc::separated::{MAX_NAME, Separated};
+use vectorcraft_doc::source_icc::cmyk_source;
 
 /// Most bytes one filter or image reads.
 const MAX_DATA: usize = 1 << 28;
@@ -1406,8 +1407,7 @@ impl Interp<'_> {
                         None => {
                             let color = self.sample_color(&space, &comps)?;
                             *held -= self.drop_unmixed(&mut plates, color, &comps);
-                            let [r, g, b, _] = color.to_rgba8(1.0);
-                            let c = [r, g, b];
+                            let c = shown_sample(&space, color);
                             if cache.len() < MAX_TINTS {
                                 cache.insert(raw.clone(), c);
                             }
@@ -1788,6 +1788,21 @@ pub(crate) fn coarse(xf: Affine) -> bool {
     // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
     let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;
     wide(a.hypot(b)) && wide(c.hypot(d))
+}
+
+/// The display RGB of an image's `color` in `space`: what a fill in the color shows. The inks of an
+/// ink's or a palette's color are noted ([`cmyk_source`]), as the pixels keep only the RGB.
+fn shown_sample(space: &Space, color: Color) -> [u8; 3] {
+    match (space, color) {
+        (Space::Gray | Space::Rgb | Space::Cmyk, _) => {}
+        (_, Color::Cmyk { c, m, y, k }) => {
+            let shown = cmyk_source(None).cmyk_to_srgb([c, m, y, k], false);
+            return shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        _ => {}
+    }
+    let [r, g, b, _] = color.to_rgba8(1.0);
+    [r, g, b]
 }
 
 /// The alpha of straight RGBA pixels, a byte a pixel.

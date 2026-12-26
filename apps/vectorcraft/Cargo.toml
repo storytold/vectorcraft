@@ -178,6 +178,7 @@ vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["default", "test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }

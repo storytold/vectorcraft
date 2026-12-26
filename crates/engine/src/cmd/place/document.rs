@@ -24,13 +24,15 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::links::hash_bytes;
-use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for};
+use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for, unread_links};
+use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
+use crate::file_access::ScopeHandle;
 
 /// The largest file placed (bytes).
 pub(crate) const MAX_FILE: usize = 256 << 20;
@@ -233,8 +235,8 @@ fn loaded_art(
     let layers = std::mem::take(&mut l.doc.layers);
     let drawn = l.doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
-    let nodes = super::on_artboard(&symbols, &layers, board);
-    let frame = if bounding { super::shown_bounds(&symbols, &nodes) } else { Some(board) };
+    let (nodes, bounds) = super::on_artboard(&symbols, &layers, board, !bounding);
+    let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if base.is_none() { layers } else { vec![] };
     Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
@@ -443,45 +445,74 @@ fn read_source(
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
-    // needs the same path, and nothing is shared with or from a confined (automation) caller.
+    // needs the same path, nothing is shared with or from a confined (automation) caller, and a
+    // script's command and the person share nothing either (`Remembered::scope`).
     let confined = crate::file_access::current().is_some();
-    if !confined && let Some((_, mut s)) = lock_memo().iter().find(|(at, s)| s.key == key && at.as_deref() == path).cloned() {
-        // The same bytes: the copy given is kept instead, so the pages that share it go on sharing.
+    let scope = ScopeHandle::capture_now();
+    let kept = if confined { None } else { lock_memo().iter().find(|m| m.is_of(&key, path, &scope)).cloned() };
+    // The same bytes, which the documents that place the file go on sharing.
+    let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
+    let kept_unread = kept.as_ref().map(|m| m.unread);
+    // Inks read under other color settings show other colors: the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept
+        && inks.as_ref().is_none_or(|inks| !inks.changed(&vectorcraft_color::cms::active()))
+    {
+        // The copy given is kept instead, so the pages that share it go on sharing.
         if let Some(b) = shared {
-            s.blob.bytes = b.clone();
+            source.blob.bytes = b.clone();
         }
         vectorcraft_doc::cancel::check()?;
-        return Ok(s);
+        // The caller depends on the color settings of the read, as when it is made now.
+        if let Some(inks) = &inks {
+            note_inks(inks);
+        }
+        return Ok(source);
     }
-    let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
-    // Primed reads are the same as reads through the loader.
-    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
-    let (doc, art) = doc.read_with_open_fills_hidden(art);
-    let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
-    let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
-    let shown = PlacedDocument {
-        link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
-        key: key.clone(),
-        bounding,
-        page_box,
-        width: a.frame.width(),
-        height: a.frame.height(),
-        xf: Affine::IDENTITY,
-        placement: PlacementOptions::default(),
-    };
-    blob.proxy = preview(&doc, &art, a.frame).map(Arc::new);
-    let (color_mode, editing_data) = (doc.color_mode, a.editing_data);
-    // Drawing it needn't read it again.
-    vectorcraft_doc::cancel::check()?;
-    vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
-    let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
-    if !confined {
+    // What the preview shows can depend on more settings than the art: it draws the files placed in
+    // this one too.
+    let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
+        // Primed reads are the same as reads through the loader.
+        let (art, inks) = watch_inks(|| -> Result<_> {
+            let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+            let (doc, art) = doc.read_with_open_fills_hidden(art);
+            Ok((doc, art, a.frame, a.warnings, a.editing_data))
+        });
+        let (doc, art, frame, warnings, editing_data) = art?;
+        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
+        let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
+        let shown = PlacedDocument {
+            link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
+            key: key.clone(),
+            bounding,
+            page_box,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let (color_mode, unread) = (doc.color_mode, unread_links(&doc));
+        // Drawing it needn't read it again. The preview shows what drawing it does.
+        vectorcraft_doc::cancel::check()?;
+        let read = vectorcraft_doc::placed_document::prime_with_inks(&shown, blob.bytes.clone(), inks, (doc, art, frame));
+        blob.proxy = preview(&read.doc, &read.art, frame).map(Arc::new);
+        vectorcraft_doc::cancel::check()?;
+        Ok((Source { blob, key, page_box, frame, warnings, color_mode, editing_data }, unread))
+    });
+    if let Some(inks) = &inks {
+        note_inks(inks);
+    }
+    let (s, unread) = read?;
+    // When a file that this one links to can't be read any more, the read that shows it stays
+    // remembered.
+    if !confined && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
+        m.retain(|m| !m.is_of(&s.key, path, &scope));
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push((path.map(str::to_string), s.clone()));
+        m.push(Remembered { path: path.map(str::to_string), scope, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -489,10 +520,31 @@ fn read_source(
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
-/// Files read lately for placing, by key.
-static MEMO: std::sync::Mutex<Vec<(Option<String>, Source)>> = std::sync::Mutex::new(Vec::new());
+/// A file read for placing.
+#[derive(Clone)]
+struct Remembered {
+    /// Where the file is: its links are found from there.
+    path: Option<String>,
+    /// What the caller that placed it may read: its linked files were read, or not, by that.
+    scope: ScopeHandle,
+    /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
+    inks: Option<InkSource>,
+    /// How many of its linked files show their stored previews ([`unread_links`]).
+    unread: usize,
+    source: Source,
+}
 
-fn lock_memo() -> std::sync::MutexGuard<'static, Vec<(Option<String>, Source)>> {
+impl Remembered {
+    fn is_of(&self, key: &str, path: Option<&str>, scope: &ScopeHandle) -> bool {
+        self.source.key == key && self.path.as_deref() == path && self.scope.same_reads(scope)
+    }
+}
+
+/// Files read lately for placing, at most one read of each key and path for callers that may read the
+/// same files.
+static MEMO: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {
     // Entries are only pushed and removed: a panic while held leaves it whole.
     MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -575,14 +627,18 @@ pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
 
 /// [`full_documents`] for a copy whose placed documents become editable groups
 /// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
-/// drawing leaves out of a placed file's art are found too.
-pub(in crate::cmd) fn editable_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    full_documents_for(d, super::super::links::OutputArt::Editable)
+/// drawing leaves out of a placed file's art are found too. Linked images that keep only their
+/// previews give a warning when `image_warnings` is set.
+pub(in crate::cmd) fn editable_documents(d: &Document, image_warnings: bool) -> (Cow<'_, Document>, Vec<String>) {
+    full_documents_for(d, super::super::links::OutputArt::Editable { image_warnings })
 }
 
 fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let base = LinkBase::default();
     let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
+    if !art.warns_of_images() {
+        warnings.clear();
+    }
     recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
 }
@@ -724,7 +780,7 @@ fn recover_placed(
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable) {
+        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. }) {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -809,7 +865,7 @@ fn load_placed_file(
     let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
-    if !matches!(art, super::super::links::OutputArt::Editable) {
+    if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
         opened.doc = match opened.doc.without_template_sublayers() {
             Cow::Borrowed(_) => opened.doc,
             Cow::Owned(drawn) => drawn,
@@ -1023,8 +1079,16 @@ pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 
 /// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
-/// before. → whether the art has a size to be placed by.
-pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
+/// before. Art that nests too deep in `d` is merged or left out, as [`expand`] does, and `notes` get
+/// what was done, each once. → whether the art has a size to be placed by.
+pub(in crate::cmd) fn expand_read(
+    d: &mut Document,
+    id: NodeId,
+    read: &ReadDocument,
+    boxed: bool,
+    notes: &mut Vec<String>,
+    cmd: &str,
+) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
     let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
@@ -1049,6 +1113,9 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     out.appearance.contents_index = None;
     out.kind = art.kind;
     out.appearance.effects = n.effects_as_group();
+    if let Some(depth) = d.stored_depth(id) {
+        super::limit_placed(d, &mut out, depth, notes)?;
+    }
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }
@@ -1060,15 +1127,24 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
 /// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
 /// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
-/// replaced where it is stored.
-pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
-    expand_all(d, &[id], &mut Passes::default(), cmd, |_, _| Ok(()))
+/// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
+/// does, and `warnings` get the notes of that, each once.
+pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
+    let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
+    let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
+    *warnings = passes.warnings;
+    done
 }
 
-/// What the [`expand_all`] calls of one command have taken of the limits on fitting the symbols of
-/// each file, by the file's [`file_id`].
+/// What the [`expand_all`] calls of one command share.
 #[derive(Default)]
-pub(crate) struct Passes(BTreeMap<(String, String), super::symbols::Spent>);
+pub(crate) struct Passes {
+    /// What they have taken of the limits on fitting the symbols of each file, by the file's
+    /// [`file_id`].
+    spent: BTreeMap<(String, String), super::symbols::Spent>,
+    /// The notes of art that nested too deep, each once.
+    pub(crate) warnings: Vec<String>,
+}
 
 /// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
 /// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
@@ -1124,7 +1200,7 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
-    let spent = passes.0.entry(file_id(p)).or_default();
+    let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
     let mut known = BTreeMap::new();
@@ -1147,6 +1223,8 @@ fn expand_copies(
     for node in &nodes {
         node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
     }
+    // The depths at which the art is within the nesting caps.
+    let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
         vectorcraft_doc::cancel::check()?;
         let (children, threads) = super::copies(d, &nodes, &src.text_threads);
@@ -1160,6 +1238,12 @@ fn expand_copies(
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
+        if let Some(depth) = d.stored_depth(id)
+            && !fits.contains(&depth)
+            && !super::limit_placed(d, &mut out, depth, &mut passes.warnings)?
+        {
+            fits.insert(depth);
+        }
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.
         if d.node(id).is_some() {

@@ -39,6 +39,7 @@ use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
+pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
@@ -120,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -925,7 +926,10 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: 
 pub(super) enum OutputArt<'a> {
     All,
     /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
-    Editable,
+    /// Linked images that keep only their previews give a warning when `image_warnings` is set.
+    Editable {
+        image_warnings: bool,
+    },
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
 }
@@ -933,6 +937,11 @@ pub(super) enum OutputArt<'a> {
 impl OutputArt<'_> {
     pub(super) fn includes_all(self) -> bool {
         !matches!(self, Self::Visible)
+    }
+
+    /// Does the output warn of linked images that keep only their previews?
+    pub(super) fn warns_of_images(self) -> bool {
+        matches!(self, Self::All | Self::Editable { image_warnings: true })
     }
 
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
@@ -1177,7 +1186,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
         if limited {
             out.to_mut().mark_image_preview_read_limit(&keys);
         }
-        if art.includes_all() && svg_checks.is_none() {
+        if art.warns_of_images() {
             if limited {
                 warn_image_preview_limit(keys.len(), &mut warnings);
             } else {
@@ -1748,42 +1757,6 @@ pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: 
     };
     let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
-}
-
-/// Whether `bytes` are a PNG, JPEG, GIF or WebP file, the formats [`fileio::raster_image`] keeps
-/// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
-/// or preview it keeps the same way.
-pub(crate) fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || fileio::is_pcraft(bytes)
-}
-
-/// `blob`, an image [`fileio::raster_image`] read from a file, ready to keep. When `unread` (the
-/// file is one [`kept_unread`] names), its pixels are decoded once to check that they can be read,
-/// and a `linked` image's preview is made from that decode ([`ImageBlob::checked_with_proxy`]);
-/// otherwise a `linked` image gets its preview ([`ImageBlob::with_proxy`]). The preview keeps the
-/// clipping path the image keeps ([`fileio::preview_with_clip`]). An error when the pixels can't
-/// be read.
-pub(crate) fn readable(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return Ok(if linked { fileio::preview_with_clip(blob.with_proxy()) } else { blob });
-    }
-    blob.checked_with_proxy(linked).map(fileio::preview_with_clip).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))
-}
-
-/// [`readable`], and the pixels it decoded are kept in the image store the renderers share
-/// ([`vectorcraft_render::keep_decoded_image`]), so the first frame that draws the image finds
-/// them there and does not decode the file again.
-pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return readable(blob, unread, linked);
-    }
-    let (blob, pixels) = blob.checked_with_pixels(linked).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))?;
-    let blob = fileio::preview_with_clip(blob);
-    if let Some(pixels) = pixels {
-        vectorcraft_render::keep_decoded_image(&blob, pixels);
-    }
-    Ok(blob)
 }
 
 /// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
@@ -5161,7 +5134,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                         store_image(d, &img.key, img.blob, false);
                     }
                 }
-                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))?;
+                documents.iter().try_for_each(|id| super::place::document::expand(d, *id, &mut warnings, C))?;
                 super::intertwine::check_placed(d, &documents, C)
             })
         })?;

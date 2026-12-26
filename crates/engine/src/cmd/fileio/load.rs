@@ -2,20 +2,27 @@
 
 use std::collections::{HashMap, HashSet};
 
-use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
-use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_render::effects::pixel::LoadedTexture;
+use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, NodeId, NodeKind, TextObject};
+pub(crate) use vectorcraft_import::load::{
+    CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
+    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata, raster_doc,
+    samples_png, size_note, stored,
+};
+pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
+use vectorcraft_import::load::{image_doc, noted_raster_doc};
+#[cfg(test)]
+pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile};
 use super::pdfimport::LoadOptions;
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
@@ -60,9 +67,10 @@ pub struct Loaded {
     pub(crate) icc_left_out: bool,
     /// What a raster image file says about its image's profile, which the profile question is about.
     pub(crate) image_profile: Option<ImageProfile>,
-    /// The color settings that turned inks of a raster image file, or of a drawing's bitmaps, into RGB
-    /// as it was decoded, which happens to an image whose inks can't be kept, such as one with
-    /// transparency. A drawing's are noted only when it opens as a document of its own.
+    /// The color settings that turned inks of a raster image file, or of the images of a drawing or a
+    /// Word file, into RGB as it was decoded, which happens to an image whose inks can't be kept, such as
+    /// one with transparency. Those of a drawing or a Word file are noted only when it opens as a
+    /// document of its own.
     pub(crate) inks: Option<InkSource>,
     /// A PSD or PSB file read as its merged image because its layers couldn't be read.
     pub(crate) layers_unread: bool,
@@ -72,6 +80,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Whether the file is a template (saved by Save as Template, or an .ait, .vctemplate, .cdt or
+    /// .dwt file), which opens as a new untitled document.
+    fn is_template(&self) -> bool {
+        self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
+    }
+
     /// The file with the grid of Preferences › Guides & Grid, unless it is a native document (also
     /// one that an SVG, PDF, `.ai` or EPS file carries, `restored`), which keeps the grid it was
     /// saved with.
@@ -101,40 +115,8 @@ impl Loaded {
     }
 }
 
-/// An image ready to embed. CMYK images use JPEG or TIFF; other images use browser-readable formats.
-#[derive(Clone)]
-pub struct RasterImage {
-    /// Content key for `Document::images` (identical files share one blob).
-    pub key: String,
-    pub blob: ImageBlob,
-    pub width: u32,
-    pub height: u32,
-    /// The resolution the file declares (see [`super::ppi::resolution`]).
-    pub ppi: Option<(f64, f64)>,
-    /// The clipping path its file draws it through, in the image's pixel space, with its fill rule:
-    /// a DCS file's (nonzero, [`crate::cmd::place::dcs`]), or a PSD or PSB file's (even-odd,
-    /// [`psdread::clipping_path`]).
-    pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
-    /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
-    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
-    pub note: Option<String>,
-    /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
-    /// from those samples, doesn't carry: it is damaged, or a profile of other colors
-    /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
-    pub icc_left_out: bool,
-    /// What the object that shows the image gets as [`vectorcraft_doc::NodeExtras::embedded_profile`],
-    /// as Color Settings' CMYK policy has it ([`ImagePolicies::choose_shown_profile`]). `None` when
-    /// no policy was applied: an object that shows another image already keeps what it has.
-    pub embedded_profile: Option<bool>,
-}
-
 /// The error of a `layerComp` that `document.open` can't apply.
 const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD or PSB file opened with its layers";
-
-pub(super) fn err(e: impl std::fmt::Display) -> EngineError {
-    EngineError::Other(e.to_string())
-}
 
 /// The last component of a path or file name.
 pub fn file_name(name: &str) -> String {
@@ -247,14 +229,6 @@ fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&
 /// The readable raster format behind a craft-image-codecs format.
 fn image_format(f: craft_image_codecs::Format) -> Option<&'static Format> {
     f.extensions().iter().find_map(|e| format(e)).filter(|f| f.read && f.raster)
-}
-
-/// The image's size and the bytes a pixel of it takes decoded, from its header
-/// ([`vectorcraft_doc::decode::decoded_layout`]), for bytes in a format craft-image-codecs tells.
-pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
-    let format = craft_image_codecs::detect(bytes)?;
-    let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
-    Some((format, w, h, per_pixel))
 }
 
 /// Why a file carrying editing data (an SVG or PDF saved with Preserve Editing) opened as plain
@@ -1042,16 +1016,18 @@ pub(crate) fn wait_for_native_type_fonts(d: &Document) {
 
 #[cfg(test)]
 std::thread_local! {
-    /// How many times this thread decoded the image or the layers of a file, or a drawing it opens
-    /// ([`noting_inks`]).
+    /// How many times this thread decoded the image or the layers of a file, or a drawing or a text file
+    /// it opens ([`noting_inks`]).
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What to run once this thread has decoded a file again, before its answer is applied again
     /// ([`ReadFile::decode_again`]).
     pub(crate) static AFTER_DECODE_AGAIN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    /// How many times this thread read the linked files of a document that opens ([`resolve_links`]).
+    pub(crate) static LINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `decode`, which reads the image or the layers of a file, or a drawing, with `through` as the
-/// color settings for the inks it turns into RGB, and notes them in `inks` when it does.
+/// Runs `decode`, which reads the image or the layers of a file, a drawing or a text file, with `through`
+/// as the color settings for the inks it turns into RGB, and notes them in `inks` when it does.
 fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorcraft_color::cms::Cms>, decode: impl FnOnce() -> R) -> R {
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
@@ -1085,7 +1061,7 @@ fn load_to_open(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> 
     load_through(name, bytes, opts, Some(&vectorcraft_color::cms::working()))
 }
 
-/// [`load_with`], the inks of a raster image file or of a drawing's bitmaps turned into RGB with the
+/// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
 fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>) -> Result<Loaded> {
@@ -1132,8 +1108,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
             let import = if matches!(format.id, "ai" | "ait") { vectorcraft_eps::import_ai } else { vectorcraft_eps::import_names };
             restore_or_import(editing, || {
-                let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
-                    .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                let read = || import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names);
+                let r = importing_drawing(&mut inks, through, read).map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
                 eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
@@ -1163,7 +1139,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
             let (mut doc, warnings, restored) = restore_or_import(editing, || {
-                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
                 svg_placeholders = read.placeholders;
                 Ok((read.document, read.warnings))
             })?;
@@ -1605,9 +1581,15 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
+    let file = read_with_prefs(s, name, bytes, path, p)?;
+    open_read(s, file)
+}
+
+/// The first half of [`open_bytes_with`]: [`read_for_open`] with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
+    read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -1620,6 +1602,9 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The file the document counts as open from when Save doesn't write back to it
+    /// ([`crate::DocState::source_file`]).
+    source_file: Option<crate::SourceFile>,
     /// What became of its linked files.
     links: Resolved,
     /// Whether the color management policies changed the document or its images
@@ -1659,9 +1644,31 @@ pub struct ReadFile {
     /// The document before its linked files were read, when reading them turned inks into RGB. Boxed,
     /// as `taken` is.
     linked: Option<Box<LinkedInks>>,
+    /// The file as it was before it was decoded again, while images it had are missing until the linked
+    /// files are read ([`ReadFile::keep_first_read`]).
+    first: Option<Box<FirstRead>>,
     /// The document before its dimensions were redrawn in its color mode, when some were. Boxed, as
     /// `taken` is.
     redrawn: Option<Box<RedrawnDimensions>>,
+}
+
+/// A file whose inks became RGB as it was before [`ReadFile::decode_again`] decoded it again: the fields of
+/// [`ReadFile`] that this replaces, to put back when its answer can't be applied any more or an image it had
+/// is missing ([`ReadFile::put_back`]).
+struct FirstRead {
+    /// Its [`images_read`].
+    had: Vec<bool>,
+    loaded: Loaded,
+    links: Resolved,
+    policy_changed: bool,
+    rest: Option<Rest>,
+    left: Option<Left>,
+    type_left: bool,
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+    taken: Option<Box<TakenImages>>,
+    tagged: Option<Box<TaggedDocument>>,
+    decoded: Option<Box<DecodedImages>>,
+    linked: Option<Box<LinkedInks>>,
 }
 
 /// A document whose dimensions were redrawn in its color mode as it was read, to redraw them again when
@@ -1712,8 +1719,8 @@ impl LinkedInks {
     }
 }
 
-/// A raster image file, or a drawing, whose inks became RGB as it was decoded, to decode it again when
-/// the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
+/// A raster image file, a drawing or a Word file whose inks became RGB as it was decoded, to decode it
+/// again when the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
 struct InkFile {
     name: String,
     /// `None` when there wasn't the memory to keep them: the file then opens in the colors it was
@@ -1733,19 +1740,16 @@ impl InkFile {
     }
 }
 
-/// What a [`ReadFile`] with its answer applied held before it was decoded again, to put back when the
-/// answer can't be applied any more ([`ReadFile::decode_again`]).
-struct Applied {
-    loaded: Loaded,
-    links: Resolved,
-    policy_changed: bool,
-    left: Option<Left>,
-    type_left: bool,
-    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    taken: Option<Box<TakenImages>>,
-    tagged: Option<Box<TaggedDocument>>,
-    decoded: Option<Box<DecodedImages>>,
-    linked: Option<Box<LinkedInks>>,
+/// Whether each image object shows a decoded image, in visiting order. Placeholders and previews are false.
+pub(crate) fn images_read(doc: &Document) -> Vec<bool> {
+    let mut read = Vec::new();
+    doc.visit_images(|_, image| read.push(!crate::cmd::links::previewing(doc, &image.key)));
+    read
+}
+
+/// Whether the reads differ in length or the second read is missing an image the first read had.
+pub(crate) fn lost_images(first: &[bool], second: &[bool]) -> bool {
+    first.len() != second.len() || first.iter().zip(second).any(|(&first, &second)| first && !second)
 }
 
 /// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
@@ -1802,7 +1806,7 @@ pub(crate) fn kept_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(kept)
 }
 
-/// The color settings that turn the inks of `doc`, read from a raster image file or a drawing, into RGB
+/// The color settings that turn the inks of `doc`, read from one of the files of [`InkFile`], into RGB
 /// where they can't be kept: with the CMYK profile an answer assigned the document, as its other inks
 /// show through it, else the working ones. Also whether that profile, if any, is the one they hold:
 /// the working ones stand in for a profile that is no longer loaded.
@@ -1888,6 +1892,8 @@ impl TakenImages {
 /// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
 /// of a file became RGB, in its pixels or its preview, as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
+    #[cfg(test)]
+    LINK_READS.with(|n| n.set(n.get() + 1));
     // A linked file's type is measured where it is placed, once: in the installed fonts.
     let _wait = FontWait::current().waiting().enter();
     watch_inks_and_previews(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
@@ -1975,6 +1981,17 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
+impl ReadFile {
+    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
+    /// a file replaced since then, also before it was decoded, counts as changed.
+    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
+        if let Some(source) = &mut self.source_file {
+            source.stamp = stamp;
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 impl ReadFile {
     /// The document as it was read, before it opens.
@@ -2004,10 +2021,14 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
 /// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
-/// [`load_to_open`] reads it with `opts`.
-fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
-    let text = FontWait::current().waiting().run(|| crate::cmd::place::text_document(name, bytes, p));
-    let Some((doc, format, warnings)) = text? else { return load_to_open(name, bytes, opts) };
+/// [`load_through`] reads it with `opts`. The inks of a Word file's pictures go through the color
+/// settings `through` where they can't be kept, as those of other files do.
+fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
+    use crate::cmd::place::{opens_as_text, text_document};
+    let mut inks = None;
+    let read = || FontWait::current().waiting().run(|| text_document(name, bytes, p));
+    let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, read)? } else { None };
+    let Some((doc, format, warnings)) = text else { return load_through(name, bytes, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -2026,10 +2047,43 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
-        inks: None,
+        inks,
         layers_unread: false,
         svg_placeholders: vec![],
     })
+}
+
+/// The params of `document.open` that choose which part of a file comes in, or how it is read.
+const IMPORT_OPTIONS: [&str; 19] = [
+    "pages",
+    "page",
+    "cropTo",
+    "crop",
+    "password",
+    "textAs",
+    "layers",
+    "hiddenLayers",
+    "layerComp",
+    "importSlices",
+    "editingData",
+    "legacyNameEncoding",
+    "linkPages",
+    "colorMode",
+    "profileChoice",
+    "dxf",
+    "text",
+    "importer",
+    "params",
+];
+
+/// Whether the `document.open` params `p` give import options: which pages, layout or layers of the
+/// file come in, how its text and colors are read, or what an importer plug-in is given. The same file opened
+/// with others can be another document, so such a document doesn't stand for its file
+/// ([`crate::DocState::source_file`]), nor does a request with them bring one to the front. The app
+/// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
+/// none.
+pub fn gives_import_options(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
 }
 
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
@@ -2047,6 +2101,11 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
+    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
+    // other contents by now, so the document doesn't stand for it.
+    let stamp = path.as_deref().and_then(source_stamp);
+    let replaced = stamp.is_some_and(|now| now.size != bytes.len() as u64);
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2062,7 +2121,10 @@ pub fn read_for_open_asking(
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?,
-            None => text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?,
+            None => {
+                let kept = LoadOptions { color_mode: None, ..opts.clone() };
+                text_or_load(name, bytes, p, &kept, &vectorcraft_color::cms::working())?
+            }
         }
     };
     let editable_alternative = if ask
@@ -2076,12 +2138,18 @@ pub fn read_for_open_asking(
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
     let source = InkFile::of(name, bytes, &loaded, rest);
+    let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
+        path,
+        format: loaded.format.id.to_owned(),
+        stamp,
+    });
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        source_file,
         links: Resolved::default(),
         policy_changed: false,
         choice,
@@ -2097,6 +2165,7 @@ pub fn read_for_open_asking(
         decided: None,
         source,
         linked: None,
+        first: None,
         redrawn: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
@@ -2152,6 +2221,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        source_file: None,
         links: Resolved::default(),
         policy_changed: false,
         choice: None,
@@ -2167,6 +2237,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         decided: None,
         source,
         linked: None,
+        first: None,
         redrawn: None,
     };
     file.finish_read()?;
@@ -2292,7 +2363,7 @@ impl ReadFile {
     /// the type of an answered one? Once Color Settings changed so that they take in the images of a
     /// raster image file, or treat the profiles a document is tagged with, otherwise than they did,
     /// that is left to do again. A document whose profile question was answered stays as chosen. A
-    /// raster image file or a drawing whose inks became RGB as it was decoded is left to decode again
+    /// file whose inks became RGB as it was decoded ([`InkFile`]) is left to decode again
     /// once the color settings they go through changed, and so are linked files whose inks did and
     /// dimensions redrawn in the document's color mode.
     pub fn read_left(&self) -> bool {
@@ -2321,8 +2392,12 @@ impl ReadFile {
         self.apply_answer()?;
         // An answer that assigns the document a CMYK profile changes what its inks go through.
         self.decode_again()?;
-        self.read_links_again();
+        self.read_links_again()?;
         self.finish_left()?;
+        if self.keep_first_read() {
+            self.apply_answer()?;
+            self.finish_left()?;
+        }
         self.take_images_again()?;
         if self.type_left {
             self.finish_type()?;
@@ -2333,7 +2408,7 @@ impl ReadFile {
         Ok(())
     }
 
-    /// The color settings the inks of a raster image file or a drawing go through now, when it was
+    /// The color settings the inks of the file ([`InkFile`]) go through now, when it was
     /// decoded through others that give them other colors, and whether they hold the profile an answer
     /// assigned ([`ink_settings`]).
     fn inks_changed(&self) -> Option<(std::sync::Arc<vectorcraft_color::cms::Cms>, bool)> {
@@ -2342,20 +2417,28 @@ impl ReadFile {
         source.inks.changed(&through).then_some((through, assigned))
     }
 
-    /// Decode a raster image file or a drawing again when the color settings its inks went through
+    /// Decode a file whose inks became RGB ([`InkFile`]) again when the color settings they went through
     /// changed, and leave the rest to do as after the first time. Policies and an answer that were
     /// applied to it ([`Self::apply_answer`]) are applied again, the answer to the question it was given
     /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
     /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
     /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
-    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers.
+    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers. When
+    /// it comes without an image it had, the file as it was is kept until the linked files are read
+    /// ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<()> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
-        let loaded = bytes
-            .and_then(|bytes| load_through(&source.name, bytes, &opts, Some(&through)).ok())
-            .filter(|again| self.loaded.layers_unread || !again.layers_unread);
+        // A template is never read as text, and the `text` options are for plain text, which has no inks.
+        let decode = |bytes: &Vec<u8>| {
+            if self.as_template {
+                load_through(&source.name, bytes, &opts, Some(&through))
+            } else {
+                text_or_load(&source.name, bytes, &Value::Null, &opts, &through)
+            }
+        };
+        let loaded = bytes.and_then(|bytes| decode(bytes).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
         let rest = source.rest;
         #[cfg(test)]
         if let Some(run) = AFTER_DECODE_AGAIN.take() {
@@ -2363,15 +2446,20 @@ impl ReadFile {
         }
         vectorcraft_doc::cancel::check()?;
         let Some(loaded) = loaded else {
-            self.keep_ink_colors();
+            self.keep_old_inks();
             return Ok(());
         };
         let inks = loaded.inks.clone();
-        let applied = self.rest.replace(rest).is_none();
-        let before = Applied {
+        // The file as it was first read stays the one to keep when it is decoded a third time.
+        let had = self.first.as_ref().map_or_else(|| images_read(&self.loaded.doc), |first| first.had.clone());
+        let lost = lost_images(&had, &images_read(&loaded.doc));
+        let applied = self.rest.is_none();
+        let was = FirstRead {
+            had,
             loaded: std::mem::replace(&mut self.loaded, loaded),
             links: std::mem::take(&mut self.links),
             policy_changed: std::mem::take(&mut self.policy_changed),
+            rest: self.rest.replace(rest),
             left: self.left.take(),
             type_left: std::mem::take(&mut self.type_left),
             document_fonts: self.document_fonts.take(),
@@ -2381,45 +2469,91 @@ impl ReadFile {
             linked: self.linked.take(),
         };
         if applied && self.apply_answer().is_err() {
-            self.put_back(before);
+            self.put_back(was);
             vectorcraft_doc::cancel::check()?;
-            self.keep_ink_colors();
+            self.keep_old_inks();
             return Ok(());
         }
         self.source = self.source.take().zip(inks).map(|(source, inks)| InkFile { inks, ..source });
+        // The linked files that the import didn't find may be found from the document's folder.
+        self.first = if lost { self.first.take().or_else(|| Some(Box::new(was))) } else { None };
         Ok(())
     }
 
-    /// Put the file back as it was `before` it was decoded again, with its answer applied.
-    fn put_back(&mut self, before: Applied) {
-        let Applied { loaded, links, policy_changed, left, type_left, document_fonts, taken, tagged, decoded, linked } = before;
-        self.rest = None;
-        (self.loaded, self.links, self.policy_changed) = (loaded, links, policy_changed);
+    /// Put the file back as it `was` before it was decoded again.
+    fn put_back(&mut self, was: FirstRead) {
+        let FirstRead { loaded, links, policy_changed, rest, left, type_left, document_fonts, taken, tagged, decoded, linked, .. } = was;
+        (self.loaded, self.links, self.policy_changed, self.rest) = (loaded, links, policy_changed, rest);
         (self.left, self.type_left, self.document_fonts) = (left, type_left, document_fonts);
         (self.taken, self.tagged, self.decoded, self.linked) = (taken, tagged, decoded, linked);
     }
 
-    /// Leave a raster image file or a drawing in the colors it was decoded in, with a note, and don't
-    /// decode it again.
-    fn keep_ink_colors(&mut self) {
+    /// Don't decode the file again: note that its images keep the colors they were read with
+    /// ([`OLD_INK_COLORS`]), also for each document the file can be put back to.
+    fn keep_old_inks(&mut self) {
         self.source = None;
-        self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
-        if let Some(decoded) = &mut self.decoded {
-            decoded.warnings.push(OLD_INK_COLORS.to_owned());
-        }
-        if let Some(linked) = &mut self.linked {
-            linked.warnings.push(OLD_INK_COLORS.to_owned());
-        }
+        let kept = [
+            Some(&mut self.loaded.warnings),
+            self.decoded.as_mut().map(|decoded| &mut decoded.warnings),
+            self.tagged.as_mut().map(|tagged| &mut tagged.warnings),
+            self.linked.as_mut().map(|linked| &mut linked.warnings),
+        ];
+        kept.into_iter().flatten().for_each(|warnings| warnings.push(OLD_INK_COLORS.to_owned()));
     }
 
-    /// Put a document back as it was before its linked files were read, for [`Self::finish_left`] to
-    /// read them, when the color settings that turned inks of theirs into RGB changed since.
-    fn read_links_again(&mut self) {
-        if let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) {
-            let LinkedInks { doc, warnings, svg_placeholders, left, .. } = *linked;
-            (self.loaded.doc, self.loaded.warnings, self.loaded.svg_placeholders) = (doc, warnings, svg_placeholders);
-            self.left = Some(left);
+    /// Once the linked files of a file that was decoded again are read: put it back as it was before when
+    /// an image it had is missing, such as one it links to whose file is gone, with a note
+    /// ([`OLD_INK_COLORS`]) → whether it did. What was left to do then is left to do again.
+    fn keep_first_read(&mut self) -> bool {
+        let Some(first) = self.first.take().filter(|first| lost_images(&first.had, &images_read(&self.loaded.doc))) else { return false };
+        self.put_back(*first);
+        // Its linked files aren't read again, so the images they gave stay.
+        self.linked = None;
+        self.keep_old_inks();
+        true
+    }
+
+    /// Read the linked files of a document again, from the document as it was before they were read, when
+    /// the color settings that turned inks of theirs into RGB changed since. When an image comes without
+    /// its file this time, the document stays as it was, with a note ([`OLD_INK_COLORS`]). A cancel, an
+    /// error, leaves it as it was and the files to read again.
+    fn read_links_again(&mut self) -> Result<()> {
+        let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) else { return Ok(()) };
+        let LinkedInks { inks, doc, warnings, svg_placeholders, left } = *linked;
+        let had = images_read(&self.loaded.doc);
+        let was = (self.replace_document(doc, warnings, svg_placeholders), std::mem::take(&mut self.links), self.type_left);
+        self.left = Some(left);
+        let read = self.finish_left();
+        if read.is_ok() && !lost_images(&had, &images_read(&self.loaded.doc)) {
+            return Ok(());
         }
+        let ((doc, warnings, svg_placeholders), links, type_left) = was;
+        let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);
+        (self.links, self.type_left) = (links, type_left);
+        match read {
+            // Canceled: `finish_left` left the document as it was given.
+            Err(_) => self.linked = self.left.take().map(|left| Box::new(LinkedInks { inks, doc, warnings, svg_placeholders, left })),
+            Ok(()) => {
+                self.linked = None;
+                self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
+            }
+        }
+        read
+    }
+
+    /// Put `doc`, with its warnings and SVG placeholders, in the place of the document → what was there.
+    fn replace_document(
+        &mut self,
+        doc: Document,
+        warnings: Vec<String>,
+        svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
+    ) -> (Document, Vec<String>, Vec<vectorcraft_svg::LinkPlaceholder>) {
+        let loaded = &mut self.loaded;
+        (
+            std::mem::replace(&mut loaded.doc, doc),
+            std::mem::replace(&mut loaded.warnings, warnings),
+            std::mem::replace(&mut loaded.svg_placeholders, svg_placeholders),
+        )
     }
 
     /// Redraw dimensions through changed color settings, using the fonts already loaded.
@@ -2601,8 +2735,7 @@ impl ReadFile {
 }
 
 /// The note for images whose inks became RGB and that couldn't be decoded again for the color settings of
-/// their document: those of a raster image file or a drawing that opens, or a placed, embedded or
-/// pasted one.
+/// their document: those of a file that opens, or of a placed, embedded or pasted one.
 pub const OLD_INK_COLORS: &str =
     "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
@@ -2672,7 +2805,18 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
 pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
+    // Font choices that differ from Preferences give another document than File › Open does.
+    let as_file_open = !file.as_template
+        && !file.loaded.is_template()
+        && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
+        && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
+    let st = s.doc_mut()?;
+    // A document that Save writes back to its file has that file as its own.
+    if st.path.is_none() {
+        st.source_file = source_file;
+    }
     attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
@@ -2776,6 +2920,7 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
+    let template = as_template || loaded.is_template();
     let Loaded {
         mut doc,
         format,
@@ -2794,9 +2939,6 @@ fn open_loaded(
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
-    // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
-    // new untitled document.
-    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");
     if template {
         doc.template = false;
         doc.title = s.next_untitled();
@@ -2893,6 +3035,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 }
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    let stamp = str_param(p, "path").and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let src = match str_param(p, "path") {
         Some(path) => Source { name: path, bytes: super::importer::read_path(path, p)?, path: Some(path) },
@@ -2921,7 +3064,8 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
-    open_bytes_with(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)?;
+    open_read(s, file.read_when(stamp))
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2936,517 +3080,6 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let path = src.path.map(super::absolute_path);
     open_template(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.as_deref())
-}
-
-/// The most memory decoding one image may take: a 60 in print sheet at 300 ppi (18000 × 6600 px)
-/// is ~475 MB as RGBA, past the decoder's 512 MB default once it is converted. The web app keeps
-/// that default: wasm32 has 4 GB to address and aborts when an allocation fails.
-pub(crate) use vectorcraft_doc::MAX_RASTER_ALLOC;
-
-/// What to say of encoded image `bytes` that need more than [`MAX_RASTER_ALLOC`] to decode,
-/// counted as RGBA (4 bytes a pixel) or as the decoder gives them when that is more (its header
-/// says so; the pixels aren't read): Open, Place and the Links panel say it ([`size_note`], #1479).
-/// `None` for images within the allowance, and for bytes that aren't an image.
-pub(crate) fn too_large_note(bytes: &[u8]) -> Option<String> {
-    if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
-        return Some(format!("an image of {w} × {h} pixels is too large to draw"));
-    }
-    let (format, w, h, per_pixel) = header_layout(bytes)?;
-    // The allowance also counts the pixels as RGBA: an image of fewer than 4 bytes a pixel (gray,
-    // gray with alpha, RGB) takes more than the decoder counts (#1717).
-    let rgba_over = u64::from(w) * u64::from(h) > MAX_RASTER_ALLOC / 4;
-    let samples_over = (u64::from(w) * u64::from(h)).saturating_mul(per_pixel) > MAX_RASTER_ALLOC;
-    // The renderer can stream a non-interlaced PNG a row at a time when those buffers fit. Its
-    // full decoded byte count can exceed the allowance even though drawing it at native size is
-    // safe; use the renderer's decision for that case instead of warning from total_bytes alone.
-    let png_streams_at_size = samples_over && format == craft_image_codecs::Format::Png && vectorcraft_render::reduced_size(bytes) == Some((w, h));
-    (rgba_over || (samples_over && !png_streams_at_size)).then(|| format!("an image of {w} × {h} pixels is too large to draw"))
-}
-
-/// What Open, Place and the Links panel say of encoded image `bytes` that [`too_large_note`] is
-/// said of: that the image is shown at reduced size when the renderer decodes it smaller
-/// ([`vectorcraft_render::reduced_size`]), nothing when the renderer reads it at its own size a
-/// row at a time, otherwise that note. Returns `None` when [`too_large_note`] returns `None`.
-pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
-    let note = too_large_note(bytes)?;
-    let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return Some(note) };
-    let (w, h) = vectorcraft_doc::header_size(bytes)?;
-    (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
-}
-
-/// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
-/// it can be decoded.
-pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
-    super::pcraftread::is_pcraft(bytes)
-        || psdread::is_psd(bytes)
-        || jxlread::is_jxl(bytes)
-        || super::jp2read::is_jpeg2000(bytes)
-        || super::heifread::is_heif(bytes)
-        || super::avifread::is_avif(bytes)
-        || super::pxrread::is_pxr(bytes)
-        || craft_image_codecs::detect(bytes).is_some()
-        || super::tgaread::is_targa(bytes)
-        || super::pcxread::is_pcx(bytes)
-}
-
-/// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
-/// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
-/// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
-/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
-/// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
-/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
-/// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
-/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
-/// limit and convert as those TIFFs do. 8- and 16-bit gray and RGB ones keep the gray or RGB ICC
-/// profile their file embeds, 32-bit RGB ones can carry one made from it, and 32-bit gray ones carry
-/// none ([`psdread::decode_tagged`]).
-/// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
-/// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
-/// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
-/// either, become RGBA too, whether they store their channels together or one plane per channel.
-/// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
-/// [`super::pcxread::decode`], which refuses an image past [`MAX_RASTER_ALLOC`] before decoding.
-/// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
-/// [`super::pxrread::decode`], which does the same.
-/// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
-/// by [`super::heifread::decode`], which does the same. Its RGB samples, and those of a JPEG 2000
-/// file ([`super::jp2read::decode`]), keep their numbers and the RGB ICC profile they are in.
-/// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
-/// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
-/// A Targa file, which starts with no signature, is recognized by its header
-/// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
-/// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
-/// as RGBA, need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
-/// A TIFF with more strips or tiles than the decoder can count
-/// ([`vectorcraft_doc::cmyk::oversized_tiff`]) is refused as too large to draw. JPEG XL images are
-/// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
-/// A PNG, JPEG, GIF, WebP or TIFF whose orientation ([`vectorcraft_doc::cmyk::exif_orientation`]) turns or flips it is
-/// stored as it is shown, with its resolution's axes swapped when it turns a quarter; a CMYK JPEG
-/// or TIFF keeps its inks at the 8 or 16 bits the file has, or at 16 bits when its samples are
-/// deeper, and keeps its CMYK ICC profile as a CMYK TIFF
-/// ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
-/// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
-/// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
-/// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
-/// it) is read with that path. An opaque RGB TIFF can recover transparency from a single
-/// Photoshop layer when that layer reproduces its stored composite over white.
-/// A `.pcraft` document is read by [`super::pcraftread::image`].
-pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
-    read_raster(bytes, None)
-}
-
-/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
-/// `file` instead of copying it.
-pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
-    read_raster(file, Some(file))
-}
-
-/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
-fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
-    if super::pcraftread::is_pcraft(bytes) {
-        return super::pcraftread::image(bytes);
-    }
-    let ppi = super::ppi::resolution(bytes);
-    if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
-        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
-    }
-    if psdread::is_psd(bytes) {
-        if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
-            native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
-            let clip = psdread::clipping_path(bytes).and_then(|path| {
-                let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
-                native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
-                Some((path, craft_geom::FillRule::EvenOdd))
-            });
-            let data =
-                craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
-            let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
-            img.clip = clip;
-            return Ok(img);
-        }
-        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        let mut img = samples_png(img, icc, ppi)?;
-        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
-        return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
-    }
-    if jxlread::is_jxl(bytes) {
-        let (img, icc, orientation) = jxlread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
-    }
-    if super::jp2read::is_jpeg2000(bytes) {
-        let (img, icc) = super::jp2read::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        return samples_png(img.into(), icc, ppi);
-    }
-    if super::heifread::is_heif(bytes) {
-        // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
-        let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
-        let (img, icc) = super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        return samples_png(img.into(), icc, ppi);
-    }
-    if super::avifread::is_avif(bytes) {
-        // The resolution is read from the EXIF item the decoder finds, with the container's turn.
-        let (img, avif_ppi) = super::avifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        return as_png(img, None, avif_ppi);
-    }
-    if super::pxrread::is_pxr(bytes) {
-        return as_png(super::pxrread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
-    }
-    let mut detected = craft_image_codecs::detect(bytes);
-    if detected.is_none() && super::tgaread::is_targa(bytes) {
-        detected = Some(craft_image_codecs::Format::Tga);
-    }
-    if (detected.is_none() || detected == Some(craft_image_codecs::Format::Pcx)) && super::pcxread::is_pcx(bytes) {
-        return as_png(super::pcxread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
-    }
-    let kind = detected.ok_or_else(|| err("not an image VectorCraft reads (see document.formats)"))?;
-    let f = image_format(kind).ok_or_else(|| err(format!("{kind:?} images can't be opened (see document.formats)")))?;
-    // A photo whose EXIF orientation turns or flips it (a camera held upright) is stored as it is
-    // seen, so it places the way it was taken (#4284); the others keep their own bytes.
-    let orientation = matches!(f.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(bytes)).flatten();
-    let turned = orientation.is_some();
-    // The resolution describes the stored pixels; a quarter turn swaps its axes.
-    let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
-    let shown_ppi = ppi.map(|(x, y)| if quarter { (y, x) } else { (x, y) });
-    if let Some(orientation) = orientation.filter(|_| matches!(f.id, "jpg" | "tiff"))
-        && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi).map_err(err)?
-    {
-        return Ok(cmyk_written_again(stored(tiff, "image/tiff", size, shown_ppi)?, bytes));
-    }
-    let kept = match f.id {
-        _ if turned => None,
-        "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map_err(err)?.map(Into::into),
-        _ => None,
-    };
-    if let Some(kept) = kept {
-        let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
-        let img = stored(kept, f.mime, size, ppi)?;
-        // A TIFF kept here is a CMYK one.
-        return Ok(if f.id == "tiff" { cmyk_written_again(img, bytes) } else { img });
-    }
-    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
-    // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
-    let mut icc = None;
-    let mut img = match (f.id == "tiff").then(extra_samples).transpose().map_err(err)?.flatten() {
-        Some(img) => image::DynamicImage::ImageRgba8(img),
-        None => match (f.id == "tiff").then(|| vectorcraft_doc::cmyk::group3_tiff_rgba(bytes)).flatten() {
-            Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
-            None => {
-                // The allowance counts the decoded samples and the RGBA pixels they become (#1717).
-                // A Targa file's size is read from its header, which no signature points a probe at.
-                let tga = || (kind == craft_image_codecs::Format::Tga).then(|| super::tgaread::size(bytes)).flatten().map(|(w, h)| (w, h, 4));
-                let (w, h, per_pixel) =
-                    vectorcraft_doc::decode::decoded_layout(bytes, kind).or_else(tga).ok_or_else(|| err("the image's size can't be read"))?;
-                let pixels = u64::from(w) * u64::from(h);
-                if pixels.saturating_mul(per_pixel) > MAX_RASTER_ALLOC || pixels * 4 > MAX_RASTER_ALLOC {
-                    return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
-                }
-                let (img, profile) = if f.id == "tiff" {
-                    let ((img, profile), photoshop) =
-                        vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-                    let restored = match (&img, photoshop.as_ref()) {
-                        (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
-                            psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), MAX_RASTER_ALLOC)
-                        }
-                        _ => None,
-                    };
-                    (restored.map_or(img, image::DynamicImage::ImageRgba8), profile)
-                } else {
-                    vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
-                };
-                // A profile the decoder can't read leaves the image without one. A TIFF's profile is
-                // read by the TIFF reader, as before, which reads the first page of a file that is not
-                // a BigTIFF. That of a BigTIFF, or of a later page, shown when the first is a reduced
-                // copy, is the decoder's.
-                let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
-                icc = if f.id == "tiff" && first_page() { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { profile };
-                img
-            }
-        },
-    };
-    img.apply_orientation(orientation.unwrap_or(image::metadata::Orientation::NoTransforms));
-    if f.id == "tga" {
-        let mut img = img.into_rgba8();
-        super::tgaread::fix_alpha(bytes, &mut img);
-        return as_png(img, None, shown_ppi);
-    }
-    use image::DynamicImage as D;
-    let img = match img {
-        D::ImageLuma8(_) | D::ImageLumaA8(_) | D::ImageRgb8(_) | D::ImageRgba8(_) => img,
-        D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => img,
-        other => D::ImageRgba8(other.into_rgba8()),
-    };
-    samples_png(img, icc, shown_ppi)
-}
-
-/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`],
-/// [`RasterImage::icc_left_out`]).
-pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    let icc = icc.filter(|icc| !icc.is_empty());
-    let icc_left_out = img.color().has_color() && icc.as_ref().is_some_and(|icc| !png_takes_icc(&img, icc));
-    let icc = icc.filter(|icc| png_takes_icc(&img, icc));
-    Ok(RasterImage { icc_left_out, ..as_png(img, icc, ppi)? })
-}
-
-/// `img`, made from CMYK JPEG or TIFF `file`, noting whether it leaves out the ICC profile the file
-/// embeds ([`RasterImage::icc_left_out`]).
-fn cmyk_written_again(img: RasterImage, file: &[u8]) -> RasterImage {
-    let embedded = || {
-        let jpeg = file.starts_with(&[0xFF, 0xD8]);
-        if jpeg { craft_image_codecs::jpeg_inks::jpeg_icc_profile(file) } else { vectorcraft_doc::cmyk::tiff_icc_profile(file) }
-    };
-    let icc_left_out = img.blob.icc_of_cmyk_image().is_none() && embedded().is_some_and(|icc| !icc.is_empty());
-    RasterImage { icc_left_out, ..img }
-}
-
-/// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':
-/// `GRAY` for gray samples, `RGB ` for RGB ones.
-fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
-    let want = if img.color().has_color() { *b"RGB " } else { *b"GRAY" };
-    vectorcraft_doc::cmyk::icc_color_space(icc) == Some(want)
-}
-
-/// `img` stored as a PNG that keeps the file's resolution and carries `icc`, the ICC profile its
-/// colors are in. `img` has samples a PNG holds: 8 or 16 bits of gray or RGB, with or without alpha.
-pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    use image::ImageEncoder as _;
-    let img: image::DynamicImage = img.into();
-    let size = (img.width(), img.height());
-    let mut png = Vec::new();
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-    if let Some(icc) = icc {
-        encoder.set_icc_profile(icc).map_err(err)?;
-    }
-    img.write_with_encoder(encoder).map_err(err)?;
-    let png = match ppi {
-        Some(r) => super::ppi::with_png_resolution(&png, r),
-        None => png,
-    };
-    stored(png, "image/png", size, ppi)
-}
-
-/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
-/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
-pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
-    let (w, h) = (img.width(), img.height());
-    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
-        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
-    }
-    let mut png = Vec::new();
-    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
-    stored(png, "image/png", (w, h), None)
-}
-
-/// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
-/// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
-/// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717). A texture has
-/// no profile: gray and RGB samples are converted to sRGB from the one the image embeds, and a CMYK
-/// image is converted with the active color settings.
-pub fn texture_image(bytes: &[u8]) -> Result<String> {
-    if let Some(note) = too_large_note(bytes) {
-        return Err(err(note));
-    }
-    let RasterImage { blob, width, height, .. } = raster_image(bytes)?;
-    // The allowance counts the pixels as RGBA: a gray image takes four times its file's samples (#1717).
-    if u64::from(width) * u64::from(height) * 4 > MAX_RASTER_ALLOC {
-        return Err(err(format!("an image of {width} × {height} pixels is too large to draw")));
-    }
-    let texture = match blob.try_cmyk().map_err(err)? {
-        Some(inks) => {
-            let cms = vectorcraft_color::cms::active();
-            let rgba: Vec<u8> = (inks.data.as_chunks::<4>().0.iter())
-                .flat_map(|c| {
-                    let rgb = cms.cmyk_to_srgb(c.map(|v| f32::from(v) / 255.0), false);
-                    let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                    [r, g, b, 255]
-                })
-                .collect();
-            LoadedTexture::from_rgba(inks.width, inks.height, &rgba)
-        }
-        None => {
-            let kind = craft_image_codecs::detect(&blob.bytes).ok_or_else(|| err("the image can't be read as a texture"))?;
-            let (img, icc) = vectorcraft_doc::decode::decode_image(kind, &blob.bytes, MAX_RASTER_ALLOC).map_err(err)?;
-            let img = vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()).into_rgba8();
-            LoadedTexture::from_rgba(img.width(), img.height(), img.as_raw())
-        }
-    };
-    texture.and_then(|t| t.to_stored()).ok_or_else(|| err("the image can't be read as a texture"))
-}
-
-/// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
-/// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-pub(super) fn stored(
-    bytes: impl Into<std::sync::Arc<Vec<u8>>>,
-    mime: &'static str,
-    (width, height): (u32, u32),
-    ppi: Option<(f64, f64)>,
-) -> Result<RasterImage> {
-    if width == 0 || height == 0 {
-        return Err(err("the image is empty"));
-    }
-    let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
-    let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None })
-}
-
-/// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
-/// ([`png_with_clip`]).
-pub(super) const CLIP_KEYWORD: &str = "VectorCraft clip";
-
-/// Longest clipping path a PNG keeps (bytes of its JSON).
-pub(super) const MAX_PNG_CLIP: usize = 16 << 20;
-
-/// `img`, a PNG made from a PSD or PSB file, with `clip`, the clipping path that file names in the
-/// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
-/// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
-/// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-pub(super) fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
-    let Some(clip) = clip else { return img };
-    let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
-    let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);
-    img.blob = ImageBlob::new("image/png", png);
-    img.key = img.blob.content_key();
-    img.clip = Some((clip, craft_geom::FillRule::EvenOdd));
-    img
-}
-
-/// The clipping path a PNG made from a PSD or PSB file keeps ([`png_with_clip`]), in its pixel
-/// space; `None` for other images, and for a text chunk longer than [`MAX_PNG_CLIP`] or a path
-/// past [`craft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
-pub(crate) fn png_clip(png: &[u8]) -> Option<craft_geom::PathData> {
-    png_text_clip(png, CLIP_KEYWORD)
-}
-
-/// The keyword of the PNG text chunk in which a linked DCS image's preview keeps the clipping path
-/// of its file ([`preview_with_clip`]), drawn under the nonzero rule. Place and Open do not read it.
-const DCS_CLIP_KEYWORD: &str = "VectorCraft DCS clip";
-
-/// The clipping path a linked DCS image's preview keeps ([`preview_with_clip`]), in the file's
-/// pixel space, while `blob` is that preview; `None` for other images, and past the limits
-/// [`png_clip`] reads within.
-pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
-    (blob.is_proxy() && blob.mime == "image/png").then(|| png_text_clip(&blob.bytes, DCS_CLIP_KEYWORD)).flatten()
-}
-
-/// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
-fn png_text_clip(png: &[u8], keyword: &str) -> Option<craft_geom::PathData> {
-    let json = png_text(png, keyword).filter(|json| json.len() <= MAX_PNG_CLIP)?;
-    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
-}
-
-fn png_text<'a>(png: &'a [u8], keyword: &str) -> Option<&'a [u8]> {
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let keyword = [keyword.as_bytes(), &[0]].concat();
-    super::ppi::png_chunks(png)
-        .take_while(|(ty, _)| *ty != b"IDAT")
-        .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))
-}
-
-/// The sidecar timestamps recorded in a DCS preview, in TIFF plate-file order. They allow a later
-/// copy to be checked against the original image key even when the filesystem timestamps differ.
-const DCS_STAMPS_KEYWORD: &str = "VectorCraft DCS plate timestamps";
-const DCS_KEY_KEYWORD: &str = "VectorCraft DCS image key";
-
-/// Distinguish a legacy preview from one with unreadable plate identity metadata.
-pub(crate) fn has_dcs_identity(png: &[u8]) -> bool {
-    png_text(png, DCS_KEY_KEYWORD).is_some() || png_text(png, DCS_STAMPS_KEYWORD).is_some()
-}
-
-/// A pasted DCS image's full TIFF key after plate renames, independent of its resource name.
-pub(crate) fn preview_dcs_key(png: &[u8]) -> Option<&str> {
-    let key = std::str::from_utf8(png_text(png, DCS_KEY_KEYWORD)?).ok()?;
-    (key.len() == 19 && key.strip_prefix("img")?.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
-}
-
-pub(crate) fn preview_with_dcs_key(mut blob: ImageBlob) -> ImageBlob {
-    if let Some(proxy) = &blob.proxy {
-        let key = blob.content_key();
-        if preview_dcs_key(proxy) != Some(key.as_str()) {
-            let mut entries = vec![(DCS_KEY_KEYWORD, key.into())];
-            entries.extend(dcs_stamp_text(&blob));
-            blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
-        }
-    }
-    blob
-}
-
-fn dcs_stamp_text(blob: &ImageBlob) -> Option<(&'static str, std::borrow::Cow<'static, str>)> {
-    let stamps: Vec<_> = blob.plate_files().into_iter().map(|f| f.modified).collect();
-    if stamps.is_empty() {
-        return None;
-    }
-    Some((DCS_STAMPS_KEYWORD, serde_json::to_string(&stamps).ok()?.into()))
-}
-
-pub(crate) fn preview_dcs_stamps(png: &[u8]) -> Option<Vec<u64>> {
-    let text = png_text(png, DCS_STAMPS_KEYWORD).filter(|text| text.len() <= 8192)?;
-    serde_json::from_slice(text).ok()
-}
-
-/// The imported clipping-path marker in a stored PNG or CMYK TIFF, within the path budget.
-pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
-    if blob.mime == "image/png" {
-        return png_clip(&blob.bytes);
-    }
-    if blob.mime != "image/tiff" {
-        return None;
-    }
-    use tiff::tags::{Tag, Type, ValueBuffer};
-    let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(blob.bytes.as_slice())).ok()?;
-    let mut ifd = d.image_ifd();
-    let entry = ifd.find_entry(Tag::ImageDescription)?;
-    if entry.field_type() != Type::ASCII || entry.count() > (MAX_PNG_CLIP + CLIP_KEYWORD.len() + 2) as u64 {
-        return None;
-    }
-    let mut buf = ValueBuffer::empty(Type::ASCII);
-    ifd.find_tag_buf(Tag::ImageDescription, &mut buf).ok()??;
-    let json = buf.as_bytes().strip_prefix(CLIP_KEYWORD.as_bytes())?.strip_prefix(b"\n")?;
-    let json = json.strip_suffix(b"\0").unwrap_or(json);
-    if json.len() > MAX_PNG_CLIP {
-        return None;
-    }
-    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
-}
-
-/// Record the file clipping path and plate timestamps when creating a preview.
-pub(crate) fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
-    preview_with_metadata(blob, false)
-}
-
-/// Keep a preview's file clipping path and, for multi-file DCS, the TIFF's plate timestamps.
-/// A save without linked files retains only the preview. A retained preview still belongs to
-/// its original resource key, even if the reopened TIFF's plate timestamps have changed.
-pub(crate) fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBlob {
-    let Some(proxy) = blob.proxy.as_ref().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
-    let mut entries = vec![];
-    if let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c)))
-        && png_text_clip(proxy, keyword).is_none()
-        && let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP)
-    {
-        entries.push((keyword, json.into()));
-    }
-    if !kept_preview && png_text(proxy, DCS_STAMPS_KEYWORD).is_none() && preview_dcs_key(proxy).is_none_or(|key| key == blob.content_key()) {
-        entries.extend(dcs_stamp_text(&blob));
-    }
-    if !entries.is_empty() {
-        blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
-    }
-    blob
-}
-
-/// An image as a document of its physical size at the resolution it declares (as Place sizes it;
-/// 72 ppi, 1 px = 1 pt, when it declares none), the image named after the file.
-pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
-    image_doc(name, raster_image(bytes)?)
-}
-
-/// [`raster_doc`], with what the image leaves out of its file ([`RasterImage::note`]).
-fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String>)> {
-    let mut img = raster_image(bytes)?;
-    let note = img.note.take();
-    Ok((image_doc(name, img)?, note))
 }
 
 /// The layers of the PSD or PSB file `bytes` as layers (`layers` on in `opts`), or its merged image
@@ -3467,40 +3100,6 @@ fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document
         Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
         Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
     }
-}
-
-/// [`raster_doc`] of an image already read.
-fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
-    let RasterImage { key, blob, width, height, ppi, clip, .. } = img;
-    let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
-    let mut d = Document::new(width as f64 * sx, height as f64 * sy);
-    let layer = d.layers[0].id;
-    let id = d.alloc_id();
-    let xf = Affine::scale_non_uniform(sx, sy);
-    let n = Node::new(
-        id,
-        NodeKind::Image(Box::new(ImageObject { key: key.clone(), width, height, xf, link: None, placement: Default::default(), pixels: None })),
-    );
-    let mut n = file_clipped(&mut d, n, clip.map(|(path, _)| path));
-    n.name = Some(name.to_string());
-    d.images.insert(key, blob);
-    d.insert(Some(layer), 0, n).map_err(err)?;
-    Ok(d)
-}
-
-/// Image `image` of `d` clipped by `clip`, the clipping path its file names in the image's pixel
-/// space (a PSD or PSB file's, [`psdread::clipping_path`]): a clip group of that path (even-odd,
-/// with no paint) and the image. Without one the image stays as it is.
-pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geom::PathData>) -> Node {
-    let (Some(mut path), NodeKind::Image(im)) = (clip, &image.kind) else { return image };
-    path.transform(im.xf);
-    let none = vectorcraft_color::Paint::None;
-    let mut clip = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(none.clone(), none, 0.0));
-    if let NodeKind::Path { clipping, rule, .. } = &mut clip.kind {
-        *clipping = true;
-        *rule = craft_geom::FillRule::EvenOdd;
-    }
-    Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(image)], clip: true })
 }
 
 /// Does this import note say that the file has something the document doesn't?

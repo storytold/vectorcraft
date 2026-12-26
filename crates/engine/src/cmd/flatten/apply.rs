@@ -17,7 +17,7 @@ use super::analysis::{
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
 };
-use super::files::{Files, Holds};
+use super::files::{FileNotes, Files, Holds};
 use super::options::FlattenOptions;
 use super::report::flattenable;
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
@@ -909,16 +909,6 @@ pub(super) struct LiveArt {
     id: NodeId,
     text: bool,
     strokes: bool,
-}
-
-/// What the outline options leave as it is once the files are opened.
-#[derive(Default)]
-pub(super) struct LeftArt {
-    /// How many placed documents, those in symbol instances included, still hold art that an
-    /// outline option leaves as it is ([`Kept::unread`]): one placed document can hold several.
-    pub(super) unread: usize,
-    /// The objects with symbol instances that stay ([`Kept::live`]).
-    pub(super) live: Vec<LiveArt>,
 }
 
 /// One object [`apply`] outlines.
@@ -2610,9 +2600,9 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Notes on the images flattening makes, including decode failures on and off the output pages, and
+/// Notes on flattening, including decode failures and depth limits on and off the output pages, and
 /// on the art the outline options leave as it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
     pub(crate) flattened: bool,
@@ -2627,6 +2617,11 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+    /// What was done to art that nested too deep in the placed files whose art replaced them, each
+    /// once ([`FileNotes::nested`]).
+    pub(crate) nested: Vec<String>,
+    /// A file's art nested too deep, even if the file does not draw on the output pages.
+    pub(crate) nested_anywhere: bool,
     /// Convert All Text to Outlines leaves type in a placed document's symbol instance.
     pub(crate) live_text: bool,
     /// Convert All Strokes to Outlines leaves strokes in a placed document's symbol instance.
@@ -3643,8 +3638,8 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image and live-art notes limited to `note_regions` (each anywhere
-/// when `None`).
+/// and the page-specific notes on undecoded images, on live art and on art nested too deep limited to
+/// `note_regions` (each anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -3693,9 +3688,11 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    let mut left = LeftArt::default();
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut left)?;
-    notes.note_live(&d, &left.live, note_regions);
+    let mut files = FileNotes { pages: note_regions.map(<[Rect]>::to_vec), ..FileNotes::default() };
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut files)?;
+    notes.note_live(&d, &files.live, note_regions);
+    notes.nested = files.nested;
+    notes.nested_anywhere = files.nested_anywhere;
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -4244,10 +4241,10 @@ pub(super) fn apply(
     plan: Plan,
     o: &FlattenOptions,
     placed: &mut HashSet<NodeId>,
-    left: &mut LeftArt,
+    notes: &mut FileNotes,
 ) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, left)?;
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, notes)?;
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
@@ -4285,14 +4282,17 @@ fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: O
     Node::group(d.alloc_id(), children)
 }
 
-/// Put `plan` in `d`. `left` takes what the outline options leave as it is.
+/// Put `plan` in `d`. `notes` takes what was done to opened files that nested too deep, and what the
+/// outline options leave as it is once the files are opened: how many placed documents, those in
+/// symbol instances included, still hold such art ([`Kept::unread`]; one placed document can hold
+/// several), and the objects with symbol instances that stay ([`Kept::live`]).
 pub(super) fn apply_with_repeat_placement(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
-    left: &mut LeftArt,
+    notes: &mut FileNotes,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
@@ -4367,13 +4367,14 @@ pub(super) fn apply_with_repeat_placement(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut files = Files::new();
-    *left = LeftArt::default();
+    files.pages.clone_from(&notes.pages);
+    (notes.unread, notes.live) = (0, vec![]);
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
     for k in plan.work {
         let opened = files.opened();
         let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
-        left.unread = left.unread.saturating_add(k.unread);
-        left.live.append(&mut k.live);
+        notes.unread = notes.unread.saturating_add(k.unread);
+        notes.live.append(&mut k.live);
         if o.strokes_to_outlines && files.opened() > opened {
             // The files' brushes joined the document's.
             brushes = vectorcraft_brush::library(d);
@@ -4381,6 +4382,8 @@ pub(super) fn apply_with_repeat_placement(
         let _fonts = lend_opened_fonts(d, &files);
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
     }
+    notes.nested_anywhere = files.nested_anywhere;
+    notes.nested = files.into_nested();
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());
     ids.sort_by_key(|id| d.index_path(*id));
@@ -5472,7 +5475,7 @@ mod tests {
             doc = isolated_doc(&doc, vec![outer]);
             let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
             let p = plan(&doc, &[id], &o, true, None).unwrap();
-            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut FileNotes::default()).unwrap();
             let kept = doc.node(id).unwrap().clone();
             for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
                 assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -7277,7 +7280,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut FileNotes::default()).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");

@@ -884,6 +884,9 @@ struct KeptBox {
     /// The state of the placed documents' art ([`crate::placed_document::art_state`]) when the object
     /// or the document's symbols or patterns hold one ([`holds_placed`]).
     placed: Option<(u64, bool, bool)>,
+    /// With [`Self::placed`], what the caller it was evaluated for may read
+    /// ([`crate::placed_document::caller_scope`]).
+    scope: Option<Arc<dyn crate::placed_document::ReadScope>>,
 }
 
 /// How many objects' [`DrawnBox`]es are kept on each thread. Every pointer move measures every object
@@ -1084,7 +1087,9 @@ fn may_be_reshaped(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// art is let go ([`DrawnStore`]). The art is evaluated again when `n`, a symbol of the document or its
 /// 9-slice guides or natural size, its patterns, swatches or color groups, an image file it can read
 /// ([`images_read`]), or the [`LiveInputs`] have changed since, or, while it holds a placed document
-/// ([`holds_placed`]), when a file was read or let go ([`crate::placed_document::art_state`]).
+/// ([`holds_placed`]), when a file was read or let go ([`crate::placed_document::art_state`]) or the
+/// caller may read other files than the one it was evaluated for
+/// ([`crate::placed_document::caller_scope`]).
 fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<DrawnBox> {
     if !may_be_reshaped(symbols, n) {
         return None;
@@ -1109,7 +1114,9 @@ fn kept_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Rc<Vec<Node>>>,
     let doc = symbols.document();
     DRAWN.with_borrow(|store| {
         let kept = store.boxes.get(&n.id)?;
-        let current = (kept.placed.is_none() || kept.placed == crate::placed_document::art_state(doc)) && kept.of.is_of(doc, n, live_inputs());
+        let same_caller = || kept.scope.as_ref().is_none_or(|scope| scope.same_here());
+        let same_files = kept.placed.is_none() || (kept.placed == crate::placed_document::art_state(doc) && same_caller());
+        let current = same_files && kept.of.is_of(doc, n, live_inputs());
         current.then(|| (store.art.get(&n.id).map(|(art, _)| art.clone()), *kept.of.art))
     })
 }
@@ -1129,8 +1136,9 @@ fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Dra
     let holds_placed = holds_placed(doc, n);
     if !holds_placed || state.is_some() {
         let placed = state.filter(|_| holds_placed);
+        let scope = placed.and_then(|_| crate::placed_document::caller_scope());
         let of = Evaluated::new(doc, n, inputs, &Rc::new(found), art_size(std::slice::from_ref(n)));
-        DRAWN.with_borrow_mut(|store| store.keep(n.id, KeptBox { of, placed }, art.clone()));
+        DRAWN.with_borrow_mut(|store| store.keep(n.id, KeptBox { of, placed, scope }, art.clone()));
     }
     Some((art, found))
 }

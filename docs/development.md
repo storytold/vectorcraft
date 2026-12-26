@@ -707,6 +707,11 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
   `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that
   only reads goes in `crates/eps-read`.
+- The readers of image files and foreign drawings (PSD, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA,
+  Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity) are in `crates/import`, and a test that needs
+  no session goes beside its reader there. The engine's own tests that open or place such a file stay
+  in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
+  `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.

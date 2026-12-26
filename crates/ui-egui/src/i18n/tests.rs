@@ -1864,6 +1864,8 @@ fn untranslated_report_checks_text_item_losses() {
     assert!(reported.contains(saved), "the report skips {saved:?}");
     let added = "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.";
     assert!(reported.contains(added), "the report skips {added:?}");
+    let reported_warnings = TEXT_ITEM_LOSS_WARNINGS.iter().filter(|warning| reported.contains(**warning)).count();
+    assert_eq!(reported_warnings, TEXT_ITEM_LOSS_WARNINGS.len(), "the report skips a warning");
     let rows = "text-item-loss\teffects\tEffekte\n\tfills\tFüllungen";
     let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
     assert!(problems.is_empty(), "{problems:?}");
@@ -1871,7 +1873,7 @@ fn untranslated_report_checks_text_item_losses() {
     let gaps = text_item_loss_gaps(&catalog, de);
     assert!(!gaps.contains("effects"), "a translated setting is not listed");
     assert!(gaps.contains("fills"), "a setting translated in another context only is listed");
-    assert_eq!(gaps.len(), TEXT_ITEM_LOSSES.len() - 1, "{gaps:?}");
+    assert_eq!(gaps.len() + 1, TEXT_ITEM_LOSSES.len(), "every other setting is listed: {gaps:?}");
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
