@@ -337,6 +337,12 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
     Ok(closed)
 }
 
+/// Whether the dock is drawing on the app's window, so that [`apply`] puts off a change of the panels
+/// until its pass ends.
+pub(crate) fn puts_off_changes(app: &VectorcraftApp) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| request_actions::<String>(ctx, Vec::new()).is_ok())
+}
+
 /// Drops what no longer fits the layout after a change: F-key group memory of panels shown again,
 /// a flyout of a panel no longer in a column collapsed to icons, a raise of a panel now closed and
 /// the models of closed rails. A [`FloatGrowth`] ends when its panel docks or shares a window, and waits while the panel
@@ -428,6 +434,11 @@ pub(crate) fn note_tab(app: &mut VectorcraftApp) {
 /// A command queued a visibility change that the next shell pass will apply.
 pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
     app.dock_rt.visibility_pending = true;
+}
+
+/// Whether a command queued a visibility change that the next shell pass has still to apply.
+pub(crate) fn visibility_pending(app: &VectorcraftApp) -> bool {
+    app.dock_rt.visibility_pending
 }
 
 /// The layout in use.
