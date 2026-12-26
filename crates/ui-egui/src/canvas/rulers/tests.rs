@@ -183,6 +183,29 @@ fn guides_from_the_rulers_snap_and_artboard_guides_span_their_artboard() {
     assert_eq!(app.session.active().unwrap().doc.ruler_guides().last().unwrap().artboard, Some(board));
 }
 
+/// A canvas at 100% that shows the artboard and 900 points to the right of it.
+fn wide_view() -> CanvasView {
+    CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2000.0, 800.0)), Point::new(300.0, 150.0), 1.0)
+}
+
+/// The dragged zero point snaps to the art the canvas shows in this pass, also where the app's view, which takes the
+/// canvas's after the pass, does not show it yet.
+#[test]
+fn a_ruler_origin_drag_snaps_to_art_the_canvas_shows_for_the_first_time() {
+    let (mut app, ctx) = (app(), crate::testing::ui_context());
+    app.ui.view.smart_guides = true;
+    app.session.execute("shape.rectangle", &json!({"x": 700, "y": 110, "width": 100, "height": 100})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    let view = app.view_mut().unwrap();
+    view.rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+    (view.zoom, view.center) = (1.0, Point::new(200.0, 150.0));
+    // Near the line of the rectangle's top edge, away from every edge and center of the artboard.
+    zero(&mut app, &ctx, |app, ui| {
+        let at = snap_zero(app, ui.ctx(), Point::new(300.0, 111.5), &wide_view());
+        assert!(at.distance(Point::new(300.0, 110.0)) < 1e-4, "{at:?}");
+    });
+}
+
 /// A zero-point drag edits nothing until the release, which is one history step.
 #[test]
 fn ruler_guide_shift_origin_preview_release_and_history() {
@@ -191,7 +214,7 @@ fn ruler_guide_shift_origin_preview_release_and_history() {
     let to = Point::new(125.25, 90.5);
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        assert!(snap_zero(app, ui.ctx(), to, 1.0).distance(to) < 1e-4, "nothing to snap to");
+        assert!(snap_zero(app, ui.ctx(), to, &wide_view()).distance(to) < 1e-4, "nothing to snap to");
         zero_update(app, ui);
     });
     assert_eq!(&*app.session.active().unwrap().doc, &*before, "the preview does not edit");
@@ -208,7 +231,7 @@ fn ruler_guide_shift_origin_cancel_preserves_redo() {
     let before = app.session.active().unwrap().doc.clone();
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), 1.0);
+        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), &wide_view());
         zero_update(app, ui);
     });
     zero(&mut app, &ctx, zero_cancel);
@@ -262,7 +285,7 @@ fn trim_view_toggled_during_a_ruler_origin_drag_cancels_it() {
     zero(&mut app, &ctx, zero_begin);
     app.ui.view.trim_view = true;
     zero(&mut app, &ctx, |app, ui| {
-        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), 1.0), Point::new(50.0, 60.0));
+        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), &wide_view()), Point::new(50.0, 60.0));
     });
     // Turned off again before the release, the drag stays cancelled.
     app.ui.view.trim_view = false;

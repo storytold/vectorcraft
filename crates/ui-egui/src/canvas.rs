@@ -322,7 +322,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let (shared, zero_snapped, pass_ctx) = (RefCell::new(&mut *app), Cell::new(false), ui.ctx().clone());
     let origin_snap = |at: craft_geom::Point, view: &CanvasView| {
         zero_snapped.set(true);
-        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at, view.zoom)
+        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at, view)
     };
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))

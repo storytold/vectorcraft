@@ -1,7 +1,7 @@
 //! The rulers of a canvas body: what they read (units, zero point) and the document edits their
 //! gestures make (guides dragged out of a strip, the zero point dragged out of the corner).
 
-use craft::behavior::{Axis, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
+use craft::behavior::{Axis, CanvasView, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
 use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
@@ -9,7 +9,6 @@ use craft_geom::Point;
 use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::ViewInfo;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 pub(crate) use vectorcraft_ui_dialogs::lengths::{general_lengths, lengths, unit_kind};
 
@@ -239,22 +238,23 @@ fn zero_live(app: &mut VectorcraftApp, ctx: &Context) -> bool {
 }
 
 /// Where the zero point dragged to `at` goes, snapped as a drawn point is, for the rulers' lines, readout and release
-/// (`Rulers::origin_snap`); the engine shows what it snapped to. `zoom` is the canvas's in this pass, which the app's
-/// view takes only after the canvas: it sets how near a target pulls. Nothing is edited before the release.
-pub(super) fn snap_zero(app: &mut VectorcraftApp, ctx: &Context, at: Point, zoom: f64) -> Point {
+/// (`Rulers::origin_snap`); the engine shows what it snapped to. `view` is the canvas's in this pass, which the app's
+/// takes only after the canvas: it sets which art is a target and how near one pulls. Nothing is edited before the
+/// release.
+pub(super) fn snap_zero(app: &mut VectorcraftApp, ctx: &Context, at: Point, view: &CanvasView) -> Point {
     if !zero_live(app, ctx) {
         return at;
     }
-    let view = ViewInfo { zoom, ..app.view_info() };
+    let view = app.view_info_on(view);
     app.session.ruler_origin_drag(Some(at), view).unwrap_or(at)
 }
 
 /// The rulers did not ask [`snap_zero`] in this pass: a zero-point drag still running is over the corner, back at its
-/// start, or ends in this pass. The guides of what it snapped to before go, ahead of the body that paints them.
+/// start, or ends in this pass. The guides of what it snapped to before go, ahead of the body that paints them; dragged
+/// out again, it gathers its targets anew.
 pub(super) fn drop_zero_guides(app: &mut VectorcraftApp, ctx: &Context) {
     if drag_state(ctx, ZERO).is_some() && zero_live(app, ctx) {
-        let view = app.view_info();
-        app.session.ruler_origin_drag(None, view);
+        app.session.end_ruler_origin_drag();
     }
 }
 
