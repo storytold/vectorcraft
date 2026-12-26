@@ -880,6 +880,36 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     assert_eq!(s.proxy_source_id(false), Some((editable, None)));
 }
 
+/// An edit of graph design art alone changes nothing, but its params are checked also when the drawing
+/// default is a gradient of a kind that does not take them.
+#[test]
+fn gradient_edits_of_design_art_alone_check_params_the_default_does_not_take() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), art);
+    let before = node(&s, art).clone();
+    let one_stop = json!([{"offset": 0, "color": "#ff0000"}]);
+    let cases = [
+        ("linear", json!({"contour": {"corners": "sharp"}}), json!({"contour": {"corners": "miter"}})),
+        ("linear", json!({"contour": {"distance": 5}}), json!({"contour": {"distance": -5}})),
+        ("linear", json!({"contour": {"direction": "inward"}}), json!({"contour": {"direction": "up"}})),
+        ("linear", json!({"contour": {}}), json!({"contour": {}, "stops": one_stop})),
+        ("contour", json!({"angle": 40}), json!({"angle": 40, "stops": one_stop})),
+        ("contour", json!({"mode": "lines"}), json!({"mode": "circles"})),
+    ];
+    for (kind, right, wrong) in cases {
+        s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": kind}})).unwrap();
+        let default = s.paint.fill.clone();
+        for (params, taken) in [(right, true), (wrong, false)] {
+            let mut p = params.clone();
+            p["ids"] = json!([art.0]);
+            let reply = s.execute("paint.editGradient", &p);
+            assert_eq!(reply.is_ok(), taken, "{kind} default, {params}: {reply:?}");
+            assert_eq!((node(&s, art), &s.paint.fill), (&before, &default), "{kind} default, {params}");
+        }
+    }
+}
+
 fn freeform_frame(s: &mut Session, x: f64, count: usize) -> NodeId {
     use vectorcraft_doc::{Appearance, NodeKind};
 

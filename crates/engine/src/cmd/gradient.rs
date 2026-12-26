@@ -1590,6 +1590,19 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let of = super::appearance::reference_of(s, p, &ids, item, C)?;
     // Only design art was given or selected: nothing changes, the defaults and the remembered paint included.
     if selected && ids.is_empty() {
+        // Params that the drawing default does not take have not been checked against any gradient yet.
+        if incompatible_default && !stop_edit {
+            let kind = if p.get("contour").is_some() {
+                GradientKind::Contour
+            } else if p.get("mode").is_some() {
+                GradientKind::Freeform
+            } else {
+                GradientKind::Conic
+            };
+            let sample = Paint::Gradient(Box::new(GradientPaint::new(Gradient { kind, ..Gradient::default() })));
+            apply_gradient_edit_in_model(&sample, &with_stored_stops(p, &sample, &stored), None, &|_| true, model.as_ref(), false)
+                .map_err(|e| bad(C, e))?;
+        }
         // An aligned `item` of the art alone is still checked: a row the art lacks, or that no other object has, is an error.
         edit_items(s, &ids, item, of, C, "Gradient", !stroke, |_, _| Ok(()))?;
         return Ok(json!({"ids": []}));
