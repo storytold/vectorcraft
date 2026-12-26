@@ -221,14 +221,23 @@ fn freehand_clipboard_data_pastes_in_its_own_order() {
     }
 }
 
-/// What the read of the art left out shows in the status bar, all of it in the message's hover.
+/// What the read of the art left out shows in the status bar: one note as it is, and the first of
+/// several with their count and all of them in the message's hover.
 #[test]
 fn a_paste_of_art_shows_what_was_left_out() {
+    let laid_out_again = "FreeHand: text on a path was laid out again";
     for way in WAYS {
         let p = paste(vec![(FREEHAND_9, vectorcraft_freehand::synth::text_on_path("words", 9))], way);
-        assert!(p.said.starts_with("Pasted with "), "{way:?}: {}", p.said);
-        let (_, notes) = p.app.ui.status_notes.as_ref().expect("the notes are kept");
-        assert!(notes.iter().any(|n| n.contains("text on a path")), "{way:?}: {notes:?}");
+        assert!(p.said.starts_with(laid_out_again), "{way:?}: {}", p.said);
+
+        // FreeHand stores a line break as a vertical tab.
+        let p = paste(vec![(FREEHAND_9, vectorcraft_freehand::synth::text_on_path("two\u{b}lines", 9))], way);
+        assert!(p.said.starts_with(&format!("Pasted with 2 notes: {laid_out_again}")), "{way:?}: {}", p.said);
+        let (status, notes) = p.app.ui.status_notes.as_ref().expect("the notes are kept");
+        assert_eq!(*status, p.said, "{way:?}");
+        for left_out in ["laid out again", "joined into one line"] {
+            assert!(notes.iter().any(|note| note.contains(left_out)), "{way:?}: {notes:?}");
+        }
     }
 }
 
@@ -279,16 +288,16 @@ fn unreadable_art_alone_pastes_nothing() {
     }
 }
 
-/// The paste worker asks once for all the formats when the first one reads, and only for better
-/// vector art after an EPS that doesn't.
+/// The paste worker asks once for all the formats, and for the text beside the EPS it finds, which
+/// could be the cells the EPS pictures. It asks for better vector art only after an EPS that can't
+/// be read.
 #[test]
 fn the_worker_asks_again_only_after_art_that_cannot_be_read() {
     let p = paste(vec![(EPS, SQUARE_EPS.as_bytes().to_vec()), (EMF, circle_emf())], Way::Worker);
-    assert_eq!(p.reads.len(), 1, "{:?}", p.reads);
+    assert_eq!(p.reads[1..], [vec![TEXT]], "{:?}", p.reads);
     let p = paste(vec![(EPS, PREVIEW_EPS.to_vec()), (EMF, circle_emf()), (TEXT, b"words".to_vec())], Way::Worker);
-    assert_eq!(p.reads.len(), 2, "{:?}", p.reads);
     // The clipboard's own formats: the next copied file is another picture.
-    assert_eq!(p.reads[1], [FORMATS_ONLY, EMF, AICB]);
+    assert_eq!(p.reads[1..], [vec![TEXT], vec![FORMATS_ONLY, EMF, AICB]], "{:?}", p.reads);
 }
 
 /// After data that can't be read, a metafile that holds only a picture pastes ahead of the text and
@@ -314,15 +323,18 @@ fn a_picture_metafile_after_unreadable_art_pastes_ahead_of_text() {
 /// old copy is not pasted.
 #[test]
 fn a_clipboard_replaced_during_the_search_pastes_nothing() {
-    let (mut app, _) = app();
+    let (mut app, board) = app();
     copy_rect(&mut app);
+    // Another app's copy, so that Paste reads it instead of pasting the app's own.
+    copy_elsewhere(&board, vec![(EPS, PREVIEW_EPS.to_vec())]);
     app.services.clipboard_read_later = Some(Box::new(|_| {
         let mut first = true;
-        Some(Box::new(move |_: &[&str]| {
+        Some(Box::new(move |mimes: &[&str]| {
             if std::mem::take(&mut first) {
                 return Ok(Some(Flavor::new(EPS, PREVIEW_EPS.to_vec())));
             }
-            Err(ClipboardReadError::OfferChanged)
+            // The copy has no text beside the EPS. It is replaced before the search for better art.
+            if mimes == [TEXT] { Ok(None) } else { Err(ClipboardReadError::OfferChanged) }
         }))
     }));
     user_pastes(&mut app);
@@ -660,7 +672,8 @@ fn cells_ahead_of_their_picture_need_no_change_counter() {
 
 /// Another app copies an SVG with cells beside it after Paste read a vector picture and before it
 /// reads the text. The cells are not that picture's, and alone they would come after the SVG: Paste
-/// takes the picture it read, or the SVG when the worker reads the formats again, and no table.
+/// takes the picture it read. After a Craft copy it couldn't decode, which the SVG replaced, it
+/// pastes nothing and says that the clipboard changed.
 #[test]
 fn cells_copied_after_the_picture_was_read_do_not_replace_it() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
@@ -675,12 +688,12 @@ fn cells_copied_after_the_picture_was_read_do_not_replace_it() {
             flavours.extend((route == Route::AfterACopy).then(|| (OBJECTS, b"not a bundle".to_vec())));
             copy_elsewhere(&board, flavours);
             copy_before_next_text_read(&board, vec![(SVG, svg.to_vec()), (TEXT, b"a\tb\nc\td".to_vec())]);
-            let flavour = system_read(&mut app, route != Route::AtOnce).unwrap();
+            let read = system_read(&mut app, route != Route::AtOnce).map(|flavour| flavour.map(|f| f.mime));
             if route == Route::AfterACopy {
-                assert_eq!(flavour.map(|f| f.mime), Some(SVG), "{at}");
+                assert_eq!(read, Err("the system clipboard changed. Try pasting again.".to_string()), "{at}");
                 continue;
             }
-            assert!(flavour.is_none(), "{at}: the picture was read at once");
+            assert_eq!(read, Ok(None), "{at}: the picture was read at once");
             app.session.execute("edit.paste", &json!({})).unwrap();
             assert_pasted_the_picture(&app, &at);
         }

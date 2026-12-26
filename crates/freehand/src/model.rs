@@ -1255,9 +1255,17 @@ impl<'a> Builder<'a> {
             }
             FillRec::Radial { c1, c2, cx, cy, stops, note } => {
                 self.grad_note(*note, true);
-                let stops = self.stops(*stops, *c1, *c2);
+                let mut stops = self.stops(*stops, *c1, *c2);
                 if stops.is_empty() {
                     return Fill::None;
+                }
+                if *note == GradNote::Contour {
+                    // The file lists a contour's stops from the outline inward, and a radial
+                    // gradient starts at its center.
+                    stops.reverse();
+                    for stop in &mut stops {
+                        stop.offset = 1.0 - stop.offset;
+                    }
                 }
                 let [cx, cy] = gradient_centre(*cx, *cy, matrix, subpaths);
                 Fill::Radial { cx, cy, stops }
