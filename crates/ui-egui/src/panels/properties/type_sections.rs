@@ -44,7 +44,8 @@ fn character_section(p: &mut SectionProps<'_>, ui: &mut Ui) {
     let app = &mut *p.app;
     // The values the key was read from, else (while the section runs in every pass) the values now.
     let values = p.values.clone().unwrap_or_else(|| character::shown_values(app));
-    super::section(tl!("Character")).show(ui, |ui, _| {
+    let section = super::section(tl!("Character")).controls(|ui, _| more_options(ui, "character", tl!("More Character options")));
+    section.show(ui, |ui, _| {
         Stack::new()
             .fill_width()
             .labels(LabelScheme::Inspector)
