@@ -7626,6 +7626,22 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
 }
 
+/// Legacy type in a font whose CMap is read with the nearest one VectorCraft carries warns once
+/// that it may show other characters, unless it is hidden on `%_` lines or the nearest CMap gives
+/// the same characters.
+#[test]
+fn legacy_type_in_a_cmap_read_with_the_nearest_one_warns_once() {
+    const NEAR_CMAP: &str = super::super::text::NEAR_CMAP;
+    let typed = |cmap: &str, chars: &str| point_type("", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+    let shown = typed("78-RKSJ-H", "\\223\\372");
+    assert_eq!(legacy_read(&shown.repeat(2)).warnings, [NEAR_CMAP]);
+    assert_eq!(legacy_read(&typed("B5-H", "\\244\\244")).warnings, [NEAR_CMAP]);
+    assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
+    for (cmap, chars) in [("GB-H", "VP"), ("90ms-RKSJ-V", "\\223\\372"), ("78-RKSJ-H", "\\r")] {
+        assert_eq!(legacy_read(&typed(cmap, chars)).warnings, Vec::<String>::new(), "{cmap}");
+    }
+}
+
 /// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
 /// are in the font's own encoding (#9375): GBK for SimSun and its kin, Big5 for MingLiU and its kin,
 /// with `TE`'s encoding left out and `\r` still ending a paragraph. Re-encoded by its `TZ`'s pairs, the font

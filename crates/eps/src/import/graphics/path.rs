@@ -2,8 +2,8 @@ use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_OUTLINED, MAX_PATH,
-    MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips,
-    ps_err,
+    MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2,
+    deep_clips, ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::FileLine;
@@ -435,6 +435,7 @@ impl Interp<'_> {
         let curve = self.pop_proc()?;
         let line = self.pop_proc()?;
         let mv = self.pop_proc()?;
+        self.path_used();
         self.spend_elements(self.g.path.elements().len())?;
         for (op, pts) in self.user_elements()? {
             for p in pts {
@@ -523,6 +524,7 @@ impl Interp<'_> {
             if let Some(m) = m {
                 self.g.ctm *= m;
             }
+            self.path_painted();
             let bp = self.take_path();
             match op {
                 Op::UStroke => self.stroke_path(bp),
@@ -536,6 +538,7 @@ impl Interp<'_> {
     /// `upath`: the current path as a user path (a procedure, in user space).
     pub(super) fn upath(&mut self) -> Res {
         self.pop_bool()?;
+        self.path_used();
         let elements = self.user_elements()?;
         let b = self.xf().inverse().transform_rect_bbox(self.g.path.bounding_box());
         let mut items: Vec<Obj> = [b.x0, b.y0, b.x1, b.y1].into_iter().map(Obj::Real).collect();
@@ -573,19 +576,48 @@ impl Interp<'_> {
     pub(in super::super) fn take_path(&mut self) -> BezPath {
         self.g.cur = None;
         self.g.start = None;
+        self.g.path_unsure = Unsure::default();
         std::mem::take(&mut self.g.path)
     }
 
+    /// Does painting put art in the document?
+    pub(in super::super) fn paints(&self) -> bool {
+        !self.g.null && (!self.g.paint.is_none() || self.g.mesh.is_some())
+    }
+
+    /// The current path is painted: the outlines of characters in it are in the document.
+    pub(super) fn path_painted(&mut self) {
+        if self.paints() {
+            self.out.warn_unsure(self.g.path_unsure);
+        }
+    }
+
+    /// The program can paint the path it receives, even after restoring from the null device.
+    pub(super) fn path_used(&mut self) {
+        self.out.warn_unsure(self.g.path_unsure);
+    }
+
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {
-        if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips) {
+        self.clip_with_outlines(path, rule, Unsure::default());
+    }
+
+    /// [`Self::clip_with`] of a path with the outlines of characters, which may differ from the file's
+    /// as `unsure` says.
+    pub(super) fn clip_with_outlines(&mut self, path: BezPath, rule: FillRule, unsure: Unsure) {
+        if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips, unsure) {
             return;
         }
-        if let Some(c) = self.out.clip(path, rule) {
-            if self.g.clips.len() < MAX_NEST {
+        match self.out.clip(path, rule) {
+            Some(c) if self.g.clips.len() < MAX_NEST => {
+                self.out.unsure_clip(&c, unsure);
                 self.g.clips.push(c);
-            } else {
-                self.out.warn(&deep_clips());
             }
+            // A clip that isn't kept warns here, as the art drawn in it can't.
+            Some(_) => {
+                self.out.warn(&deep_clips());
+                self.out.warn_unsure(unsure);
+            }
+            None => self.out.warn_unsure(unsure),
         }
         self.out.clipped(&self.g.clips);
     }
@@ -597,5 +629,10 @@ impl Interp<'_> {
             self.g.clips.iter().rev().find_map(|c| c.region.as_ref()).map_or((self.out.frame, 0), |(p, _)| (p.bounding_box(), p.elements().len()));
         self.spend_elements(len)?;
         Ok(bounds)
+    }
+
+    /// Which of the characters whose outlines give [`Self::clip_bounds`] may differ from the file's.
+    pub(super) fn clip_unsure(&self) -> Unsure {
+        self.g.clips.iter().rev().find(|c| c.region.is_some()).map_or(Unsure::default(), |c| self.out.unsure_of(c))
     }
 }
