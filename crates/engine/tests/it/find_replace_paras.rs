@@ -40,3 +40,23 @@ fn find_text_with_a_line_break_merges_paragraphs_like_edit_range() {
     assert_eq!(text, "AB\nC");
     assert_eq!(styles, [Justify::Auto, Justify::Right]);
 }
+
+/// Taking out the last break gives "C" the look of the paragraph it joins, which drops the empty
+/// run that an earlier replacement left. The matches before it are replaced all the same.
+#[test]
+fn every_match_is_replaced_when_one_restyles_the_characters_after_it() {
+    let mut s = fixtures::session_with(400.0, 300.0);
+    let id = id_of(&exec(&mut s, "text.create", json!({"x": 20, "y": 100, "text": "XA\nB\nC", "size": 20})));
+    exec(&mut s, "text.setRangeStyle", json!({"id": id.0, "start": 0, "end": 1, "size": 30}));
+    exec(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"tracking": 40}}));
+    exec(&mut s, "paraStyle.apply", json!({"name": "Body", "id": id.0, "start": 5, "end": 6}));
+    let runs = |s: &vectorcraft_engine::Session| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.tracking)).collect::<Vec<_>>(),
+        _ => panic!("not text"),
+    };
+    exec(&mut s, "edit.findReplace", json!({"find": "X", "replace": "", "ids": [id.0]}));
+    assert_eq!(runs(&s), [(String::new(), 0.0), ("A\nB\n".into(), 0.0), ("C".into(), 40.0)]);
+    let r = exec(&mut s, "edit.findReplace", json!({"find": "\n", "replace": "", "ids": [id.0]}));
+    assert_eq!(r, json!({"count": 2, "replaced": 2}));
+    assert_eq!(runs(&s), [("ABC".into(), 0.0)]);
+}

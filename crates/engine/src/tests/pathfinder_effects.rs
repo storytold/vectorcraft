@@ -2,87 +2,18 @@
 //! take part as the shapes that effect leaves, as the canvas draws them.
 
 use craft_geom::{Rect, shapes};
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
 use crate::*;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn red() -> Paint {
-    Paint::solid(Color::rgb(1.0, 0.0, 0.0))
-}
-
-fn blue() -> Paint {
-    Paint::solid(Color::rgb(0.0, 0.0, 1.0))
-}
-
-fn yellow() -> Paint {
-    Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0))
-}
-
-fn edit(s: &mut Session, id: NodeId, change: impl FnOnce(&mut Node)) {
-    s.edit("test", |d, _| {
-        change(d.node_mut(id).unwrap());
-        Ok(())
-    })
-    .unwrap();
-}
-
-/// A rectangle 100 pt high from `x0` to `x1`, filled with `fill` and without a stroke.
-fn bar(s: &mut Session, x0: f64, x1: f64, fill: Paint) -> NodeId {
-    let r = s.execute("shape.rectangle", &json!({"x": x0, "y": 0, "width": x1 - x0, "height": 100})).unwrap();
-    let id = NodeId(r["id"].as_u64().unwrap());
-    edit(s, id, |n| n.appearance = Appearance::basic(fill, Paint::None, 0.0).into());
-    id
-}
-
-fn select(s: &mut Session, ids: &[NodeId]) {
-    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
-}
-
-fn node(s: &Session, id: NodeId) -> Node {
-    s.doc().unwrap().doc.node(id).cloned().unwrap()
-}
-
-fn add_effect(s: &mut Session, id: NodeId, effect: &str, visible: bool) {
-    let effect = Effect { id: effect.into(), params: json!({}), visible };
-    edit(s, id, |n| n.appearance.effects.push(effect));
-}
-
-/// `ids` as one group with a visible live `effect`.
-fn group(s: &mut Session, ids: &[NodeId], effect: &str) -> NodeId {
-    select(s, ids);
-    s.execute("object.group", &json!({})).unwrap();
-    let g = s.doc().unwrap().selection.objects[0];
-    add_effect(s, g, effect, true);
-    g
-}
-
-/// `ids` as one compound shape in `mode`, filled with `fill`, with a visible live `effect`.
-fn compound(s: &mut Session, ids: &[NodeId], mode: &str, fill: Paint, effect: &str) -> NodeId {
-    select(s, ids);
-    let r = s.execute("object.compoundShape.make", &json!({"mode": mode})).unwrap();
-    let id = NodeId(r["id"].as_u64().unwrap());
-    edit(s, id, |n| n.appearance = Appearance::basic(fill, Paint::None, 0.0).into());
-    add_effect(s, id, effect, true);
-    id
-}
+include!("support/pathfinder_effects.rs");
 
 fn area(n: &Node) -> f64 {
     let (path, rule) = node_path(n).unwrap();
     craft_pathops::area(&path, rule).abs()
-}
-
-fn run(s: &mut Session, op: &str) -> Result<Node> {
-    let r = s.execute(&format!("object.pathfinder.{op}"), &json!({}))?;
-    Ok(node(s, NodeId(r["ids"][0].as_u64().unwrap())))
 }
 
 /// The area `op` gives, or why it gives none.
@@ -101,13 +32,6 @@ fn cut_group(s: &mut Session) -> NodeId {
     let back = bar(s, 0.0, 100.0, red());
     let front = bar(s, 50.0, 150.0, blue());
     group(s, &[back, front], "pathfinder.subtract")
-}
-
-/// A blue 100 pt square and a 50 pt one in front of its middle, which cuts a ring out of it.
-fn frame(s: &mut Session) -> (NodeId, NodeId) {
-    let (outer, hole) = (bar(s, 0.0, 100.0, blue()), bar(s, 25.0, 75.0, blue()));
-    edit(s, hole, |n| n.kind = Node::path(n.id, shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)), Appearance::default()).kind);
-    (outer, hole)
 }
 
 /// Among other objects a group is the one shape its effect leaves, with that shape's paint, so the
@@ -258,27 +182,6 @@ fn a_compound_shapes_paint_keeps_its_order_around_the_outline() {
     assert_eq!(order(&s), [fill, outline, stroke]);
 }
 
-/// The result takes the name of the member whose shape an unnamed group's effect leaves, or the
-/// backmost name of the members that Add joins, and no name from a member that the effect removes.
-#[test]
-fn a_result_takes_the_name_of_the_member_the_effect_leaves() {
-    let cases = [
-        ("pathfinder.subtract", 0, Some("plate")),
-        ("pathfinder.subtract", 1, None),
-        ("pathfinder.add", 0, Some("plate")),
-        ("pathfinder.add", 1, Some("plate")),
-    ];
-    for (effect, named, want) in cases {
-        let mut s = session();
-        let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
-        edit(&mut s, members[named], |n| n.name = Some("plate".into()));
-        let g = group(&mut s, &members, effect);
-        let far = bar(&mut s, 200.0, 300.0, yellow());
-        select(&mut s, &[g, far]);
-        assert_eq!(run(&mut s, "minusFront").unwrap().name.as_deref(), want, "{effect}, member {named}");
-    }
-}
-
 /// Each piece that Merge leaves has the name of a member that shows in it, not that of another member
 /// with the same fill, which lies elsewhere or is hidden behind the art in front.
 #[test]
@@ -295,35 +198,6 @@ fn a_piece_that_merge_leaves_has_the_name_of_a_member_that_shows_in_it() {
         let mut names: Vec<&str> = pieces.iter().filter_map(|p| p.name.as_deref()).collect();
         names.sort_unstable();
         assert_eq!(names, want, "the blue bar from {left} to {right}: {pieces:?}");
-    }
-}
-
-/// A Shaper group with `original` as the original shape it keeps, drawing `face`.
-fn shaper_group(s: &mut Session, original: NodeId, face: NodeId) -> NodeId {
-    select(s, &[original, face]);
-    s.execute("object.group", &json!({})).unwrap();
-    let g = s.doc().unwrap().selection.objects[0];
-    edit(s, g, |n| n.extras_mut().shaper = Some(Box::default()));
-    assert_eq!(node(s, g).children().unwrap()[0].id, original);
-    g
-}
-
-/// A Shaper group inside a group with an effect names the result after what it draws, not after the
-/// original shapes it keeps.
-#[test]
-fn a_nested_shaper_groups_original_shapes_name_no_result() {
-    for effect in ["pathfinder.add", "pathfinder.subtract"] {
-        for face_name in [Some("face"), None] {
-            let mut s = session();
-            let (original, face) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 0.0, 100.0, blue()));
-            edit(&mut s, original, |n| n.name = Some("original".into()));
-            edit(&mut s, face, |n| n.name = face_name.map(str::to_string));
-            let shaper = shaper_group(&mut s, original, face);
-            let g = group(&mut s, &[shaper], effect);
-            let far = bar(&mut s, 200.0, 300.0, yellow());
-            select(&mut s, &[g, far]);
-            assert_eq!(run(&mut s, "minusFront").unwrap().name.as_deref(), face_name, "{effect}");
-        }
     }
 }
 
@@ -482,80 +356,4 @@ fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
     let n = run(&mut s, "unite").unwrap();
     assert_area(Ok(area(&n)), 15_000.0);
     assert_eq!(n.appearance.fill_paint(), blue());
-}
-
-/// Trap works on what the canvas draws: a member that a Subtract effect removes traps nothing, and a
-/// compound shape traps as its area in its own fill.
-#[test]
-fn trap_takes_the_shapes_and_paint_the_canvas_draws() {
-    let run_trap = |s: &mut Session| s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100}));
-    let mut s = session();
-    let (back, front) = (bar(&mut s, 0.0, 40.0, yellow()), bar(&mut s, 30.0, 60.0, yellow()));
-    let g = group(&mut s, &[back, front], "pathfinder.subtract");
-    let beside = bar(&mut s, 50.0, 100.0, blue());
-    select(&mut s, &[g, beside]);
-    let e = run_trap(&mut s).unwrap_err().to_string();
-    assert!(e.contains("no edges"), "the yellow left ends at 30: {e}");
-
-    let mut s = session();
-    let (a, b) = (bar(&mut s, 0.0, 30.0, red()), bar(&mut s, 20.0, 50.0, red()));
-    select(&mut s, &[a, b]);
-    let r = s.execute("object.compoundShape.make", &json!({})).unwrap();
-    let shape = NodeId(r["id"].as_u64().unwrap());
-    edit(&mut s, shape, |n| n.appearance = Appearance::basic(yellow(), Paint::None, 0.0).into());
-    let beside = bar(&mut s, 50.0, 100.0, blue());
-    select(&mut s, &[shape, beside]);
-    let r: Value = run_trap(&mut s).unwrap();
-    let traps = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
-    let fills: Vec<Paint> = traps.children().unwrap().iter().map(|t| t.appearance.fill_paint()).collect();
-    assert_eq!(fills, [yellow()]);
-}
-
-/// Stencil Bridges finds the island of a ring that a Subtract effect cuts.
-#[test]
-fn stencil_bridges_take_the_ring_an_effect_cuts() {
-    let mut s = session();
-    let (outer, hole) = frame(&mut s);
-    let g = group(&mut s, &[outer, hole], "pathfinder.subtract");
-    select(&mut s, &[g]);
-    let r = s.execute("addon.cutting.bridges", &json!({})).unwrap();
-    assert_eq!((&r["islands"], &r["bridges"]), (&json!(1), &json!(1)));
-}
-
-/// Trap and Stencil Bridges evaluate live effects, which the stroke trimming setting changes, so each
-/// journals the value it used: the one given, or else the preference.
-#[test]
-fn trap_and_stencil_bridges_journal_the_stroke_trimming_they_used() {
-    let journaled = |s: &Session| {
-        let (command, params) = s.journal.last().unwrap();
-        (command.clone(), params["trimInnerStrokeLobes"].clone())
-    };
-    for given in [None, Some(true), Some(false)] {
-        let params = given.map_or(json!({}), |trim| json!({"trimInnerStrokeLobes": trim}));
-        let used = json!(given.unwrap_or(false));
-
-        let mut s = session();
-        let (outer, hole) = frame(&mut s);
-        let g = group(&mut s, &[outer, hole], "pathfinder.subtract");
-        select(&mut s, &[g]);
-        s.execute("addon.cutting.bridges", &params).unwrap();
-        assert_eq!(journaled(&s), ("addon.cutting.bridges".to_string(), used.clone()));
-
-        let mut s = session();
-        let (left, right) = (bar(&mut s, 0.0, 50.0, yellow()), bar(&mut s, 50.0, 100.0, blue()));
-        select(&mut s, &[left, right]);
-        s.execute("object.pathfinder.trap", &params).unwrap();
-        assert_eq!(journaled(&s), ("object.pathfinder.trap".to_string(), used));
-    }
-}
-
-/// Stencil Bridges names the effect when it leaves nothing of the art.
-#[test]
-fn stencil_bridges_name_an_effect_that_leaves_nothing() {
-    let mut s = session();
-    let (a, b) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, red()));
-    let gone = compound(&mut s, &[a, b], "add", red(), "pathfinder.crop");
-    select(&mut s, &[gone]);
-    let e = s.execute("addon.cutting.bridges", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("effects of the selected art leave nothing"), "{e}");
 }

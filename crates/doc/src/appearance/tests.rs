@@ -181,6 +181,16 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
     let spin = AngleProfile::from_samples((0..=40).map(|i| (f64::from(i) / 40.0, f64::from(i * 30) - 180.0))).unwrap();
     assert!((spin.points.last().unwrap().1 - 1380.0).abs() < 1e-9, "{spin:?}");
     assert!((spin.at(1.0) + 60.0).abs() < 1e-9 && spin.points.len() == 2, "{spin:?}");
+    // Half a turn goes counter-clockwise, whichever way its two ends round.
+    for from in [0.0, 0.02, -0.02, 90.01, -90.01, 179.98, -359.98] {
+        for to in [from + 180.0, from - 180.0] {
+            let half = AngleProfile::from_samples([(0.0, from), (1.0, to)]).unwrap();
+            assert!((half.points[1].1 - half.points[0].1 - 180.0).abs() < 1e-9, "{from}° to {to}°: {half:?}");
+        }
+    }
+    // A sample at ±180° reads exactly that after others, on the side it was reached from.
+    let to_the_end = AngleProfile::from_samples([(0.0, -90.01), (1.0, -180.0)]).unwrap();
+    assert_eq!((to_the_end.points[1].1, to_the_end.at(1.0)), (-180.0, 180.0));
     // Junk is dropped; nothing at all is no profile, and no profile reads 0°.
     let junk = AngleProfile::from_samples([(f64::NAN, 5.0), (0.5, f64::INFINITY), (0.2, 400.0)]).unwrap();
     assert_eq!(junk.points, vec![(0.2, 40.0)]);

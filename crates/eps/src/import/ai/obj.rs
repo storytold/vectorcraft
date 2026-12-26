@@ -53,8 +53,8 @@ pub(super) fn text(bytes: &[u8]) -> String {
 
 /// The encoding names in the editing data that aren't UTF-8 are read in (layers, objects,
 /// artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables
-/// and data sets, and data sets' text values). Legacy files store them in the code page of the
-/// system that wrote them and don't say which.
+/// and data sets, and data sets' text values and graph labels). Legacy files store them in the code
+/// page of the system that wrote them and don't say which.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NameEncoding {
     /// Windows-1252, Latin-1 for its gaps.
@@ -129,7 +129,7 @@ impl NameEncoding {
     }
 }
 
-/// A name's hash, for counting the names past the notes.
+/// A name's hash, for counting the names past the notes and for [`short_swatch_name`].
 fn hash(name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -150,6 +150,54 @@ struct Decoded {
 const MAX_NAME_NOTES: usize = 3;
 /// Most other names counted (the count stops there).
 const MAX_NAMES_COUNTED: usize = 10_000;
+/// Most bytes read of the name of a swatch, gradient or pattern, since each paint and gradient stop
+/// that uses it holds a copy of it. VectorCraft's own limit.
+pub(crate) const MAX_SWATCH_NAME: usize = 1024;
+/// The note when [`MAX_SWATCH_NAME`] shortened a name.
+pub(crate) const SWATCH_NAMES_SHORTENED: &str = "swatch names past VectorCraft's length limit were shortened";
+
+/// `name`, longer than [`MAX_SWATCH_NAME`] bytes, shortened to them; None for one that fits. It ends
+/// with a hash of the whole name, so two long names that start alike stay apart. A shortened name is
+/// read as it is, so it stays the same when a file saved with it is opened again. A color whose own
+/// name is that text shares its swatch.
+pub(crate) fn short_swatch_name(name: &str) -> Option<String> {
+    if name.len() <= MAX_SWATCH_NAME {
+        return None;
+    }
+    let end = format!(" {:016x}", hash(name));
+    let start = name.floor_char_boundary(MAX_SWATCH_NAME - end.len());
+    Some(format!("{}{end}", &name[..start]))
+}
+
+/// The part of `base` that goes before a number ([`numbered_name`]): all of it, or as much as leaves
+/// room for any number within [`MAX_SWATCH_NAME`].
+pub(super) fn numbered_stem(base: &str) -> &str {
+    // A space and the 20 digits of the largest number.
+    &base[..base.floor_char_boundary(MAX_SWATCH_NAME - 21)]
+}
+
+/// "`base` `number`", a long `base` cut as [`numbered_stem`] does, so reading the name again leaves it
+/// as it is. Long names that start alike share their numbers.
+pub(super) fn numbered_name(base: &str, number: usize) -> String {
+    format!("{} {number}", numbered_stem(base))
+}
+
+/// What [`Names`] keeps of a shortened name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Shortened {
+    /// The hash of the name as it is after it was shortened.
+    Name(u64),
+    /// The hash of its [`numbered_stem`], which only a name with a number after it is compared with: a
+    /// name that is the stem itself wasn't shortened.
+    Stem(u64),
+}
+
+impl Shortened {
+    /// Both for the shortened name `short`.
+    fn both(short: &str) -> [Self; 2] {
+        [Self::Name(hash(short)), Self::Stem(hash(numbered_stem(short)))]
+    }
+}
 
 /// The names read in a [`NameEncoding`], and the notes on those that weren't UTF-8: one for each
 /// name (the first [`MAX_NAME_NOTES`]), then one counting the others (up to
@@ -161,6 +209,9 @@ pub struct Names {
     noted: Vec<(String, bool)>,
     /// Hashes of the other names.
     more: HashSet<u64>,
+    /// The names that [`Self::swatch`] and [`Self::paint`] shortened: at most three hashes for each
+    /// name of more than [`MAX_SWATCH_NAME`] in the data.
+    shortened: HashSet<Shortened>,
     /// The document is CMYK (`%AI9_ColorModel: 2`): a named color defined in RGB takes the CMYK
     /// values the file gives beside its RGB ones.
     pub(super) cmyk: bool,
@@ -189,11 +240,16 @@ impl Names {
         Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), ..Self::default() }
     }
 
-    /// The color of the named color `name`, read without a note, when that is a CMYK one.
+    /// The color of the named color `name`, read without a note, when that is a CMYK one. The colors
+    /// are kept by names shortened as [`Names::swatch`] does.
     pub(super) fn ink(&self, name: &V) -> Option<Color> {
+        let find = |name: &str| match short_swatch_name(name) {
+            Some(short) => self.inks.get(&short),
+            None => self.inks.get(name),
+        };
         let color = match name {
-            V::Str(s) => self.inks.get(&self.quiet(s)),
-            V::Name(n) => self.inks.get(n),
+            V::Str(s) => find(&self.quiet(s)),
+            V::Name(n) => find(n),
             _ => None,
         };
         color.copied().filter(|c| matches!(c, Color::Cmyk { .. }))
@@ -222,6 +278,82 @@ impl Names {
             self.note(&d.text, d.replaced);
         }
         d.text
+    }
+
+    /// [`Names::text`] for the name of a color swatch: shortened past [`MAX_SWATCH_NAME`]
+    /// ([`short_swatch_name`]), with a note. The notes are on the name as it is after that.
+    pub(super) fn swatch(&mut self, v: &V) -> Option<String> {
+        match v {
+            V::Str(s) => Some(self.swatch_bytes(s)),
+            V::Name(n) => Some(self.short(n.clone())),
+            _ => None,
+        }
+    }
+
+    /// `bytes` read as the name of a color swatch (see [`Names::swatch`]).
+    pub(super) fn swatch_bytes(&mut self, bytes: &[u8]) -> String {
+        let d = self.encoding.decode(bytes);
+        let name = self.short(d.text);
+        if d.fallback {
+            self.note(&name, d.replaced);
+        }
+        name
+    }
+
+    fn short(&mut self, name: String) -> String {
+        let Some(short) = short_swatch_name(&name) else { return name };
+        self.shortened.extend(Shortened::both(&short));
+        short
+    }
+
+    /// [`Names::text`] for the name of a gradient or pattern: the part before its first newline, which
+    /// is the name shown, shortened as [`Names::swatch`] does, and what follows it, which tells
+    /// objects of the same shown name apart, shortened the same way without a note.
+    pub(super) fn paint(&mut self, v: &V) -> Option<String> {
+        match v {
+            V::Str(s) => Some(self.paint_bytes(s)),
+            V::Name(n) => Some(self.short_paint(n.clone())),
+            _ => None,
+        }
+    }
+
+    /// `bytes` read as the name of a gradient or pattern (see [`Names::paint`]).
+    pub(super) fn paint_bytes(&mut self, bytes: &[u8]) -> String {
+        let d = self.encoding.decode(bytes);
+        let name = self.short_paint(d.text);
+        if d.fallback {
+            self.note(&name, d.replaced);
+        }
+        name
+    }
+
+    fn short_paint(&mut self, name: String) -> String {
+        let Some((shown, apart)) = name.split_once('\n') else { return self.short(name) };
+        let (short, short_apart) = (short_swatch_name(shown), short_swatch_name(apart));
+        if short.is_none() && short_apart.is_none() {
+            return name;
+        }
+        let whole = format!("{}\n{}", short.as_deref().unwrap_or(shown), short_apart.as_deref().unwrap_or(apart));
+        if let Some(short) = short {
+            // The name in use is the shown one, or the whole for a palette swatch's own name.
+            self.shortened.extend(Shortened::both(&short));
+            self.shortened.insert(Shortened::Name(hash(&whole)));
+        }
+        whole
+    }
+
+    /// The names shortened so far, taken out until [`Self::keep_shortened`] puts them back.
+    pub(super) fn take_shortened(&mut self) -> HashSet<Shortened> {
+        std::mem::take(&mut self.shortened)
+    }
+
+    /// Put back `before` ([`Self::take_shortened`]) with those of the names shortened since then that
+    /// are in `used`: names read but then not used leave no note.
+    pub(super) fn keep_shortened<'a>(&mut self, before: HashSet<Shortened>, used: impl Iterator<Item = &'a str>) {
+        let since = std::mem::replace(&mut self.shortened, before);
+        if !since.is_empty() {
+            self.shortened.extend(used.filter(|n| since.contains(&Shortened::Name(hash(n)))).flat_map(Shortened::both));
+        }
     }
 
     /// The first text value of `o`'s entry `key`, as a name.
@@ -267,6 +399,7 @@ impl Names {
 
     /// Take the notes of `other`, a reader's for part of the same data.
     pub fn absorb(&mut self, other: Names) {
+        self.shortened.extend(other.shortened);
         for (name, replaced) in other.noted {
             self.note(&name, replaced);
         }
@@ -276,7 +409,8 @@ impl Names {
     }
 
     /// Take the notes of `other` on the names in `used` (names read but then not used, such as the
-    /// layers of data whose layers aren't used, left out).
+    /// layers of data whose layers aren't used, left out). A used name numbered from a shortened one
+    /// ([`numbered_name`]) keeps the note on it.
     pub fn absorb_among(&mut self, other: Names, used: &[&str]) {
         for (name, replaced) in other.noted {
             if used.contains(&name.as_str()) {
@@ -288,10 +422,20 @@ impl Names {
             if other.more.contains(&h) {
                 self.count(h);
             }
+            if other.shortened.contains(&Shortened::Name(h)) {
+                self.shortened.extend(Shortened::both(n));
+            } else if let Some((stem, number)) = n.rsplit_once(' ')
+                && number.parse::<usize>().is_ok()
+            {
+                let stem = Shortened::Stem(hash(stem));
+                if other.shortened.contains(&stem) {
+                    self.shortened.insert(stem);
+                }
+            }
         }
     }
 
-    /// The notes on the names that weren't UTF-8.
+    /// The notes on the names that weren't UTF-8 and on shortened ones.
     pub fn notes(&self) -> Vec<String> {
         let label = self.encoding.label();
         let mut out: Vec<String> = self
@@ -309,6 +453,9 @@ impl Names {
             .collect();
         if !self.more.is_empty() {
             out.push(format!("more names that aren't UTF-8 were read as {label} ({count})", count = self.more.len()));
+        }
+        if !self.shortened.is_empty() {
+            out.push(SWATCH_NAMES_SHORTENED.into());
         }
         out
     }
@@ -507,6 +654,152 @@ mod tests {
             names.notes(),
             vec!["the name `·¹ÀÌ¾î 1` isn't UTF-8 and was read as windows-1252: if it looks wrong, open the file with another legacyNameEncoding"]
         );
+    }
+
+    /// A swatch name is read up to its limit, to the end of a character, names that start alike stay
+    /// apart, and one note says that names were shortened.
+    #[test]
+    fn long_swatch_names_are_shortened_with_a_note() {
+        let mut names = Names::default();
+        let longest = "x".repeat(MAX_SWATCH_NAME);
+        assert_eq!(names.swatch_bytes(longest.as_bytes()), longest);
+        assert!(names.notes().is_empty());
+        let (long, accented) = (format!("{longest}y"), "é".repeat(MAX_SWATCH_NAME));
+        let short = names.swatch_bytes(long.as_bytes());
+        assert_eq!((short.len(), &short[..MAX_SWATCH_NAME - 17]), (MAX_SWATCH_NAME, &longest[17..]));
+        assert_eq!(names.swatch(&V::Name(long.clone())).as_deref(), Some(short.as_str()));
+        assert_ne!(names.swatch_bytes(format!("{longest}z").as_bytes()), short);
+        // `é` is two bytes: one that only its first byte fits is left out.
+        let accents = names.swatch_bytes(accented.as_bytes());
+        assert_eq!(accents.len(), MAX_SWATCH_NAME - 1);
+        assert_eq!(accents.chars().filter(|&c| c == 'é').count(), (MAX_SWATCH_NAME - 18) / 2);
+        let mut all = Names::default();
+        all.absorb(names);
+        assert_eq!(all.notes(), [SWATCH_NAMES_SHORTENED]);
+        // A shortened name read again, from a file saved with it, stays as it is, without a note.
+        let mut again = Names::default();
+        assert_eq!(again.swatch_bytes(short.as_bytes()), short);
+        assert!(again.notes().is_empty());
+        // Of names read apart, the note comes with a shortened one that is used, and not with one that
+        // only has the length and the end of a shortened name.
+        let alike = format!("{} 0123456789abcdef", &longest[17..]);
+        assert_eq!(alike.len(), short.len());
+        for (used, notes) in [
+            ("Red", &[][..]),
+            (longest.as_str(), &[][..]),
+            (alike.as_str(), &[][..]),
+            (short.as_str(), &[SWATCH_NAMES_SHORTENED][..]),
+            (accents.as_str(), &[SWATCH_NAMES_SHORTENED][..]),
+        ] {
+            let (mut kept, mut apart) = (Names::default(), Names::default());
+            for name in [&long, &accented, &alike] {
+                apart.swatch_bytes(name.as_bytes());
+            }
+            kept.absorb_among(apart, &[used]);
+            assert_eq!(kept.notes(), notes, "{}", used.len());
+        }
+    }
+
+    /// A gradient's or pattern's name is shortened as a swatch name, the part before its newline and
+    /// what follows it each by itself. Only a shortened shown name leaves a note, also when just the
+    /// names in use keep theirs.
+    #[test]
+    fn long_gradient_and_pattern_names_are_shortened_around_their_newline() {
+        let (longest, long) = ("x".repeat(MAX_SWATCH_NAME), "x".repeat(MAX_SWATCH_NAME + 1));
+        let short = short_swatch_name(&long).unwrap();
+        for (name, want, noted) in [
+            ("Sky\n1".to_string(), "Sky\n1".to_string(), false),
+            (longest.clone(), longest.clone(), false),
+            (format!("{longest}\n1"), format!("{longest}\n1"), false),
+            (long.clone(), short.clone(), true),
+            (format!("{long}\n1"), format!("{short}\n1"), true),
+            (format!("Sky\n{long}"), format!("Sky\n{short}"), false),
+            (format!("{long}\n{long}"), format!("{short}\n{short}"), true),
+        ] {
+            let mut names = Names::default();
+            assert_eq!(names.paint_bytes(name.as_bytes()), want);
+            assert_eq!(names.paint(&V::Name(name.clone())).as_deref(), Some(want.as_str()));
+            // Read again, it stays as it is, without a note.
+            let mut again = Names::default();
+            assert_eq!(again.paint_bytes(want.as_bytes()), want);
+            assert!(again.notes().is_empty());
+            let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
+            assert_eq!(names.notes(), notes);
+            let mut kept = Names::default();
+            kept.absorb_among(names, &[want.split('\n').next().unwrap()]);
+            assert_eq!(kept.notes(), notes);
+        }
+    }
+
+    /// A number after a long name takes the place of the name's end, cut between characters.
+    #[test]
+    fn a_numbered_name_stays_within_the_limit() {
+        assert_eq!(numbered_name("Sky", 2), "Sky 2");
+        for (base, kept) in
+            [("x".repeat(1003), 1003), ("x".repeat(1004), 1003), ("x".repeat(MAX_SWATCH_NAME), 1003), ("é".repeat(MAX_SWATCH_NAME / 2), 1002)]
+        {
+            for number in [2, 10, usize::MAX] {
+                let name = numbered_name(&base, number);
+                assert_eq!(name, format!("{} {number}", &base[..kept]));
+                assert_eq!(short_swatch_name(&name), None);
+            }
+        }
+    }
+
+    /// The note that names were shortened stays where the only name in use is numbered from a shortened
+    /// one, through each reader that takes the notes of another. A name of the same length without a
+    /// number, or with another start, leaves none.
+    #[test]
+    fn a_name_numbered_from_a_shortened_one_keeps_the_note() {
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        for (used, noted) in [
+            (numbered_name(&short, 2), true),
+            (numbered_name(&short, 12), true),
+            (format!("{}y", numbered_name(&short, 2)), false),
+            (numbered_name(&"y".repeat(MAX_SWATCH_NAME), 2), false),
+            // A name of its own that is what a number goes after.
+            (numbered_stem(&short).to_string(), false),
+        ] {
+            let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
+            for name in [long.clone(), format!("{long}\n1")] {
+                let (mut read, mut part, mut whole) = (Names::default(), Names::default(), Names::default());
+                read.paint_bytes(name.as_bytes());
+                part.absorb_among(read, &[&used]);
+                assert_eq!(part.notes(), notes, "{used}");
+                whole.absorb_among(part, &[&used]);
+                assert_eq!(whole.notes(), notes, "{used}");
+            }
+        }
+        // A palette leaves none for a swatch whose own name is what a number goes after.
+        let mut names = Names::default();
+        let before = names.take_shortened();
+        names.swatch_bytes(long.as_bytes());
+        names.keep_shortened(before, [numbered_stem(&short)].into_iter());
+        assert!(names.notes().is_empty());
+        // It keeps it for the names of its swatches, which may take a number later.
+        let mut names = Names::default();
+        let before = names.take_shortened();
+        names.swatch_bytes(long.as_bytes());
+        names.keep_shortened(before, [short.as_str()].into_iter());
+        let mut kept = Names::default();
+        kept.absorb_among(names, &[&numbered_name(&short, 2)]);
+        assert_eq!(kept.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// The note on a long swatch name that isn't UTF-8 is on the shortened name, so it stays with the
+    /// swatch when only the names in use keep theirs, one of the first names or a counted one.
+    #[test]
+    fn a_shortened_swatch_name_keeps_its_encoding_note() {
+        let long = |i: usize| [&b"\xe9"[..], &b"x".repeat(MAX_SWATCH_NAME), i.to_string().as_bytes()].concat();
+        let mut apart = Names::default();
+        let short: Vec<String> = (0..=MAX_NAME_NOTES).map(|i| apart.swatch_bytes(&long(i))).collect();
+        assert!(short.iter().all(|n| n.starts_with("éx") && n.len() == MAX_SWATCH_NAME));
+        let mut kept = Names::default();
+        kept.absorb_among(apart, &[&short[0], &short[MAX_NAME_NOTES]]);
+        assert_eq!(kept.noted, [(short[0].clone(), false)]);
+        assert_eq!(kept.more, [hash(&short[MAX_NAME_NOTES])].into());
+        assert_eq!(kept.notes().len(), 3, "the first name, the count and the shortening");
     }
 
     /// Bytes the encoding doesn't define come in as U+FFFD, and the note says so.

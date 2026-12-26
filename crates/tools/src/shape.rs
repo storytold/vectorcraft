@@ -47,7 +47,9 @@ use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
-use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
+use crate::select::{
+    MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, past_mark, rotate_zone, screen_offset, shown_box,
+};
 use crate::sidewidget::{self, SideDrag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -108,6 +110,8 @@ pub struct ShapeTool {
     id: &'static str,
     start: Option<Point>,
     last: Point,
+    /// Where the pointer was at the last drag event, before snapping: the size label goes by it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub sides: u32,
@@ -210,6 +214,7 @@ impl ShapeTool {
             id,
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             sides: 6,
@@ -800,6 +805,7 @@ impl Tool for ShapeTool {
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
                 let raw = ev.pos;
+                self.raw = raw;
                 let pos = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 // The inner radius of the star the last drag showed, with the ratio it drew with:
@@ -1118,7 +1124,7 @@ impl Tool for ShapeTool {
             o.push(Overlay::Measure { p: *p, text: text.clone() });
         }
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.raw);
             let text = if self.id == "lineSegment" {
                 let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)
@@ -1152,7 +1158,7 @@ impl Tool for ShapeTool {
     }
     /// The Selection tool's pointer over a Live Shape widget, a handle of the selection's box, its
     /// centre point or the rotate zone just outside its box's corner; the crosshair everywhere
-    /// else, where a press draws.
+    /// else, where a press draws (with a small line beside it for the Line Segment tool).
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         // Over a widget a press would drag (or dragging one), the Selection tool's pointer for it.
         let idle = self.start.is_none();
@@ -1191,7 +1197,7 @@ impl Tool for ShapeTool {
                 return Cursor::rotate_about_in_view(center, p, cx.view_angle());
             }
         }
-        Cursor::Crosshair
+        if self.id == "lineSegment" { Cursor::LineSegment } else { Cursor::Crosshair }
     }
     fn options(&self) -> Value {
         json!({

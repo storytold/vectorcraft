@@ -1513,7 +1513,9 @@ pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize
     Some((id, at("anchor")?, at("caret")?))
 }
 
-pub(crate) const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+/// Shown when a change of the fonts or of the Language packs laid type out again and moved the
+/// selected characters where the Type tool cannot select them.
+pub const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the type was laid out again. Select them again.";
 
 /// Restore the same characters after a font reflow. A partial range cannot be selected across
 /// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit
@@ -1574,6 +1576,38 @@ fn move_editing_selection(
 /// selection when it was not selected.
 pub(crate) fn select_story_range(s: &mut Session, id: NodeId, anchor: usize, caret: usize) -> Result<()> {
     select_story_range_impl(s, id, anchor, caret, false).map(|_| ())
+}
+
+/// The frame that `text.paste` with the params `p` pastes into, and the bytes of its story's text in
+/// the frames before it that `clear` leaves their text.
+pub(crate) fn paste_place(s: &Session, p: &Value) -> Option<(NodeId, usize)> {
+    let id = p.get("id").and_then(Value::as_u64).map(NodeId)?;
+    let cleared: Vec<u64> = p.get("clear").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+    let before = story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !cleared.contains(&f.0)).map(|(_, n)| n).sum();
+    Some((id, before))
+}
+
+/// After the Type tool pasted into frame `id` with `text.paste`, its caret goes behind the pasted
+/// text, which ends at byte `at` of the story: threaded text flows again in the paste, so that place
+/// can be in another frame, which the tool then edits ([`keep_changed_selection`]). The journal holds
+/// the selection of that frame, as of a frame the tool picks with a click.
+pub(crate) fn follow_paste(s: &mut Session, id: NodeId, at: usize) -> Result<()> {
+    let options = s.tool_options();
+    if !s.tool_has_text_selection() || options["editing"].as_u64() != Some(id.0) {
+        return Ok(());
+    }
+    let start: usize = story_frames(s, id).iter().take_while(|(f, _)| *f != id).map(|(_, n)| n).sum();
+    if options["caret"].as_u64().is_some_and(|caret| usize::try_from(caret).is_ok_and(|caret| start + caret == at)) {
+        return Ok(());
+    }
+    let objects = |s: &Session| s.active().map(|st| st.selection.objects.clone());
+    let selected = objects(s);
+    keep_changed_selection(s, id, at, 0, false)?;
+    let now = objects(s);
+    if let Some(ids) = now.filter(|now| selected.as_ref() != Some(now)) {
+        s.execute("select.set", &json!({"ids": ids.iter().map(|f| f.0).collect::<Vec<_>>()}))?;
+    }
+    Ok(())
 }
 
 /// After a command changed the `bytes` bytes from byte `at` of the story that frame `id` belongs to, the
@@ -1865,58 +1899,4 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({ "ids": changed, "converted": converted, "inserted": inserted }))
-}
-
-#[cfg(test)]
-mod mojikumi_tests {
-    use super::*;
-    use vectorcraft_doc::{MojikumiSet, ParaStyle};
-
-    fn style(s: &Session, id: NodeId) -> &ParaStyle {
-        let document = &s.doc().unwrap().doc;
-        let NodeKind::Text(text) = &document.node(id).unwrap().kind else { panic!("not a text object") };
-        &text.para
-    }
-
-    #[test]
-    fn selecting_named_mojikumi_and_switching_back_to_a_preset_is_undoable() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-        let named = MojikumiSet::new("Editorial".into(), Mojikumi::YakumonoHankaku);
-        Arc::make_mut(&mut session.doc_mut().unwrap().doc).mojikumi_sets.push(named.clone());
-        let result = session.execute("text.create", &json!({"x": 10, "y": 10, "text": "あいう"})).unwrap();
-        let id = NodeId(result["id"].as_u64().unwrap());
-
-        assert!(session.execute("text.setFormat", &json!({"id": id.0, "mojikumi": "Absent"})).is_err());
-        assert!(style(&session, id).mojikumi_set.is_none());
-        session.execute("text.setFormat", &json!({"id": id.0, "mojikumi": "  editorial  "})).unwrap();
-        assert_eq!(style(&session, id).mojikumi_set.as_deref(), Some(&named));
-        assert_eq!(style(&session, id).mojikumi, named.base);
-
-        session.execute("text.setFormat", &json!({"id": id.0, "mojikumi": "lineEndHalf"})).unwrap();
-        assert!(style(&session, id).mojikumi_set.is_none());
-        assert_eq!(style(&session, id).mojikumi, Mojikumi::LineEndHalf);
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(style(&session, id).mojikumi_set.as_deref(), Some(&named));
-    }
-
-    #[test]
-    fn paragraph_styles_replace_custom_and_builtin_mojikumi_in_both_directions() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-        let named = MojikumiSet::new("Editorial".into(), Mojikumi::YakumonoHankaku);
-        Arc::make_mut(&mut session.doc_mut().unwrap().doc).mojikumi_sets.push(named.clone());
-        let result = session.execute("text.create", &json!({"x": 10, "y": 10, "text": "あいう"})).unwrap();
-        let id = NodeId(result["id"].as_u64().unwrap());
-        session.execute("paraStyle.new", &json!({"name": "Custom", "attrs": {"mojikumi_set": named}})).unwrap();
-        session.execute("paraStyle.new", &json!({"name": "Preset", "attrs": {"mojikumi": "lineEndHalf"}})).unwrap();
-
-        session.execute("paraStyle.apply", &json!({"name": "Custom", "id": id.0})).unwrap();
-        assert_eq!(style(&session, id).mojikumi_set.as_deref(), Some(&named));
-        assert_eq!(style(&session, id).mojikumi, named.base);
-
-        session.execute("paraStyle.apply", &json!({"name": "Preset", "id": id.0})).unwrap();
-        assert!(style(&session, id).mojikumi_set.is_none());
-        assert_eq!(style(&session, id).mojikumi, Mojikumi::LineEndHalf);
-    }
 }
