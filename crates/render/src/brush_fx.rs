@@ -116,6 +116,8 @@ pub(crate) struct BrushCache {
     /// Whether brush art or an opacity mask there holds a placed document, whose art can have
     /// plug-in effects.
     placed: bool,
+    /// Whether brush art can charge symbols to the frame.
+    symbols: bool,
     /// The definitions of the document the library was last validated for, then those it was
     /// validated for before them: one frame draws the document and its copy with the resources of
     /// the placed files read ([`Renderer::with_placed_resources`]) by turns.
@@ -147,6 +149,7 @@ impl Default for BrushCache {
             files: HashMap::new(),
             plugins: false,
             placed: false,
+            symbols: false,
             definitions: Default::default(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
@@ -205,6 +208,8 @@ impl BrushCache {
         let brushes = || self.lib.values().chain(self.mounted.values().flat_map(HashMap::values));
         self.plugins = brushes().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
         self.placed = brushes().any(|b| b.art().into_iter().any(crate::holds_placed_document));
+        // A named stroke brush in brush art can also draw symbols.
+        self.symbols = brushes().any(|b| b.art().into_iter().any(|n| crate::fx::Reads::of_art(n).art_can_draw_symbols(|| true)));
     }
 
     /// The brush `stroke` draws with in `doc`, whose library was validated last ([`Self::library`]),
@@ -267,6 +272,12 @@ impl BrushCache {
     /// Whether brush art holds a placed document, valid after [`Self::library_key`] for the frame.
     pub(crate) fn has_placed_documents(&self) -> bool {
         self.placed
+    }
+
+    /// Whether brush art in `doc` can charge symbols to the frame.
+    pub(crate) fn can_draw_symbols(&mut self, doc: &Document, stamp: u64) -> bool {
+        self.library_key(doc, stamp);
+        self.symbols
     }
 
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last

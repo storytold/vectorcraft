@@ -477,7 +477,7 @@ impl Renderer {
                 f.coarser.to_bits(),
                 tile_side.filter(|_| crop_margin.is_some()),
                 // What the symbols in it charged depends on this.
-                reads.symbols && self.symbols_once.is_some(),
+                reads.can_draw_symbols().then(|| self.repeat_context()),
             ))
         });
         let interacting = f.opts.interacting;
@@ -1736,7 +1736,14 @@ impl Renderer {
             self.note_bands_admitted(self.band_extra_symbol_nodes + 1);
         }
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
+        let symbols = self.symbol_nodes;
         let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
+        if composed
+            && let Some(repeats) = content.instance.filter(|repeats| repeats.once)
+        {
+            // The bands count each draw separately. The image shares its frame charge with the other draws.
+            self.symbol_nodes = self.repeat_charge.frame_symbols(repeats.start, symbols);
+        }
         composed.then_some((pm, SourceGrid::Composed))
     }
 

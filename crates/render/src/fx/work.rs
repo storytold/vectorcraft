@@ -15,22 +15,66 @@ use super::Renderer;
 use super::entries::{Content, Kept, KeptBands, KeptMode};
 use super::pixels::DrawWork;
 use super::raster::{BandPixels, BandRecord, TileId};
+use super::renderer::SymbolRepeats;
 
 #[cfg(test)]
 mod tests;
 
-/// Frame charges for the current symbol instance's raster effects.
+/// How many objects with shadows or glows, one in another, each charge the symbols in them once. The
+/// ones nested deeper charge the frame for every draw. Each level can take one draw past the repeat
+/// allowance, so this bounds the work of a frame.
+pub(super) const MAX_REPEAT_LEVELS: usize = 4;
+
+/// Where an object is drawn whose shadows, glows and own draw charge the symbols in it once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RepeatLevel {
+    /// The length of `open_symbols` there.
+    pub(super) open: usize,
+    /// How many such objects are drawn there, one in another, this one included.
+    pub(super) depth: usize,
+}
+
+/// Frame charges for the raster effects of the object being drawn.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RepeatCharge {
-    /// The most nested objects drawn in one draw that shares the instance's frame charge.
+    /// The most symbol objects drawn in one draw that shares the object's frame charge.
     pub(super) most: u64,
+    /// While a raster of the object is made: `most` before it ([`Self::apart`]).
+    before: u64,
     /// The frame charges for draws that do not fit in the repeat allowance.
     pub(super) past_limit: u64,
 }
 
 impl RepeatCharge {
     pub(super) fn max(self, other: Self) -> Self {
-        Self { most: self.most.max(other.most), past_limit: self.past_limit.max(other.past_limit) }
+        Self { most: self.most.max(other.most), before: self.before.max(other.before), past_limit: self.past_limit.max(other.past_limit) }
+    }
+
+    /// The most symbol objects that one of the draws so far took, which the next one is expected to take.
+    fn expected(self) -> u64 {
+        self.most.max(self.before)
+    }
+
+    /// This charge with `most` counted from zero, to find what the draws of one raster take.
+    fn apart(self) -> Self {
+        Self { most: 0, before: self.expected(), ..self }
+    }
+
+    /// What was charged since `start`: `most` only when it rose.
+    fn since(self, start: Self) -> Self {
+        let most = if self.most > start.most { self.most } else { 0 };
+        Self { most, before: 0, past_limit: self.past_limit.saturating_sub(start.past_limit) }
+    }
+
+    /// This charge after draws that charged `spent` ([`Self::since`]).
+    fn plus(self, spent: Self) -> Self {
+        Self { most: self.most.max(spent.most), past_limit: self.past_limit.saturating_add(spent.past_limit), ..self }
+    }
+
+    /// The frame total after a draw that shares this charge.
+    pub(super) fn frame_symbols(self, start: u64, now: u64) -> u64 {
+        let charged = start.saturating_add(self.expected()).saturating_add(self.past_limit);
+        now.max(charged.min(MAX_SYMBOL_NODES))
     }
 }
 
@@ -74,19 +118,35 @@ pub(crate) struct WorkAsked {
     /// The highest totals an admitted draw needed room for.
     most: WorkCounts,
     /// Whether a symbol was left out for lack of room, or a repeated draw was charged to the frame for
-    /// lack of room among the repeats ([`Renderer::hold_symbol_repeat`]): what the content draws and
+    /// lack of room among the repeats ([`Renderer::passes_repeat_limit`]): what the content draws and
     /// charges then depends on the totals it starts from.
     left_out: bool,
+}
+
+/// The charges before some content draws.
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkStart {
+    /// The frame's totals.
+    now: WorkCounts,
+    /// The totals that its symbols find room past. The draws that share one charge
+    /// ([`Renderer::draw_symbol_repeat`]) all start from the symbol total before the first of them.
+    room: WorkCounts,
+    /// Whether the content is one of those draws.
+    shared: bool,
+    /// [`Renderer::repeat_charge`].
+    repeats: RepeatCharge,
 }
 
 /// The symbols that drawing some content charged.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct RasterWork {
-    /// The totals before the content drew.
-    start: WorkCounts,
-    /// How far the content raised them.
+    /// The charges before the content drew.
+    start: WorkStart,
+    /// How far the content raised the frame's totals.
     spent: WorkCounts,
-    /// The room past `start` that all of its admitted draws need.
+    /// What it added to [`Renderer::repeat_charge`] ([`RepeatCharge::since`]).
+    repeats: RepeatCharge,
+    /// The room past [`WorkStart::room`] that all of its admitted draws need.
     most: WorkCounts,
     /// [`WorkAsked::left_out`].
     left_out: bool,
@@ -97,14 +157,19 @@ impl RasterWork {
         !self.left_out && self.spent == WorkCounts::default() && self.most == WorkCounts::default()
     }
 
-    /// Whether drawing the content from the totals `now` admits the same symbols.
-    fn repeats_at(&self, now: WorkCounts) -> bool {
-        if self.left_out && self.start != now {
+    /// Whether drawing the content from `at` admits the same symbols.
+    fn repeats_at(&self, at: &WorkStart) -> bool {
+        // A shadow or glow also needs the room that the ones before it make it expect.
+        let expected = |start: &WorkStart| if start.shared { start.repeats.expected() } else { 0 };
+        let (made, now) = (expected(&self.start), expected(at));
+        if self.left_out && (self.start.now, self.start.room, made) != (at.now, at.room, now) {
             return false;
         }
         // Content that asked nothing of an allowance draws whatever is left of it.
-        let fits = |most: u64, now: u64| most == 0 || now.saturating_add(most) <= MAX_SYMBOL_NODES;
-        fits(self.most.symbols, now.symbols) && fits(self.most.band_symbols, now.band_symbols) && fits(self.most.repeat_symbols, now.repeat_symbols)
+        let fits = |most: u64, room: u64| most == 0 || room.saturating_add(most) <= MAX_SYMBOL_NODES;
+        let (most, mut room) = (self.most, at.room);
+        room.repeat_symbols = room.repeat_symbols.saturating_add(now.saturating_sub(made));
+        fits(most.symbols, room.symbols) && fits(most.band_symbols, room.band_symbols) && fits(most.repeat_symbols, room.repeat_symbols)
     }
 }
 
@@ -113,6 +178,8 @@ impl RasterWork {
 pub(super) struct ImageCharge {
     /// The totals its content drew from.
     start: WorkCounts,
+    /// [`Renderer::repeat_charge`] before its content drew.
+    repeats: RepeatCharge,
     /// [`RasterWork::left_out`].
     left_out: bool,
     /// Whether the image is on its own grid, which the placements of a path's image share.
@@ -128,7 +195,7 @@ type KeptCharges = [Option<ImageCharge>; 6];
 fn same_charges(a: &KeptCharges, b: &KeptCharges) -> bool {
     a.iter().zip(b).all(|pair| match pair {
         (None, None) => true,
-        (Some(a), Some(b)) => a.left_out == b.left_out && (!a.left_out || a.start == b.start),
+        (Some(a), Some(b)) => a.left_out == b.left_out && (!a.left_out || (a.start, a.repeats.expected()) == (b.start, b.repeats.expected())),
         _ => false,
     })
 }
@@ -164,7 +231,7 @@ pub(super) struct RasterCharge {
 
 /// The frame's totals and the charged [`Kept`] images a kept raster is checked against.
 pub(super) struct WorkState {
-    now: WorkCounts,
+    start: WorkStart,
     bands: BandPixels,
     charges: KeptCharges,
 }
@@ -172,7 +239,7 @@ pub(super) struct WorkState {
 impl RasterCharge {
     /// Whether making the raster again in a frame at `state` charges and shows the same.
     pub(super) fn repeats_in(&self, state: &WorkState) -> bool {
-        self.work.repeats_at(state.now) && same_charges(&self.before, &state.charges) && state.bands.admits(&self.bands_in(&state.charges))
+        self.work.repeats_at(&state.start) && same_charges(&self.before, &state.charges) && state.bands.admits(&self.bands_in(&state.charges))
     }
 
     /// The band pixels of the raster where its content's images are charged as `charges`: an image
@@ -193,7 +260,7 @@ impl RasterCharge {
     /// The frame's symbol totals the content drew from when it left out a symbol for lack of room, or
     /// charged a repeated draw to the frame ([`WorkAsked::left_out`]).
     pub(super) fn left_out_at(&self) -> Option<(u64, u64, u64)> {
-        let WorkCounts { symbols, band_symbols, repeat_symbols } = self.work.start;
+        let WorkCounts { symbols, band_symbols, repeat_symbols } = self.work.start.now;
         self.work.left_out.then_some((symbols, band_symbols, repeat_symbols))
     }
 }
@@ -205,7 +272,7 @@ pub(super) type ShortShadow = (usize, (u64, u64, u64));
 /// Work being measured: the totals and the charged images it starts from, and what the content
 /// around it asked.
 pub(super) struct Measure {
-    now: WorkCounts,
+    start: WorkStart,
     charges: KeptCharges,
     outer: WorkAsked,
     bands: BandRecord,
@@ -221,24 +288,62 @@ impl Renderer {
         self.repeat_symbol_nodes = counts.repeat_symbols;
     }
 
-    /// Whether a repeated draw fits in the repeat allowance or can charge the frame instead.
-    pub(super) fn has_room_for_symbol_repeat(&self, own: u64) -> bool {
-        self.repeat_symbol_nodes.saturating_add(own).saturating_add(self.repeat_charge.most) <= MAX_SYMBOL_NODES
-            || self.symbol_nodes.saturating_add(own) <= MAX_SYMBOL_NODES
+    /// The charges before drawing `content`.
+    fn work_start(&self, content: &Content) -> WorkStart {
+        let now = self.work_counts();
+        let first = content.instance.filter(|repeats| repeats.once).map(|repeats| repeats.start);
+        let room = WorkCounts { symbols: first.unwrap_or(now.symbols), ..now };
+        WorkStart { now, room, shared: first.is_some(), repeats: self.repeat_charge }
     }
 
-    /// Check room for the instance and its expected nested objects, and count the instance's own
-    /// objects now. The nested objects are counted as drawn. Return false if the draw needs to
-    /// charge the frame instead.
-    pub(super) fn hold_symbol_repeat(&mut self, own: u64, most: u64) -> bool {
-        let total = self.repeat_symbol_nodes.saturating_add(own).saturating_add(most);
-        if total > MAX_SYMBOL_NODES {
-            self.work_asked.left_out = true;
-            return false;
+    /// The [`RepeatLevel::depth`] of what is being drawn. `None` outside every such object, and in the
+    /// art of a symbol that one of them shows.
+    pub(super) fn repeat_depth(&self) -> Option<usize> {
+        self.symbols_once.filter(|level| level.open == self.open_symbols.len()).map(|level| level.depth)
+    }
+
+    /// What decides how often the symbols in the content being drawn are charged, for the inputs of its
+    /// kept rasters.
+    pub(super) fn repeat_context(&self) -> (bool, Option<usize>) {
+        (self.symbols_once.is_some(), self.repeat_depth())
+    }
+
+    /// Whether a shadow or glow needs room for symbols that the repeat allowance does not have.
+    pub(super) fn passes_repeat_limit(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats) -> bool {
+        let need = repeats.own.saturating_add(self.repeat_charge.expected());
+        // What the first draw of a group takes is not known before it, so it needs some room.
+        self.repeat_symbol_nodes.saturating_add(need.max(1)) > MAX_SYMBOL_NODES && (need > 0 || repeats.can_draw_symbols(self, doc))
+    }
+
+    /// Whether a shadow or glow is left out whole: it passes the repeat allowance, and either the object
+    /// is in the draws of another one with shadows or glows, or the frame has no room for its own
+    /// objects.
+    pub(super) fn leaves_out_symbol_repeat(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats) -> bool {
+        (repeats.nested || self.symbol_nodes.saturating_add(repeats.own) > MAX_SYMBOL_NODES) && self.passes_repeat_limit(doc, repeats)
+    }
+
+    /// Notes that a shadow or glow is charged to the frame for lack of room among the repeats.
+    pub(super) fn note_repeat_past_limit(&mut self) {
+        self.work_asked.left_out = true;
+    }
+
+    /// Counts `drawn` objects that a shadow or glow, admitted at the repeat total `before`, drew again.
+    /// One that drew none, of content that can show symbols, needed the room for one too.
+    pub(super) fn count_symbol_repeat(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats, before: u64, drawn: u64) {
+        if drawn > 0 || repeats.can_draw_symbols(self, doc) {
+            let asked = WorkCounts { repeat_symbols: before.saturating_add(1), ..Default::default() };
+            self.work_asked.most = self.work_asked.most.max(asked);
+            self.repeat_symbol_nodes = self.repeat_symbol_nodes.saturating_add(drawn);
         }
+    }
+
+    /// Asks for the room of a shadow or glow that does not pass the repeat allowance
+    /// ([`Self::passes_repeat_limit`]), and counts the `own` objects of an instance in it. The other
+    /// objects are counted as drawn ([`Self::count_symbol_repeat`]).
+    pub(super) fn hold_symbol_repeat(&mut self, own: u64) {
+        let total = self.repeat_symbol_nodes.saturating_add(own).saturating_add(self.repeat_charge.expected());
         self.work_asked.most = self.work_asked.most.max(WorkCounts { repeat_symbols: total, ..Default::default() });
         self.repeat_symbol_nodes = self.repeat_symbol_nodes.saturating_add(own);
-        true
     }
 
     /// Notes that symbol art was admitted with room for `most` objects past the frame's total,
@@ -264,42 +369,49 @@ impl Renderer {
 
     /// What a kept raster of `content` is checked against.
     pub(super) fn work_state(&self, content: &Content) -> WorkState {
-        WorkState { now: self.work_counts(), bands: self.band_pixels.clone(), charges: content.kept_charges() }
+        WorkState { start: self.work_start(content), bands: self.band_pixels.clone(), charges: content.kept_charges() }
     }
 
     /// Start measuring what making a raster of `content` charges.
     pub(super) fn start_raster_work(&mut self, content: &Content) -> Measure {
-        let now = self.work_counts();
-        let outer = std::mem::replace(&mut self.work_asked, WorkAsked { most: now, left_out: false });
-        Measure { now, charges: content.kept_charges(), outer, bands: self.start_band_record() }
+        let start = self.work_start(content);
+        let outer = std::mem::replace(&mut self.work_asked, WorkAsked { most: start.room, left_out: false });
+        if start.shared {
+            self.repeat_charge = start.repeats.apart();
+        }
+        Measure { start, charges: content.kept_charges(), outer, bands: self.start_band_record() }
     }
 
     /// What making a raster of `content` charged since `measure`.
     pub(super) fn end_raster_work(&mut self, content: &Content, measure: Measure) -> RasterCharge {
         let bands = self.end_band_record(measure.bands);
-        let work = self.end_work(measure.now, measure.outer);
+        let work = self.end_work(measure.start, measure.outer);
         RasterCharge { work, bands, before: measure.charges, after: content.kept_charges() }
     }
 
-    /// What was charged since the totals `start`. The content around it, which asked `outer`
-    /// before, asked for that too.
-    fn end_work(&mut self, start: WorkCounts, outer: WorkAsked) -> RasterWork {
+    /// What was charged since `start`. The content around it, which asked `outer` before, asked for
+    /// that too.
+    fn end_work(&mut self, start: WorkStart, outer: WorkAsked) -> RasterWork {
         let asked = self.work_asked;
         self.work_asked = WorkAsked { most: outer.most.max(asked.most), left_out: outer.left_out || asked.left_out };
-        RasterWork { start, spent: self.work_counts().since(start), most: asked.most.since(start), left_out: asked.left_out }
+        let repeats = self.repeat_charge.since(if start.shared { start.repeats.apart() } else { start.repeats });
+        self.repeat_charge = start.repeats.plus(repeats);
+        let spent = self.work_counts().since(start.now);
+        RasterWork { start, spent, repeats, most: asked.most.since(start.room), left_out: asked.left_out }
     }
 
     /// Take back what a drawing of `content` that made no raster charged. Only frames rendered while
     /// interacting do this, and they plan no Rasterize bands ([`super::raster::draws_in_bands`]).
     pub(super) fn undo_raster_work(&mut self, content: &Content, charge: &RasterCharge) {
-        self.set_work_counts(charge.work.start);
+        self.set_work_counts(charge.work.start.now);
+        self.repeat_charge = charge.work.start.repeats;
         content.set_kept_charges(&charge.before);
     }
 
     /// Charge a reused raster of `content` as making it did.
     pub(super) fn repeat_raster_work(&mut self, content: &Content, charge: &RasterCharge) {
-        let now = self.work_counts();
-        self.repeat_work(&charge.work);
+        let start = self.work_start(content);
+        self.repeat_work(&charge.work, start);
         let mut charges = content.kept_charges();
         self.replay_band_pixels(&charge.bands_in(&charges));
         // The images it charged start as far into this frame's draw as they did into that one, or as
@@ -308,16 +420,23 @@ impl Renderer {
             if slot.is_none()
                 && let Some(image) = image
             {
-                *slot = Some(ImageCharge { start: now.plus(image.start).since(charge.work.start), ..*image });
+                *slot = Some(ImageCharge { start: start.now.plus(image.start).since(charge.work.start.now), ..*image });
             }
         }
         content.set_kept_charges(&charges);
     }
 
-    fn repeat_work(&mut self, work: &RasterWork) {
-        let now = self.work_counts();
-        self.work_asked = WorkAsked { most: self.work_asked.most.max(now.plus(work.most)), left_out: self.work_asked.left_out || work.left_out };
-        self.set_work_counts(now.plus(work.spent));
+    /// Charge `work` again, from `start`. One of the draws that share a charge raises the frame's symbol
+    /// total as [`Self::draw_symbol_repeat`] does, whatever the draws before it took.
+    fn repeat_work(&mut self, work: &RasterWork, start: WorkStart) {
+        let most = self.work_asked.most.max(start.room.plus(work.most));
+        self.work_asked = WorkAsked { most, left_out: self.work_asked.left_out || work.left_out };
+        self.repeat_charge = self.repeat_charge.plus(work.repeats);
+        let mut counts = start.now.plus(work.spent);
+        if start.shared {
+            counts.symbols = self.repeat_charge.frame_symbols(start.room.symbols, start.now.symbols);
+        }
+        self.set_work_counts(counts);
     }
 
     /// Draw the source of the image `kept` holds, charged once in the draw it is kept for. A
@@ -328,8 +447,10 @@ impl Renderer {
         let Some(kept) = kept.filter(|k| k.image(mode).borrow().is_none()) else { return draw(self) };
         let now = self.work_counts();
         let charged = kept.charge(mode).get();
-        let start = charged.map_or(now, |c| c.start);
+        let around = self.repeat_charge;
+        let (start, repeats) = charged.map_or((now, around), |c| (c.start, c.repeats));
         self.set_work_counts(start);
+        self.repeat_charge = repeats;
         let outer = std::mem::replace(&mut self.work_asked, WorkAsked { most: start, left_out: false });
         // The bands charged already are free while the image is drawn, and charged again under the same number.
         let freed = charged.and_then(|c| c.band_draw).map(|draw| self.take_shared_draw(draw));
@@ -338,7 +459,7 @@ impl Renderer {
         let out = draw(self);
         kept.moved(mode).set(self.stats.moved > moved);
         let drawn = self.end_band_record(record);
-        let work = self.end_work(start, outer);
+        let work = self.end_work(WorkStart { now: start, room: start, shared: false, repeats }, outer);
         if !kept.shared || kept.image(mode).borrow().is_some() {
             let (pixels, band_draw) = self.share_recorded_draw(drawn, image, freed);
             *kept.bands(mode).borrow_mut() = KeptBands { pixels, draw: band_draw };
@@ -347,6 +468,7 @@ impl Renderer {
                 Some(charge) => Some(ImageCharge { band_draw, ..charge }),
                 None => (!work.is_empty() || band_draw.is_some()).then(|| ImageCharge {
                     start,
+                    repeats,
                     left_out: work.left_out,
                     grid: kept.holds_grid(mode),
                     band_draw,
@@ -358,6 +480,7 @@ impl Renderer {
         }
         if charged.is_some() {
             self.set_work_counts(now);
+            self.repeat_charge = around;
         }
         out
     }
@@ -381,6 +504,7 @@ impl Renderer {
         let split = content.split.filter(|_| drawn == self.work_counts());
         if let Some(charge) = [content.kept, split].into_iter().flatten().find_map(|k| k.charge(mode).get()) {
             self.set_work_counts(charge.start);
+            self.repeat_charge = charge.repeats;
         }
         let out = draw(self);
         let last = last.with_most_work(&self.draw_work());
@@ -406,8 +530,9 @@ impl Renderer {
             let work = kept.work(mode).get();
             if !work.is_empty() || band_draw.is_some() {
                 let grid = kept.holds_grid(mode);
-                charge.set(Some(ImageCharge { start: self.work_counts(), left_out: work.left_out, grid, band_draw }));
-                self.repeat_work(&work);
+                let (start, repeats) = (self.work_counts(), self.repeat_charge);
+                charge.set(Some(ImageCharge { start, repeats, left_out: work.left_out, grid, band_draw }));
+                self.repeat_work(&work, WorkStart { now: start, room: start, shared: false, repeats });
             }
         }
         self.replay_band_pixels(&pixels);

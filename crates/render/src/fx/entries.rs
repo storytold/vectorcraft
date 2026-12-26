@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use vectorcraft_doc::SymbolBoxes;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
-use super::renderer::PlacedOutline;
+use super::renderer::{PlacedOutline, SymbolRepeats};
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
@@ -19,8 +19,9 @@ pub(super) struct Content<'a> {
     pub(super) node: &'a Node,
     /// The `Arc` holding `node`, when known: cached rasters keep it and match it by identity.
     pub(super) owner: Option<&'a Arc<Node>>,
-    /// The symbol instance's own object count for a repeated shadow or glow draw.
-    pub(super) instance: Option<u64>,
+    /// How the shadows and glows of the object charge the symbols they draw again. `None` when there
+    /// are no shadows or glows to charge.
+    pub(super) instance: Option<SymbolRepeats<'a>>,
     /// First shadow-cache slot of these effects (`None`: don't cache).
     pub(super) cache: Option<usize>,
     /// Document-space bounds of the painted content.
@@ -580,6 +581,24 @@ impl Reads {
     /// Does the content show symbol or pattern art?
     pub(crate) fn shows_definitions(self) -> bool {
         self.symbols || self.patterns
+    }
+
+    /// Can drawing the content charge symbol art to the frame? A placed document can show symbols of
+    /// its own.
+    pub(super) fn can_draw_symbols(self) -> bool {
+        self.symbols || self.holds_placed_documents
+    }
+
+    /// What the node and its descendants read directly.
+    pub(crate) fn of_art(n: &Node) -> Self {
+        let mut reads = Self::default();
+        reads.add(n, n.visible, false);
+        reads
+    }
+
+    /// Whether the art can charge symbols to the frame. Pattern tiles use their own allowances.
+    pub(crate) fn art_can_draw_symbols(self, brush_art_can_draw: impl FnOnce() -> bool) -> bool {
+        self.can_draw_symbols() || (self.brushes && brush_art_can_draw())
     }
 
     /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,
