@@ -1881,22 +1881,22 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     };
     let mut r = paste_clip(s, p, mode, converted.as_ref().unwrap_or(pasted), &choices);
     // What reading another app's art left out, and what its bitmap leaves out here.
-    let mut notes: Vec<String> = clip.read_warnings.iter().cloned().chain(notes).collect();
+    let notes: Vec<String> = clip.read_warnings.iter().cloned().chain(notes).collect();
     s.clipboard = clip;
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
-        // The read and the paste both bind the fonts a file carries, and warn alike.
-        if let Some(own) = v["warnings"].as_array() {
-            notes.retain(|note| !own.iter().any(|w| w == note));
-        }
-        if !notes.is_empty() {
-            match v["warnings"].as_array_mut() {
-                Some(warnings) => warnings.extend(notes.into_iter().map(Value::from)),
-                None => v["warnings"] = json!(notes),
-            }
-        }
+        append_read_warnings(v, notes);
     }
     r
+}
+
+/// Adds `notes`, the warnings of reading the art, to the `warnings` of a paste's `reply`, but for those
+/// it has already: the read and the paste both bind the fonts a file carries, and warn alike.
+fn append_read_warnings(reply: &mut Value, notes: Vec<String>) {
+    if let Some(warnings) = reply["warnings"].as_array_mut() {
+        let new: Vec<Value> = notes.into_iter().map(Value::from).filter(|note| !warnings.contains(note)).collect();
+        warnings.extend(new);
+    }
 }
 
 /// Adds what [`super::colormgmt::paste_profiles`] reported to a paste's `reply`.
@@ -1917,7 +1917,9 @@ pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
-    paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)
+    let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
+    append_read_warnings(&mut reply, clip.read_warnings.clone());
+    Ok(reply)
 }
 
 /// The artboards Paste in Place, in Front or in Back puts a copy on, in artboard order: `artboard`

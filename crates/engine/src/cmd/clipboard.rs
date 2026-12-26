@@ -170,7 +170,7 @@ pub struct Clipboard {
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
-    /// Names of graph designs whose art the private clipboard resolves with new wrap shapes.
+    /// Names of graph designs whose wrap shapes changed before placement.
     pub rewrapped_designs: BTreeSet<String>,
     /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
     pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
@@ -223,7 +223,7 @@ pub struct Clipboard {
     /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
     pub imported: Option<Arc<ImportedImage>>,
     /// What reading the SVG, PDF, EPS, metafile or CAD drawing the objects came from left out or
-    /// changed: the warnings of its `clipboard.import*` command, which each paste reports too.
+    /// changed, including warnings from measuring art read for placement.
     pub read_warnings: Vec<String>,
     /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
     /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).

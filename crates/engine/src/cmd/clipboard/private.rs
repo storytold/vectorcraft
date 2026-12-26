@@ -22,7 +22,7 @@ use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
 use crate::cmd::repeater::stored_art_has_wrap;
-use crate::cmd::textwrap::refresh_stored_alone_after_measurement;
+use crate::cmd::textwrap::{refresh_stored_alone_after_measurement, track_rewrapped_designs};
 use crate::cmd::{Result, bad};
 
 /// The private flavour's MIME type.
@@ -197,13 +197,7 @@ impl Clipboard {
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
             let before = stored_art_has_wrap(&d).then(|| d.clone());
             crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
-            before.and_then(|before| {
-                let measured: Vec<_> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
-                let warning = refresh_stored_alone_after_measurement(&before, &mut d);
-                rewrapped_designs
-                    .extend(d.graph_designs.iter().zip(&measured).filter(|(g, art)| !Arc::ptr_eq(&g.art, art)).map(|(g, _)| g.name.clone()));
-                warning
-            })
+            before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
         };
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();

@@ -312,9 +312,8 @@ fn graph_with_saved_wrap(s: &mut Session) -> Clipboard {
     s.clipboard.clone()
 }
 
-fn assert_column_is_redrawn(s: &mut Session) {
-    let pasted = run(s, "edit.pasteInPlace", json!({}));
-    let id = pasted["ids"][0].as_u64().unwrap();
+fn assert_column_is_redrawn(s: &Session, placed: &Value) {
+    let id = placed["ids"][0].as_u64().unwrap();
     let graph = doc(s).node(NodeId(id)).unwrap();
     assert_ne!(first_column(graph).name.as_deref(), Some("Saved column"));
 }
@@ -329,7 +328,8 @@ fn a_pasted_graph_draws_with_the_wrap_shapes_resolved_by_private_decode() {
     assert_eq!(first_column(&read.nodes[0]).name.as_deref(), Some("Saved column"));
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     s.clipboard = read;
-    assert_column_is_redrawn(&mut s);
+    let pasted = run(&mut s, "edit.pasteInPlace", json!({}));
+    assert_column_is_redrawn(&s, &pasted);
 }
 
 #[test]
@@ -338,13 +338,30 @@ fn a_pasted_graph_draws_with_the_wrap_shapes_of_the_design_already_held() {
     let clip = graph_with_saved_wrap(&mut s);
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     s.clipboard = clip.clone();
-    assert_column_is_redrawn(&mut s);
+    let pasted = run(&mut s, "edit.pasteInPlace", json!({}));
+    assert_column_is_redrawn(&s, &pasted);
     let held = doc(&s).graph_designs[0].art.children().unwrap();
     assert_wraps_now(held);
     assert_ne!(text_of(&clip.graph_designs[0].art.children().unwrap()[0]).wrap, text_of(&held[0]).wrap);
     s.clipboard = clip;
-    assert_column_is_redrawn(&mut s);
+    let pasted = run(&mut s, "edit.pasteInPlace", json!({}));
+    assert_column_is_redrawn(&s, &pasted);
     assert_eq!(doc(&s).graph_designs.len(), 1);
+}
+
+#[test]
+fn a_library_graphic_redraws_columns_with_the_design_wrapped_now() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let source = clip.document_in(doc(&s).color_mode);
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    assert!(doc(&s).graph_designs.is_empty());
+    let placed = run(&mut s, "library.use", json!({"kind": "graphic", "recorded": {"data": data}}));
+    let designs = &doc(&s).graph_designs;
+    assert_eq!(designs.len(), 1);
+    assert_wraps_now(designs[0].art.children().unwrap());
+    assert_column_is_redrawn(&s, &placed);
 }
 
 /// A library symbol's type wraps around the type above it as the fonts here draw that, and the symbol
@@ -410,6 +427,22 @@ fn library_use_reports_a_pattern_past_the_wrap_limit() {
     let r = run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Heavy", "data": data}}));
     assert_eq!(r["pattern"], "Heavy");
     assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+}
+
+#[test]
+fn library_use_reports_a_graphic_mask_past_the_wrap_limit_once() {
+    let bytes = file(|d| {
+        let art = Node::group(NodeId(1000), art_past_the_wrap_limit());
+        let mut path = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        path.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        d.insert(Some(d.layers[0].id), 0, path).unwrap();
+    });
+    let mut s = session();
+    let data = vectorcraft_format::base64_encode(&bytes);
+    let placed = run(&mut s, "library.use", json!({"kind": "graphic", "recorded": {"data": data}}));
+    let warnings = placed["warnings"].as_array().unwrap();
+    let wrap_warnings = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("Text Wrap"))).count();
+    assert_eq!(wrap_warnings, 1, "{placed}");
 }
 
 /// The type in the tile of a library graphic style wraps in the fonts here, and the style and its

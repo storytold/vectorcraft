@@ -379,6 +379,18 @@ fn refresh_stored_within(before: &Document, doc: &mut Document, most: usize) -> 
     None
 }
 
+/// Record the graph designs whose measured art changes during a wrap refresh.
+pub(crate) fn track_rewrapped_designs<T>(
+    doc: &mut Document,
+    names: &mut std::collections::BTreeSet<String>,
+    refresh: impl FnOnce(&mut Document) -> T,
+) -> T {
+    let measured: Vec<_> = doc.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
+    let result = refresh(doc);
+    names.extend(doc.graph_designs.iter().zip(&measured).filter(|(g, art)| !Arc::ptr_eq(&g.art, art)).map(|(g, _)| g.name.clone()));
+    result
+}
+
 /// Resolves Text Wrap in the art that one command adds to a document, within one [`MAX_WRAP_WORK`].
 /// A call that exceeds the limit restores all its art, and later calls keep their shapes.
 pub(crate) struct AddedWrap {

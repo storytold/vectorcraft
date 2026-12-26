@@ -2,6 +2,8 @@
 //! of its own with them or without any formatting, or put into the text of a type object.
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html>
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::text::INLINE_CHAR;
@@ -193,7 +195,7 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
     let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the text can't be read: {e}")))?;
-    measure_all(&mut doc);
+    measure_all(&mut doc, None);
     let mut t = only_text(Clipboard::from_document(&doc).nodes).ok_or_else(damaged)?;
     if t.runs.iter().all(|r| r.text.is_empty()) {
         return Err(damaged());
@@ -387,11 +389,11 @@ fn only_text(nodes: Vec<Node>) -> Option<TextObject> {
 }
 
 /// Measure all the type of `d`, the document of a library item, in the fonts `d` holds: a file does
-/// not keep its measurements.
-pub(super) fn measure_all(d: &mut Document) {
+/// not keep its measurements. Return warnings and optionally record designs whose wrap changed.
+pub(super) fn measure_all(d: &mut Document, rewrapped_designs: Option<&mut BTreeSet<String>>) -> Vec<String> {
     let fonts = d.composite_fonts.clone();
     let _fonts = FontDb::global().lend_document_composite_fonts(&fonts);
-    Session::refresh_text_bounds(d);
+    Session::measure_and_wrap_text(d, false, rewrapped_designs)
 }
 
 /// Lay out `t`, type of `d`, in the composite fonts `d` holds.
