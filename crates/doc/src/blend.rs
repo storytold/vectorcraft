@@ -1096,8 +1096,9 @@ fn top_stroke_source(ap: &Appearance) -> Paint {
 /// The rows of the strokes of `a` that the steps between keys with appearances `a` and `b` give width
 /// from the stroke of `b` that they pair them with ([`lerp_appearance`]): the one in the same row of
 /// matching stacks, else the top stroke of `b` for the top stroke of `a`. A hidden stroke gives its
-/// width too. Nothing comes from a stroke without a paint, unless the stroke of `a` has a pattern: the
-/// steps hide or grow a color or gradient that has no paint to blend with.
+/// width too. Nothing comes from a stroke without a paint, unless the stroke of `a` has a pattern and the
+/// stacks match: the steps hide or grow a color or gradient that has no paint to blend with, and stacks
+/// that differ blend the width of such a stroke as 0 ([`Appearance::stroke_width`]).
 pub fn rows_taking_width(a: &Appearance, b: &Appearance) -> Vec<usize> {
     let takes =
         |own: &StrokeLayer, other: &StrokeLayer| other.width > 0.0 && painted_against_none(source_paint(own), source_paint(other), 0.5).is_none();
@@ -1111,7 +1112,7 @@ pub fn rows_taking_width(a: &Appearance, b: &Appearance) -> Vec<usize> {
             .collect();
     }
     let top = a.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
-    top.filter(|_| a.stroke().zip(b.stroke()).is_some_and(|(own, other)| takes(own, other))).into_iter().collect()
+    top.filter(|_| b.stroke_width() > 0.0 && a.stroke().zip(b.stroke()).is_some_and(|(own, other)| takes(own, other))).into_iter().collect()
 }
 
 /// The paint of `ap`'s top fill as [`fill_source`] reads it, or no paint without a fill.

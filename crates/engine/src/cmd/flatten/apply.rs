@@ -4952,10 +4952,18 @@ mod tests {
         let mut thin_pattern = stroke(0.0);
         thin_pattern.stroke_mut().unwrap().paint = pattern();
         // The first of three steps still has the pattern.
-        let mut pattern_steps = blend(square(thin_pattern), square(unpainted.clone()));
-        if let NodeKind::Blend { spec, .. } = &mut pattern_steps.kind {
-            spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
-        }
+        let pattern_steps = |other: Appearance| {
+            let mut n = blend(square(thin_pattern.clone()), square(other));
+            if let NodeKind::Blend { spec, .. } = &mut n.kind {
+                spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
+            }
+            n
+        };
+        // One more fill, without paint, so that the rows of the keys do not match.
+        let another_fill = |mut look: Appearance| {
+            look.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            look
+        };
         // The row of the wide stroke is not that of the Multiply stroke.
         let two_strokes = |lower: Appearance, upper: Appearance| {
             let mut look = lower;
@@ -5037,8 +5045,22 @@ mod tests {
                 blend(square(two_strokes(multiply(0.0), stroke(0.0))), square(two_strokes(stroke(0.0), stroke(10.0)))),
                 (false, false),
             ),
-            ("a wide stroke without paint beside a zero-width Multiply stroke", blend(square(multiply(0.0)), square(unpainted)), (false, false)),
-            ("a wide stroke without paint beside a zero-width pattern stroke", pattern_steps, (true, true)),
+            (
+                "a wide stroke without paint beside a zero-width Multiply stroke",
+                blend(square(multiply(0.0)), square(unpainted.clone())),
+                (false, false),
+            ),
+            ("a wide stroke without paint beside a zero-width pattern stroke", pattern_steps(unpainted.clone()), (true, true)),
+            (
+                "a wide stroke without paint beside a zero-width pattern stroke, in rows that differ",
+                pattern_steps(another_fill(unpainted)),
+                (false, false),
+            ),
+            (
+                "a wide stroke with paint beside a zero-width pattern stroke, in rows that differ",
+                pattern_steps(another_fill(stroke(1.0))),
+                (true, true),
+            ),
             (
                 "a wide stroke in another member than a zero-width brush stroke",
                 blend(two_members(thin_brush.clone(), stroke(0.0)), two_members(stroke(0.0), stroke(10.0))),
