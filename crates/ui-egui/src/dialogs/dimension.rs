@@ -287,6 +287,8 @@ impl StackDialog for DimensionDialog {
         serde_fields(&self.draft)
     }
 
+    super::batch::sets_all_or_none!(draft);
+
     /// For `ui.dialog.set`, as the Arrow Style menu sets them: an `arrowStyle` set alone draws that style's own head,
     /// and a built-in head set as `arrowHead` sets both values of its Arrow Style entry (`tick` with no `arrowHead` for
     /// `Slash`, `filled` with `Barbed` for `Barbed`). The default style has no `arrowHead` field and still takes one.
@@ -1481,6 +1483,22 @@ mod tests {
         set(id, "arrowHead", json!("Slash")).unwrap();
         assert_eq!(fields(id)["arrowStyle"], "tick");
         assert!(fields(id).get("arrowHead").is_none());
+    }
+
+    /// A refused batch keeps a stroke arrowhead, which setting its Arrow Style again would clear.
+    #[test]
+    fn a_refused_batch_keeps_the_arrowhead() {
+        let (app, fx) = driven();
+        let ctx = fx.ctx().clone();
+        let host = WindowDialogs::of(&ctx, &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.set_json_field(&ctx, id, "arrowHead", json!("Barbed"))).unwrap();
+        host.with(|h| {
+            let dialog = h.get_mut_by_id::<DimensionDialog>(id).unwrap();
+            let before = dialog.draft.clone();
+            crate::dialogs::batch::refused(dialog, &[("scale", json!("1:10")), ("arrowHead", json!("Nope"))]);
+            assert_eq!(dialog.draft, before);
+        });
     }
 
     /// The Arrow Style list names each arrowhead once, with the four older styles first, and each

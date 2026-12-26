@@ -149,6 +149,31 @@ pub fn variable_library(variables: &[&str], data_sets: &[&str]) -> String {
     variable_library_data(&xml_element("variableSets", &[("xmlns", "&ns_vars;")], &[set]))
 }
 
+/// The `data` element of a graph's value in a data set: a `propertyRow` of `header` (the corner cell,
+/// then the series names) unless it is empty, and a `row` for each of `rows`, its first cell the
+/// category (`key="name"`).
+pub fn graph_data(header: &[&str], rows: &[&[&str]]) -> String {
+    let cell = |attributes: &[(&str, &str)], text: &str| {
+        let text = if text.is_empty() { vec![] } else { vec![xml_text(XmlValue::Unicode(text))] };
+        xml_element("value", attributes, &text)
+    };
+    let columns = rows.iter().map(|row| row.len()).max().unwrap_or(0).max(header.len()).to_string();
+    let mut parts = vec![];
+    if !header.is_empty() {
+        let names: Vec<String> = header.iter().map(|name| cell(&[("type", "string")], name)).collect();
+        parts.push(xml_element("propertyRow", &[("key", "name")], &names));
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<String> = row.iter().enumerate().map(|(i, text)| cell(if i == 0 { &[("key", "name")] } else { &[] }, text)).collect();
+            xml_element("row", &[], &cells)
+        })
+        .collect();
+    parts.push(xml_element("values", &[], &rows));
+    xml_element("data", &[("numDataColumns", &columns)], &parts)
+}
+
 /// The linked file of [`sample_variable_sets`]' second data set: a path that names no file.
 pub const SAMPLE_MISSING_FILE: &str = "/Users/test/Missing Folder (old)/a linked file that isn't there.eps";
 
