@@ -910,9 +910,15 @@ mod tests {
         let shown = Color::cmyk(0.0, 0.0, 0.0, 0.3).to_rgb();
         let Color::Cmyk { k, .. } = text.changed_to(shown) else { panic!("CMYK") };
         assert!((k - 0.3).abs() < 0.001, "{k}");
+        // A hue needs the other inks. A weak one can still take more cyan than yellow, as the
+        // inks of a gray do, so its look tells that it is warm.
         for temperature in [0.1, 1.0] {
             let warm = adjust(0.0, 0.0, temperature, 0.0).apply(Color::cmyk(0.0, 0.0, 0.0, 0.5));
-            assert!(matches!(warm, Color::Cmyk { c, y, .. } if y > c), "a hue needs the other inks: {warm:?}");
+            let Color::Cmyk { c, m, y, .. } = warm else { panic!("CMYK") };
+            assert!(m > 0.0 && y > 0.0, "{temperature}: {warm:?}");
+            assert!(temperature < 1.0 || y > c, "{temperature}: {warm:?}");
+            let [r, _, b] = warm.to_rgb();
+            assert!(r > b + 0.01, "{temperature}: {warm:?} shows as {r} red and {b} blue");
         }
     }
 

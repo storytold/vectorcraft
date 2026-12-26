@@ -46,115 +46,24 @@ use vectorcraft_apischema::shown_key;
 use super::{bad, color_is_finite, command_specs, find_command};
 use crate::Result;
 
-/// What a params description says about the keys of the params object.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParamKeys<'a> {
-    /// The keys it names.
-    pub keys: Vec<&'a str>,
-    /// Its `…` entries, without the `…`.
-    pub more: Vec<&'a str>,
-}
+mod text;
 
-/// The text between the braces of the object `doc` starts with and what follows it, or why it
-/// has none.
-pub(crate) fn object_body(doc: &str) -> std::result::Result<(&str, &str), String> {
-    // (Named, not written in the `Err`: these are for the tests of the descriptions, not messages
-    // the app shows, which the message catalogs would have to translate.)
-    let (no_object, not_closed) = ("the description doesn't start with the params object `{…}`", "the params object `{…}` isn't closed");
-    if !doc.starts_with('{') {
-        return Err(no_object.into());
-    }
-    let (mut depth, mut quote) = (0usize, None);
-    for (i, c) in doc.char_indices() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '`') => quote = Some(c),
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Ok((doc.get(1..i).unwrap_or_default(), doc.get(i + 1..).unwrap_or_default()));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(not_closed.into())
-}
-
-/// `s` split at each `sep` that is outside brackets, quotes and backticks.
-pub(crate) fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let (mut out, mut depth, mut quote, mut start) = (Vec::new(), 0usize, None, 0);
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '`') => quote = Some(c),
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => depth = depth.saturating_sub(1),
-            (None, _) if c == sep && depth == 0 => {
-                out.push(s.get(start..i).unwrap_or_default());
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(s.get(start..).unwrap_or_default());
-    out
-}
-
-pub(crate) fn is_key(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+pub use text::ParamKeys;
+#[cfg(test)]
+pub(crate) use text::is_key;
+pub(crate) use text::{object_body, split_top};
 
 /// The keys a params description names, or what in it doesn't read as one.
 pub fn doc_keys(doc: &str) -> std::result::Result<ParamKeys<'_>, String> {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
-    let mut out = ParamKeys::default();
-    let (mut body, mut rest) = object_body(doc)?;
-    let mut entries = split_top(body, ',');
-    // `{…} or {…}`, `{…} | {…}`: the objects the command takes instead.
-    while let Some(next) = rest.trim_start().strip_prefix("or ").or_else(|| rest.trim_start().strip_prefix("| ")).filter(|r| r.starts_with('{')) {
-        (body, rest) = object_body(next)?;
-        entries.extend(split_top(body, ','));
-    }
-    for entry in entries.into_iter().map(str::trim).filter(|e| !e.is_empty()) {
-        if let Some(more) = entry.strip_prefix('…') {
-            out.more.push(more.trim());
-            continue;
-        }
-        // `a?|b?: note` names two keys, and so does `a?: note | b?: note`; in `a?: x|y` the `y`
-        // is a value.
-        let mut noted = false;
-        for alternative in split_top(entry, '|') {
-            let head = alternative.split([':', '=', '(']).next().unwrap_or_default();
-            let rest = alternative.get(head.len()..).unwrap_or_default();
-            let name = head.trim().trim_end_matches('?').trim_end();
-            if !noted {
-                if !is_key(name) {
-                    let start: String = entry.chars().take(60).collect();
-                    let why = format!("`{start}` doesn't start with a parameter name");
-                    return Err(why);
-                }
-                out.keys.push(name);
-                noted = !rest.is_empty();
-            } else if is_key(name) && (head.trim_end().ends_with('?') || rest.starts_with(':')) {
-                out.keys.push(name);
-            }
-        }
-    }
-    Ok(out)
+    text::doc_keys(doc)
 }
 
 /// The commands whose keys a `…` entry stands for: those it names after `as` or `of` (`settings as
 /// file.new`, `the PDF options of document.exportPdf`), not one it only points to (`see …`).
 fn named_commands(more: &str) -> impl Iterator<Item = &'static super::CommandSpec> + '_ {
-    let words: Vec<&str> = more.split_whitespace().collect();
-    let id = |w: &str| find_command(w.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
-    (1..words.len()).filter_map(move |i| id(words.get(i)?).filter(|_| matches!(words.get(i - 1), Some(&"as" | &"of"))))
+    text::named_ids(more).filter_map(find_command)
 }
 
 /// Every key command `doc` accepts, the keys of the commands its `…` entries name included.

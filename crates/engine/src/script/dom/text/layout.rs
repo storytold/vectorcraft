@@ -10,7 +10,7 @@
 //! - A count is a whole number from 1 to 100 and a gutter is 0 to 10000 points. Setting one gutter
 //!   leaves the other as it is.
 //! - `opticalAlignment` sets every frame of the thread the frame is in; when one of them is hidden
-//!   or locked it throws. `antialias` sets the frame alone.
+//!   or locked it throws, unless every frame has the value already. `antialias` sets the frame alone.
 //! - A T value counts the path's segments from 0, the one that closes a closed path last: its whole
 //!   part is the segment and its fraction the curve's own parameter in that segment, so 1.5 is
 //!   halfway through the second segment's parameter range and the number of segments is the end of
@@ -29,7 +29,7 @@
 //!   space runs the way `app.coordinateSystem`'s does, so upright type has the identity's `a` to
 //!   `d` in both coordinate systems.
 //! - A value the frame already has runs no command, except an `endTValue` that adds a bracket and a
-//!   `startTValue` of 0 for type that starts before its path.
+//!   `startTValue` of 0 for type that starts before an open path.
 
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::path::measured_arclen;
@@ -353,7 +353,7 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
             (to, t) = (0.0, 0.0);
         }
     }
-    // Type that starts before its path moves to the path's start, however little that is.
+    // Type that starts before an open path moves to the path's start, however little that is.
     if b.start >= 0.0 && (segments.same_place(to, b.start) || same(t, segments.start_t(&b))) {
         return Ok(Data::Undefined);
     }

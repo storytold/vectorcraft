@@ -580,4 +580,19 @@ pub struct UndoScope {
     /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
     /// else none: an Undo and Redo in the scope changes it.
     pub(crate) step_selections: Vec<Arc<Selection>>,
+    /// The rest of the paint state when the scope began, which [`Session::end_undo_scope_dropping_unchanged`]
+    /// compares.
+    pub(crate) remembered_paints: RememberedPaints,
+}
+
+/// The session's paint state besides [`crate::Session::paint`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RememberedPaints {
+    pub(crate) fill_active: bool,
+    pub(crate) last_solid: vectorcraft_color::Color,
+    pub(crate) last_gradient: vectorcraft_color::GradientPaint,
+    pub(crate) recent_colors: Vec<vectorcraft_color::Color>,
+    pub(crate) pending_paint: Option<vectorcraft_color::Paint>,
+    /// The selected gradient stop, midpoint and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
 }

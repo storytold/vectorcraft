@@ -96,6 +96,56 @@ fn groups_without_blending_inside_stay_isolated_groups() {
     assert!(t.contains("/Itrue") && t.contains("/ca0.5") && !t.contains("/SMask"), "{t}");
 }
 
+/// `d`, made by [`half_group`], with the Multiply square of its group in the art of a symbol that an
+/// instance (with Isolate Blending as `isolate` says) shows in its place. With `nested`, through an
+/// instance in a second symbol.
+fn with_an_instance(mut d: Document, isolate: bool, nested: bool) -> Document {
+    use std::sync::Arc;
+
+    let g = d.layers[0].children().unwrap()[1].id;
+    let mut art = d.node(g).unwrap().children().unwrap()[0].clone();
+    for name in ["Mark", "Holder"].into_iter().take(1 + usize::from(nested)) {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY };
+        art = Arc::new(Node::new(d.alloc_id(), kind));
+    }
+    Arc::make_mut(&mut art).isolate = isolate;
+    d.node_mut(g).unwrap().children_mut().unwrap()[0] = art;
+    d
+}
+
+/// A half-opaque group around an instance is written non-isolated when the symbol's art blends, as
+/// the group around that art is, and isolated when nothing in it blends with the art below.
+#[test]
+fn a_group_around_an_instance_is_written_as_around_the_symbols_art() {
+    for nested in [false, true] {
+        let t = text(&with_an_instance(half_group(false), false, nested));
+        assert!(!t.contains("/Itrue"), "nested {nested}: {t}");
+        assert!(t.contains("/SMask") && t.contains("/Alpha") && t.contains("/BM/Multiply"), "nested {nested}: {t}");
+        let isolated = text(&with_an_instance(half_group(true), false, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated group, nested {nested}: {isolated}");
+        let isolated = text(&with_an_instance(half_group(false), true, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated instance, nested {nested}: {isolated}");
+        let mut plain = with_an_instance(half_group(false), false, nested);
+        std::sync::Arc::make_mut(&mut plain.symbols[0].art).blend = BlendMode::Normal;
+        let plain = text(&plain);
+        assert!(plain.contains("/Itrue") && !plain.contains("/SMask"), "art that does not blend, nested {nested}: {plain}");
+    }
+}
+
+/// A knockout group around an instance is written non-isolated when the symbol's art blends.
+#[test]
+fn a_knockout_group_around_an_instance_is_non_isolated_when_its_art_blends() {
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut d = with_an_instance(half_group(false), false, false);
+        std::sync::Arc::make_mut(&mut d.symbols[0].art).blend = blend;
+        let g = d.layers[0].children().unwrap()[1].id;
+        let n = d.node_mut(g).unwrap();
+        (n.opacity, n.knockout) = (0.5, vectorcraft_doc::Knockout::On);
+        assert_eq!(text(&d).contains("/Itrue"), blend == BlendMode::Normal, "{blend:?}");
+    }
+}
+
 #[test]
 fn a_knockout_group_with_blending_elements_is_non_isolated_unless_isolated() {
     for isolate in [false, true] {
@@ -312,22 +362,147 @@ fn an_isolating_object_keeps_its_blending_wherever_it_is_drawn() {
     }
 }
 
-/// Isolate Blending on an object in which nothing blends opens no isolated group: a path, one that
-/// overprints, one whose fill has a blend mode and no paint, one whose stroke has a blend mode and no
-/// width, one whose second fill has a blend mode at opacity 0, and a symbol instance, also with a fill in a blend mode, on it or on an instance in its art,
-/// which only stains the symbol's art.
+/// How many objects of `d` have a fill, a stroke or characters that overprint.
+fn overprinting(d: &Document) -> usize {
+    let mut found = 0;
+    d.walk(|n| {
+        let characters =
+            matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke));
+        found += usize::from(characters || n.appearance.items.iter().any(|i| i.overprint()));
+    });
+    found
+}
+
+/// A fill, a stroke or characters that overprint in an object that isolates blending are written in
+/// one isolated group, where they find no inks to leave, so the object covers the art below it as on
+/// the canvas. The file reads back with the setting on one object and the overprint kept, twice: a
+/// path as itself, type in an isolated group. With the setting off there is no group.
+#[test]
+fn an_isolating_object_keeps_its_overprint() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, NodeKind, Symbol, TextObject};
+
+    for case in ["fill", "stroke", "compound path", "symbol", "type"] {
+        for isolate in [false, true] {
+            let mut d = orange();
+            let mut n = multiplied(&mut d, isolate);
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.blend, fill.overprint) = (BlendMode::Normal, true);
+            match case {
+                "stroke" => {
+                    let look = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.4, 0.8, 1.0)), 8.0);
+                    n = Node::path(n.id, shapes::line((10.0, 2.0).into(), (10.0, 18.0).into()), look);
+                    n.appearance.stroke_mut().unwrap().overprint = true;
+                }
+                "compound path" => {
+                    let mut parts = [Rect::new(4.0, 4.0, 16.0, 16.0), Rect::new(0.0, 0.0, 2.0, 2.0)].map(|r| rect(r, (0.0, 0.0, 0.0)));
+                    parts.iter_mut().for_each(|p| p.id = d.alloc_id());
+                    n.kind = NodeKind::Compound { children: parts.into_iter().map(Arc::new).collect(), rule: Default::default() };
+                }
+                "symbol" => {
+                    n.isolate = false;
+                    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
+                    n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+                }
+                "type" => {
+                    let style = CharStyle { size: 20.0, overprint_fill: true, ..CharStyle::default() };
+                    n = Node::new(n.id, NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(2.0, 17.0), "M", style))));
+                }
+                _ => {}
+            }
+            n.isolate = isolate;
+            add(&mut d, n);
+            let mut read = d;
+            for round in 1..=2 {
+                let t = text(&read);
+                assert_eq!(t.matches("/Itrue").count(), usize::from(isolate), "{case}, isolate {isolate}, round {round}");
+                assert!(t.contains("/OPtrue/optrue/OPM1"), "{case}, isolate {isolate}, round {round}");
+                read = import(&export(&read, &PdfOptions::default()).unwrap()).unwrap();
+                let (isolates, groups) = isolating(&read);
+                assert_eq!((isolates, overprinting(&read)), (usize::from(isolate), 1), "{case}, isolate {isolate}, round {round}");
+                assert!(case == "type" || groups == 0, "{case}, isolate {isolate}, round {round}: {groups} groups");
+            }
+        }
+    }
+}
+
+/// An isolated group whose one overprinting object isolates blending itself keeps nothing more to
+/// itself, so it reads back as its objects.
+#[test]
+fn an_isolated_group_of_an_isolating_overprinting_path_reads_back_as_its_objects() {
+    use std::sync::Arc;
+
+    let mut d = orange();
+    let mut top = multiplied(&mut d, true);
+    let fill = top.appearance.fill_mut().unwrap();
+    (fill.blend, fill.overprint) = (BlendMode::Normal, true);
+    let below = bytes_square(&mut d, [200, 0, 0]);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(top)]);
+    group.isolate = true;
+    add(&mut d, group);
+    assert_eq!(text(&d).matches("/Itrue").count(), 2, "the group and the path in it");
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!((isolating(&back), overprinting(&back)), ((1, 0), 1));
+}
+
+/// An isolated group of one path that isolates blending and has a blend mode of its own keeps that
+/// blend mode and the one of the path's fill apart when it is read back.
+#[test]
+fn an_isolated_group_of_a_blending_isolating_path_keeps_both_blend_modes() {
+    use std::sync::Arc;
+
+    let mut d = orange();
+    let mut top = multiplied(&mut d, true);
+    top.blend = BlendMode::Multiply;
+    top.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(top)]);
+    group.isolate = true;
+    add(&mut d, group);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!(blends(&back), [(true, BlendMode::Multiply, vec![BlendMode::Screen])]);
+    assert_eq!(isolating(&back), (2, 1), "the group and the path in it");
+}
+
+/// A file that leaves overprinting out gets no isolated group for it, and neither does a PDF 1.3
+/// file, which holds no transparency groups and still overprints.
+#[test]
+fn an_isolating_overprinting_object_opens_no_group_without_overprint_or_in_pdf_1_3() {
+    let mut d = orange();
+    let mut n = multiplied(&mut d, true);
+    let fill = n.appearance.fill_mut().unwrap();
+    (fill.blend, fill.overprint) = (BlendMode::Normal, true);
+    add(&mut d, n);
+    let mut discard = PdfOptions::uncompressed();
+    discard.settings.advanced.overprint = Overprint::Discard;
+    let mut flat = PdfOptions::uncompressed();
+    flat.settings.compatibility = Compatibility::Pdf13;
+    for (case, opts, overprints) in [("discard", discard, false), ("PDF 1.3", flat, true)] {
+        let t = String::from_utf8_lossy(&export(&d, &opts).unwrap()).replace(' ', "");
+        assert!(!t.contains("/S/Transparency"), "{case}: {t}");
+        assert_eq!(t.contains("/OPtrue"), overprints, "{case}: {t}");
+    }
+}
+
+/// Isolate Blending on an object in which nothing blends or overprints opens no isolated group: a
+/// path, one whose overprinting fill is hidden or a white that knocks out, one whose fill has a blend
+/// mode and no paint, one whose stroke has a blend mode and no width, one whose second fill has a blend
+/// mode at opacity 0, one whose second fill is a pattern at opacity 0 with a tile that overprints, and
+/// a symbol instance, also with a fill in a blend mode, on it or on an instance in its art, which only
+/// stains the symbol's art. The file has as many isolated groups as without the setting.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    let paths = ["path", "overprint", "clear paint", "stroke without a width", "fill at opacity 0"];
+    let paths = ["path", "hidden overprint", "white overprint", "clear paint", "stroke without a width", "fill at opacity 0", "pattern at opacity 0"];
     for case in paths.into_iter().chain(["symbol", "stained symbol", "stained symbol in a symbol"]) {
         let mut d = orange();
+        assert!(d.setup.discard_white_overprint);
         let mut n = multiplied(&mut d, true);
         let fill = n.appearance.fill_mut().unwrap();
         fill.blend = BlendMode::Normal;
         match case {
-            "overprint" => fill.overprint = true,
+            "hidden overprint" => (fill.overprint, fill.visible) = (true, false),
+            "white overprint" => (fill.overprint, fill.paint) = (true, Paint::solid(Color::WHITE)),
             "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
             "stroke without a width" => {
                 let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
@@ -337,6 +512,15 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             "fill at opacity 0" => {
                 let mut clear = fill.clone();
                 (clear.blend, clear.opacity) = (BlendMode::Multiply, 0.0);
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(clear));
+            }
+            "pattern at opacity 0" => {
+                let mut tile = rect(Rect::new(0.0, 0.0, 5.0, 5.0), (0.0, 0.0, 0.0));
+                tile.appearance.fill_mut().unwrap().overprint = true;
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+                let mut clear = fill.clone();
+                clear.paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+                clear.opacity = 0.0;
                 n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(clear));
             }
             "symbol" | "stained symbol" | "stained symbol in a symbol" => {
@@ -357,9 +541,15 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             }
             _ => {}
         }
-        add(&mut d, n);
-        let t = text(&d);
-        assert!(!t.contains("/Itrue"), "{case}: {t}");
+        // The tiles of a see-through tiling pattern are in a group of their own in the pattern's cell,
+        // whether the object isolates blending or not.
+        let in_cell = usize::from(case == "pattern at opacity 0");
+        for isolate in [false, true] {
+            let mut d = d.clone();
+            add(&mut d, Node { isolate, ..n.clone() });
+            let t = text(&d);
+            assert_eq!(t.matches("/Itrue").count(), in_cell, "{case}, isolate {isolate}: {t}");
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use vectorcraft_brush::{Brush, BrushLookup, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::draw2::{FEEDBACK, GestureTool};
-use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
+use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at};
 
 /// Create a symbolism tool or the brush-aware Paintbrush (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -533,6 +533,9 @@ impl Tool for BrushPaintTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         self.inner.overlays(cx)
     }
+    fn pointer_ring(&self, cx: &ToolContext) -> Option<TipRing> {
+        self.inner.pointer_ring(cx)
+    }
     fn hover_ended(&mut self, cx: &ToolContext) {
         self.inner.hover_ended(cx);
     }
@@ -874,11 +877,12 @@ mod tests {
             ..PointerEvent::new(PointerKind::Move, 100.0, 50.0)
         };
         tool.pointer(&context, &hover);
-        assert!(!tool.overlays(&context).is_empty());
+        assert!(tool.pointer_ring(&context).is_some());
+        assert!(tool.overlays(&context).is_empty(), "the pointer has the only tip");
         tool.hover_ended(&context);
-        assert!(tool.overlays(&context).is_empty());
+        assert!(tool.pointer_ring(&context).is_none());
         tool.pointer(&context, &hover);
-        assert!(!tool.overlays(&context).is_empty());
+        assert!(tool.pointer_ring(&context).is_some());
     }
 
     #[test]

@@ -114,10 +114,11 @@ pub(super) fn points_selected(h: &Host, item: Item) -> Option<bool> {
 /// selected type paths, or adds the type to a selection that holds anything else (`select.add`).
 /// Selected ruler guides count as something else, because `select.typePath` would deselect them.
 /// Off deselects it (`select.remove`). The selection it has already runs no command. A type path
-/// that cannot be selected, and taking one out of a selected group, throw an error.
-pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<(), HostError> {
+/// that cannot be selected, and taking one out of a selected group, throw an error. → whether a
+/// command changed the selection.
+pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<bool, HostError> {
     if points_selected(h, item) == Some(on) {
-        return Ok(());
+        return Ok(false);
     }
     let (held, selectable, type_paths) = with_doc(h, item.doc, |_, st| {
         let sel = &st.selection;
@@ -141,7 +142,7 @@ pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<(), HostEr
         (false, _) => ("select.remove", json!({"ids": [id]})),
     };
     on_doc(h, item.doc.uid, false, |h| command(h, cmd, &params))?;
-    Ok(())
+    Ok(true)
 }
 
 // ---- the members with one value ----

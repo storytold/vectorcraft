@@ -4,7 +4,8 @@
 //!
 //! Opening ([`OPEN_KIND`]): a document whose color mode's profile is not the working space asks
 //! whether to use that profile, convert the colors to the working space or discard the profile; one
-//! with no profile asks whether to leave it, assign the working space or assign a profile. The
+//! with no profile asks whether to leave it, assign the working space or assign a profile. An image
+//! file asks the same about the profile its image embeds, or doesn't ([`ReadFile::question`]). The
 //! choice the policy makes is chosen first. OK opens the document as chosen; Cancel doesn't open
 //! it. The file read waits in [`VectorcraftApp::pending_profile_open`]; [`pump`] takes the answer.
 //! The dialog's fields are `action` (`useEmbedded`, `convertToWorking`, `discard`, `leaveAsIs`,
