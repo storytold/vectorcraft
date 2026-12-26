@@ -933,7 +933,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
         CROP_MARKS,
         "Crop Marks",
         &["Effect"],
-        "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference when applied)} trim marks in [Registration] around the object's bounds, following it",
+        "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference when applied)} trim marks in [Registration] around the object's bounds, following it; listed before a Transform effect that makes copies, around each copy with that copy's transformation, and listed after it, around all the copies",
         json!({}),
     ));
     v.push(r(

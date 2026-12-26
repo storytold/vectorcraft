@@ -1474,13 +1474,20 @@ pub(crate) fn paints_on_copies(e: &Effect) -> bool {
     e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
 }
 
-/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
-/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
-/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
-/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
-/// fill or stroke.
+/// Is `e` a visible effect that each copy carries: a raster effect ([`carried`]) or Crop Marks?
+pub(crate) fn on_copies(e: &Effect) -> bool {
+    (e.visible && carried(&e.id)) || crate::marks::draws_marks(e)
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects and Crop Marks among
+/// `before`, the effects listed before it, and with `rows` the raster effects of the object's fills
+/// and strokes? They do when every visible effect in `before` is a geometry effect, a color
+/// adjustment, which recolors all the copies, or one that copies carry ([`on_copies`]), and there is
+/// one that paints: a raster effect ([`paints_on_copies`]) or Crop Marks in `before` or, with `rows`,
+/// a raster effect on a fill or stroke.
 pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
-    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || crate::is_adjustment(&e.id) || on_copies(e))
+        && (rows || before.clone().any(|e| paints_on_copies(e) || crate::marks::draws_marks(e)))
 }
 
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none

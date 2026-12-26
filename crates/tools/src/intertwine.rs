@@ -30,8 +30,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// outlines; type by its outlines; groups by their visible members and their own fills and strokes
 /// (clip groups inside the region they clip to, with what the clipping path paints); other objects
 /// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
-/// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
-/// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
+/// applied. The 3D effects of paths, type and groups, every raster effect and Crop Marks are left
+/// out. `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
 /// nor do objects, fills, or strokes at 0% opacity. Opacity masks and inline graphics in type do
 /// not change the areas. `None` when `n` paints nothing.
 pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
@@ -56,11 +56,15 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
             }
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            return members_area(symbols, effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n));
+            return members_area(symbols, &effects::without_carried_marks(effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n)));
         }
+        // Without the crop marks that its copies and its members' copies carry.
         NodeKind::Intertwine { .. } => return members_area(symbols, effects::preview::drawn_own_art(symbols, n).as_ref().unwrap_or(n)),
         // `reshape` gives none for type without geometry effects outside perspective.
-        NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
+        NodeKind::Text(_) => {
+            let art = effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?;
+            return members_area(symbols, &effects::without_carried_marks(&art));
+        }
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
     };
     let mut parts: Vec<PathData> = vec![];

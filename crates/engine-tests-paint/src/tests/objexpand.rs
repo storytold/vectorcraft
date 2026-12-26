@@ -320,6 +320,69 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Crop Marks listed before a Transform effect that makes copies are drawn around each copy of a
+/// path and of a group, and those listed after it once around all the copies, with a shadow on each
+/// copy: Expand Appearance keeps them where the canvas draws them. The square (40..60 across and
+/// down) has a copy 80 pt below it (120..140 down). The marks beside the square's lower edge and the
+/// copy's upper edge (60 and 120 down, 13..31 across) are drawn only when each copy has marks. An
+/// adjustment that inverts colors recolors the squares and not their marks, which it would turn
+/// white. No effects are left, and each object has an id of its own.
+#[test]
+fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
+    let shadow = ("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = ("distort.transform", json!({"moveV": 80, "copies": 1}));
+    let marks = ("cropMarks", json!({}));
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let (red, cyan) = ([255, 0, 0, 255], [0, 255, 255, 255]);
+    let orders = [
+        (vec![marks.clone(), shadow.clone(), copies.clone()], true, red),
+        (vec![marks.clone(), copies.clone()], true, red),
+        (vec![shadow, copies.clone(), marks.clone()], false, red),
+        (vec![marks.clone(), invert.clone(), copies.clone()], true, cyan),
+        (vec![invert, copies, marks], false, cyan),
+    ];
+    for (effects, on_each, color) in orders {
+        for grouped in [false, true] {
+            let ids: Vec<&str> = effects.iter().map(|(id, _)| *id).collect();
+            let what = format!("{ids:?}, marks on each copy {on_each}, grouped {grouped}");
+            let mut s = session();
+            run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20}));
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            if grouped {
+                run(&mut s, "object.group", json!({}));
+            }
+            for (effect, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": null}));
+            }
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let after = render(&s);
+            for (state, image) in [("drawn", &before), ("expanded", &after)] {
+                // A mark is a line 0.3 pt wide on a pixel edge: it tints the pixels on both sides.
+                let drawn = |x: u32, y: u32| (y - 1..=y).any(|y| image.pixel(x, y) != [255, 255, 255, 255]);
+                assert_eq!(image.pixel(50, 130), color, "{what}, {state}: the copy");
+                assert!(drawn(20, 40), "{what}, {state}: the mark beside the square's upper edge");
+                assert!(drawn(20, 140), "{what}, {state}: the mark beside the copy's lower edge");
+                assert_eq!(drawn(20, 120), on_each, "{what}, {state}: the mark beside the copy's upper edge");
+                assert_eq!(drawn(20, 60), on_each, "{what}, {state}: the mark beside the square's lower edge");
+            }
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+            let (mut seen, mut count, mut left) = (std::collections::HashSet::new(), 0, 0);
+            for l in &s.doc().unwrap().doc.layers {
+                l.walk(&mut |n| {
+                    seen.insert(n.id);
+                    count += 1;
+                    left += n.appearance.effects.len();
+                });
+            }
+            assert_eq!(seen.len(), count, "{what}: each object has an id of its own");
+            assert_eq!(left, 0, "{what}: no effects are left");
+        }
+    }
+}
+
 /// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
 /// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
 #[test]
@@ -428,6 +491,36 @@ fn each_copys_fill_shadow_on_a_group_an_instance_or_an_image_expands_as_the_canv
             assert_eq!(diff, 0, "{what}: {diff} pixels differ");
         }
     }
+}
+
+/// Outline Stroke on a path whose copies carry crop marks outlines the path's stroke in each copy
+/// and keeps the marks as lines: 8 of them, open and stroked, around each copy.
+#[test]
+fn outline_stroke_keeps_the_crop_marks_on_copies_as_lines() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    for (effect, params) in [("cropMarks", json!({})), ("distort.transform", json!({"moveV": 80, "copies": 1}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": null}));
+    }
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let strokes = |n: &vectorcraft_doc::Node| {
+        n.appearance.items.iter().filter(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(st) if !st.paint.is_none() && st.visible)).count()
+    };
+    let (mut marks, mut lines, mut stroked) = (0, 0, 0);
+    for l in &s.doc().unwrap().doc.layers {
+        l.walk(&mut |n| {
+            stroked += strokes(n);
+            if n.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                marks += 1;
+                n.walk(&mut |c| lines += strokes(c));
+            }
+        });
+    }
+    assert_eq!((marks, lines), (2, 16), "the marks of both copies are lines");
+    assert_eq!(stroked, 16, "the strokes of both copies of the path are outlined");
 }
 
 /// Expand Appearance of a compound shape, and of a group with a Pathfinder effect, keeps the shadow
