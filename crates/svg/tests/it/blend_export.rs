@@ -1393,6 +1393,7 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
                 art.extras_mut().mask = mask.clone();
                 art = Node::group(d.alloc_id(), vec![art.into()]);
             }
+            let mut members = vec![];
             let mut n = match shows {
                 "symbol" => {
                     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
@@ -1412,6 +1413,9 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
                     let blob = ImageBlob::new("application/json", p.key.as_bytes().to_vec());
                     placed_document::prime(&p, blob.bytes.clone(), (Document::new(20.0, 20.0), art, r));
                     d.images.insert(p.key.clone(), blob);
+                    // A copy without a size, which draws nothing, is searched first.
+                    let empty = PlacedDocument { width: 0.0, ..p.clone() };
+                    members.push(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(empty))).into());
                     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
                 }
                 _ => {
@@ -1424,7 +1428,8 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
                 }
             };
             n.isolate = isolate;
-            let mut group = Node::group(d.alloc_id(), vec![n.into()]);
+            members.push(n.into());
+            let mut group = Node::group(d.alloc_id(), members);
             if around == "half" {
                 group.opacity = 0.5;
             } else {

@@ -461,6 +461,11 @@ impl Renderer {
         n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
     }
 
+    /// [`Self::blends_through`] of `a`, kept between frames when `a` shows art by name.
+    pub(crate) fn object_blends(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> bool {
+        if a.shows_named_art() { self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
+    }
+
     /// [`Self::blends_through`] of the group `children` make up.
     pub(crate) fn children_blend(&mut self, symbols: &SymbolBoxes, children: &[Arc<Node>]) -> bool {
         Node::children_blend(children, &mut |c| self.blends_of(symbols, c).0)

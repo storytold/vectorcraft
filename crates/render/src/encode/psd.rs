@@ -22,6 +22,7 @@ use super::psd_type;
 use super::tiff::packbits;
 use super::{RasterExportOptions, RasterFormat, on_white};
 use crate::bounds::result_piece_paints;
+use crate::placed_document::{ExactPlacedArt, exact_placed_art};
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, effects, fx};
 
 /// Most pixels a side of a PSD can have (larger images need the format's large-document variant).
@@ -1146,7 +1147,14 @@ fn blends_through(n: &Node, by: Blending) -> bool {
                 || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)) || brushed(&path))
                 || inline_blends(t, by)
         }
-        NodeKind::PlacedDocument(_) => by.boxes.shown_art_blends(n),
+        NodeKind::PlacedDocument(p) => {
+            // A file that is not read is drawn as its saved preview, a picture, or not at all.
+            let read = || match by.doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, 0)) {
+                Some(ExactPlacedArt::Document { saved_preview, .. }) => !saved_preview,
+                _ => false,
+            };
+            (by.boxes.document().mounted_placement(p).is_some() || read()) && by.boxes.shown_art_blends(n)
+        }
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => {
             by.symbols.contains(symbol) || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))

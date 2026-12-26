@@ -1572,6 +1572,10 @@ impl Writer<'_> {
         if !self.doc.prepared_placement(&p.key) {
             return BlendsInside { any: true, written: true, ..NO_BLENDS };
         }
+        // Another placement of the same file can have a size: the answer for this one is not kept.
+        if p.width <= 0.0 || p.height <= 0.0 {
+            return NO_BLENDS;
+        }
         // A file whose frame has no size draws nothing.
         let art = || match p.mounted_art(self.doc) {
             Some((art, ..)) => Arc::new(art),
@@ -1585,9 +1589,14 @@ impl Writer<'_> {
     fn brush_blends(&self, s: &StrokeLayer) -> BlendsInside {
         let Some(name) = &s.brush else { return NO_BLENDS };
         let Some(brush) = self.brushes.stroke(self.doc, s) else { return NO_BLENDS };
-        // Each tile is drawn whatever its own visibility.
+        // Each tile is drawn whatever its own visibility, and its strokes without their own brushes.
         let art = || {
-            let tiles = brush.art().into_iter().map(|art| vectorcraft_doc::symbol_overrides::root_shown(&Arc::new(art.clone())));
+            let tiles = brush.art().into_iter().map(|tile| {
+                let mut tile = tile.clone();
+                tile.visible = true;
+                vectorcraft_brush::colorize(&mut tile, vectorcraft_brush::Colorization::None, &Paint::None);
+                Arc::new(tile)
+            });
             Arc::new(Node::group(vectorcraft_doc::NodeId(u64::MAX), tiles.collect()))
         };
         self.art_blends(ShownArt::of(ArtOf::Brush(s.brush_placement.clone()), name), art)

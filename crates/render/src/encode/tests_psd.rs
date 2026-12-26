@@ -1203,6 +1203,19 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
         b.add(n);
     });
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
+    let preview = shaded(|b| {
+        let art = multiply(grey(b, "Shade"));
+        let n = placed(b, "psd-blending preview", art);
+        // A linked file that has not been read: the document holds only its preview.
+        let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
+        p.key = "psd-blending missing".into();
+        let mut blob = ImageBlob::new("image/png", b"preview".to_vec());
+        blob.proxy = Some(blob.bytes.clone());
+        b.doc.images.insert(p.key.clone(), blob);
+        let n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
+        b.add(n);
+    });
+    assert!(export_lost(&preview, PsdOptions::default()).1.is_empty(), "a file that is not read draws no blend mode");
 }
 
 /// An object's fill with a blend mode is reported only when the object paints it: a fill of None or

@@ -242,7 +242,12 @@ impl SymbolBoxes<'_> {
     fn search(&self, shown: &Shown, shows: &mut HashSet<Shown>) -> bool {
         match shown {
             Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(art, shows)),
-            Shown::Brush(name) => brush_art(self.doc, name).iter().any(|art| self.root_blends(art, shows)),
+            Shown::Brush(name) => {
+                let blends = brush_art(self.doc, name).iter().any(|art| self.root_blends(art, shows));
+                // The strokes in brush art are drawn without their own brushes.
+                shows.retain(|shown| matches!(shown, Shown::Symbol(_)));
+                blends
+            }
             Shown::FileBrush(key, name) => {
                 let Some(file) = self.doc.placed_brush_owner(key) else { return false };
                 // The document's own brush of that name can take its place.
@@ -578,7 +583,8 @@ mod tests {
     }
 
     /// A translucent stroke draws its brush art in an isolated group, and a hidden one draws none.
-    /// The stroke of a group does not count, as its other paints do not.
+    /// The stroke of a group does not count, as its other paints do not, nor does the brush of a stroke
+    /// in brush art, which is drawn without it.
     #[test]
     fn brush_art_that_does_not_reach_the_art_below_does_not_count() {
         let mut d = Document::new(100.0, 100.0);
@@ -592,6 +598,8 @@ mod tests {
         let mut around = group(&mut d, vec![plain]);
         around.appearance = line.appearance.clone();
         let missing = brushed(&mut d, "Missing");
+        brush(&mut d, "Outer", "art", &line);
+        let outer = brushed(&mut d, "Outer");
         let boxes = d.symbol_boxes();
         for (what, n, blends) in [
             ("opaque", line, true),
@@ -599,6 +607,7 @@ mod tests {
             ("hidden", hidden, false),
             ("a group's stroke", around, false),
             ("no such brush", missing, false),
+            ("a brush in brush art", outer, false),
         ] {
             assert_eq!(n.blends_through_in(&boxes), blends, "{what}");
         }
