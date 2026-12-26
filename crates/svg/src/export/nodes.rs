@@ -490,6 +490,10 @@ const TINY_MASKS: &str = "SVG Tiny 1.2 has no masks: opacity masks are left out 
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
 
+/// What the pieces of a mesh-warped image do that are written without masks because too many others
+/// overlap them.
+const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
+
 /// What a knockout clip group is written as when it is too large to mask with the fill of its
 /// clipping path.
 const KNOCKOUT_FILL: &str = "the fill of a clipping path shows through a knockout group with too many overlapping elements to mask";
@@ -2761,7 +2765,7 @@ impl Writer<'_> {
                 _ => outlines.above(i, None),
             };
             let Some(near) = near else {
-                self.warn(KNOCKOUT_SIZE);
+                self.warn(KNOCKOUT_WARP_PIECES);
                 self.knockout_element(c, over_fill || i > 0);
                 continue;
             };

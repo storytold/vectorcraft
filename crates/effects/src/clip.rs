@@ -1035,10 +1035,11 @@ impl PieceAlpha<'_> {
 /// `under.key`, a pixel of `under` can show what is below it. Each distinct image is read once. JPEG
 /// bytes can establish opacity without decoding.
 pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>, links: bool) -> Option<Vec<bool>> {
-    warp_piece_reads(doc, pieces, under)
-        .zip(pieces)
-        .map(|(unread, piece)| unread.map(|unread| unread || (links && linked_warp_preview(doc, piece)) || !covers_warp_outline(piece)))
-        .collect()
+    let mut unread: Vec<bool> = warp_piece_reads(doc, pieces, under).collect::<Option<_>>()?;
+    for ((unread, piece), whole) in unread.iter_mut().zip(pieces).zip(images_reach_outlines(pieces)) {
+        *unread |= (links && linked_warp_preview(doc, piece)) || !whole || !shows_image_plainly(piece);
+    }
+    Some(unread)
 }
 
 /// Whether a piece among `pieces` can show the pieces below it, which it knocks out: one is
@@ -1060,9 +1061,42 @@ fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
     shows_linked_stand_in(doc, im)
 }
 
-/// Whether an opaque image covers the piece's knockout outline.
-fn covers_warp_outline(piece: &Node) -> bool {
-    shows_image_plainly(piece) && image_reaches_outline(piece)
+/// Whether the image of each of `pieces`, the pieces of one mesh, covers its knockout outline
+/// ([`image_reaches_outline`]). The outline can also reach past the image by the overlap that the mesh
+/// was cut with ([`vectorcraft_doc::live::grown_cell_overlap`]). That is the overlap in the middle of
+/// those of all the pieces, when at least two pieces share it. A piece whose image was shrunk has a
+/// larger one, and one whose image was moved has none, which counts as the largest.
+fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
+    /// The largest ratio of two overlaps that count as the same.
+    const SAME: f64 = 1.01;
+    let mut whole: Vec<bool> = pieces.iter().map(|piece| image_reaches_outline(piece)).collect();
+    if !whole.contains(&false) {
+        return whole;
+    }
+    let overlaps: Vec<f64> = pieces.iter().map(|piece| outline_overlap(piece).unwrap_or(f64::INFINITY)).collect();
+    let mut sorted = overlaps.clone();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let shared = sorted[(sorted.len() - 1) / 2];
+    if shared.is_finite() && overlaps.iter().filter(|&&overlap| overlap <= shared * SAME && shared <= overlap * SAME).nth(1).is_some() {
+        for (whole, overlap) in whole.iter_mut().zip(overlaps) {
+            *whole |= overlap <= shared * SAME;
+        }
+    }
+    whole
+}
+
+/// How far the piece's outline reaches past a cell of its image that has the same incenter. `None`
+/// without such a cell, and for an outline that an effect reshapes or that is not a triangle.
+fn outline_overlap(piece: &Node) -> Option<f64> {
+    let image = piece.warp_piece_image().filter(|image| !image.is_distorted_image())?;
+    let NodeKind::Image(im) = &image.kind else { return None };
+    let outline = piece.knockout_outline().filter(|outline| !has_visible_effects(outline))?;
+    vectorcraft_doc::live::grown_cell_overlap(im, straight_triangle(&clip_outline(outline)?.0)?)
+}
+
+/// Whether the object has a visible effect of its own or on a fill or stroke.
+fn has_visible_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(|e| e.visible)
 }
 
 /// Whether the image covers the knockout outline. A triangle that no effect reshapes can reach half a
@@ -1077,9 +1111,8 @@ fn image_reaches_outline(piece: &Node) -> bool {
     let Some(corners) = image.image_corners() else { return false };
     let Some(outline) = piece.knockout_outline() else { return false };
     let Some((region, _)) = clip_outline(outline) else { return true };
-    let mut effects = outline.appearance.effects.iter().chain(outline.appearance.items.iter().flat_map(|i| i.effects()));
     match straight_triangle(&region) {
-        Some(triangle) if !effects.any(|e| e.visible) => {
+        Some(triangle) if !has_visible_effects(outline) => {
             let as_cut = !image.is_distorted_image() && vectorcraft_doc::live::is_warp_cell(im, triangle);
             as_cut || holds_points(&corners, &inset_triangle(triangle, OVERLAP), OFF)
         }
@@ -1213,7 +1246,7 @@ struct SeamPiece {
     to_pixels: craft_geom::Affine,
     /// The index of its image's alpha in [`WarpSeams::alphas`].
     alpha: usize,
-    /// Whether its image lies under the whole triangle ([`image_reaches_outline`]).
+    /// Whether its image lies under the whole triangle ([`images_reach_outlines`]).
     whole: bool,
 }
 
@@ -1244,7 +1277,8 @@ impl WarpSeams {
         let mut combined = None;
         let pieces = pieces
             .iter()
-            .map(|n| {
+            .zip(images_reach_outlines(pieces))
+            .map(|(n, whole)| {
                 let image = n.warp_piece_image()?;
                 let NodeKind::Image(im) = &image.kind else { return None };
                 let e = image.extras();
@@ -1280,7 +1314,7 @@ impl WarpSeams {
                     return None;
                 }
                 let scale = craft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
-                Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha, whole: image_reaches_outline(n) })
+                Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha, whole })
             })
             .collect();
         let translucent = |(w, h, alpha): (u32, u32, Vec<u8>)| {
@@ -1497,5 +1531,47 @@ mod warp_tests {
         let center = triangle.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
         im.xf = Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center);
         assert!(!image_reaches_outline(&piece));
+    }
+
+    /// The pieces of a distorted image cut into small cells still count as covered when they are scaled
+    /// up in proportion, where they reach more than half a point past the image. In the same mesh, a
+    /// piece whose image was shrunk or moved does not.
+    #[test]
+    fn scaled_pieces_of_a_distorted_image_count_as_covered() {
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+        n.set_image_corners([(0.0, 0.0), (100.0, 20.0), (100.0, 80.0), (0.0, 100.0)].map(Point::from)).unwrap();
+        let art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+        for scale in [1.0, 2.0, 10.0] {
+            let mut art = art.clone();
+            art.transform(Affine::scale(scale), true);
+            let mut pieces: Vec<Node> = vectorcraft_doc::image_quad::distorted_pieces(&art).iter().map(|piece| (**piece).clone()).collect();
+            assert!(pieces.len() > 8, "{}", pieces.len());
+            let mut whole = vec![true; pieces.len()];
+            assert_eq!(images_reach_outlines(&pieces.iter().collect::<Vec<_>>()), whole, "scale {scale}");
+
+            // The first two pieces share the cell in a corner of the image.
+            let corners = live::warp_piece_corners(&pieces[0]).unwrap();
+            let sides = [0, 1, 2].map(|i| corners[(i + 1) % 3].distance(corners[(i + 2) % 3]));
+            let perimeter: f64 = sides.iter().sum();
+            let center = corners.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+            let shrink = Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center);
+            for (piece, edit) in pieces.iter_mut().zip([shrink, Affine::translate((30.0 * scale, 0.0))]) {
+                let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+                let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+                im.xf = edit * im.xf;
+            }
+            whole[..2].fill(false);
+            assert_eq!(images_reach_outlines(&pieces.iter().collect::<Vec<_>>()), whole, "scale {scale}, edited");
+            assert_eq!(images_reach_outlines(&[&pieces[0]]), [false], "scale {scale}, single shrunken piece");
+        }
     }
 }

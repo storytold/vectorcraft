@@ -789,3 +789,45 @@ fn only_pieces_that_show_through_take_knockout_masks() {
     });
     assert!(knockouts(&colorized) > 0);
 }
+
+/// The pieces of an opaque distorted image that was expanded and then scaled up in proportion take no
+/// knockout masks. They do when the image inside one of them was moved.
+#[test]
+fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
+    let q = [(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    for scale in [1.0, 2.0, 5.0] {
+        for moved in [false, true] {
+            let mut d = Document::new(500.0, 500.0);
+            let n = distorted_image(&mut d, q, 64);
+            let mut art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+            art.transform(Affine::scale(scale), true);
+            if moved {
+                let mesh = std::sync::Arc::make_mut(&mut art.children_mut().unwrap()[1]);
+                let piece = std::sync::Arc::make_mut(mesh.children_mut().unwrap().last_mut().unwrap());
+                let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+                let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+                im.xf = Affine::translate((-30.0 * scale, 0.0)) * im.xf;
+            }
+            d.insert(d.default_layer(), 0, art).unwrap();
+            let svg = export_full(&d, &ExportOptions::default(), None).svg;
+            assert_eq!(svg.contains("id=\"knockout"), moved, "scale {scale}");
+        }
+    }
+}
+
+/// When too many pieces of warped images overlap, those past the limit are written without masks and
+/// the export says so.
+#[test]
+fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
+    for (count, warns) in [(8, false), (1100, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+        // The pieces knock out by their own alpha, so none of them needs a mask.
+        piece.knockout_shape = true;
+        let d = knockout_page(d, vec![piece; count], false);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        let warned = warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
+        assert_eq!(warned, warns, "{count} pieces: {warnings:?}");
+        assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "{count} pieces share one image");
+    }
+}

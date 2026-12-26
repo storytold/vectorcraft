@@ -569,10 +569,9 @@ impl Exporter<'_> {
             let mut shapes: Vec<(&Node, Option<&Measured>)> = vec![];
             let mut hides = false;
             for j in near {
+                let Some(shape) = &silhouettes[j] else { continue };
                 let shows = overlaps.seams.shows_through(i, j);
-                if let Some(shape) = &silhouettes[j]
-                    && (shows || mixes[j] && !knockout)
-                {
+                if shows || mixes[j] && !knockout {
                     shapes.push((shape, None));
                     hides |= shows && elements[j].0.knockout_shape;
                 }
@@ -2207,7 +2206,7 @@ pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout
 
 /// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
 /// others overlap them ([`PieceBoxes::above`]).
-const KNOCKOUT_WARP_PIECES:&str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
+const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
 
 /// The soft masks of a knockout group's elements ([`Exporter::element_masks`]).
 struct ElementMasks {

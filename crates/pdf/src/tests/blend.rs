@@ -1242,6 +1242,24 @@ fn an_opaque_blending_warp_overlap_uses_a_pdf_knockout_group_beside_a_translucen
     }
 }
 
+/// When too many pieces of warped images overlap, those past the limit are drawn without soft masks and
+/// the export says so.
+#[test]
+fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
+    for (count, warns) in [(8, false), (1100, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+        // The pieces knock out by their own alpha, so none of them needs a mask.
+        piece.knockout_shape = true;
+        let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(piece); count]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        let warned = r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
+        assert_eq!(warned, warns, "{count} pieces: {:?}", r.warnings);
+    }
+}
+
 /// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole
 /// triangle, also when it blends with the art below the group.
 #[test]
