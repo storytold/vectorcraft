@@ -14136,12 +14136,23 @@ part only when the nested group has a fill. When that fill has a geometry effect
 it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
 without a fill are behind those with one, so that a stroke does not replace the fill of a member. A member that takes
 the nested group's fills or strokes has its own opacity and blend mode on each of its own fills and strokes, since one
-path has one opacity over all of them: at 50%, a member's fill then shows through the inner half of its stroke. When a nested
-group has fills or strokes of its own, its opacity and blend mode apply to them and to its members together. Hard Mix
-and Soft Mix take the color of that fill, not the fill's own opacity and blend mode: a face has the opacity and blend
-mode of the object in front, combined with those of the painted groups that hold it. Where that fill is in front on a
-shape of its own, which an effect gives it as above, the face has only those of the painted groups. Trap also traps the
-shapes that such a fill paints.
+path has one opacity over all of them: at 50%, a member's fill then shows through the inner half of its stroke. Hard Mix
+and Soft Mix take the color of the nested group's fill, not the opacity and blend mode of that fill: a face has those of
+the object in front and of the groups that object is in, or only those of the groups where that fill is in front on a
+shape of its own, which an effect gives it as above. Trap also traps the shapes that such a fill paints.
+The opacity and blend mode of a nested group or layer are on every shape it takes part as, its own fills and strokes
+included: each result painted from inside it has its opacity, multiplied by that of the member, and its blend mode when
+that is not Normal. With several groups around a member, the outermost blend mode that is not Normal applies. An
+opacity mask of the nested group is not on the results.
+The blend modes inside a member with Isolate Blending do not reach the art below the results. This applies to those of
+the fills and strokes of a path, compound path or compound shape and of their shadows and glows, and to those inside a
+nested group, type, a symbol instance or a live object. When a group around the isolated object also paints on the same
+path, the object's fills and strokes are in Normal mode, except a fill without visible effects above an opaque solid
+fill without visible effects or overprint, in an object at 100% in Normal mode. In any other object a fill that an
+opaque one then hides is left out. The shadows and glows of the object still blend with the art below. So do the edges
+that Outline makes of an object whose top fill keeps its mode, and that fill itself when the group has an opacity below
+100% and another group around it paints on the path too. PDF export does not isolate the blending of an opaque path, so
+there the blend modes of a result with several fills and strokes reach the art below it.
 Crop still crops to the front one of the members' shapes, whatever paints it: the paths that only such a fill paints do
 not count. The own paint of a nested clipping group is in its clipping path only, while its members take part as whole
 shapes, also outside that path. The art of a symbol instance keeps its own paint and does not take the nested group's

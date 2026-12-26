@@ -2969,8 +2969,8 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
-    /// Are the objects evaluated now the operands of a Pathfinder effect ([`Self::operands`])?
-    operands: Cell<bool>,
+    /// Is the art evaluated now for the paths in it alone ([`Self::for_leaves`])?
+    for_leaves: Cell<bool>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -3020,18 +3020,18 @@ impl SymbolNodes {
         self.in_envelope.get()
     }
 
-    /// Run `f`, whose objects are the operands of a Pathfinder effect (`operands`) or are not.
-    pub(crate) fn for_operands<T>(&self, operands: bool, f: impl FnOnce() -> T) -> T {
-        let before = self.operands.replace(operands);
+    /// Run `f`, which takes the paths of the art it evaluates and puts the opacity and blend mode of
+    /// the groups around them on them itself, so the groups in the art keep theirs.
+    pub(crate) fn for_leaves<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.for_leaves.replace(true);
         let out = f();
-        self.operands.set(before);
+        self.for_leaves.set(before);
         out
     }
 
-    /// Are the objects evaluated now the operands of a Pathfinder effect, in which the fills and
-    /// strokes of the groups and layers take part too?
-    pub(crate) fn operands(&self) -> bool {
-        self.operands.get()
+    /// Is the art evaluated now for the paths in it alone ([`Self::for_leaves`])?
+    pub(crate) fn are_for_leaves(&self) -> bool {
+        self.for_leaves.get()
     }
 
     /// `f` run for art that is part of a clipping path (`region`) or not. The symbol instances in a
@@ -4288,11 +4288,13 @@ fn instances_as_art(
             };
             if let Some(art) = art {
                 let mut art = in_place_of(art, c);
-                // A Pathfinder effect around it takes the objects of a group without the group's
-                // transparency. Elsewhere the groups in the art are drawn, each with its own.
-                if matches!(effects, InstanceEffects::Draw(_)) || on_plane && PathShapes::on() {
-                    crate::group::transparency_onto_objects(&mut art, nodes.operands());
-                } else if on_plane {
+                // A Pathfinder effect around it puts the transparency of the groups in the art on their
+                // paths. Other callers for paths take the objects of a group without the group's.
+                // Elsewhere the groups in the art are drawn, each with its own.
+                let moves = !nodes.are_for_leaves();
+                if moves && (matches!(effects, InstanceEffects::Draw(_)) || on_plane && PathShapes::on()) {
+                    crate::group::transparency_onto_objects(&mut art);
+                } else if moves && on_plane {
                     crate::group::transparency_onto_members(&mut art);
                 }
                 if matches!(effects, InstanceEffects::Carry) && !on_plane && !geometry_effects(c).is_empty() {

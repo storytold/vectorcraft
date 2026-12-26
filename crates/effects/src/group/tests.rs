@@ -703,6 +703,25 @@ fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
     assert_eq!(areas(blue), [50.0, 100.0]);
 }
 
+/// Merge leaves a member with Isolate Blending apart from one without it when their fills are the same
+/// and have a shadow in Multiply, which only the other one shows on the art below, and joins them when
+/// the shadow is in Normal mode.
+#[test]
+fn merge_keeps_a_member_that_isolates_its_shadow_apart() {
+    let areas = |mode: &str| {
+        let mut members = vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+        for m in &mut members {
+            let shadow = effect("stylize.dropShadow", serde_json::json!({"mode": mode}));
+            Arc::make_mut(m).appearance.items[0].effects_mut().push(shadow);
+        }
+        Arc::make_mut(&mut members[1]).isolate = true;
+        let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.merge", serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas("multiply"), [50.0, 100.0]);
+    assert_eq!(areas("normal"), [150.0]);
+}
+
 /// Outline strokes each edge with the top fill that paints, keeping that fill's opacity, blend
 /// mode and overprint. A hidden fill or a fill of no paint gives the edges nothing; with no fill
 /// that paints, the edges take the top stroke that paints, which skips hidden and 0 pt strokes.
@@ -7667,16 +7686,325 @@ fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
     assert_eq!(got, [(1.0, BlendMode::Normal)], "the group's fill");
 }
 
+/// Where a group further out paints the same path, the opacity and blend mode of a nested group are on
+/// each fill inside it. A fill that an opaque one hides does not show through that one.
+#[test]
+fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() {
+    let (black, green) = (Color::BLACK, Color::rgb(0.0, 1.0, 0.0));
+    let (multiply, outer) = (BlendMode::Multiply, (Some(green), 1.0, BlendMode::Normal));
+    for (fill_opacity, want) in
+        [(1.0, vec![(Some(green), 0.5, multiply), outer]), (0.5, vec![(Some(black), 0.5, multiply), (Some(green), 0.25, multiply), outer])]
+    {
+        let mut inner = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
+        inner.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, fill_opacity, BlendMode::Normal));
+        let around = with_green_fill(Node::group(NodeId(12), vec![Arc::new(half(inner))]));
+        let out = operands(&around, None);
+        assert_eq!(out.len(), 1);
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect();
+        assert_eq!(got, want, "the fills inside, then the fill of the group around");
+    }
+}
+
+/// A hidden effect on a fill does not change what the fill covers: with one on the hiding fill, on the
+/// fill below it or on both, the lower fill still does not show through the opacity of the group, and
+/// an isolated fill above an opaque one keeps its blend mode.
+#[test]
+fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
+    let shadow = |visible: bool| Effect { visible, ..effect("stylize.dropShadow", serde_json::json!({})) };
+    // The color, opacity and blend mode of each fill: the lower one is black and the upper one green.
+    let looks = |member: Node| -> Vec<(Option<Color>, f32, BlendMode)> {
+        let out = operands(&with_green_fill(Node::group(NodeId(12), vec![Arc::new(member)])), None);
+        assert_eq!(out.len(), 1);
+        out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect()
+    };
+    let (lower, upper) = (Some(Color::BLACK), Some(Color::rgb(0.0, 1.0, 0.0)));
+    let once = |fill| (fill, 0.5, BlendMode::Multiply);
+    let (whole, outer) = ((lower, 1.0, BlendMode::Normal), (upper, 1.0, BlendMode::Normal));
+    let two = |on: &[usize], visible: bool| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        // `sq` has a stroke without paint above its fill, which would be the second item.
+        n.appearance.items.retain(AppearanceItem::is_fill);
+        n.appearance.items.extend(with_green_fill(Node::group(NodeId(11), vec![])).appearance.items.clone());
+        assert!(n.appearance.items.len() == 2 && n.appearance.items.iter().all(paints), "two painted fills");
+        on.iter().for_each(|&i| n.appearance.items[i].effects_mut().push(shadow(visible)));
+        n
+    };
+    for on in [&[0][..], &[1], &[0, 1]] {
+        assert_eq!(looks(half(two(on, false))), [once(upper), outer], "a hidden effect on the fills {on:?}");
+        assert_eq!(looks(half(two(on, true))), [once(lower), once(upper), outer], "a visible effect on the fills {on:?}");
+
+        let isolated = |visible: bool| {
+            let mut n = two(on, visible);
+            item_drawn_in(&mut n.appearance.items[1], 0.5, BlendMode::Multiply);
+            n.isolate = true;
+            n
+        };
+        assert_eq!(looks(isolated(false)), [whole, once(upper), outer], "isolated, with a hidden effect on the fills {on:?}");
+        let normal = (upper, 0.5, BlendMode::Normal);
+        assert_eq!(looks(isolated(true)), [whole, normal, outer], "isolated, with a visible effect on the fills {on:?}");
+    }
+}
+
+/// `n` at 50% opacity in Multiply.
+fn half(mut n: Node) -> Node {
+    (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
+    n
+}
+
+/// Every path that a member of an operation takes part as has the opacity and blend mode of that
+/// member once, whether it is a group, a layer or an object with art of its own. A plain group, and a
+/// group with a geometry effect, each at 50% around it, halve the opacity once more.
+#[test]
+fn each_path_of_a_nested_group_has_the_transparency_of_the_group_once() {
+    let moved = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by}));
+    let group = |members: Vec<Arc<Node>>| Node::group(NodeId(11), members);
+    let square = || sq(1, 0.0, Color::BLACK);
+    let moved_square = || Arc::new(with_effect((*square()).clone(), moved(20.0)));
+    let instance = || Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "square".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut layer = Node::layer(NodeId(11), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+    layer.children_mut().unwrap().push(square());
+    let mut plain_shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    plain_shape.appearance.effects.clear();
+    let blend = NodeKind::Blend { children: vec![square()], spec: Default::default() };
+    for (name, n) in [
+        ("a group", group(vec![square(), sq(2, 5.0, Color::BLACK)])),
+        ("a layer", layer),
+        ("a plain group deeper", group(vec![Arc::new(Node::group(NodeId(12), vec![square()]))])),
+        ("a clipping group", Node::new(NodeId(11), NodeKind::Group { children: vec![square(), sq(2, 5.0, Color::BLACK)], clip: true })),
+        ("a group with an opacity mask", masked_by(group(vec![square()]), white_square(5), true)),
+        ("a group with a fill and an opacity mask", masked_by(with_green_fill(group(vec![square()])), white_square(5), true)),
+        ("a group with a fill", with_green_fill(group(vec![bare_sq(1, 0.0)]))),
+        ("a group with a fill and a moved member", with_green_fill(group(vec![moved_square()]))),
+        (
+            "a group with an operation",
+            with_effect(group(vec![square(), sq(2, 5.0, Color::BLACK)]), effect("pathfinder.divide", serde_json::json!({}))),
+        ),
+        ("a group with a Transform effect", with_effect(group(vec![square()]), moved(5.0))),
+        ("a compound shape", plain_shape),
+        ("a compound shape with an operation", framed_shape("pathfinder.outline", serde_json::json!({}))),
+        ("a blend", Node::new(NodeId(4), blend)),
+        ("an envelope", in_an_envelope(square())),
+        ("a symbol instance", instance()),
+        ("a symbol instance with a Transform effect", with_effect(instance(), moved(5.0))),
+    ] {
+        let n = half(n);
+        let around = half(Node::group(NodeId(20), vec![Arc::new(n.clone())]));
+        let reshaped = with_effect(around.clone(), moved(1.0));
+        for (n, opacity) in [(n, 0.5), (around, 0.25), (reshaped, 0.25)] {
+            let out = operands(&n, Some(&holder_hook));
+            assert_ne!(out.len(), 0, "{name}");
+            for l in &out {
+                assert_eq!((l.opacity, l.blend), (opacity, BlendMode::Multiply), "{name}: {l:?}");
+            }
+        }
+    }
+}
+
+/// The blend modes inside a member that isolates its blending do not reach the art below the results
+/// of an operation around it: those in a nested group or a symbol instance, and those of the fills of
+/// a path or compound shape. The own blend mode of the member does.
+#[test]
+fn a_member_that_isolates_its_blending_keeps_the_blend_modes_inside_it() {
+    let isolated = |member: Node| {
+        let mut n = Node::group(NodeId(12), vec![Arc::new(member)]);
+        n.isolate = true;
+        n
+    };
+    let multiplied = || half(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
+    let mut multiplied_fill = (*sq(1, 0.0, Color::BLACK)).clone();
+    multiplied_fill.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.5, BlendMode::Multiply));
+    let screen = |mut n: Node| {
+        n.blend = BlendMode::Screen;
+        n
+    };
+    let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    shape.appearance.effects.clear();
+    shape.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 1.0, BlendMode::Multiply));
+    shape.isolate = true;
+    let moved_shape = with_effect(shape.clone(), effect("distort.transform", serde_json::json!({"moveH": 5})));
+    let mut isolated_path = multiplied_fill.clone();
+    isolated_path.isolate = true;
+    let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.isolate = true;
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| Node::group(n.id, vec![Arc::new(multiplied_fill.clone())]));
+    // A shadow has a blend mode of its own.
+    let with_shadow = |mode: &str| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        n.appearance.items[0].effects_mut().push(effect("stylize.dropShadow", serde_json::json!({"mode": mode})));
+        n
+    };
+    let mut two_fills = multiplied_fill.clone();
+    two_fills.appearance.items.extend(multiplied_fill.appearance.items.clone());
+    let mut overprinting = multiplied_fill.clone();
+    overprinting.appearance.items.iter_mut().for_each(|i| {
+        if let AppearanceItem::Fill(f) = i {
+            f.overprint = true;
+        }
+    });
+    // The transparency of the result, whether it is isolated and the blend mode of its fills. A lone
+    // plain fill of an isolated result is in Normal mode in place of the isolation.
+    let (normal_mode, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    for (n, opacity, blend, isolate, fills) in [
+        (isolated(multiplied()), 0.5, normal_mode, false, normal_mode),
+        (screen(isolated(multiplied())), 0.5, BlendMode::Screen, false, normal_mode),
+        (isolated(multiplied_fill.clone()), 1.0, normal_mode, false, normal_mode),
+        (isolated(two_fills.clone()), 1.0, normal_mode, true, multiply),
+        (isolated(overprinting), 1.0, normal_mode, true, multiply),
+        (multiplied_fill.clone(), 1.0, normal_mode, false, multiply),
+        (isolated_path.clone(), 1.0, normal_mode, false, normal_mode),
+        (screen(isolated_path.clone()), 1.0, BlendMode::Screen, false, normal_mode),
+        (instance, 1.0, normal_mode, false, normal_mode),
+        (with_shadow("multiply"), 1.0, normal_mode, false, normal_mode),
+        (isolated(with_shadow("multiply")), 1.0, normal_mode, true, normal_mode),
+        (isolated(with_shadow("normal")), 1.0, normal_mode, false, normal_mode),
+        (shape, 1.0, normal_mode, false, normal_mode),
+        (moved_shape, 1.0, normal_mode, false, normal_mode),
+    ] {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.divide", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, Some(&hook)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].opacity, out[0].blend, out[0].isolate), (opacity, blend, isolate));
+        let got: Vec<_> = out[0].appearance.items.iter().filter(|i| paints(i)).map(AppearanceItem::blend).collect();
+        assert_ne!(got.len(), 0);
+        assert!(got.iter().all(|b| *b == fills), "{got:?}, not {fills:?}");
+    }
+    // Outline draws the edges in the paint of the fill, without its shadow.
+    for (n, stroke) in
+        [(multiplied_fill.clone(), multiply), (isolated(multiplied_fill.clone()), normal_mode), (isolated(with_shadow("multiply")), normal_mode)]
+    {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.outline", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_ne!(out.len(), 0);
+        for edge in &out {
+            assert_eq!((edge.isolate, edge.appearance.items[0].blend()), (false, stroke));
+        }
+    }
+    // With the fill of a group further out, on the same path, above the contents.
+    let mut on_opaque = (*sq(1, 0.0, Color::BLACK)).clone();
+    on_opaque.appearance.items.extend(multiplied_fill.appearance.items.clone());
+    // An isolated path of two opaque fills, red below black in Multiply, at 50% and in Screen.
+    let mut covering = (*sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0))).clone();
+    let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    item_drawn_in(&mut top, 1.0, multiply);
+    covering.appearance.items.push(top);
+    covering.isolate = true;
+    let mut faded = covering.clone();
+    faded.opacity = 0.5;
+    let normal = |opacity: f32| (opacity, BlendMode::Normal);
+    for (member, want) in [
+        // The top fill is in Normal mode here, so the fill it hides does not show through it.
+        (faded, vec![normal(0.5), normal(1.0)]),
+        (screen(covering.clone()), vec![(1.0, BlendMode::Screen), normal(1.0)]),
+        (covering, vec![normal(1.0), (1.0, multiply), normal(1.0)]),
+        (isolated(multiplied()), vec![normal(0.5), normal(1.0)]),
+        (isolated_path, vec![normal(0.5), normal(1.0)]),
+        (isolated(two_fills), vec![normal(0.5), normal(0.5), normal(1.0)]),
+        // Nothing below the member shows through its opaque fill.
+        (isolated(on_opaque), vec![normal(1.0), (0.5, BlendMode::Multiply), normal(1.0)]),
+    ] {
+        let mut filled = with_green_fill(Node::group(NodeId(13), vec![Arc::new(member)]));
+        filled.appearance.set_contents_at(0);
+        let out = operands(&filled, None);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].isolate);
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        assert_eq!(got, want, "the member's fills, then the group's");
+        if got.len() == 2 {
+            assert_eq!(out[0].appearance.items[0].paint().color(), Some(Color::BLACK), "the member's top fill");
+        }
+    }
+}
+
+/// The opacity and blend mode of a group inside a symbol's art are on its paths, with those of the
+/// instance.
+#[test]
+fn a_group_in_a_symbol_has_its_transparency_and_that_of_the_instance() {
+    let hook = |n: &Node| {
+        matches!(n.kind, NodeKind::SymbolInstance { .. })
+            .then(|| Node::group(n.id, vec![Arc::new(half(Node::group(NodeId(12), vec![sq(4, 0.0, Color::BLACK)])))]))
+    };
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    let moved = with_effect(instance.clone(), effect("distort.transform", serde_json::json!({"moveH": 5})));
+    for n in [instance, moved] {
+        for (n, want) in [(n.clone(), 0.5), (half(n), 0.25)] {
+            let got: Vec<_> = operands(&n, Some(&hook)).iter().map(|l| (l.id, l.opacity, l.blend)).collect();
+            assert_eq!(got, [(NodeId(4), want, BlendMode::Multiply)]);
+        }
+    }
+}
+
+/// The pieces of Divide and the result of Add have the opacity and blend mode of the nested group
+/// that they take their paint from, multiplied by the opacity of the member.
+#[test]
+fn the_results_of_an_operation_have_the_transparency_of_a_nested_group() {
+    let results = |id: &str, front: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(front)]), effect(id, serde_json::json!({})));
+        let mut got: Vec<_> = pathfinder_children(None, &g, None).unwrap().iter().map(|n| (n.id, n.opacity, n.blend)).collect();
+        got.sort_by_key(|(id, ..)| *id);
+        got
+    };
+    let (back, multiply) = ((NodeId(1), 1.0, BlendMode::Normal), BlendMode::Multiply);
+    let member = sq(2, 5.0, Color::rgb(1.0, 0.0, 0.0));
+    let mut faded = (*member).clone();
+    faded.opacity = 0.5;
+    for (member, opacity) in [(member, 0.5), (Arc::new(faded), 0.25)] {
+        let nested = half(Node::group(NodeId(11), vec![member]));
+        let front = (NodeId(2), opacity, multiply);
+        assert_eq!(results("pathfinder.divide", nested.clone()), [back, front, front]);
+        assert_eq!(results("pathfinder.add", nested), [front]);
+    }
+}
+
+/// Where a nested group is in front, the faces of Hard Mix and Soft Mix have the opacity and blend mode
+/// of the group and of its front member. Where its own fill is in front on a path of its own, they have
+/// those of the group alone.
+#[test]
+fn mixes_have_the_transparency_of_a_nested_group() {
+    let cyan = (NodeId(1), 1.0, BlendMode::Normal);
+    let plain = Node::group(NodeId(11), vec![sq(2, 5.0, Color::BLACK)]);
+    let mut faded = plain.clone();
+    faded.children_mut().unwrap()[0] = Arc::new(half((*sq(2, 5.0, Color::BLACK)).clone()));
+    // The effect of the member moves its shape off the one that the fill paints.
+    let offset = with_effect((*bare_sq(2, 5.0)).clone(), effect("path.offsetPath", serde_json::json!({"offset": 1})));
+    let mut filled = with_green_fill(Node::group(NodeId(11), vec![Arc::new(half(offset))]));
+    filled.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, 0.25, BlendMode::Screen));
+    filled.appearance.set_contents_at(0);
+    let filled = half(filled);
+    let up = || effect("distort.transform", serde_json::json!({"moveV": 1}));
+    let nudged = with_effect(Node::group(NodeId(12), vec![Arc::new(with_effect(filled.clone(), up()))]), up());
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        for (n, opacity) in [(plain.clone(), 0.5), (faded.clone(), 0.25)] {
+            let front = (NodeId(2), opacity, BlendMode::Multiply);
+            assert_eq!(mixed_faces(id, half(n)), [cyan, front, front], "{id}");
+        }
+        for n in [filled.clone(), nudged.clone()] {
+            let got = mixed_faces(id, n);
+            let of_fill: Vec<_> = got.iter().filter(|(object, ..)| *object == NodeId(11)).collect();
+            assert!(of_fill.len() >= 2, "{id}: {got:?}");
+            for (_, opacity, blend) in of_fill {
+                assert_eq!((*opacity, *blend), (0.5, BlendMode::Multiply), "{id}: {got:?}");
+            }
+        }
+    }
+}
+
+/// A nested operation past the budget takes part as its members, each with the opacity and blend mode
+/// of the nested group once.
+#[test]
+fn the_members_of_a_nested_group_past_its_budget_have_its_transparency() {
+    let out = operands(&half(crossing_bars(130, "pathfinder.divide")), None);
+    assert_eq!(out.len(), 260);
+    for l in &out {
+        assert_eq!((l.opacity, l.blend), (0.5, BlendMode::Multiply));
+    }
+}
+
 /// The opacity and blend mode of a nested group or layer with a fill of its own apply once to the
 /// paths that it takes part as, over all the fills of a path together: a member's shape and a path
 /// of the group's fill. So they do with a Transform effect on the group or around it, in a group
 /// like it, whose fill does not take them, when the group is the art of an instance, and in a mix.
 #[test]
 fn a_nested_groups_own_transparency_is_once_on_each_of_its_paths() {
-    let half = |mut n: Node| {
-        (n.opacity, n.blend) = (0.5, BlendMode::Multiply);
-        n
-    };
     type Look = (f32, BlendMode);
     // The transparency of each path and of each of its fills.
     let look = |n: &Node, hook: Option<OutlineHook>| -> Vec<(NodeId, Look, Vec<Look>)> {
