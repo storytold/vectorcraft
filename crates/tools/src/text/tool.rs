@@ -269,6 +269,7 @@ impl Tool for TypeTool {
         out
     }
     fn text_as_inserted(&self, cx: &ToolContext, s: &str) -> Option<String> {
+        self.editing?;
         self.input_text(cx, s)
     }
     /// Handle an editing key: ignore keys while an IME composes, remap arrows in vertical text, step

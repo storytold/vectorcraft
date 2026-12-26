@@ -916,6 +916,18 @@ fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
     assert_eq!((tool.anchor, tool.caret), (4, 4));
 }
 
+/// The tool tells what it would insert only while it edits type: with none edited it inserts nothing.
+#[test]
+fn text_is_inserted_only_in_edited_type() {
+    let (d, _, mut tool) = editing("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let cx = cx(&d, &sel, &p);
+    assert_eq!(tool.text_as_inserted(&cx, "x").as_deref(), Some("x"));
+    tool.edit_none();
+    assert_eq!(tool.text_as_inserted(&cx, "x"), None);
+    assert!(tool.text_input(&cx, "x").is_empty());
+}
+
 /// The answers beside the copied type go to `text.paste` with the characters, and keys that answer nothing are refused.
 #[test]
 fn a_paste_that_brings_resources_passes_the_answers_on() {
