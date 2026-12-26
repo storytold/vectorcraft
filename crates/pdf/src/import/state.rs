@@ -237,6 +237,11 @@ impl OpenGroups {
         self.groups.last().is_some_and(|(knockout, _)| *knockout)
     }
 
+    /// Is the innermost group a knockout group in another one?
+    pub(super) fn draws_elements_inside(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout && *inside)
+    }
+
     /// Is one of the groups a knockout group?
     pub(super) fn in_knockout(&self) -> bool {
         self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
@@ -573,8 +578,9 @@ impl Builder<'_> {
     }
 }
 
-/// The node of a filled path, its outline, and the optional content group it was drawn in.
-pub(super) type LastFill = (NodeId, BezPath, Option<usize>);
+/// The node of a filled path, its outline, the optional content group it was drawn in, and the opacity
+/// that the file fills it with.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>, f32);
 
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
