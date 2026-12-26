@@ -299,7 +299,7 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::super::{FillRec, IDENTITY, ImageFile, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, Stroke, rect_sub};
     use super::*;
     use crate::records::{ColorRec, Node3, PerspectiveRec};
 
@@ -934,11 +934,28 @@ mod tests {
     }
 
     #[test]
+    fn the_paint_of_a_clipping_path_is_enough_to_draw_a_tile() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let square = |fill, width: Option<f64>| {
+            let stroke = width.map(|width| Stroke { color: black, width, dash: vec![], start_arrow: None, end_arrow: None });
+            Path { subpaths: vec![rect_sub([0.0, 0.0, 9.0, 9.0], 0.0, 0.0).unwrap()], even_odd: false, fill, stroke }
+        };
+        for (fill, width, drawn) in
+            [(Fill::None, None, false), (Fill::None, Some(0.0), false), (Fill::None, Some(1.0), true), (Fill::Solid(black), None, true)]
+        {
+            let shape = square(fill, width);
+            assert_eq!(has_drawable(&[Item::Path(shape.clone())]), drawn, "{shape:?}");
+            let clipped = Item::ClipGroup { clip: shape, children: vec![Item::Path(square(Fill::None, None))] };
+            assert_eq!(has_drawable(std::slice::from_ref(&clipped)), drawn, "{clipped:?}");
+        }
+    }
+
+    #[test]
     fn the_box_of_clipped_art_text_and_images_is_what_they_cover() {
         let square = |b| Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
         let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
         assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
-        let file = Arc::new(vec![]);
+        let file = ImageFile::Stored(Arc::new(vec![]));
         let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, file });
         assert_eq!(items_box(std::slice::from_ref(&image)), Some(Rect::new(3.0, 5.0, 5.0, 9.0)));
         let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None };

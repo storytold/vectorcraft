@@ -2447,7 +2447,7 @@ impl ReadFile {
         self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
-        if matches!(self.loaded.format.id, "dxf" | "dwg") {
+        if matches!(self.loaded.format.id, "dxf" | "dwg" | "freehand") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
         self.type_left = true;

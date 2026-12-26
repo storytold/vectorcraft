@@ -298,7 +298,7 @@ fn read_found(path: String, size: u64, max: u64) -> XrefFile {
     }
 }
 
-/// A note for each linked image of a DXF or DWG drawing whose file is missing (the `missing` rows
+/// A note for each linked image of a DXF, DWG or FreeHand drawing whose file is missing (the `missing` rows
 /// of [`crate::cmd::links::resolve`]): it shows a placeholder.
 pub(crate) fn missing_image_notes(missing: &[Value]) -> Vec<String> {
     missing
