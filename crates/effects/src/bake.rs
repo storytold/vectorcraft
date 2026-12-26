@@ -2798,9 +2798,12 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     bake_with_faces(doc, Some((clip_slices, most_nodes, every)), &[])
 }
 
+/// The [`Placing::layers`] of each top-level layer.
+type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
+
 /// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
 /// layer.
-fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, &dyn Fn(&Node) -> WrittenLayers)>, faces: &[bool]) -> Option<Document> {
+fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, faces: &[bool]) -> Option<Document> {
     let placed = doc.with_placed_art();
     let written = placing.map(|(_, _, layers)| layers);
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
