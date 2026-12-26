@@ -1725,6 +1725,34 @@ fn moving_an_instance_in_perspective_places_and_snaps_its_art() {
     }
 }
 
+/// Snap to Grid lands an edge of the type's own box on a gridline when a move ends 0.3 pt past it, and
+/// moves the type as it moves a path that fills that box.
+#[test]
+fn moving_type_in_perspective_snaps_its_own_box() {
+    let (mut s, _) = persp_session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap());
+    let flat = node(&s, id).geometric_bounds().unwrap();
+    let plain = insert(&mut s, |d| box_path(d, flat));
+    for id in [id, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    }
+    assert_same_box(plane_box(&s, id), plane_box(&s, plain), "attached");
+    let g = grid(&s);
+    let b = box_on_plane(&s, id);
+    let page = g.homography(Plane::Right).unwrap().inverse().unwrap().map_rect_bbox(node(&s, id).geometric_bounds().unwrap()).unwrap();
+    assert!(page.height() > b.height() + 1.0, "{page:?} covers more than {b:?}");
+    let past = (b.y0 / g.cell).ceil() * g.cell + 0.3 - b.y0;
+    let [from, to] = [b.center(), b.center() + craft_geom::Vec2::new(0.0, past)].map(|q| g.to_page(Plane::Right, q).unwrap());
+    for id in [id, plain] {
+        let p = json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    let got = box_on_plane(&s, id);
+    let off = [got.y0, got.y1].map(|v| (v - (v / g.cell).round() * g.cell).abs());
+    assert!(off[0].min(off[1]) < 1e-6, "{got:?} has no edge on a gridline {} pt apart", g.cell);
+    assert_same_box(got, box_on_plane(&s, plain), "snapped");
+}
+
 /// A repeat of an instance is projected about the center of the instance's art.
 #[test]
 fn attaching_a_repeat_of_an_instance_measures_its_art() {
@@ -1738,6 +1766,177 @@ fn attaching_a_repeat_of_an_instance_measures_its_art() {
     let symbols = doc.symbol_boxes();
     let [got, want] = repeats.map(|id| doc.node(id).unwrap().geometric_bounds_with(&symbols).unwrap());
     assert_same_box(got, want, "a repeat");
+}
+
+/// An envelope that draws `content` on `surface`.
+fn envelope(d: &mut vectorcraft_doc::Document, content: vectorcraft_doc::Node, surface: Rect) -> vectorcraft_doc::Node {
+    let corners = [(surface.x0, surface.y0), (surface.x1, surface.y0), (surface.x0, surface.y1), (surface.x1, surface.y1)];
+    let kind = vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points: corners.map(Point::from).to_vec(), handles: vec![] };
+    let kind = NodeKind::Envelope {
+        content: vec![std::sync::Arc::new(content)],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    vectorcraft_doc::Node::new(d.alloc_id(), kind)
+}
+
+/// A clip group that shows `clipped` through a rectangle at `clip`.
+fn clip_group(d: &mut vectorcraft_doc::Document, clip: Rect, clipped: Rect) -> vectorcraft_doc::Node {
+    let children = [clip, clipped].map(|r| std::sync::Arc::new(box_path(d, r))).to_vec();
+    vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+}
+
+/// A box that [`Plane::Right`] cannot hold when an object at [`PLACED`] is attached to it.
+const PAST_THE_HORIZON: Rect = Rect::new(-3000.0, 360.0, -2900.0, 400.0);
+
+/// The perspective box of `id`.
+fn plane_box(s: &Session, id: NodeId) -> Rect {
+    grid(s).plane_bounds(&s.doc().unwrap().doc, &[id]).unwrap().2
+}
+
+/// What an envelope is made from does not keep it off a plane: it attaches, moves and snaps as an
+/// envelope does that draws in the same place and whose content lies there.
+#[test]
+fn an_envelope_goes_onto_a_plane_by_what_it_draws() {
+    let mut s = art_session();
+    let envelopes = [PAST_THE_HORIZON, PLACED].map(|content| {
+        insert(&mut s, |d| {
+            let content = box_path(d, content);
+            envelope(d, content, PLACED)
+        })
+    });
+    for id in envelopes {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));
+    }
+    let [far, near] = envelopes;
+    assert_same_box(plane_box(&s, far), plane_box(&s, near), "attached");
+    for id in envelopes {
+        let p = json!({"ids": [id.0], "from": [500, 380], "to": [507, 380], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    assert_same_box(plane_box(&s, far), plane_box(&s, near), "snapped");
+}
+
+/// An envelope counts by its own shape on a plane, also when it draws the art of an instance past that
+/// shape and past the plane's horizon: it has the perspective box of an envelope of a path there.
+#[test]
+fn an_envelope_that_draws_past_its_shape_counts_by_its_shape() {
+    let mut s = art_session();
+    // The envelope draws the 0.02 pt square of the instance 100 pt wide, and so its 6 pt of art 30,000 pt wide.
+    let long = insert(&mut s, |d| {
+        let content = instance(d, "Long", craft_geom::Affine::new([0.001, 0.0, 0.0, 0.001, 500.0, 380.0]));
+        envelope(d, content, PLACED)
+    });
+    let plain = insert(&mut s, |d| {
+        let content = box_path(d, PLACED);
+        envelope(d, content, PLACED)
+    });
+    for id in [long, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));
+    }
+    assert_same_box(plane_box(&s, long), plane_box(&s, plain), "attached");
+    for id in [long, plain] {
+        let p = json!({"ids": [id.0], "from": [500, 380], "to": [507, 380], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    assert_same_box(plane_box(&s, long), plane_box(&s, plain), "snapped");
+}
+
+/// An instance whose art reaches past the horizon of its plane, as a grid change can leave it, still
+/// moves with the arrow keys. So does a repeat of it, which is moved as a whole.
+#[test]
+fn an_instance_whose_art_reaches_past_the_horizon_already_still_moves() {
+    let mut s = art_session();
+    let on_right = |mut n: vectorcraft_doc::Node| {
+        persp::set_attachment(&mut n, Plane::Right, 0.0);
+        n
+    };
+    let at = craft_geom::Affine::translate((500.0, 380.0));
+    let single = insert(&mut s, |d| on_right(instance(d, "Long", at)));
+    let repeat = insert(&mut s, |d| {
+        let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(500.0, 380.0) };
+        let source = vec![std::sync::Arc::new(instance(d, "Long", at))];
+        on_right(vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source })))
+    });
+    let hi = grid(&s).homography(Plane::Right).unwrap().inverse().unwrap();
+    assert!(hi.apply(Point::new(3500.0, 380.0)).is_none(), "the art reaches past the horizon");
+    for id in [single, repeat] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let (before, steps) = (node(&s, id), undo_len(&s));
+        s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(undo_len(&s), steps + 1);
+        assert_ne!(node(&s, id), before);
+    }
+}
+
+/// The perspective box of a clip group is that of its clipping path when it is attached and after a
+/// move that snaps, as for a path that lies where the clipping path does. Clipped art that would lie
+/// past the plane's horizon has no place there, and the clip group and the undo history stay as they
+/// are.
+#[test]
+fn a_clip_group_goes_onto_a_plane_by_its_clipping_path() {
+    let mut s = art_session();
+    let clip = insert(&mut s, |d| clip_group(d, PLACED, Rect::new(420.0, 350.0, 600.0, 420.0)));
+    let plain = insert(&mut s, |d| box_path(d, PLACED));
+    for id in [clip, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    }
+    assert_same_box(plane_box(&s, clip), plane_box(&s, plain), "attached");
+    for id in [clip, plain] {
+        let p = json!({"ids": [id.0], "from": [500, 380], "to": [507, 380], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    assert_same_box(plane_box(&s, clip), plane_box(&s, plain), "snapped");
+    // A group of the two halves of the place clips like the whole.
+    let halves = insert(&mut s, |d| {
+        let halves = [Rect { x1: 500.0, ..PLACED }, Rect { x0: 500.0, ..PLACED }].map(|r| std::sync::Arc::new(box_path(d, r))).to_vec();
+        let clip = vectorcraft_doc::Node::group(d.alloc_id(), halves);
+        let clipped = box_path(d, Rect::new(420.0, 350.0, 600.0, 420.0));
+        let children = [clip, clipped].map(std::sync::Arc::new).to_vec();
+        vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+    });
+    let plain = insert(&mut s, |d| box_path(d, PLACED));
+    for id in [halves, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    }
+    assert_same_box(plane_box(&s, halves), plane_box(&s, plain), "clipped by a group");
+    let past = insert(&mut s, |d| clip_group(d, PLACED, PAST_THE_HORIZON));
+    let (flat, steps) = (node(&s, past), undo_len(&s));
+    let e = s.execute("perspective.attach", &json!({"ids": [past.0], "plane": "right"})).unwrap_err();
+    assert!(e.to_string().contains("horizon"), "{e}");
+    assert_eq!((node(&s, past), undo_len(&s)), (flat, steps));
+}
+
+/// A clip group on a plane whose clipping paths no longer overlap shows nothing. The arrow keys still
+/// move it, measured by its members.
+#[test]
+fn a_clip_group_that_clips_to_nothing_still_moves_on_its_plane() {
+    let mut s = art_session();
+    let id = insert(&mut s, |d| {
+        let apart = [Rect { x1: 480.0, ..PLACED }, Rect { x0: 520.0, ..PLACED }].map(|r| std::sync::Arc::new(box_path(d, r))).to_vec();
+        let mut clip = vectorcraft_doc::Node::group(d.alloc_id(), apart);
+        clip.extras_mut().clip_intersect = true;
+        let children = [clip, box_path(d, PLACED)].map(std::sync::Arc::new).to_vec();
+        let mut n = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        persp::set_attachment(&mut n, Plane::Right, 0.0);
+        n
+    });
+    let plain = insert(&mut s, |d| {
+        let mut n = box_path(d, PLACED);
+        persp::set_attachment(&mut n, Plane::Right, 0.0);
+        n
+    });
+    assert_same_box(plane_box(&s, id), plane_box(&s, plain), "measured by its members");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (node(&s, id), undo_len(&s));
+    s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    assert_ne!(node(&s, id), before);
 }
 
 /// The art of an instance that reaches past the plane's horizon is refused, and the instance and the
@@ -1775,6 +1974,91 @@ fn moving_the_art_of_an_instance_past_the_horizon_is_refused() {
     assert_eq!((node(&s, id), undo_len(&s)), (before, steps));
 }
 
+/// A wide image is moved as a whole by the derivative of the move at its center. A move that takes its
+/// right edge past the plane's vanishing point that way is refused, although a path in the same place
+/// makes the move. The image and the undo history stay as they are.
+#[test]
+fn moving_an_image_whose_moved_box_would_cross_the_horizon_is_refused() {
+    let mut s = art_session();
+    // The right edge is 10 pt before the vanishing point at x = 784.
+    let place = Rect::new(104.0, 360.0, 774.0, 400.0);
+    let image = vectorcraft_doc::ImageObject {
+        key: "wide".into(),
+        width: 670,
+        height: 40,
+        xf: craft_geom::Affine::translate((place.x0, place.y0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let [path, image] = [None, Some(image)].map(|image| {
+        insert(&mut s, |d| {
+            let mut n = match image {
+                Some(image) => vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
+                None => box_path(d, place),
+            };
+            persp::set_attachment(&mut n, Plane::Right, 0.0);
+            n
+        })
+    });
+    assert!((grid(&s).vp_right - 784.0).abs() < 1e-6);
+    assert_same_box(plane_box(&s, image), plane_box(&s, path), "before the move");
+    let toward_the_viewer = |id: NodeId| json!({"ids": [id.0], "from": [584, 380], "to": [551, 380], "snap": false});
+    s.execute("perspective.move", &toward_the_viewer(path)).unwrap();
+    let (before, steps) = (node(&s, image), undo_len(&s));
+    let e = s.execute("perspective.move", &toward_the_viewer(image)).unwrap_err();
+    assert!(e.to_string().contains("would cross the horizon"), "{e}");
+    assert_eq!((node(&s, image), undo_len(&s)), (before, steps));
+    // A shorter move keeps the whole box in front of the viewer, and the plane can measure it.
+    s.execute("perspective.move", &json!({"ids": [image.0], "from": [584, 380], "to": [583, 380], "snap": false})).unwrap();
+    assert!(grid(&s).plane_bounds(&s.doc().unwrap().doc, &[image]).is_some());
+}
+
+/// A path that lies past the horizon already does not let an image in the same group or blend move past
+/// it. The path itself does not keep the group or blend from moving.
+#[test]
+fn a_member_past_the_horizon_does_not_take_another_one_there() {
+    let mut s = art_session();
+    let past = Rect::new(800.0, 360.0, 820.0, 400.0);
+    let image = vectorcraft_doc::ImageObject {
+        key: "wide".into(),
+        width: 670,
+        height: 40,
+        xf: craft_geom::Affine::translate((104.0, 360.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let hi = grid(&s).homography(Plane::Right).unwrap().inverse().unwrap();
+    assert!(hi.apply(Point::new(past.x0, past.y0)).is_none(), "the path lies past the horizon");
+    let toward_the_viewer = |id: NodeId| json!({"ids": [id.0], "from": [584, 380], "to": [551, 380], "snap": false});
+    for what in ["group", "blend"] {
+        let [with_path, with_image] = [None, Some(image.clone())].map(|image| {
+            insert(&mut s, |d| {
+                let other = match image {
+                    Some(image) => vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
+                    None => box_path(d, PLACED),
+                };
+                let children = [box_path(d, past), other].map(std::sync::Arc::new).to_vec();
+                let kind = match what {
+                    "group" => NodeKind::Group { children, clip: false },
+                    _ => NodeKind::Blend { children, spec: Box::default() },
+                };
+                let mut n = vectorcraft_doc::Node::new(d.alloc_id(), kind);
+                persp::set_attachment(&mut n, Plane::Right, 0.0);
+                n
+            })
+        });
+        let before = node(&s, with_path);
+        s.execute("perspective.move", &toward_the_viewer(with_path)).unwrap();
+        assert_ne!(node(&s, with_path), before, "{what}");
+        let (before, steps) = (node(&s, with_image), undo_len(&s));
+        let e = s.execute("perspective.move", &toward_the_viewer(with_image)).unwrap_err();
+        assert!(e.to_string().contains("would cross the horizon"), "{what}: {e}");
+        assert_eq!((node(&s, with_image), undo_len(&s)), (before, steps), "{what}");
+    }
+}
+
 /// An instance on a plane whose projection puts part of its art behind the viewer can still be moved
 /// there, released and attached again.
 #[test]
@@ -1798,6 +2082,14 @@ fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
     assert_eq!(attached(&s, id), None);
     s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
     assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));
+    // An envelope of the instance is measured by its surface and goes onto the plane.
+    let bent = insert(&mut s, |d| {
+        let mut content = d.node(id).unwrap().clone();
+        content.id = d.alloc_id();
+        envelope(d, content, PLACED)
+    });
+    s.execute("perspective.attach", &json!({"ids": [bent.0], "plane": "right"})).unwrap();
+    assert_eq!(attached(&s, bent), Some((Plane::Right, 0.0)));
     // A repeat of the instance goes onto the plane and moves there as well.
     let p = json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10});
     let repeat = NodeId(s.execute("object.repeat.grid", &p).unwrap()["id"].as_u64().unwrap());
