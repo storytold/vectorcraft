@@ -700,6 +700,16 @@ impl Session {
         if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
             warnings.push(warning.into());
         }
+        // With the fonts and wrap shapes settled, type that keeps its file's lines can tell which
+        // composer finds them, for when an edit lays it out again.
+        let mut from_file = |t: &TextObject| t.source_lines.is_some();
+        for tree in text_trees_mut(doc) {
+            each_text_where(tree, &mut from_file, &mut |t| {
+                if vectorcraft_text::take_source_composer(vectorcraft_text::FontDb::global(), t) {
+                    cmd::typecmd::refresh_bounds_for_first_frame(t);
+                }
+            });
+        }
         warnings
     }
 

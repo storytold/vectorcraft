@@ -34,6 +34,40 @@ fn closed_path_frame() -> TextObject {
     t
 }
 
+/// A frame that keeps the lines its file laid its text out in takes the share of a story that it
+/// shows once it is composed, not the longer one its file's lines would end at.
+#[test]
+fn a_frame_with_its_files_lines_takes_the_share_it_shows() {
+    let db = FontDb::global();
+    let text = "Small wooden boats leave the harbor twice a day and circle the outer lighthouse before lunch every single morning. ".repeat(3);
+    let made = |width: f64, height: f64| {
+        let mut t = frame(0.0);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) };
+        t.runs = vec![TextRun { text: text.clone(), style: CharStyle::default(), inline: None }];
+        t
+    };
+    let last = |t: &TextObject| layout(db, t).lines.last().map_or(0, |l| l.end);
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
+    let kept = (240..480)
+        .map(|w| f64::from(w) / 2.0)
+        .find_map(|w| {
+            let mut t = made(w, 60.0);
+            t.keep_source_lines(layout(db, &made(w * 1.008, 900.0)).lines.iter().map(|l| l.end).collect(), vec![]);
+            let mut shown = t.clone();
+            shown.runs[0].text.truncate(last(&t));
+            layout(db, &shown).overflow.then_some(t)
+        })
+        .expect("a width whose file's lines show more");
+    let next = frame(300.0);
+    let parts = distribute(db, &[&kept, &next], &kept.runs, &[]);
+    let mut first = kept.clone();
+    first.runs = parts[0].runs.clone();
+    let laid = layout(db, &first);
+    assert!(!laid.overflow, "the frame shows all of its share: {:?}", first.plain_text());
+    let shares: String = parts.iter().flat_map(|p| &p.runs).map(|r| r.text.as_str()).collect();
+    assert_eq!(shares, text);
+}
+
 /// Type on a path that overflows ends its line where its text stops fitting, as area type's
 /// last line does, so a story flows on from there through area type and type on a path alike.
 #[test]

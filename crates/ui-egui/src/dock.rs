@@ -759,6 +759,7 @@ impl ObjectStyle {
             fractional_widths: t.fractional_widths,
             list_count: t.list_count,
             file_fonts: t.file_fonts.clone(),
+            source_lines: t.source_lines.clone(),
             list_level_counts: t.list_level_counts.clone(),
             type_path_paint: t.type_path_paint.clone(),
             cached_bounds: None,

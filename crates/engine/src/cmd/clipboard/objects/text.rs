@@ -103,6 +103,7 @@ fn unsupported(n: &Node, t: &TextObject) -> Vec<&'static str> {
     add(!t.wrap.is_empty(), needs::TEXT_WRAP);
     add(t.optical_margin || t.system_layout || !t.fractional_widths, needs::TEXT_LAYOUT);
     add(t.file_fonts.is_some(), needs::FILE_FONTS);
+    add(t.source_lines_in_use().is_some(), needs::TEXT_LAYOUT);
     add(t.type_path_appearance().is_some(), needs::TYPE_PATH_PAINT);
     add(n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()), needs::CONTAINER_PAINT);
     add(on_path && (t.path_effect != Default::default() || t.path_align != Default::default() || t.path_spacing != 0.0), needs::PATH_TYPE_OPTIONS);

@@ -240,6 +240,13 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
                 {
                     t.area.fit = vectorcraft_doc::AreaFit::None;
                 }
+                // Nor the lines a file laid one of them out in: the story is composed.
+                if text_of(doc, *id).is_some_and(|t| t.source_lines.is_some())
+                    && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
+                {
+                    t.source_lines = None;
+                    refresh_bounds(t);
+                }
             }
         }
         let optical = if live.len() >= 2 { optical_margin(before, doc, &live) } else { None };

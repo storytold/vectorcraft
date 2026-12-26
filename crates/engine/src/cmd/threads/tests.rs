@@ -1992,3 +1992,46 @@ fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
     assert!(doc.mask_edit.is_some());
     assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
 }
+
+/// Threading a frame that keeps the lines its file laid it out in composes its text: it shows all
+/// of its share, and one that holds the whole story keeps no lines of its own either.
+#[test]
+fn threading_a_frame_with_its_files_lines_composes_the_story() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let db = vectorcraft_text::FontDb::global();
+    let boxed = |x: f64, text: &str, width: f64, height: f64| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.xf = kurbo::Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + width, height)) };
+        t
+    };
+    let long = TEXT.repeat(4);
+    let ends = |t: &TextObject| -> Vec<usize> { vectorcraft_text::layout(db, t).lines.iter().map(|l| l.end).collect() };
+    let from_file = |text: &str, w: f64, height: f64| {
+        let mut t = boxed(0.0, text, w, height);
+        t.keep_source_lines(ends(&boxed(0.0, text, w * 1.008, 2000.0)), vec![]);
+        t
+    };
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
+    let width = (240..480)
+        .map(|w| f64::from(w) / 2.0)
+        .find(|&w| {
+            ends(&from_file(&long, w, 60.0)).last().is_some_and(|&end| vectorcraft_text::layout(db, &boxed(0.0, &long[..end], w, 60.0)).overflow)
+        })
+        .expect("a width whose file's lines show more");
+    for (text, height) in [(long.as_str(), 60.0), (long.as_str(), 2000.0)] {
+        let mut doc = Document::new(900.0, 2000.0);
+        let ids = [from_file(text, width, height), boxed(400.0, "", 200.0, 2000.0)].map(|t| {
+            let id = doc.alloc_id();
+            let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+            layer.children_mut().unwrap().push(std::sync::Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+            id
+        });
+        doc.text_threads = vec![ids.to_vec()];
+        reflow(&Document::new(1.0, 1.0), &mut doc);
+        let [first, second] = ids.map(|id| text_of(&doc, id).unwrap().clone());
+        assert!(first.source_lines.is_none(), "{height}");
+        assert!(!vectorcraft_text::layout(db, &first).overflow, "{height}: the frame shows all of its share");
+        assert_eq!(first.plain_text() + &second.plain_text(), text, "{height}");
+    }
+}

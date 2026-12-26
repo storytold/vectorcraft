@@ -9272,6 +9272,38 @@ fn a_copied_area_type_object_is_framed_where_its_own_art_path_is() {
     assert!((b.x0 - 30.0).abs() < 1e-6 && (b.y0 - 30.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6 && (b.y1 - 50.0).abs() < 1e-6, "{b:?}");
 }
 
+/// The lines a file laid area type out in stay in use whatever frame the import gives it: its own
+/// art path, a little off the text document's or of another shape, and one made taller for its type.
+#[test]
+fn area_type_keeps_its_files_lines_in_the_frame_the_import_gives_it() {
+    let rect = "30 50 m\n80 50 L\n80 70 L\n30 70 L";
+    let wider = "30 50 m\n80.4 50 L\n80.4 70 L\n30 70 L";
+    let slanted = "28 50 m\n82 50 L\n80 70 L\n30 70 L";
+    let (short, short_slanted) = ("30 66 m\n80 66 L\n80 70 L\n30 70 L", "28 66 m\n82 66 L\n80 70 L\n30 70 L");
+    for (path, height) in [(rect, 20.0), (wider, 20.0), (slanted, 20.0), (short, 4.0), (short_slanted, 4.0)] {
+        let (x, y) = canvas(30.0, 63.0);
+        let segment = |n: usize| format!("<< /99 /L /6 [ << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 {n} >> >> ] >>");
+        let lines = format!(
+            "/2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ {x} {y} ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ {} {} ] >> ] >> ] >> ] >> ]",
+            segment(8),
+            segment(6)
+        );
+        let story = story("one two three\r", &[0], "/0 0", "/1 8.0").replace("/1 << /0 [ << /0 0 >> ]", &format!("/1 << /0 [ << /0 0 >> ] {lines}"));
+        let doc = document_of(&[area_frame(30.0, 50.0, 80.0, 70.0)], &[story]);
+        let object = format!(
+            "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n/Art :\nX=\n{path}\nN\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
+        );
+        let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &object)), &doc);
+        let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+        let texts = text_of(&r.document.layers[1]);
+        let [t] = texts.as_slice() else { panic!("{path}: {:?}", r.warnings) };
+        let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+        let made = frame.bounds().unwrap().height();
+        assert_eq!(made > height + 0.1, height < 8.0, "{path}: {made}");
+        assert_eq!(t.source_lines_in_use().map(|l| l.ends.as_slice()), Some(&[8, 13][..]), "{path}");
+    }
+}
+
 /// The text document of area type of one line of 8 points, `text` in its frame `[x0, y0, x1, y1]`,
 /// its baseline 7 points below the frame's top.
 fn area_document(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> String {
