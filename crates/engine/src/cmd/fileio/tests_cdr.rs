@@ -89,8 +89,8 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
             assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
-            // The reader opens PowerClip frames from version 4 on.
-            assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
+            // The object left out lies in no PowerClip frame.
+            assert!(!w.iter().any(|w| w.contains("PowerClip")), "{version}: {w:?}");
         }
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0), "{version}");
@@ -598,6 +598,69 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+}
+
+/// A container that keeps what it clips is not said to have opened empty when the reader leaves
+/// out something else: an object it does not read, beside the container or in it, or groups nested
+/// past its limit.
+#[test]
+fn a_container_that_keeps_its_contents_is_not_named_empty_for_other_losses() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, None)
+    };
+    let unread = || synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None);
+    let nested = (0..300).fold(rect(5.0, vec![]), |inner, _| list(b"grp ", vec![inner]));
+    let unread_line = "CDR blends, drop shadows";
+    let cases = [
+        ("unread beside", vec![], vec![unread()], unread_line),
+        ("unread inside", vec![unread()], vec![], unread_line),
+        ("nested beside", vec![], vec![nested], "past the import limits"),
+    ];
+    for (case, inside, beside, loss) in cases {
+        let mut clipped = vec![rect(10.0, vec![])];
+        clipped.extend(inside);
+        let mut objects = vec![rect(40.0, vec![synth::container(5)])];
+        objects.extend(beside);
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", objects)]);
+        let bytes = synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        let kids = doc.layers[0].children().unwrap();
+        let [frame] = kids.as_slice() else { panic!("{case}: {kids:?}") };
+        let NodeKind::Group { children, clip: true } = &frame.kind else { panic!("{case}: {:?}", frame.kind) };
+        assert_eq!(children.len(), 2, "{case}: the frame and the shape in it");
+        assert!(warnings.iter().any(|w| w.contains(loss)), "{case}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("PowerClip")), "{case}: {warnings:?}");
+    }
+}
+
+/// A container whose only shape lies past the document's range clips nothing, and the warnings say
+/// that it opened empty; one that keeps another shape is not named.
+#[test]
+fn a_container_whose_shapes_lie_past_the_range_is_named_in_the_warnings() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>, matrix: Option<[f64; 6]>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, matrix)
+    };
+    for keeps in [false, true] {
+        let mut clipped = vec![rect(10.0, vec![], Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]))];
+        if keeps {
+            clipped.push(rect(10.0, vec![], None));
+        }
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect(40.0, vec![synth::container(5)], None)])]);
+        let bytes = synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert_eq!(paths(&doc).len(), if keeps { 2 } else { 1 }, "{keeps}");
+        assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{keeps}: {warnings:?}");
+        let named = warnings.iter().any(|w| w.contains("PowerClip frames whose contents were left out opened empty"));
+        assert_eq!(named, !keeps, "{keeps}: {warnings:?}");
+    }
 }
 
 /// Artistic text of a version 8 or 13 drawing opens as point type and paragraph text as area type

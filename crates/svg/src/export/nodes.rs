@@ -1,7 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
+use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
@@ -19,6 +20,8 @@ thread_local! {
     static NESTED_STROKE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Objects [`Writer::blends_in`] looked at on this thread.
     static BLEND_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Those it looked at in a search of symbol art ([`Writer::search_symbol_art`]).
+    static SYMBOL_BLEND_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A symbol's definitions and the instance transforms that can `<use>` them.
@@ -516,9 +519,9 @@ const KNOCKOUT_BLENDS: &str = "blend modes inside some knockout groups do not bl
 const MASK_BLENDS: &str = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
 
 /// The blend modes in an object that reach the art below it ([`Writer::blends_in`]).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct BlendsInside {
-    /// Whether there are any ([`Node::blends_through`]).
+    /// Whether there are any ([`Node::blends_through_in`]).
     any: bool,
     /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
     /// in the file, painted or not. `any` is never set without it.
@@ -530,6 +533,179 @@ pub(super) struct BlendsInside {
     knockout: bool,
     /// Whether one of them is in an object with an opacity mask in the object.
     masked: bool,
+}
+
+/// No blend modes.
+const NO_BLENDS: BlendsInside = BlendsInside { any: false, written: false, sole: None, knockout: false, masked: false };
+
+/// The art of a symbol as an instance shows it, as far as its blend modes go. An instance's stain, its
+/// stroke scale and the color of a sampled paint change none, so they are left out.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct ShownArt {
+    symbol: String,
+    overrides: Vec<BlendOverride>,
+    /// Whether the sampled paint of the instance paints, if it has one. That paint replaces those in the
+    /// art and the sampled paints of the instances in it: with None, the art paints nothing.
+    sampled_paints: Option<bool>,
+}
+
+impl ShownArt {
+    /// The art of the symbol named `name` as `inst` shows it, or as an inline graphic does.
+    fn new(name: &str, inst: Option<&Node>) -> Self {
+        let extras = inst.map(Node::extras);
+        ShownArt {
+            symbol: name.to_string(),
+            overrides: extras.iter().flat_map(|e| &e.symbol_overrides).map(BlendOverride::of).collect(),
+            sampled_paints: extras.and_then(|e| e.repeater_color.as_deref()).map(|p| !p.is_none()),
+        }
+    }
+}
+
+/// What a [`SymbolOverride`] can do to the blend modes of the object at `path`: paint its fill or stroke
+/// or take that paint away, whichever paint it is, and set its blend mode.
+#[derive(PartialEq, Eq, Hash)]
+struct BlendOverride {
+    path: Vec<u32>,
+    paints_fill: Option<bool>,
+    paints_stroke: Option<bool>,
+    blend: Option<BlendMode>,
+}
+
+impl BlendOverride {
+    fn of(o: &SymbolOverride) -> Self {
+        let paints = |p: &Option<Paint>| p.as_ref().map(|p| !p.is_none());
+        BlendOverride { path: o.path.clone(), paints_fill: paints(&o.fill), paints_stroke: paints(&o.stroke), blend: o.blend }
+    }
+}
+
+/// A search for the blend modes in the art of symbols that show each other
+/// ([`Writer::search_symbol_art`]). An art that shows others is looked at once to find those, and again
+/// when they are done. In symbols that hold each other, one is done before another that it shows, and is
+/// looked at again when more is found in that one. What is found only grows, so the search ends.
+#[derive(Default)]
+pub(super) struct BlendSearch {
+    /// The place in `arts` of each symbol art reached so far.
+    indices: HashMap<ShownArt, usize>,
+    arts: Vec<SearchedArt>,
+    /// The art to look at, by index: the last one is next.
+    stack: Vec<usize>,
+    /// The art that was done before more was found in art that it shows, by index. It is looked at again
+    /// in this order once `stack` is empty.
+    again: VecDeque<usize>,
+    /// The art that the one being looked at shows, by index.
+    shows: BTreeSet<usize>,
+    /// What [`Writer::blends_of`] found in the containers of the art being looked at that show art which
+    /// is not final, by address, with the container.
+    inside: HashMap<usize, (Arc<Node>, BlendsInside)>,
+    /// How many times something found so far, to which more can still be added, has been used.
+    reads: usize,
+}
+
+struct SearchedArt {
+    art: Arc<Node>,
+    /// What has been found in it so far. It has no [`BlendsInside::sole`].
+    found: BlendsInside,
+    /// The art that shows it, by index.
+    shown_in: BTreeSet<usize>,
+    step: SearchStep,
+    /// Whether it is done and so is all the art it shows, so that no more can be found in it. Symbols
+    /// that hold each other are never final.
+    is_final: bool,
+}
+
+/// How far a search is with an art.
+#[derive(Clone, Copy, PartialEq)]
+enum SearchStep {
+    /// It has not been looked at.
+    New,
+    /// It is being looked at, or has to be looked at again.
+    Open,
+    Done,
+}
+
+impl BlendSearch {
+    /// Adds `art`, which is `shown` and has not been reached. Returns its index.
+    fn add(&mut self, shown: ShownArt, art: Arc<Node>) -> usize {
+        let index = self.arts.len();
+        self.indices.insert(shown, index);
+        self.arts.push(SearchedArt { art, found: NO_BLENDS, shown_in: BTreeSet::new(), step: SearchStep::New, is_final: false });
+        index
+    }
+
+    /// What has been found so far in symbol art that the art being looked at shows. `art` makes it when
+    /// the search reaches it first.
+    fn read(&mut self, shown: ShownArt, art: impl FnOnce() -> Arc<Node>) -> BlendsInside {
+        let index = self.indices.get(&shown).copied().unwrap_or_else(|| self.add(shown, art()));
+        self.shows.insert(index);
+        let art = &self.arts[index];
+        self.reads += usize::from(!art.is_final);
+        art.found
+    }
+
+    /// What was found in the container with address `key` of the art being looked at, when it is in
+    /// `inside`.
+    fn read_inside(&mut self, key: usize) -> Option<BlendsInside> {
+        let (_, found) = self.inside.get(&key)?;
+        self.reads += 1;
+        Some(*found)
+    }
+
+    /// The next art to look at, with its index.
+    fn take_next(&mut self) -> Option<(usize, Arc<Node>)> {
+        // An art that several others show can be on the stack more than once.
+        while let Some(index) = self.stack.pop().or_else(|| self.again.pop_front()) {
+            let next = &mut self.arts[index];
+            if next.step != SearchStep::Done {
+                next.step = SearchStep::Open;
+                return Some((index, next.art.clone()));
+            }
+        }
+        None
+    }
+
+    /// Takes in what was `found` in the art at `index`. When it shows art that has not been looked at,
+    /// that comes first and this one is looked at again after it. When more was found than before, the art
+    /// that shows it and is done is looked at again.
+    fn note(&mut self, index: usize, found: BlendsInside) {
+        self.inside.clear();
+        let (mut first, mut is_final) = (vec![], true);
+        for shown in std::mem::take(&mut self.shows) {
+            let art = &mut self.arts[shown];
+            art.shown_in.insert(index);
+            is_final &= art.is_final;
+            if art.step == SearchStep::New {
+                first.push(shown);
+            }
+        }
+        if !first.is_empty() {
+            self.stack.push(index);
+            self.stack.append(&mut first);
+            return;
+        }
+        let found = BlendsInside { sole: None, ..found };
+        let art = &mut self.arts[index];
+        (art.step, art.is_final) = (SearchStep::Done, is_final);
+        if art.found == found {
+            return;
+        }
+        art.found = found;
+        for holder in art.shown_in.clone() {
+            let art = &mut self.arts[holder];
+            if art.step == SearchStep::Done {
+                art.step = SearchStep::Open;
+                self.again.push_back(holder);
+            }
+        }
+    }
+}
+
+/// Whether `n` shows symbol art by name: it is an instance, or type with an inline graphic.
+fn shows_symbols(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+        _ => false,
+    }
 }
 
 /// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
@@ -1249,12 +1425,17 @@ impl Writer<'_> {
     /// an export ([`Self::blends_of`]).
     fn blends_in(&self, n: &Node) -> BlendsInside {
         #[cfg(test)]
-        BLEND_VISITS.with(|count| count.set(count.get() + 1));
+        {
+            BLEND_VISITS.with(|count| count.set(count.get() + 1));
+            SYMBOL_BLEND_VISITS.with(|count| count.set(count.get() + usize::from(self.blend_search.borrow().is_some())));
+        }
         let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
         let Some(children) = children else {
-            // Its own paint and that of a type path.
-            let any = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
-            return BlendsInside { any, written: any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
+            // Its own paint, that of a type path and the symbol art it shows.
+            let own = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
+            let shown = self.blends_shown(n);
+            let sole = if own { self.sole_blend(n) } else { None };
+            return BlendsInside { any: own || shown.any, written: own || shown.written, sole, ..shown };
         };
         let (clips, live) = (n.clips(), !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
         // The guides in it are not written. A clipping path can be one, and stays the first member.
@@ -1287,7 +1468,7 @@ impl Writer<'_> {
         found.sole = self.sole_blend(n);
         for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-            if masked || c.is_container() {
+            if masked || c.is_container() || shows_symbols(c) {
                 let (inner, blends) = (self.blends_of(c), blends(c));
                 found.knockout |= inner.knockout || (blends && written_as_knockout(c, false));
                 found.masked |= inner.masked || (blends && masked);
@@ -1296,18 +1477,95 @@ impl Writer<'_> {
         found
     }
 
-    /// [`Self::blends_in`] of `a`, kept for a container.
+    /// The blend modes in the symbol art that `n` shows, as an instance or in the inline graphics of
+    /// its type, that reach the art below `n` ([`vectorcraft_doc::SymbolBoxes::shown_art_blends`]).
+    fn blends_shown(&self, n: &Node) -> BlendsInside {
+        let mut found = NO_BLENDS;
+        if !shows_symbols(n) || !self.symbol_lookup.shown_art_blends(n) {
+            return found;
+        }
+        // The overrides of an instance can take the symbol's blend modes away: the art as written says.
+        let mut add = |inner: BlendsInside| {
+            found.any |= inner.any;
+            found.written |= inner.written;
+            found.knockout |= inner.knockout;
+            found.masked |= inner.masked;
+        };
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => add(self.symbol_blends(symbol, Some(n))),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|g| add(self.symbol_blends(&g.symbol, None))),
+            _ => {}
+        }
+        found
+    }
+
+    /// The blend modes in the art of the symbol named `name`, as instance `inst` shows it or as an inline
+    /// graphic does, that reach the art below. During a search ([`Self::search_symbol_art`]) this is what
+    /// the search has found so far.
+    fn symbol_blends(&self, name: &str, inst: Option<&Node>) -> BlendsInside {
+        let shown = ShownArt::new(name, inst);
+        if let Some(known) = self.symbol_blends.borrow().get(&shown) {
+            return *known;
+        }
+        let Some(s) = self.symbol_lookup.symbol(name) else { return NO_BLENDS };
+        let changed = inst.filter(|_| shown.sampled_paints.is_some() || !shown.overrides.is_empty());
+        let art = || match changed {
+            Some(inst) => Arc::new(vectorcraft_brush::instance_art(&s.art, inst)),
+            None => vectorcraft_doc::symbol_overrides::root_shown(&s.art),
+        };
+        if let Some(search) = self.blend_search.borrow_mut().as_mut() {
+            return search.read(shown, art);
+        }
+        self.search_symbol_art(shown, art())
+    }
+
+    /// Finds the blend modes in symbol art `art`, which is `shown`, that reach the art below an
+    /// instance: those of a group that holds it alone. The art of the symbols it shows, at any depth, is
+    /// searched with it ([`BlendSearch`]). The answer for each is complete, and kept for the rest of the
+    /// export.
+    fn search_symbol_art(&self, shown: ShownArt, art: Arc<Node>) -> BlendsInside {
+        let mut search = BlendSearch::default();
+        let start = search.add(shown, art);
+        search.stack.push(start);
+        *self.blend_search.borrow_mut() = Some(search);
+        while let Some((index, art)) = self.next_symbol_art() {
+            let found = self.blends_in(&Node::group(vectorcraft_doc::NodeId(u64::MAX), vec![art]));
+            if let Some(search) = self.blend_search.borrow_mut().as_mut() {
+                search.note(index, found);
+            }
+        }
+        let BlendSearch { indices, arts, .. } = self.blend_search.take().unwrap_or_default();
+        let found = |index: usize| arts.get(index).map_or(NO_BLENDS, |a| a.found);
+        self.symbol_blends.borrow_mut().extend(indices.into_iter().map(|(shown, index)| (shown, found(index))));
+        found(start)
+    }
+
+    /// The next symbol art that the search under way has to look at ([`BlendSearch::take_next`]).
+    fn next_symbol_art(&self) -> Option<(usize, Arc<Node>)> {
+        self.blend_search.borrow_mut().as_mut()?.take_next()
+    }
+
+    /// [`Self::blends_in`] of `a`, kept for a container. What rests on symbol art that a search is not
+    /// done with can lack blend modes, so the search keeps that ([`BlendSearch::inside`]).
     fn blends_of(&self, a: &Arc<Node>) -> BlendsInside {
         if !a.is_container() {
             return self.blends_in(a);
         }
         let key = Arc::as_ptr(a) as usize;
-        let known = self.blends_inside.borrow().get(&key).map(|(_, found)| *found);
-        known.unwrap_or_else(|| {
-            let found = self.blends_in(a);
+        if let Some((_, known)) = self.blends_inside.borrow().get(&key) {
+            return *known;
+        }
+        if let Some(known) = self.blend_search.borrow_mut().as_mut().and_then(|search| search.read_inside(key)) {
+            return known;
+        }
+        let reads = self.blend_search.borrow().as_ref().map(|search| search.reads);
+        let found = self.blends_in(a);
+        if let Some(search) = self.blend_search.borrow_mut().as_mut().filter(|search| reads != Some(search.reads)) {
+            search.inside.insert(key, (a.clone(), found));
+        } else {
             self.blends_inside.borrow_mut().insert(key, (a.clone(), found));
-            found
-        })
+        }
+        found
     }
 
     /// The blend mode of the one fill or stroke that path `n` paints, or of the one member that
@@ -2454,6 +2712,9 @@ impl Writer<'_> {
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
         }
+        if shows_symbols(n) && svg_isolates(n) {
+            self.warn_lost_blends(n, isolated);
+        }
         // Brush art and inline graphics can be over the object's other paint.
         self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
         match &n.kind {
@@ -2612,9 +2873,8 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
-                // Whether the symbol's art has nothing below it. The canvas looks for no blend modes in
-                // the art of an instance, so it isolates the instances that SVG isolates.
-                let isolated = isolated || n.isolate || svg_isolates(n) || self.over_nothing();
+                // Whether the symbol's art has nothing below it.
+                let isolated = isolated || n.isolate || self.over_nothing();
                 'instance_art: {
                     let id = self.id_attr(n);
                     let a = self.attrs(&css::transparency(n));
@@ -3215,6 +3475,135 @@ mod path_format_tests {
         let [few, more, most] = [blend_visits(6)?, blend_visits(12)?, blend_visits(18)?];
         assert!(few > 0 && more > few);
         assert_eq!(most - more, more - few, "six more groups take as many visits at any depth");
+        Ok(())
+    }
+
+    /// The objects that an export of `doc` looks at in its searches of symbol art. What it looks at while it
+    /// writes the art, copied for each instance with overrides, is left out.
+    fn symbol_blend_visits(doc: &Document) -> usize {
+        SYMBOL_BLEND_VISITS.with(|count| count.set(0));
+        crate::export(doc, &crate::ExportOptions::default());
+        SYMBOL_BLEND_VISITS.with(std::cell::Cell::get)
+    }
+
+    /// The objects looked at for blend modes in an export of a translucent instance of the last of
+    /// `levels` symbols. The art of the first is two Multiply squares, and that of each other one is two
+    /// instances of the one before. Every instance paints both members of its symbol's art red.
+    fn overridden_symbol_visits(levels: usize) -> Result<usize, String> {
+        let mut doc = Document::new(100., 100.);
+        let layer = Some(doc.layers[0].id);
+        let red = |path| SymbolOverride { path, fill: Some(Paint::solid(Color::rgb8(255, 0, 0))), ..Default::default() };
+        let mut member = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 10., 50., 50.)), Appearance::default_art());
+        member.blend = BlendMode::Multiply;
+        for level in 0..levels {
+            let mut beside = member.clone();
+            beside.id = doc.alloc_id();
+            let art = Node::group(doc.alloc_id(), vec![member.into(), beside.into()]);
+            let name = format!("Level {level}");
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), art: art.into(), dynamic: true });
+            member = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+            member.extras_mut().symbol_overrides = vec![red(vec![0]), red(vec![1])];
+        }
+        member.opacity = 0.5;
+        doc.insert(layer, usize::MAX, member).map_err(|error| error.to_string())?;
+        Ok(symbol_blend_visits(&doc))
+    }
+
+    /// The art that instances with overrides show is searched once for each symbol, though every symbol
+    /// holds two of them and each is a copy with the overrides of the instance around it.
+    #[test]
+    fn nested_overridden_instances_are_searched_for_blend_modes_once() -> Result<(), String> {
+        let (few, many) = (overridden_symbol_visits(12)?, overridden_symbol_visits(20)?);
+        assert!(few > 12, "each symbol's art is looked at: {few}");
+        assert!(many < 2 * few, "{few} visits for 12 symbols and {many} for 20");
+        Ok(())
+    }
+
+    /// The objects looked at for blend modes in an export of a translucent instance of a symbol that shows
+    /// each of `levels` others in turn. The art of the first of those is a Multiply square, and
+    /// that of each other one is an instance of the one before.
+    fn symbol_of_every_level_visits(levels: usize) -> Result<usize, String> {
+        let mut doc = Document::new(100., 100.);
+        let layer = Some(doc.layers[0].id);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 10., 50., 50.)), Appearance::default_art());
+        art.blend = BlendMode::Multiply;
+        let mut members = vec![];
+        for level in 0..levels {
+            let name = format!("Level {level}");
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), art: art.into(), dynamic: false });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+            let mut member = art.clone();
+            member.id = doc.alloc_id();
+            members.push(Arc::new(member));
+        }
+        let all = Node::group(doc.alloc_id(), members);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "All".into(), art: all.into(), dynamic: false });
+        let mut top = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "All".into(), xf: Affine::IDENTITY });
+        top.opacity = 0.5;
+        doc.insert(layer, usize::MAX, top).map_err(|error| error.to_string())?;
+        Ok(symbol_blend_visits(&doc))
+    }
+
+    /// A symbol that shows many others is not looked at again for each of them that turns out to blend.
+    #[test]
+    fn a_symbol_of_every_level_is_searched_for_blend_modes_after_them() -> Result<(), String> {
+        let (few, many) = (symbol_of_every_level_visits(30)?, symbol_of_every_level_visits(60)?);
+        assert!(few > 30, "each symbol's art is looked at: {few}");
+        assert!(many < 3 * few, "{few} visits for 30 symbols and {many} for 60");
+        Ok(())
+    }
+
+    /// The objects looked at for blend modes in an export of `instances` translucent instances of a symbol.
+    /// Its art is a square, which each instance gives another blend mode, and a group of `members`
+    /// squares. With `nested`, that group also holds an instance of a third symbol whose art blends, and
+    /// the export has one translucent instance of a symbol that holds the `instances`.
+    fn shared_group_visits(members: usize, instances: usize, nested: bool) -> Result<usize, String> {
+        let mut doc = Document::new(100., 100.);
+        let layer = Some(doc.layers[0].id);
+        let square = |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 10., 50., 50.)), Appearance::default_art());
+        let mut squares: Vec<Node> = (0..members).map(|_| square(&mut doc)).collect();
+        squares.last_mut().ok_or("No members")?.blend = BlendMode::Multiply;
+        let instance = |doc: &mut Document, symbol: &str| {
+            let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.opacity = 0.5;
+            n
+        };
+        if nested {
+            let mut dot = square(&mut doc);
+            dot.blend = BlendMode::Multiply;
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: dot.into(), dynamic: false });
+            squares.push(instance(&mut doc, "Dot"));
+        }
+        let shared = Node::group(doc.alloc_id(), squares.into_iter().map(Arc::new).collect());
+        let beside = square(&mut doc);
+        let art = Node::group(doc.alloc_id(), vec![beside.into(), shared.into()]);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art: art.into(), dynamic: true });
+        let mut shown = vec![];
+        for blend in BlendMode::ALL.into_iter().filter(|b| *b != BlendMode::Normal).take(instances) {
+            let mut n = instance(&mut doc, "Badge");
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], blend: Some(blend), ..Default::default() }];
+            shown.push(n);
+        }
+        if nested {
+            let all = Node::group(doc.alloc_id(), shown.into_iter().map(Arc::new).collect());
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "All".into(), art: all.into(), dynamic: false });
+            shown = vec![instance(&mut doc, "All")];
+        }
+        for n in shown {
+            doc.insert(layer, usize::MAX, n).map_err(|error| error.to_string())?;
+        }
+        Ok(symbol_blend_visits(&doc))
+    }
+
+    /// A group that the art of many instances shares is searched once, whatever they override beside it.
+    #[test]
+    fn a_group_that_overridden_instances_share_is_searched_for_blend_modes_once() -> Result<(), String> {
+        for nested in [false, true] {
+            let fifty_more = |instances| Ok::<_, String>(shared_group_visits(60, instances, nested)? - shared_group_visits(10, instances, nested)?);
+            let (one, many) = (fifty_more(1)?, fifty_more(15)?);
+            assert!(one >= 50, "nested {nested}: the members are looked at: {one}");
+            assert_eq!(many, one, "nested {nested}: 50 more members take as many visits for 15 instances as for one");
+        }
         Ok(())
     }
 }
