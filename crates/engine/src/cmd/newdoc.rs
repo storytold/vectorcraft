@@ -1466,7 +1466,12 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         super::compositefonts::sync(s);
     }
     let (changed, imported_warnings) = applied?;
-    warnings.extend(imported_warnings);
+    // Reading the profile and adding its art both bind the fonts the file carries, and warn alike.
+    for warning in imported_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     super::newart::reset(s);
     // The selection's appearance does not replace the defaults just set.
     s.note_defaults_only();

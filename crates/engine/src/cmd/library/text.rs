@@ -282,7 +282,6 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let (at, warnings) = s.edit(INLINE_LABEL, |d, _| {
         let mut imported = kept.try_import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
-        super::super::graph::redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
         imported.lay_out_added(d, &mut super::super::textwrap::AddedWrap::new());
         let mut node = kept.nodes.first().cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
         imported.apply(&mut node, d);

@@ -63,9 +63,6 @@ pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(
 /// The graphs in the art of the symbols that came in are drawn with the designs the document kept.
 pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<Vec<String>> {
     let imported = import_graph_designs(lib, d, names)?;
-    if !imported.kept_designs.is_empty() {
-        redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
-    }
     if !imported.added_designs.is_empty() {
         refresh_graphs(d, &imported.added_designs, &[], &BTreeSet::new())?;
     }
@@ -210,12 +207,13 @@ pub(crate) fn redraw_with_designs(d: &mut Document, ids: &[super::NodeId], names
 
 /// Draw the graphs in the art of symbols `symbols` again that draw a series with one of the
 /// designs `names`: graphs of the symbols a paste added, after the paste kept the document's own
-/// designs of those names.
+/// designs of those names. → the symbols whose art it drew again, with the art they had.
 pub(crate) fn redraw_symbols_with_designs(
     d: &mut Document,
     symbols: &std::collections::BTreeSet<String>,
     names: &std::collections::BTreeSet<String>,
-) {
+) -> Vec<(String, Arc<Node>)> {
+    let mut redrawn = vec![];
     for i in 0..d.symbols.len() {
         let Some(s) = d.symbols.get(i).filter(|s| symbols.contains(&s.name) && holds(&s.art, names)) else { continue };
         let old = s.art.clone();
@@ -226,7 +224,9 @@ pub(crate) fn redraw_symbols_with_designs(
         // Instances' changes to parts the redraw replaced are dropped.
         let name = s.name.clone();
         crate::cmd::symboledit::follow_art_change(d, &name, &old);
+        redrawn.push((name, old));
     }
+    redrawn
 }
 
 /// Whether `n`'s subtree, the art of opacity masks included, holds a graph that draws a series

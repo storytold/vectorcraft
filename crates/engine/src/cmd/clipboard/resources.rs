@@ -1556,6 +1556,9 @@ pub(crate) struct Imported {
     /// The names of the symbols added to the document, whose art may hold graphs that draw with
     /// [`Self::kept_designs`].
     pub added_symbols: BTreeSet<String>,
+    /// The added symbols whose graphs were drawn again ([`Self::lay_out_added`]), with the art they
+    /// had before.
+    pub redrawn_symbols: BTreeMap<String, Arc<Node>>,
     /// The names of the patterns added to the document.
     added_patterns: BTreeSet<String>,
     /// The names of the graph designs added to the document.
@@ -1565,6 +1568,33 @@ pub(crate) struct Imported {
     /// Whether a name [`SwatchChoices::reserving`] reserves changed the name a swatch or pattern
     /// came in under.
     pub reserved_named: bool,
+}
+
+/// The symbols that the trees `roots` show, as instances or inline in type, opacity masks included,
+/// and those that the art of these symbols in `d` shows, at any depth.
+fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<Item = &'a Node>) -> HashSet<&'a str> {
+    fn shown_in<'a>(root: &'a Node, names: &mut Vec<&'a str>) {
+        walk_with_masks(root, &mut |n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+            _ => {}
+        });
+    }
+    let mut todo = vec![];
+    roots.for_each(|root| shown_in(root, &mut todo));
+    let mut shown = HashSet::new();
+    if todo.is_empty() {
+        return shown;
+    }
+    let arts: HashMap<&str, &Node> = d.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
+    while let Some(name) = todo.pop() {
+        if shown.insert(name)
+            && let Some(art) = arts.get(name)
+        {
+            shown_in(art, &mut todo);
+        }
+    }
+    shown
 }
 
 impl Imported {
@@ -1582,12 +1612,16 @@ impl Imported {
     /// no layouts, and until it has, an instance's box, a tile's art and an inline graphic are
     /// measured by an estimate. The art `d` had already is left as it is. In the art of symbols and
     /// patterns, type that shows symbols inline is laid out as the edit ends
-    /// ([`refresh_bounds_but_inline`]). Resolve wrap in added symbols before measuring
-    /// graph designs around symbols at their final sizes ([`symbols_sized`]). Then resolve wrap in the
+    /// ([`refresh_bounds_but_inline`]). Graphs in the added symbols that draw with a design the
+    /// document kept, and with none this import added, are drawn again first. Resolve wrap in added
+    /// symbols before measuring graph designs around symbols at their final sizes
+    /// ([`symbols_sized`]). Then resolve wrap in the
     /// added designs, using the same work limit. A design past the limit keeps its saved wrap shapes
     /// and its measured inline sizes. Designs whose wrap changes are marked in [`Self::kept_designs`],
     /// and graphs in the added symbols and patterns that use those designs are drawn again here.
-    /// Resolve wrap in added patterns after their graphs are drawn.
+    /// Resolve wrap in added patterns after their graphs are drawn, and in the added symbols whose
+    /// graphs draw with an added design, which is done twice only for a symbol that such a design
+    /// shows.
     pub(crate) fn lay_out_added(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
@@ -1597,9 +1631,14 @@ impl Imported {
             d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| lay(&mut s.art));
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(lay);
         });
+        // Graphs that draw with an added design wait until it is measured, unless such a design shows
+        // their symbol.
+        let mut later = self.symbols_wrapped_after_designs(d);
+        self.redraw_added_symbols(d, |s| !later.contains(&s.name));
         wrap.resolve(d, |d, art| {
-            d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| art(&mut s.art));
+            d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name) && !later.contains(&s.name)).for_each(|s| art(&mut s.art));
         });
+        let unmeasured: Vec<Arc<Node>> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
         let sized = (!self.added_designs.is_empty() && !self.added_symbols.is_empty()).then(|| symbols_sized(d));
         for i in 0..d.graph_designs.len() {
             if self.added_designs.contains(&d.graph_designs[i].name) {
@@ -1614,10 +1653,15 @@ impl Imported {
         });
         let changed: BTreeSet<String> =
             d.graph_designs.iter().zip(&measured).filter(|(g, measured)| !Arc::ptr_eq(&g.art, measured)).map(|(g, _)| g.name.clone()).collect();
-        if !changed.is_empty() {
-            crate::cmd::graph::redraw_symbols_with_designs(d, &self.added_symbols, &changed);
-            self.kept_designs.extend(changed);
-        }
+        self.kept_designs.extend(changed);
+        // Of the symbols drawn again above, only those with a graph whose added design changed since.
+        let since = d.graph_designs.iter().zip(&unmeasured).filter(|(g, before)| !Arc::ptr_eq(&g.art, before));
+        let since: BTreeSet<String> = since.map(|(g, _)| g.name.clone()).collect();
+        let drawn_again = self.redraw_added_symbols(d, |s| later.contains(&s.name) || !crate::cmd::graph::drawn_designs(&s.art).is_disjoint(&since));
+        later.extend(drawn_again);
+        wrap.resolve(d, |d, art| {
+            d.symbols.iter_mut().filter(|s| later.contains(&s.name)).for_each(|s| art(&mut s.art));
+        });
         self.redraw_added_patterns(d);
         wrap.resolve(d, |d, art| {
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(art);
@@ -1626,6 +1670,37 @@ impl Imported {
             log::warn!("{warning}");
             self.warnings.push(warning.into());
         }
+    }
+
+    /// The symbols this import added whose graphs draw with a design it added, but for those that
+    /// the art of such a design shows.
+    fn symbols_wrapped_after_designs(&self, d: &Document) -> BTreeSet<String> {
+        if self.added_designs.is_empty() {
+            return BTreeSet::new();
+        }
+        let shown = symbols_shown(d, d.graph_designs.iter().filter(|g| self.added_designs.contains(&g.name)).map(|g| &*g.art));
+        d.symbols
+            .iter()
+            .filter(|s| self.added_symbols.contains(&s.name) && !shown.contains(s.name.as_str()))
+            .filter(|s| !crate::cmd::graph::drawn_designs(&s.art).is_disjoint(&self.added_designs))
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// Redraw graphs that draw with [`Self::kept_designs`] in the added symbols that `which` picks, keep
+    /// the art the symbols had in [`Self::redrawn_symbols`], and give back their names.
+    fn redraw_added_symbols(&mut self, d: &mut Document, which: impl Fn(&Symbol) -> bool) -> Vec<String> {
+        if self.kept_designs.is_empty() {
+            return vec![];
+        }
+        let symbols: BTreeSet<String> =
+            d.symbols.iter().filter(|s| self.added_symbols.contains(&s.name) && which(s)).map(|s| s.name.clone()).collect();
+        let redrawn = crate::cmd::graph::redraw_symbols_with_designs(d, &symbols, &self.kept_designs);
+        let names = redrawn.iter().map(|(name, _)| name.clone()).collect();
+        for (name, old) in redrawn {
+            self.redrawn_symbols.entry(name).or_insert(old);
+        }
+        names
     }
 
     /// Redraw graphs in added tiles with the designs whose wrap or retained art changed.
@@ -2758,8 +2833,6 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
     let before = [&d.char_styles, &d.para_styles].map(|l| l.iter().map(|s| s.name.clone()).collect::<BTreeSet<_>>());
     let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
-    // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
-    crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let mut placed: Vec<LoadedStyle> = vec![];
     let mut seen: HashSet<(bool, String)> = HashSet::new();
     for (para, r, list) in [(false, Res::CharStyle, &clip.char_styles), (true, Res::ParaStyle, &clip.para_styles)] {
@@ -2805,8 +2878,6 @@ fn import_looks_with(
     let carrier = Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::default(), look.clone());
     let clip = Clipboard::with_used(src, &used, &library, vec![carrier]);
     let out = clip.import_used(d, &used, choices, false)?;
-    // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.
-    crate::cmd::graph::redraw_symbols_with_designs(d, &out.added_symbols, &out.kept_designs);
     let (mut look, mut attrs) = (look.clone(), attrs.clone());
     out.relink.appearance(&mut look);
     out.relink.attrs(&mut attrs);
