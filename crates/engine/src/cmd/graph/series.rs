@@ -289,8 +289,10 @@ pub(crate) fn capture_series_top_paints(before: &Document, doc: &mut Document, e
             continue;
         }
         let framed = along_axes(doc, r.graph, node);
+        let (on_page, _) = shown_paint(node, *fill);
         let node: &Node = &framed;
         let (mut paint, width) = shown_paint(node, *fill);
+        keep_fitted(&mut paint, &on_page, to_axes(doc, r.graph));
         keep_unmoved_placement(before, r, *id, *fill, &mut paint);
         let width = (!*fill).then_some(width);
         let style = if *fill { None } else { shown_stroke_style(node) };
@@ -301,16 +303,41 @@ pub(crate) fn capture_series_top_paints(before: &Document, doc: &mut Document, e
     store_series_paints(doc, captures)
 }
 
+/// The transform from the page to graph `graph`'s own axes ([`super::edit::own_frame`]).
+fn to_axes(doc: &Document, graph: NodeId) -> Affine {
+    doc.node(graph).map_or(Affine::IDENTITY, super::edit::own_frame)
+}
+
 /// `node`, a mark of graph `graph`, along the graph's own axes. The graph draws its marks along them and then turns and
-/// slants them with it, so a gradient is kept as it stands on the mark along those axes.
+/// slants them with it, so a gradient is kept as it stands on the mark along those axes. One fitted to the mark is placed
+/// there ([`keep_fitted`]).
 fn along_axes<'a>(doc: &Document, graph: NodeId, node: &'a Node) -> Cow<'a, Node> {
-    let to_frame = doc.node(graph).map_or(Affine::IDENTITY, super::edit::own_frame);
+    let to_frame = to_axes(doc, graph);
     if to_frame == Affine::IDENTITY {
         return Cow::Borrowed(node);
     }
     let mut n = node.clone();
     n.transform(to_frame, false);
     Cow::Owned(n)
+}
+
+/// Take back the placement [`along_axes`] gave `paint` when the mark shows it fitted to its box on the page (`on_page`),
+/// so the series fits it to each mark's own box. `to_frame` ([`to_axes`]) turns its angle, so it runs the same way on the
+/// page when the graph is drawn again.
+fn keep_fitted(paint: &mut Paint, on_page: &Paint, to_frame: Affine) {
+    let (Paint::Gradient(paint), Paint::Gradient(on_page)) = (paint, on_page) else { return };
+    // Freeform points of its own are positioned, and move with the mark.
+    if on_page.geom.is_some() || on_page.has_freeform_points() || paint.geom.is_none() {
+        return;
+    }
+    let kind = on_page.gradient.kind;
+    let mut vector = GradientGeom::fit(kind, UNIT_BOX, on_page.angle);
+    vector.transform(to_frame, kind);
+    let angle = vector.angle_deg();
+    paint.clone_from(on_page);
+    if angle.is_finite() {
+        paint.angle = angle;
+    }
 }
 
 /// Give `paint`, what an edit left on the fill (`fill`) or stroke of mark `id` (along the graph's axes), the placement the
@@ -323,15 +350,23 @@ fn keep_unmoved_placement(before: &Document, r: &SeriesRef, id: NodeId, fill: bo
     let Some(spec) = before.node(r.graph).and_then(|n| n.extras().graph.as_deref()) else { return };
     let Some(slot) = spec.series_paints.get(r.index) else { return };
     let mark = along_axes(before, r.graph, mark);
-    let (was, width) = shown_paint(&mark, fill);
-    let Paint::Gradient(was) = &was else { return };
+    let (shown, width) = shown_paint(&mark, fill);
+    let Paint::Gradient(was) = &shown else { return };
     if !was.geom.is_some_and(|was| same_placement(&was, &geom, false)) {
         return;
     }
     let on = paint_box(&mark, (!fill).then_some(width));
     if let Some(kept) = kept_on(slot, fill, on) {
         let fitted = fitted_on(&kept, on, true);
-        take_kept_placement(paint, &kept, &fitted, true);
+        // A freeform gradient kept without points got them where the mark was drawn. It takes them for its own only when
+        // the edit changed the gradient, and not when it changed, say, the stroke's weight.
+        let automatic =
+            matches!(&kept, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.geom.is_none() && !g.has_freeform_points());
+        if automatic && same_paint_placed(&shown, &fitted) && same_paint_placed(paint, &shown) {
+            *paint = kept;
+        } else {
+            take_kept_placement(paint, &kept, &fitted, true);
+        }
     }
 }
 

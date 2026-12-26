@@ -4837,6 +4837,75 @@ fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph()
     }
 }
 
+/// A gradient without a placement given to a mark of a rotated or sheared graph is kept without one, also after a stop
+/// gets another color: drawn again, each mark has it fitted to its own box along the graph's axes, and it runs the same way
+/// on the page. A freeform one keeps no points.
+#[test]
+fn an_unplaced_gradient_given_to_a_mark_of_a_turned_graph_is_fitted_to_each_mark() {
+    use vectorcraft_color::GradientGeom;
+    for (command, params) in [("object.rotate", json!({"angle": 30})), ("object.shear", json!({"angle": 40}))] {
+        for stroke in [false, true] {
+            let (mut s, id, _, _) = column_marks();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute(command, &params).unwrap();
+            let mark = series_parts(&s, id, 0)[0].id;
+            let kept = |s: &Session| {
+                let slot = spec(s, id).series_paints[0].clone();
+                let paint = if stroke { slot.stroke } else { slot.fill };
+                let Some(Paint::Gradient(g)) = paint else { panic!("{command}: no gradient is kept") };
+                g
+            };
+            let set = if stroke { "paint.setStroke" } else { "paint.setFill" };
+            s.execute(set, &json!({"ids": [mark.0], "gradient": {"kind": "linear", "angle": 70}})).unwrap();
+            let given = kept(&s);
+            assert!(given.geom.is_none(), "{command}, stroke {stroke}: placed at {:?}", given.geom);
+            s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": stroke, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+            let recolored = kept(&s);
+            assert_ne!(recolored.gradient.stops[0].color, given.gradient.stops[0].color, "{command}, stroke {stroke}");
+            assert_eq!((recolored.geom, recolored.angle), (None, given.angle), "{command}, stroke {stroke}");
+
+            s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+            let to_axes = spec(&s, id).axes().inverse();
+            let mut heights = Vec::new();
+            for mut m in series_parts(&s, id, 0) {
+                let gradient = |m: &vectorcraft_doc::Node| {
+                    let paint = if stroke { m.appearance.stroke_paint() } else { m.appearance.fill_paint() };
+                    let Paint::Gradient(g) = paint else { panic!("{command}, stroke {stroke}: no gradient on {:?}", m.id) };
+                    g.geom.unwrap()
+                };
+                let angle = gradient(&m).angle_deg();
+                assert!((angle - 70.0).abs() < 1e-6, "{command}, stroke {stroke}: the gradient runs at {angle} degrees");
+                m.transform(to_axes, false);
+                let (at, on) = (gradient(&m), paint_box_of(&m, stroke));
+                let fitted = GradientGeom::fit(recolored.gradient.kind, on, recolored.angle);
+                assert!(
+                    at.start.distance(fitted.start) < 1e-6 && at.end.distance(fitted.end) < 1e-6,
+                    "{command}, stroke {stroke}: {at:?} is not the fit {fitted:?}"
+                );
+                heights.push(on.height());
+            }
+            assert!(heights.iter().any(|h| (h - heights[0]).abs() > 1.0), "the marks have one height: {heights:?}");
+        }
+        let (mut s, id, _, _) = column_marks();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mark = series_parts(&s, id, 0)[0].id;
+        s.execute("paint.setStroke", &json!({"ids": [mark.0], "gradient": {"kind": "freeform"}})).unwrap();
+        let keeps_no_points = |s: &Session, when: &str| {
+            let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].stroke.clone() else { panic!("{command}, {when}: no gradient is kept") };
+            assert!(g.geom.is_none() && !g.has_freeform_points(), "{command}, {when}: {g:?}");
+        };
+        keeps_no_points(&s, "given");
+        // The marks drawn again have points; another weight leaves the gradient the series keeps as it is.
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].clone();
+        assert!(matches!(mark.appearance.stroke_paint(), Paint::Gradient(g) if g.has_freeform_points()), "{command}");
+        s.execute("stroke.set", &json!({"ids": [mark.id.0], "weight": 6})).unwrap();
+        assert_eq!(spec(&s, id).series_paints[0].stroke_width, Some(6.0), "{command}");
+        keeps_no_points(&s, "weight changed");
+    }
+}
+
 /// New colors given to a mark of a rotated graph with the vector its fitted gradient shows on the page leave the gradient
 /// fitted at the angle it had along the graph's axes, so it runs the same way when the graph is drawn again.
 #[test]

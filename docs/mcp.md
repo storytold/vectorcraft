@@ -2500,7 +2500,9 @@ of the series, the legend swatch included, takes it at the same place on its own
 after the data changes or the graph moves. The graph saves this as `fillUnitBox` and `strokeUnitBox` in its series
 paints. An edit that leaves the gradient where it is on the path, such as a new stop color, leaves the stored placement as
 it is when the path shows that placement. A path that still shows an earlier one, because an edit on another path of the
-series changed it and the graph has not been drawn again since, stores its own. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
+series changed it and the graph has not been drawn again since, stores its own. A gradient without a placement of its own
+is stored without one, also on a rotated or sheared graph: every path of the series fits it to its own box along the
+graph's axes, and a linear one keeps its direction on the page. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
 stored. So is a gradient a graph stored without these flags. Every command here that stores a stroke's paint or weight
 stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
 The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
