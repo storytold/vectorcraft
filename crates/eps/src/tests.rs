@@ -3060,6 +3060,130 @@ fn a_freeform_gradients_image_drawn_twice_writes_its_samples_once() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors the canvas gives it, those at the box's edge, also beside a gradient point there.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        let paint = freeform(&[(18.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (44.0, 100.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 20.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 180 pt each way, and the gradient's box starts at 30.
+    let along = |v: f64, n: usize| ((v - 20.0) / 160.0 * n as f64) as usize;
+    let at = (along(100.5, h) * w + along(22.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(22, 100);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a
+        // unit, so the box is 64 cells wide, and the center of the first is halfway between the
+        // points. At the tile's size on the page it would be 256 cells wide.
+        let paint = freeform(&[(1.0, 8.0, Color::rgb(0.0, 1.0, 0.0)), (2.5625, 8.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let art = path(d, shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), paint, Paint::None, 0.0);
+        let mut def = vectorcraft_doc::PatternDef::new("large", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the gradient's box, 8 to 808 pt each way.
+    let along = |v: f64, n: usize| ((v - 8.0) / 800.0 * n as f64) as usize;
+    let at = (along(64.5, h) * w + along(11.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(11, 64);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    let d = doc_with(|d| {
+        // The gradient's box is 40 units wide from x 8. At two pixels a point the canvas draws the
+        // tile at 4 pixels a unit, so the box is 64 cells wide, and the center of the first is halfway
+        // between the points. At the 3 pixels a unit the page asks for it would be 32 cells wide, the
+        // first centered on the red point.
+        let paint = freeform(&[(8.0, 28.625, Color::rgb(0.0, 1.0, 0.0)), (8.625, 28.625, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut art = path(d, shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, paint, 8.0);
+        art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        let mut def = vectorcraft_doc::PatternDef::new("rounded", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 6 to 78 pt each way: a spot in its outer band, past the box.
+    let along = |v: f64, n: usize| ((v - 6.0) / 72.0 * n as f64) as usize;
+    let at = (along(43.25, h) * w + along(9.25, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_region(&d, d.artboards[0].rect, 2.0).over_white(18, 86);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    let mut d = doc_with(|d| {
+        // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+        // between the points in cells of 8 points, and beside the black one in cells of 2.
+        let paint = freeform(&[(40.0, 296.0, Color::lab(0.0, 0.0, 0.0)), (48.0, 296.0, Color::lab(100.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), Paint::None, paint, 40.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 600.0, 600.0);
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 572 pt each way.
+    let along = |v: f64, n: usize| ((v - 20.0) / 552.0 * n as f64) as usize;
+    let at = (along(296.0, h) * w + along(30.0, w)) * 4;
+    let [c, m, y, k] = [0, 1, 2, 3].map(|i| f32::from(pixels[at + i]) / 255.0);
+    let shown = Color::cmyk(c, m, y, k).to_rgb();
+    let want = Color::lab(50.0, 0.0, 0.0).to_rgb();
+    assert!((0..3).all(|i| (shown[i] - want[i]).abs() < 0.1), "{shown:?}, not {want:?}");
+}
+
 /// Fields sampled differently are each written where they are drawn: different gradients, and one
 /// gradient on shapes of different sizes.
 #[test]

@@ -703,9 +703,18 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     assert!(runs > 0, "the type is read back as type");
 }
 
-/// The color and opacity freeform gradient `g`, painted over box `at`, has at `p`.
+/// The color and opacity freeform gradient `g`, painted over box `at` in an RGB document, shows at
+/// `p`: past the box those at its edge, mixed as display colors for Lab points.
 fn freeform_shows(g: &GradientPaint, at: Rect, p: craft_geom::Point) -> (Color, f32) {
-    g.freeform_on(at).model_field(vectorcraft_color::freeform::spread_scale(at)).sample(p)
+    use vectorcraft_color::cms;
+    let f = g.freeform_on(at);
+    let field = f.model_field(vectorcraft_color::freeform::spread_scale(at)).padded(at, f.page_grid(at, 1.0, false));
+    if field.model() != Some(cms::Model::Lab) {
+        return field.sample(p);
+    }
+    let (shown, opacity) = field.display_sample(p);
+    let [r, g, b] = cms::active().srgb_to_rgb(shown);
+    (Color::rgb(r, g, b), opacity)
 }
 
 /// With a working RGB space other than sRGB, the average color written for a gradient along a
@@ -4762,6 +4771,117 @@ fn freeform_gradients_are_written_as_gradient_meshes() {
             let (want, opacity) = freeform_shows(&g, on, p.p);
             let close = p.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 5e-3);
             assert!(close && (p.opacity - opacity).abs() < 5e-3, "{p:?}, not {want:?} at {opacity}");
+        }
+    }
+}
+
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: the
+/// mesh has the colors at the box's edge there, as the canvas does, also beside a gradient point.
+#[test]
+fn a_freeform_gradients_mesh_runs_its_edge_colors_on_past_the_box() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // The gradient's box starts at x 50, about as far from one point as from the other.
+    let points = [(38.0, Color::rgb(0.0, 1.0, 0.0)), (64.0, Color::rgb(1.0, 0.0, 0.0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new((x, 50.0).into(), c)).to_vec(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g)), 20.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 30.0, 140.0, 70.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 48.0 && (p.p.y - 50.0).abs() < 8.0).collect();
+    assert!(!past.is_empty(), "the mesh reaches past the box");
+    for p in past {
+        let [red, green, _] = p.color.to_rgb();
+        assert!((red - 0.5).abs() < 0.1 && (green - 0.5).abs() < 0.1, "{p:?}");
+    }
+}
+
+/// The outer band of a thin outside stroke on a large shape is much narrower than the mesh's even
+/// patches. The mesh has the colors at the box's edge all across the band on each side, and none
+/// that the gradient has farther in.
+#[test]
+fn a_freeform_gradients_mesh_holds_its_edge_colors_across_a_thin_band() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // By the middle of each side of the gradient's box, which the canvas draws in 256 by 256 cells,
+    // green points at the centers of two outer cells, a red one between them, which no cell shows,
+    // and a red one 20 pt in.
+    let on = Rect::new(56.0, 56.0, 464.0, 464.0);
+    let half = on.width() / 512.0;
+    let sides = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|(x, y)| craft_geom::Vec2::new(x, y));
+    let out = |side: craft_geom::Vec2, by: f64| on.center() + side * (on.width() / 2.0 + by);
+    let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let points = sides.iter().flat_map(|&side| {
+        let along = craft_geom::Vec2::new(side.y, side.x);
+        [(-half, -half, green), (-half, half, green), (-half, 0.0, red), (-20.0, 0.0, red)]
+            .map(|(by, aside, c)| FreeformPoint::new(out(side, by) + along * aside, c))
+    });
+    g.set_freeform(Freeform { points: points.collect(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g.clone())), 8.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 60.0, 460.0, 460.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let mesh = mesh_of(mesh);
+    for side in sides {
+        for by in [0.5, 3.5] {
+            let p = out(side, by);
+            let (r, c, u, v) = mesh.locate(p).expect("the mesh covers the band");
+            let (got, want) = (mesh.color_at(r, c, u, v).0.to_rgb(), freeform_shows(&g, on, p).0.to_rgb());
+            assert!(want[1] > 0.9, "{side:?}: the band is green: {want:?}");
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 0.03), "{side:?}, {by} pt out: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the mesh's.
+#[test]
+fn a_mesh_of_lab_points_takes_the_larger_cells_of_a_cmyk_document() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+    // between the points in cells of 8 points, and beside the black one in cells of 2.
+    let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new((x, 296.0).into(), Color::lab(l, 0.0, 0.0)));
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g)), 40.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut doc = one_object(shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), vec![AppearanceItem::Stroke(stroke)]);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 40.0 && (p.p.y - 296.0).abs() < 1.0).collect();
+    assert!(!past.is_empty(), "the mesh has a point past the box beside the gradient's points");
+    let want = Color::lab(50.0, 0.0, 0.0).to_rgb();
+    for p in past {
+        let got = p.color.to_rgb();
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 0.1), "{p:?}: {got:?}, not {want:?}");
+    }
+}
+
+/// Past the box, the canvas of an RGB document mixes the display colors of the outer cells: halfway
+/// between a black and a white one of Lab points it shows an RGB gray of 0.5, and so does the mesh.
+/// A lightness of 50 is darker (0.466).
+#[test]
+fn a_mesh_of_lab_points_mixes_the_display_colors_past_the_box_of_an_rgb_document() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // The gradient's box is 512 points wide and high from 40 40, in cells of 2: the points are at the
+    // centers of the two outer cells on either side of the mesh's middle line.
+    let points =
+        [(295.0, 0.0), (297.0, 100.0)].map(|(y, l)| FreeformPoint { spread: 0.0, ..FreeformPoint::new((41.0, y).into(), Color::lab(l, 0.0, 0.0)) });
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g)), 40.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 40.0 && (p.p.y - 296.0).abs() < 0.01).collect();
+    assert!(!past.is_empty(), "the mesh has a point past the box between the gradient's points");
+    for p in past {
+        for v in p.color.to_rgb() {
+            assert!((v - 0.5).abs() < 0.01, "{v} in {p:?}");
         }
     }
 }

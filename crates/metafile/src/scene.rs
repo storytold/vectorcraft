@@ -204,6 +204,10 @@ pub(crate) struct Scene<'a> {
     /// Maps the space being drawn in into the document: the placements of the pattern tiles around
     /// the current object.
     placed: Affine,
+    /// How large the canvas draws the image of the pattern tiles around the current object, as a
+    /// share of their size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]): 1 outside of
+    /// tiles.
+    drawn_share: f64,
     /// The format clips (EMF).
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
@@ -249,6 +253,7 @@ impl<'a> Scene<'a> {
             symbols: doc.symbol_boxes().quick(),
             region,
             placed: Affine::IDENTITY,
+            drawn_share: 1.0,
             clips,
             outline_pen: false,
             ops: vec![],
@@ -640,6 +645,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 self.pattern_depth += 1;
+                let share = self.drawn_share;
+                self.drawn_share *= def.drawn_share((self.placed * *xf).determinant().abs().sqrt() * share);
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -648,6 +655,7 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
+                self.drawn_share = share;
                 self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
@@ -791,7 +799,10 @@ impl<'a> Scene<'a> {
             if up != 1.0 && g.has_freeform_points() {
                 placed.to_mut().transform(Affine::scale(up));
             }
-            let field = placed.model_field(spread_scale(b));
+            // Its colors at the box's edge run on past the box, as on the canvas.
+            let in_inks = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+            let cells = placed.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share / up, in_inks);
+            let field = placed.model_field(spread_scale(b)).padded(b, cells);
             field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);

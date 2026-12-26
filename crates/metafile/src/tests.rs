@@ -1973,6 +1973,125 @@ fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors at the box's edge, as on the canvas, also beside a gradient point there and in a
+/// tile drawn enlarged.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    // A square with an outside stroke, `unit` points to the unit, its gradient's box from 10 to 150,
+    // with a green point at `green` and a red one at `red`.
+    let stroked = |unit: f64, green: f64, red: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+        let points = [(green, Color::rgb8(0, 255, 0)), (red, Color::rgb8(255, 0, 0))];
+        let points = points.map(|(x, color)| FreeformPoint::new(Point::new(x * unit, 80.0 * unit), color));
+        g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+        let square = shapes::rectangle(Rect::new(20.0 * unit, 20.0 * unit, 140.0 * unit, 140.0 * unit));
+        let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 20.0 * unit);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        n
+    };
+    // The box's edge is about as far from one point as from the other.
+    let d = doc_with(200.0, 200.0, vec![stroked(1.0, -2.0, 24.0)]);
+    let plain = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    // The tile's square and its stroke are 64 points wide on the 80-point page. The canvas draws the
+    // tile, 4e10 points wide there, at most 2,048 pixels wide, so the gradient has the fewest cells,
+    // 8, and the center of the first, at 18.75, is halfway between the points.
+    let tiny = tiled_ops(stroked(1e-10, 6.75, 30.75), Affine::scale(4e9));
+    for (ops, drawn) in [(plain, "on the page"), (tiny, "in a tiny tile")] {
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 160 units each way: a spot 2.5 units in from its left side.
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        let at = ((h / 2.0) as usize * image.width as usize + (w * 2.5 / 160.0) as usize) * 4;
+        let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+        // The field itself is nearly all green there.
+        assert!(red.abs_diff(128) <= 40 && green.abs_diff(128) <= 40, "{drawn}: red {red}, green {green}");
+    }
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the
+    // tile's size on the page it would be 256 cells wide.
+    let points = [(1.0, Color::rgb8(0, 255, 0)), (2.5625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 8.0), c)).to_vec(), ..Default::default() });
+    let art = path(shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let mut def = PatternDef::new("large", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+    let paint = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    let at = xf.inverse() * Point::new(11.5, 64.5);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    // The field itself is nearly all green there.
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
+}
+
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 40 units wide from x 8. The canvas draws the tile at 4 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the 3
+    // pixels a unit the page asks for it would be 32 cells wide, the first centered on the red point.
+    let points = [(8.0, Color::rgb8(0, 255, 0)), (8.625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 28.625), c)).to_vec(), ..Default::default() });
+    let mut art = path(shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+    art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut def = PatternDef::new("rounded", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let paint = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    // In the stroke's outer band, past the box.
+    let at = xf.inverse() * Point::new(9.0, 43.0);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's. An RGB document keeps the smaller cells.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+    // between the points in cells of 8 points, and beside the black one in cells of 2.
+    let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new(Point::new(x, 296.0), Color::lab(l, 0.0, 0.0)));
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let square = shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0));
+    let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 40.0);
+    n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut d = doc_with(600.0, 600.0, vec![n]);
+    for (mode, lightness) in [(vectorcraft_doc::ColorMode::Cmyk, 50.0), (vectorcraft_doc::ColorMode::Rgb, 2.0)] {
+        d.color_mode = mode;
+        let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 20 to 572 pt each way.
+        let along = |v: f64, n: u32| ((v - 20.0) / 552.0 * f64::from(n)) as usize;
+        let at = (along(296.0, image.height) * image.width as usize + along(30.0, image.width)) * 4;
+        let (got, want) = (image.rgba[at], Color::lab(lightness, 0.0, 0.0).to_rgba8(1.0)[0]);
+        assert!(got.abs_diff(want) <= 12, "{mode:?}: {got}, not {want}");
+    }
+}
+
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
 /// discarded pass go back to the budget, and every tile keeps its image.
 #[test]

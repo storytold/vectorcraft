@@ -1732,16 +1732,6 @@ fn repeat_renders_instances() {
 }
 
 #[test]
-fn raster_scale_is_power_of_two_and_capped() {
-    assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
-    assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
-    assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
-    // A change within 2× keeps the raster.
-    assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
-    assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
-}
-
-#[test]
 fn tile_renderer_depth_survives_caught_panics() {
     for _ in 0..4 {
         let r = std::panic::catch_unwind(|| with_tile_renderer(|_| panic!("tile boom")));

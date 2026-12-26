@@ -1434,7 +1434,8 @@ impl Exporter<'_> {
     #[inline(never)]
     pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def, &self.symbols);
-        let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
+        let (mounted_origin, placement, share) = (self.mounted_origin, self.tile_placement, self.drawn_share);
+        self.drawn_share *= def.drawn_share((self.on_page(s) * at).determinant().abs().sqrt() * share);
         self.pattern_depth += 1;
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
@@ -1485,7 +1486,7 @@ impl Exporter<'_> {
             }
         }
         self.pattern_depth -= 1;
-        (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
+        (self.mounted_origin, self.tile_placement, self.drawn_share) = (mounted_origin, placement, share);
     }
 
     /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling). `false`, with nothing
