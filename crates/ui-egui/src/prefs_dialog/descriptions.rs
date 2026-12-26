@@ -517,6 +517,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
