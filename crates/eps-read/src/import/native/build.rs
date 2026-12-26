@@ -2174,10 +2174,8 @@ impl LostWraps {
     }
 }
 
-/// Replace each unread top-level object with painted page objects inside its readable bounds. The art
-/// in a group that the page leaves out ([`undrawn_in`]) stays in the group that replaces it.
-/// Fails if the replacement loses clearance for unthreaded lines or loses an outline that can
-/// reach threaded area type. `copied` gets the ids of the copied page nodes.
+/// Replace each unread top-level object as [`replace_objects`] does. Fails if the replacement loses
+/// clearance for unthreaded lines or loses an outline that can reach threaded area type.
 fn replace_unread(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -2186,6 +2184,23 @@ fn replace_unread(
     threaded_frames: &BTreeSet<NodeId>,
     copied: &mut BTreeSet<NodeId>,
 ) -> Result<Vec<String>, String> {
+    let (kinds, lost_wraps) = replace_objects(doc, frame, unread, elsewhere, threaded_frames, copied)?;
+    lost_wraps.check(doc, threaded_frames)?;
+    Ok(kinds)
+}
+
+/// Replace each of the top-level objects `unread` with painted page objects inside its readable
+/// bounds. The art in a group that the page leaves out ([`undrawn_in`]) stays in the group that
+/// replaces it. `copied` gets the ids of the copied page nodes. → the kinds of objects with their
+/// counts, and the wrap outlines that the replacements may lack.
+fn replace_objects(
+    doc: &mut Document,
+    frame: &Frame<'_>,
+    unread: &[(NodeId, Vec<String>)],
+    elsewhere: &[(NodeId, Rect)],
+    threaded_frames: &BTreeSet<NodeId>,
+    copied: &mut BTreeSet<NodeId>,
+) -> Result<(Vec<String>, LostWraps), String> {
     fn holds_threaded_frame(node: &Node, frames: &BTreeSet<NodeId>) -> bool {
         frames.contains(&node.id) || node.children().is_some_and(|children| children.iter().any(|child| holds_threaded_frame(child, frames)))
     }
@@ -2312,8 +2327,7 @@ fn replace_unread(
             *counts.entry(kind.clone()).or_default() += 1;
         }
     }
-    lost_wraps.check(doc, threaded_frames)?;
-    Ok(counts.into_iter().map(|(kind, count)| format!("{kind} ({count})")).collect())
+    Ok((counts.into_iter().map(|(kind, count)| format!("{kind} ({count})")).collect(), lost_wraps))
 }
 
 /// Most objects of the layers that come in as the page's art where they draw differently from it.
@@ -2351,7 +2365,7 @@ fn closer_first<T>(
 /// `None` when only edges or type differ, a difference lies outside every object, more than half
 /// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds a wrap object, or
 /// type other than what the page leaves out of a group (which stays in it, [`undrawn_in`]), the
-/// page's art can't replace one of them ([`replace_unread`]), the page's type of a text object that
+/// page's art can't replace one of them ([`replace_objects`]), the page's type of a text object that
 /// stays is copied into a replacement, or the two still differ. `shown` is the page's type drawn by
 /// the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
 fn keep_differing(
@@ -2433,7 +2447,8 @@ fn keep_differing(
     let mut kept = doc.clone();
     let replace: Vec<(NodeId, Vec<String>)> = targets.iter().map(|id| (*id, vec![])).collect();
     let mut copied = BTreeSet::new();
-    replace_unread(&mut kept, frame, &replace, &[], threaded_frames, &mut copied).ok()?;
+    // Type that moves because the page's art has a smaller outline is left to the comparison below.
+    replace_objects(&mut kept, frame, &replace, &[], threaded_frames, &mut copied).ok()?;
     // An object whose type would go isn't replaced: the page's art that replaces it would hold type
     // the page draws for other text objects too. Type the page leaves out of a group, as an
     // envelope's hidden source type, stays in the group.
@@ -5818,6 +5833,10 @@ mod candidate_tests {
             let art = if page_clips { clip_group(&mut page, clip, art) } else { art };
             page.insert(Some(page.layers[0].id), 0, art).unwrap();
             let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            // An object that is read keeps its options whatever its new outline is.
+            let mut read = doc.clone();
+            assert!(replace_objects(&mut read, &frame, &[(id, vec![])], &[], &threaded, &mut BTreeSet::new()).is_ok());
+            assert_eq!(read.node(id).and_then(|n| n.extras().wrap), wrap, "an object that is read");
             let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &threaded, &mut BTreeSet::new())
                 .map(|_| doc.node(id).and_then(|n| n.extras().wrap) == wrap);
             (result, doc, text)
