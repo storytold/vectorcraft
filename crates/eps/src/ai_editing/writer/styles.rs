@@ -2050,7 +2050,7 @@ impl Writer<'_> {
         // Nor does a path or an image on the layers that is in a graph written as a graph or in art cut
         // to a clipping object.
         let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. A path in a mask or hidden takes a check, but the reader
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
         // compares it with no page: its box is on none.
         let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n) || compared_image(&n)) {
@@ -2061,8 +2061,9 @@ impl Writer<'_> {
                 });
             });
         }
+        let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
         let images = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(compared_image);
-        let mut others: Vec<Option<Rect>> = images.map(|n| if on_no_page(n) { no_page } else { reach(n) }).collect();
+        let mut others: Vec<Option<Rect>> = images.map(|n| if on_no_page(n) { no_page } else { place(n) }).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
         // A placed document's symbol copy that nothing shows has no definition ([`Self::symbols`]).
@@ -2096,10 +2097,9 @@ impl Writer<'_> {
             self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && matches!(self.tile_form(name), Some((TileForm::Tile, _))));
         let defined = self.symbol_styled.iter().filter(|(name, _)| !unshown.contains(name.as_str()));
         let definitions = defined.chain(kept).flat_map(|(_, objects)| objects.values());
-        let place = |n: &Arc<Node>| if n.visible && outside.contains(&n.id) { reach(n) } else { no_page };
         let mut warped: Vec<Option<Rect>> = self.styled.values().filter(|n| !drawn_alone.contains(&n.id)).filter(paths).map(place).collect();
         warped.extend(definitions.clone().filter(paths).map(|_| no_page));
-        others.extend(definitions.filter(compared_image).map(|n| if on_no_page(n) { no_page } else { None }));
+        others.extend(definitions.filter(compared_image).map(|_| no_page));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
     }
 

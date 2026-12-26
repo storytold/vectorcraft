@@ -12940,6 +12940,30 @@ fn warped_images_never_written_live_leave_the_checks_to_type() {
     }
 }
 
+/// Hidden images with a Warp, which the reader compares with no artboard, leave the comparisons with
+/// artboards to type with a Warp.
+#[test]
+fn hidden_warped_images_leave_the_comparisons_with_artboards_to_type() {
+    // GUARDS: each was counted on every artboard, and the type was written as its outlines.
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for i in 1..16 {
+        let x0 = 250.0 * f64::from(i);
+        doc.artboards.push(Artboard { id: i + 1, rect: Rect::new(x0, 0.0, x0 + 200.0, 100.0), ..doc.artboards[0].clone() });
+    }
+    assert!(super::canvas_scale(&doc) == 1.0);
+    // 128 images compared with each of 16 artboards would take all 2,048 comparisons.
+    for _ in 0..128 {
+        let mut image = warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+        image.visible = false;
+        put(&mut doc, image);
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Kept");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    let (_, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+}
+
 /// Images whose Transforms make copies take one of the reader's checks each, before type with a Warp
 /// does: beside as many as there are checks, the type is written as its outlines, with the warning.
 #[test]
