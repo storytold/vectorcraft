@@ -393,6 +393,12 @@ fn in_one_swatch(g: &vectorcraft_color::Gradient, inks: &[Vec<f32>], name: &str)
     g.stops.iter().zip(inks).all(|(s, v)| alone(s) || bare(v))
 }
 
+/// Whether a stop that colors a stretch is linked to a spot swatch with a tint above 0 or process
+/// plates, empty ones too.
+fn has_spot_link(doc: &Document, g: &vectorcraft_color::Gradient, reached: &[bool]) -> bool {
+    g.stops.iter().zip(reached).any(|(s, &r)| r && spot_stop_has_ink(s) && spot_link(doc, s).is_some())
+}
+
 /// Whether a stop that colors a stretch is linked to a spot swatch named for a process plate and
 /// has a positive tint or process plate amount.
 fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, reached: &[bool]) -> bool {
@@ -1788,7 +1794,7 @@ impl<'a> Scene<'a> {
         let reached = g.reached_stops();
         let (names, plate_named) = self.gradient_spots(g, &reached);
         // A stop with empty process plates names no ink, but is written with none.
-        if names.is_empty() && !g.stops.iter().zip(&reached).any(|(s, &r)| r && spot_stop_has_ink(s) && spot_link(self.doc, s).is_some()) {
+        if names.is_empty() && !has_spot_link(self.doc, g, &reached) {
             return None;
         }
         let process_named_ink = has_process_named_ink(self.doc, g, &reached);
