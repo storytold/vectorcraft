@@ -1607,12 +1607,12 @@ impl TextDoc {
         let segs = shape(t).as_ref().and_then(segments);
         if let TextKind::OnPath { start, end, .. } = &mut read.kind {
             if let Some(segs) = segs {
-                let [from, to] = brackets(&t.kind, &segs).map(place_held);
-                let at = |place| crate::import::length_fraction(&segs, place, (0.0, 0.0), Affine::IDENTITY);
-                *start = at(from);
-                // A full turn ends where it starts.
-                let full = to >= from + segs.len() as f64;
-                *end = end.map(|_| if full && closed(&segs) { *start } else { at(to) });
+                // Round a closed path a place past the last segment is one on the first turn.
+                let turn = |v: f64| if closed(&segs) { v.rem_euclid(segs.len() as f64) } else { v };
+                let at = |v| crate::import::length_fraction(&segs, turn(place_held(v)), (0.0, 0.0), Affine::IDENTITY);
+                let [from, to] = brackets(&t.kind, &segs).map(at);
+                *start = from;
+                *end = end.map(|_| to);
             }
             let scale = story_scale(t);
             if let Some((number, share)) = spacing_held(t, scale, self.canvas_scale) {
@@ -2573,6 +2573,12 @@ mod tests {
         let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
         let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
         assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
+        // A full turn round a closed path, its end bracket at its start, stays one.
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
+        t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
+        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+        let (from, to) = held.kind.path_span().unwrap();
+        assert!((from - 0.999_95).abs() < 1e-3 && to - from > 0.999, "{from} {to}");
     }
 
     /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
