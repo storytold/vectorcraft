@@ -2710,6 +2710,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if raster.iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
             let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
             art.extras_mut().mask = None;
+            // The last image clips the art to the filled path when Create Clipping Mask is on.
+            if matches!(object.last(), Some(RasterFx::Rasterize(z)) if z.clipping_mask)
+                && self.placed_group(n).is_none()
+                && let Some(outline) = self.raster_clip(n, None, &object)
+            {
+                let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
+                clip.appearance = Appearance::default().into();
+                return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+            }
             return Some(art);
         }
         None
@@ -2725,9 +2734,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.apart(|| self.paint(n, Affine::IDENTITY, &mut || measure(n), &measure, true))?.bounds
     }
 
-    fn filled_image_area(id: NodeId, path: PathData, rule: FillRule) -> Node {
+    fn filled_image_area(id: NodeId, mut path: PathData, rule: FillRule) -> Node {
         use vectorcraft_doc::color::{Color, Paint};
 
+        // Close the outline for winding tests.
+        for subpath in &mut path.subpaths {
+            subpath.closed = true;
+        }
         let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
         let look = Appearance { items: vec![fill], ..Appearance::default() };
         let mut area = Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false });
@@ -4693,6 +4706,42 @@ mod tests {
         assert_ne!(outline.winding(blank), 0);
         assert_eq!(clip.winding(blank), 0);
         assert_ne!(clip.winding(Point::new(180.0, 120.0)), 0);
+    }
+
+    #[test]
+    fn a_placed_image_of_an_open_path_uses_the_last_rasterize_mask() {
+        use craft_geom::SubPath;
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let doc = Document::new(300.0, 300.0);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let points = [Point::new(140.0, 100.0), Point::new(100.0, 120.0), Point::new(140.0, 140.0)];
+        for (background, unclipped) in [("white", false), ("transparent", false), ("transparent", true)] {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+            let mut n = Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), look);
+            n.appearance.effects = vec![effect(crate::RASTERIZE, json!({"background": background, "clippingMask": true}))];
+            if unclipped {
+                n.appearance.effects.push(effect(crate::RASTERIZE, json!({"background": background, "clippingMask": false})));
+            }
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 60})));
+
+            let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            let area = &areas.children().unwrap()[0];
+            if unclipped {
+                assert!(!area.clips());
+                continue;
+            }
+            let outline = if background == "white" {
+                area.as_ref()
+            } else {
+                assert!(area.clips());
+                area.children().unwrap()[0].as_ref()
+            };
+            let path = outline.path_data().unwrap();
+            assert!(path.is_closed(), "{background}");
+            assert_ne!(path.to_bezpath().winding(Point::new(190.0, 120.0)), 0, "{background}");
+        }
     }
 
     /// The fill that replaces a trimmed stroke keeps the stroke's opacity, blend mode, visibility and overprint.

@@ -5852,6 +5852,39 @@ fn selection_edge_raster_margin_keeps_the_parts_around_a_placed_image() {
     }
 }
 
+/// The Drop Shadow of a turned image without a background falls from its wide stroke, and with Create
+/// Clipping Mask only from what the image keeps inside the path.
+#[test]
+fn selection_edge_raster_margin_clips_the_shadow_of_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for clipping_mask in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        n.appearance.stroke_mut().unwrap().width = 40.0;
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": clipping_mask});
+        n.appearance.effects = vec![
+            effect("rasterize", raster),
+            effect("distort.transform", json!({"rotate": 45})),
+            effect("stylize.dropShadow", json!({"x": 0, "y": 100, "blur": 0})),
+        ];
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        // The shadow is around (150, 250). The path reaches 50 pt from there, and its stroke 70 pt.
+        for (at, over, what) in [
+            ((190.0, 250.0), true, "the shadow of the fill"),
+            ((210.0, 250.0), !clipping_mask, "the shadow of the stroke, beside the path"),
+            ((190.0, 290.0), !clipping_mask, "the shadow of the stroke, in the corner of the path's box"),
+            ((205.0, 305.0), false, "outside the shadow"),
+        ] {
+            assert_eq!(over_raster_margin(&c, Point::from(at)), over, "clipped {clipping_mask}: {what}");
+        }
+    }
+}
+
 /// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
 #[test]
 fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {
