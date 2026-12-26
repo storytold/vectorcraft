@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vectorcraft_color::Paint;
 
 use craft_geom::{Affine, Point, Vec2};
+use vectorcraft_doc::clipnest::Clip;
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
@@ -746,18 +747,27 @@ impl Interp<'_> {
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
-    /// are several under the same clips.
+    /// are several under the same clips. A clip at the ends of the gradient some of them are painted
+    /// with goes around the group.
     fn group_glyphs(&mut self, start: usize, text: &str) {
         let here = self.out.chain(&self.g.clips);
+        let ends = self.out.ends_clip();
         let Some(drawn) = self.out.drawn.get(start..) else { return };
-        let same = drawn.iter().all(|(c, _)| c.iter().map(|c| c.id).eq(here.iter().map(|c| c.id)));
-        if drawn.len() < 2 || !same {
+        let same = |chain: &[Arc<Clip>]| chain.iter().map(|c| c.id).eq(here.iter().map(|c| c.id));
+        let cut = |chain: &[Arc<Clip>]| chain.split_last().is_some_and(|(last, rest)| ends.as_ref().is_some_and(|c| c.id == last.id) && same(rest));
+        if drawn.len() < 2 || !drawn.iter().all(|(c, _)| same(c) || cut(c)) {
+            return;
+        }
+        let around = ends.clone().filter(|_| drawn.iter().any(|(c, _)| cut(c)));
+        // Its clip is for art in that gradient: glyphs that draw in another color too stay apart.
+        if around.is_some() && !drawn.iter().all(|(_, n)| painted_with(n, &self.g.paint)) {
             return;
         }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());
-        let clips = self.g.clips.clone();
+        let mut clips = self.g.clips.clone();
+        clips.extend(around);
         self.out.push(group, &clips);
     }
 
@@ -1134,6 +1144,8 @@ impl Interp<'_> {
         let text = &codes.text;
         let xf = self.xf();
         let (t, layout) = self.set_placed_text(text, at, vertical)?;
+        // `kshow`'s procedure can change it, and the type keeps the paint it has now.
+        let shading = self.g.shading.clone();
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let kept_widths = widths.filter(|_| kept);
         let natural = advances(text, &layout, &codes.codes, kept_widths, size);
@@ -1191,7 +1203,7 @@ impl Interp<'_> {
                         // `kshow`'s procedure can have changed the paint.
                         let bytes = paint_of_run(&t);
                         self.keep(bytes)?;
-                        if !self.push_type(t) {
+                        if !self.push_type(t, self.g.shading.clone())? {
                             self.unalloc(bytes);
                         }
                     }
@@ -1253,7 +1265,7 @@ impl Interp<'_> {
                     if kept {
                         super::file_fonts::mark(&mut t);
                     }
-                    if self.push_type(t) {
+                    if self.push_type(t, shading.clone())? {
                         pushed += 1;
                     } else {
                         self.unalloc(kept_bytes);
@@ -1269,16 +1281,30 @@ impl Interp<'_> {
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
-    /// characters are placed in the type's own space. Whether it was added.
-    fn push_type(&mut self, mut t: TextObject) -> bool {
+    /// characters are placed in the type's own space. `shading`: the graphics state's when it was
+    /// painted. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject, shading: Option<(DictRef, Affine)>) -> Res<bool> {
         let to_type = t.xf.inverse();
         if to_type.is_finite() {
             for run in &mut t.runs {
                 run.style.transform_placed_paints(to_type);
             }
         }
-        let clips = self.g.clips.clone();
-        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+        // Its glyphs can reach past the bounds of its layout.
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        let reach = t.first_style().size * a.hypot(b).max(c.hypot(d));
+        let node = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let clips = match node.visual_bounds() {
+            Some(area) => {
+                let now = std::mem::replace(&mut self.g.shading, shading);
+                let clips = self.painted_clips(area.inflate(reach, reach));
+                self.g.shading = now;
+                clips?
+            }
+            None => Some(self.g.clips.clone()),
+        };
+        let Some(clips) = clips else { return Ok(false) };
+        Ok(self.out.push(node, &clips).is_some())
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).
@@ -1543,6 +1569,24 @@ enum Draw {
     Path,
     /// Only measures it (`stringwidth`).
     No,
+}
+
+/// Is all of `n` painted with `paint`?
+fn painted_with(n: &Node, paint: &Paint) -> bool {
+    match n.children() {
+        Some(children) => children.iter().all(|c| painted_with(c, paint)),
+        // Type has its gradient placed in its own space.
+        None => match &n.kind {
+            NodeKind::Text(t) => t.runs.iter().all(|r| {
+                let mut placed = CharStyle { fill: r.style.fill.clone(), ..CharStyle::default() };
+                placed.transform_placed_paints(t.xf);
+                placed.snap_placed_paints(&CharStyle { fill: paint.clone(), ..CharStyle::default() });
+                placed.fill == *paint
+            }),
+            // An image or a mesh has colors of its own, and no items.
+            _ => !n.appearance.items.is_empty() && n.appearance.items.iter().all(|i| i.paint() == paint),
+        },
+    }
 }
 
 /// The size of type whose em `m` maps onto the document; `None` when it is out of the range type

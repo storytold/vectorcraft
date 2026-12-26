@@ -1,3 +1,4 @@
+use super::paint::Ends;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
     FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node,
@@ -130,8 +131,8 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a mesh: a fill paints it (the shading
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
-    /// The colour is a shading pattern whose shading is a gradient (`paint`): the shading, and
-    /// pattern space → the document.
+    /// The colour is a shading pattern whose shading is a gradient (`paint`) that may stop at its
+    /// ends: what tells them in the shading, and pattern space → the document.
     pub shading: Option<(DictRef, Affine)>,
     /// In a saved graphics state, the number of the `save` that saved it (`gsave` gives none).
     pub save: Option<u64>,
@@ -272,6 +273,8 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
+    /// What the shading pattern last painted with paints.
+    pub(super) ends: Option<Ends>,
     /// What is left of [`CURVE_BUDGET`].
     pub(super) curve_budget: Spare,
     /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
@@ -493,6 +496,7 @@ impl Out {
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
+            ends: None,
             curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
             listed: vec![],
@@ -674,6 +678,11 @@ impl Out {
         Some(id)
     }
 
+    /// The clip around what the current shading pattern paints ([`Interp::painted_clips`]).
+    pub fn ends_clip(&self) -> Option<Arc<Clip>> {
+        self.ends.as_ref().and_then(|e| e.clip.as_ref()).map(|(c, _)| c.clone())
+    }
+
     /// Count a paint's colour model.
     fn count(&mut self, p: &Paint) {
         match p {
@@ -801,8 +810,13 @@ impl Out {
         if path.elements().len() <= 6 && craft_geom::hit::polygon_covers_rect(&path, self.frame, 0.5) {
             return None;
         }
+        Some(self.new_clip(path, rule))
+    }
+
+    /// A new clip of `path`, one around the whole page too: art can reach past the page.
+    pub(super) fn new_clip(&mut self, path: BezPath, rule: FillRule) -> Arc<Clip> {
         self.next_clip += 1;
-        Some(Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) }))
+        Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) })
     }
 }
 
