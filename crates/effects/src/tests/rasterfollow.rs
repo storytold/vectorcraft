@@ -1205,6 +1205,8 @@ fn the_moved_image_of_a_stroke_is_marked_when_an_effect_cuts_to_its_outline() {
         // A Transform effect that leaves the art where it is moves no image.
         (vec![rasterize(json!({})), transform(json!({"rotate": 30, "objects": false})), feather()], true, true),
         (vec![rasterize(json!({})), transform(json!({})), feather()], true, true),
+        // One before a geometry effect moves the art, not an image.
+        (vec![rasterize(json!({})), turn(), fx("distort.roughen", json!({})), rasterize(json!({"clippingMask": true}))], true, true),
     ];
     for (own, moves, cuts) in cases {
         for stroke in [true, false] {

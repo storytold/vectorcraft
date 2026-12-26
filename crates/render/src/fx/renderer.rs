@@ -1034,7 +1034,7 @@ impl Renderer {
         self.fx_placed = None;
         let kept = placement.as_deref();
         let slot = self.fx_place << PLACEMENT_SLOT_SHIFT;
-        let stroke = (effects::cuts_to_stroke(n) && cuts_to_outline(&rfx)).then(|| self.stroke_cut(f, paints, g)).flatten();
+        let stroke = (effects::cuts_to_stroke(n) && cuts_to_outline(&rfx)).then(|| self.stroke_cut(f, n, paints, g)).flatten();
         let content = Content {
             node: n,
             owner: None,

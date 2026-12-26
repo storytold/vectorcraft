@@ -2098,15 +2098,26 @@ impl Renderer {
 
     /// What the raster effects of the one stroke of `n`, drawn as effects of `n` on its geometry `g`
     /// ([`effects::cuts_to_stroke`]), cut to: the outline of the stroke or of its brush art, and whether
-    /// that art can leave parts of the outline clear ([`Content::loose`]). `None` when `n` paints no
-    /// stroke.
-    pub(super) fn stroke_cut(&mut self, f: &Frame, n: &Node, g: &BezPath) -> Option<(Arc<BezPath>, bool)> {
-        let item = n.appearance.items.iter().find(|i| !i.is_fill())?;
-        if let Some(brushed) = self.item_brush_area(f, n, item, item, g, true).and_then(|art| art.outline) {
+    /// that art can leave parts of the outline clear ([`Content::loose`]). `None` when `n`, with the
+    /// fills and strokes it paints in `paints`, paints no stroke. The places of a stage drawn one after
+    /// another at the same size share the outline of its line.
+    pub(super) fn stroke_cut(&mut self, f: &Frame, n: &Node, paints: &Node, g: &BezPath) -> Option<(Arc<BezPath>, bool)> {
+        let item = paints.appearance.items.iter().find(|i| !i.is_fill())?;
+        if let Some(brushed) = self.item_brush_area(f, paints, item, item, g, true).and_then(|art| art.outline) {
             return Some(brushed);
         }
         let AppearanceItem::Stroke(st) = item else { return None };
-        Some((Arc::new(stroke_silhouette(f, st, g)), false))
+        let places = self.fx_places.as_ref().filter(|p| std::ptr::eq(&*p.stage, n));
+        if let Some((px, outline)) = places.and_then(|p| p.stroke.borrow().clone())
+            && (px - f.px).abs() <= f.px * 1e-9
+        {
+            return Some((outline, false));
+        }
+        let outline = Arc::new(stroke_silhouette(f, st, g));
+        if let Some(places) = places {
+            places.stroke.replace(Some((f.px, outline.clone())));
+        }
+        Some((outline, false))
     }
 
     /// Where the brush art that `item`, drawn for the item `source` of `n`, paints along `ig`

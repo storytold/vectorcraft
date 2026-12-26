@@ -1014,9 +1014,12 @@ fn within_image_limits(effects: &[Effect], moves_art: &[usize], seed: u64) -> Ve
 }
 
 /// The index of the first Transform effect of `effects`, those of a fill or stroke of the object `seed`
-/// names, that moves or copies the image of a Rasterize effect before it ([`image_steps`]).
+/// names, that moves or copies the image of a Rasterize effect before it ([`image_steps`]). One before
+/// an effect that reshapes the art moves the art instead.
 pub(crate) fn first_image_move(effects: &[Effect], seed: u64) -> Option<usize> {
-    image_steps(effects, &[], seed)?.into_iter().find_map(|(i, step)| matches!(step, ImageStep::Move(_)).then_some(i))
+    let steps = image_steps(effects, &[], seed)?;
+    let reshaped = steps.iter().rposition(|(_, step)| matches!(step, ImageStep::Other)).map_or(0, |last| last + 1);
+    steps[reshaped..].iter().find_map(|(i, step)| matches!(step, ImageStep::Move(_)).then_some(*i))
 }
 
 /// Is `e` a visible Transform effect, which can move the image of a Rasterize effect before it?
