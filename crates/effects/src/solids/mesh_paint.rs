@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Point, Rect};
 use vectorcraft_doc::color::{BlendMode, ContourGradient, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_three_d::Mesh;
 
 use super::{Profile, is_container};
 use crate::reshape::is_similarity;
@@ -219,6 +220,10 @@ pub struct MeshPaint {
     /// across a stroke: a path with one opaque fill or stroke. The solid takes the colors that this
     /// art draws.
     pub traced: Option<Arc<Node>>,
+    /// The area of the art that the paint covers, as an opaque path, on a side that shows its graphics
+    /// laid out flat ([`super::MeshGraphics::unrolled`]). `None` for other meshes, and with
+    /// [`Self::traced`] art, which has the outline itself.
+    pub area: Option<Arc<Node>>,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
     /// The opacity of the fill or stroke, without the gradient's own or the object's.
@@ -228,18 +233,21 @@ pub struct MeshPaint {
 }
 
 impl MeshPaint {
-    /// The paint of `item`, a fill or stroke of `shape`, at `opacity`, for a mesh whose corners show
-    /// `art`. `traced` is the art whose outline its gradient follows ([`Self::outline_art`]). `None`
-    /// for a solid color, a gradient without stops, a gradient that follows an outline without such
-    /// art, a paint without a place after the effects before the 3D effect
-    /// ([`Profile::in_one_color`]), and art without bounds: those solids take one color
-    /// ([`super::SolidMesh::color`]).
+    /// The paint of `item`, a fill or stroke of `shape`, at `opacity`, for `mesh`. `art` gives the point
+    /// of the art that each corner of a mesh of the solid shows. `traced` is the art whose outline its
+    /// gradient follows ([`Self::outline_art`]). `None` for a solid color, a gradient without stops, a
+    /// gradient that follows an outline without such art, a paint without a place after the effects
+    /// before the 3D effect ([`Profile::in_one_color`]), and art without bounds: those solids take one
+    /// color ([`super::SolidMesh::color`]). `area` caches the paint's outline across the unrolled meshes
+    /// of this item.
     pub(crate) fn of(
         item: &AppearanceItem,
         shape: &Profile,
         traced: Option<&Arc<Node>>,
+        area: Option<&mut Option<Arc<Node>>>,
         opacity: f32,
-        art: impl FnOnce() -> Vec<Point>,
+        mesh: &Mesh,
+        art: impl Fn(&Mesh) -> Vec<Point>,
     ) -> Option<Self> {
         if shape.in_one_color().takes(item.paint()) {
             return None;
@@ -262,7 +270,8 @@ impl MeshPaint {
             }
             _ => return None,
         };
-        Some(Self { paint, fit, traced: traced.cloned(), art: art(), opacity, object: 1.0 })
+        let area = area.filter(|_| traced.is_none()).map(|area| area.get_or_insert_with(|| super::paint_area(shape, item)).clone());
+        Some(Self { paint, fit, traced: traced.cloned(), area, art: art(mesh), opacity, object: 1.0 })
     }
 
     /// The art whose outline the gradient of `item`, a fill or stroke of `shape`, follows

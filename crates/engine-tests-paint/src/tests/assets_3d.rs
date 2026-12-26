@@ -794,25 +794,6 @@ fn a_revolved_gradient_runs_along_its_profile() {
     assert!(is_red(ends[0]) && is_blue(ends[1]) || is_blue(ends[0]) && is_red(ends[1]), "{ends:?}");
 }
 
-/// Fill the object of 3D asset `asset` with a pattern of tiles 40 pt wide, red in their left half.
-fn fill_with_bars(s: &mut Session, asset: u64) {
-    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
-    s.edit("Pattern", |d, _| {
-        let bar = vectorcraft_doc::Node::path(
-            d.alloc_id(),
-            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 40.0)),
-            vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
-        );
-        d.patterns.push(vectorcraft_doc::PatternDef {
-            tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
-            ..vectorcraft_doc::PatternDef::new("Bars", vec![std::sync::Arc::new(bar)])
-        });
-        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Bars"));
-        Ok(())
-    })
-    .unwrap();
-}
-
 #[test]
 fn a_patterns_gaps_are_clear_in_the_picture_of_every_format() {
     for format in ["usda", "gltf", "obj"] {

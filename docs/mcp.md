@@ -22003,10 +22003,10 @@ contour gradient is too complex to draw. The outlines that these gradients follo
 one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
-exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
+exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
-stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+stretched or sheared type is exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
@@ -22022,7 +22022,8 @@ applies to the side and its graphics together too. glTF embeds the PNG as a data
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. A side, wall or bevel with a
+gradient or pattern under its graphics or mapped art has a texture of its own. Different assets share none: each
 asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
 textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
@@ -22030,8 +22031,19 @@ files. The maps of library surfaces do not count toward these limits: each asset
 its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
-says so. Graphics on Revolve's side are a texture
-of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
+says so. A gradient or pattern under the graphics or the mapped art of a side is first drawn flat and then laid out on the
+side's triangles. When the art has a separate outline for the paint, that outline is drawn over the flat paint's pixels to
+mark coverage. The flat paint, its outline picture and the laid-out paint all count toward the gradient and pattern half
+of the pixel limit. For a gradient with transparent stops or freeform points, both the original and opaque versions of
+the flat and laid-out paint count. The outline picture counts once. The encoded picture of such a side, its graphics
+included, counts toward the gradient and pattern half of the byte limit. Laying out takes at most 67,108,864 steps in one
+export, about one for each pixel that a triangle covers (VectorCraft's own value). Past either limit, or
+when that keeps the graphics or library materials from being refused, the graphics lie over the side's one color, and
+`warnings` says so. A gradient or pattern under the graphics of a flat face is part of that face's picture: its pixels
+and bytes count as those of graphics do, and these limits do not turn it into one color. The limit on outlines given
+above still applies to it.
+Graphics on Revolve's side are a texture of the side unrolled as the canvas lays it out (around the axis, the angle
+times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
@@ -22039,15 +22051,15 @@ canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those wal
 in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
 has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
 go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
-its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its caps and the other solids stay plain, or carry the graphics of their own caps. Under the graphics of a side, its
+gradient or pattern lies as it does on a side without graphics: every point of the side shows the point of the art it is
+made from. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
 The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
 or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
 texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
 In glTF, USDA and USDZ the material shows the texture from both sides. As on
-the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
-wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
-gray for a pattern. These rules are VectorCraft's own:
+the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. These rules are VectorCraft's own:
 
 - The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
 - With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
@@ -22087,8 +22099,8 @@ surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
-drawn for different colors or factors included. An export past these limits that drew gradients or patterns without
-graphics is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
+drawn for different colors or factors included. An export past these limits that drew gradients or patterns
+is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
 past these limits is refused.
 `material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
 applied copy, and a deleted entry cannot be exported by name.

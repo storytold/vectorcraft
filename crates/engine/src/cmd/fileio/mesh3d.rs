@@ -15,7 +15,8 @@
 //! A gradient or pattern of a solid ([`textures`]) is a PNG picture of the art the solid is built
 //! from, flat and unshaded, which its mesh shows through texture coordinates and a material of its
 //! own. The graphics mapped onto a face are a picture of that face: its paint with the graphics
-//! drawn over it, on the face's own mesh. A symbol that Map Art maps onto a surface of a 3D
+//! drawn over it, on the face's own mesh. The picture of a side is the side laid out flat, with its
+//! paint where it lies on the side ([`unrolled`]). A symbol that Map Art maps onto a surface of a 3D
 //! (Classic) object is drawn the same way. glTF embeds each PNG as a data URI, USDZ stores it
 //! after the layer, and OBJ and USDA name PNG files written beside them (`<name>-texture-1.png`…).
 //!
@@ -39,7 +40,9 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKi
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach, rendered};
 
 mod library_materials;
+mod unrolled;
 pub(crate) use library_materials::LibrarySurfaces;
+use unrolled::{Layout, MAX_STEPS};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
@@ -583,10 +586,13 @@ fn reaches(art: &Node, corners: &[Point], triangles: &[[u32; 3]], steps: &mut u6
 /// paint with its graphics drawn over it, flat and unshaded
 /// ([`vectorcraft_render::effects::mesh_graphics_art`]), over the bounds of the art points of its
 /// corners, `size` pixels along the longer side. Parts with the same paint,
-/// opacities, bounds and graphics on their face, whose symbols were read alike, share one picture.
+/// opacities, bounds and graphics on their face, whose symbols were read alike, share one picture. On
+/// a side unrolled the paint is laid out as the side is ([`Layout`]), and the side has a picture of
+/// its own.
 /// `budget` counts what the pictures take, and every call of one export shares it
 /// ([`TextureBudget`]): an error when the graphics pass it, while a part with a gradient or pattern
-/// alone goes without a picture, and is written in its one color ([`SolidMesh::color`]).
+/// alone goes without a picture, and is written in its one color ([`SolidMesh::color`]), which a side
+/// has under its graphics when its paint passes it.
 /// A symbol that Map Art maps onto the part ([`MeshGraphics::map`]) is drawn and counted as graphics
 /// are.
 /// The pictures read their symbols through `reads`, which every call of one export shares too
@@ -601,6 +607,10 @@ pub(crate) fn textures<'a>(
 ) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
     let mut drawn: Vec<Drawn> = vec![];
+    // The triangles that dividing the facets under Map Art may still add to the parts, and the parts
+    // whose own are not taken from them yet. They are counted when a later part has paint to lay out.
+    let mut spare = vectorcraft_render::effects::mapped_spare(parts);
+    let mut undivided: Vec<&SolidMesh> = vec![];
     let mut out = vec![];
     for part in parts {
         cancel::check().map_err(|e| e.to_string())?;
@@ -616,17 +626,23 @@ pub(crate) fn textures<'a>(
             continue;
         }
         let (mut g, mut paint) = (part.graphics.as_ref(), part.paint.as_ref().filter(|p| shows(doc, &p.paint)));
-        // The picture of a side unrolled has no place for paint that lies in the art's plane: a side
-        // that shows graphics takes its one color under them, and one that shows none its paint.
+        // A side that shows none of its graphics takes the picture of its paint alone, flat as the art.
         if let (Some(on), true) = (g.filter(|g| g.unrolled), paint.is_some()) {
             let art = vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, on), NodeId(0), on)?;
-            if art.is_some_and(|art| reaches(&art, &on.art, &part.mesh.triangles, &mut 0)) {
-                paint = None;
-                budget.averaged = true;
-            } else {
+            if art.is_none_or(|art| !reaches(&art, &on.art, &part.mesh.triangles, &mut 0)) {
                 g = None;
             }
         }
+        // Where a side's paint lies on it. Only this needs the facets that the export divides.
+        let under = g.zip(paint).filter(|(g, _)| g.unrolled);
+        let mut left = None;
+        let facets = under.filter(|(g, _)| mapped(g).is_some() && !budget.colors_only).and_then(|(_, p)| {
+            for part in std::mem::take(&mut undivided) {
+                vectorcraft_render::effects::spend_mapped(part, &mut spare);
+            }
+            vectorcraft_render::effects::mapped_facets(part, &p.art, left.insert(spare))
+        });
+        let mut layout = under.map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets));
         budget.averaged |= part.averaged;
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),
@@ -640,6 +656,10 @@ pub(crate) fn textures<'a>(
         let scale = f64::from(size) / frame.width().max(frame.height());
         let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
         let (w, h) = (fit(frame.width()), fit(frame.height()));
+        // Past the limits a side has one color under its graphics, and equal sides share a picture.
+        if layout.as_ref().is_some_and(|l| !l.take(budget, (frame, scale), (w, h))) {
+            (layout, paint) = (None, None);
+        }
         // Every face reads its symbols through its effect's reader, a face whose picture was drawn
         // already included, so the effect's faces stay within one work limit.
         let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
@@ -649,7 +669,18 @@ pub(crate) fn textures<'a>(
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
-        let paint = paint.map(|p| (&p.paint, p.fit, p.traced.as_ref()));
+        let mut paint = paint.map(|p| (&p.paint, p.fit, p.traced.as_ref()));
+        let mut art_of = |g: &MeshGraphics| vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g);
+        // A side's paint lies on it alone, so its picture is its own. Past the bytes that gradients and
+        // patterns share, the side has one color too.
+        let (mut laid, mut placed) = (None, None);
+        if let (Some(layout), Some(g)) = (layout, g) {
+            let art = art_of(g)?;
+            laid = face_picture(doc, &mut renderer, budget, (colors, paint, Some(layout), map_art), art.clone(), (frame, scale), (w, h))?;
+            if laid.is_none() {
+                (paint, placed) = (None, Some(art));
+            }
+        }
         let same = |d: &&Drawn| {
             d.colors == colors
                 && d.frame == frame
@@ -659,20 +690,27 @@ pub(crate) fn textures<'a>(
                 && d.graphics.iter().eq(on_face.iter().copied())
                 && d.paint.as_ref().map(|(p, fit, traced)| (p, *fit, traced.as_ref())) == paint
         };
-        let png = match drawn.iter().find(same) {
-            Some(d) => d.picture.clone(),
-            None => {
-                let art = match g {
-                    Some(g) => vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)?,
-                    None => None,
-                };
-                let made = face_picture(doc, &mut renderer, budget, (colors, paint, map_art), art, (frame, scale), (w, h))?;
-                let graphics = on_face.into_iter().cloned().collect();
-                let paint = paint.map(|(p, fit, traced)| (p.clone(), fit, traced.cloned()));
-                drawn.push(Drawn { colors, paint, frame, center, graphics, map, read, picture: made.clone() });
-                made
-            }
+        let png = if laid.is_some() {
+            laid
+        } else if let Some(d) = drawn.iter().find(same) {
+            d.picture.clone()
+        } else {
+            let art = match (placed, g) {
+                (Some(art), _) => art,
+                (None, Some(g)) => art_of(g)?,
+                (None, None) => None,
+            };
+            let made = face_picture(doc, &mut renderer, budget, (colors, paint, None, map_art), art, (frame, scale), (w, h))?;
+            let graphics = on_face.into_iter().cloned().collect();
+            let paint = paint.map(|(p, fit, traced)| (p.clone(), fit, traced.cloned()));
+            drawn.push(Drawn { colors, paint, frame, center, graphics, map, read, picture: made.clone() });
+            made
         };
+        match left {
+            Some(left) if png.is_some() => spare = left,
+            None if png.is_some() && map_art => undivided.push(part),
+            _ => {}
+        }
         let art = g.map(|g| &g.art).or(part.paint.as_ref().map(|p| &p.art));
         out.push(png.zip(art).map(|((png, opacity), art)| {
             let uv = art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
@@ -685,18 +723,21 @@ pub(crate) fn textures<'a>(
 /// The picture of one face for [`textures`]: `art`, the graphics on it, drawn over its paint, or over
 /// its color without one ([`picture`]). `None` when it has neither art nor paint, when the picture of
 /// a paint alone passes the limits, and when no outline places its gradient: the face takes its one
-/// color. An error when the graphics pass the limits. The first picture makes `renderer`.
+/// color. An error when the graphics pass the limits. On a side unrolled `layout` places the paint
+/// ([`Layout::pixels`]), for which the caller made room in `budget`. The bytes of that picture count
+/// as those of a paint alone, and past them it is `None` too: the caller draws the art over the side's
+/// color. The first picture makes `renderer`.
 fn face_picture(
     doc: &Document,
     renderer: &mut Option<vectorcraft_render::Renderer>,
     budget: &mut TextureBudget,
-    (colors, paint, covers): (([f32; 4], f32, f32), Option<FacePaint>, bool),
+    (mut colors, paint, layout, covers): (FaceColors, Option<FacePaint>, Option<Layout>, bool),
     art: Option<Node>,
     (frame, scale): (Rect, f64),
     (w, h): (u32, u32),
 ) -> Result<Option<Picture>, String> {
     let (graphics, size) = (art.is_some(), w.max(h));
-    let paint = paint.filter(|(.., traced)| traced.is_none_or(|art| budget.trace(art, scale)));
+    let paint = paint.filter(|(.., traced)| layout.is_some() || traced.is_none_or(|art| budget.trace(art, scale)));
     if !graphics && paint.is_none() {
         return Ok(None);
     }
@@ -707,15 +748,29 @@ fn face_picture(
         return Ok(None);
     }
     let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-    let ground = match paint {
-        Some((_, _, Some(traced))) => {
+    // Whether the picture holds a paint laid out on a side.
+    let mut laid = false;
+    let ground = match (paint, layout) {
+        (Some(_), Some(layout)) => {
+            let pixels = layout.pixels(doc, renderer, (frame, scale), (w, h));
+            cancel::check().map_err(|e| e.to_string())?;
+            budget.averaged |= pixels.is_none();
+            laid = pixels.is_some();
+            if laid {
+                // With Map Art, the side's opacity holds the average of its gradient's stops, which the
+                // pixels have themselves.
+                (colors.1, colors.2) = (1.0, layout.opacity());
+            }
+            pixels.map_or(Ground::Color, Ground::Traced)
+        }
+        (Some((_, _, Some(traced))), None) => {
             let pixels = traced_pixels(doc, renderer, traced, (frame, scale), (w, h));
             cancel::check().map_err(|e| e.to_string())?;
             budget.averaged |= pixels.is_none();
             pixels.map_or(Ground::Color, Ground::Traced)
         }
-        Some((paint, fit, None)) => Ground::Fitted((paint, fit)),
-        None => Ground::Color,
+        (Some((paint, fit, None)), None) => Ground::Fitted((paint, fit)),
+        (None, _) => Ground::Color,
     };
     if !graphics && matches!(ground, Ground::Color) {
         return Ok(None);
@@ -723,8 +778,14 @@ fn face_picture(
     let (png, opacity) = picture(doc, renderer, (colors, ground, covers), art, (frame, scale), (w, h))?;
     cancel::check().map_err(|e| e.to_string())?;
     let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
-    if budget.keep(bytes, graphics) {
+    if budget.keep(bytes, graphics && !laid) {
         return Ok(Some((png, opacity)));
+    }
+    if laid && graphics {
+        // The picture in one color takes its place. The side laid out counted at least these pixels
+        // toward the half for gradients and patterns, which bounds the pictures drawn again.
+        budget.pixels -= u64::from(w) * u64::from(h);
+        return Ok(None);
     }
     if graphics {
         let most = library_materials::MAX_IMAGE_BYTES >> 20;
@@ -743,49 +804,53 @@ const TRACED_LINES: usize = 64;
 
 /// What the pictures of one export take so far ([`textures`]): the pixels drawn, and the bytes of
 /// the PNG files kept, opacity maps included in every format. The pictures of gradients and patterns
-/// without graphics take at most half of each limit, and an export whose graphics or library
-/// materials then pass a limit is made again without them ([`TextureBudget::export`]).
+/// without graphics, what lays them out under a side's graphics ([`Layout::pixels`]) and the files of
+/// those sides take at most half of each limit, and an export whose graphics or library materials then
+/// pass a limit is made again without them ([`TextureBudget::export`]).
 #[derive(Debug, Default)]
 pub(crate) struct TextureBudget {
     /// The pixels drawn for every picture.
     pub pixels: u64,
     /// The bytes of every PNG kept.
     pub bytes: usize,
-    /// The pixels and bytes of the pictures without graphics.
+    /// The pixels and bytes of the pictures without graphics, the pixels that lay gradients and
+    /// patterns out under a side's graphics, and the bytes of the pictures of those sides.
     pub painted: (u64, usize),
     /// The lines of the outlines that the gradients drawn follow ([`MeshPaint::traced`]).
     pub lines: usize,
+    /// The steps of laying gradients and patterns out under a side's graphics.
+    pub steps: u64,
     /// A gradient or pattern went without a picture past the limits.
     pub plain: bool,
-    /// A gradient or pattern has no place on its solid, or lies under a side's graphics, and is one
-    /// color ([`SolidMesh::averaged`]).
+    /// A gradient or pattern has no place on its solid, and is one color ([`SolidMesh::averaged`]).
     pub averaged: bool,
     /// Graphics went without a picture on a part with a library surface, which shows its own maps.
     pub covered: bool,
     /// Art that Map Art maps onto an object was left out past its drawing limits
     /// ([`vectorcraft_render::effects::three_d_meshes_to_export`]).
     pub unmapped: bool,
-    /// No gradient or pattern without graphics gets a picture.
+    /// No gradient or pattern without graphics gets a picture, and none is laid out under a side's.
     pub colors_only: bool,
 }
 
 impl TextureBudget {
     /// An export made by `make` with a budget of its own, and that budget as the export leaves it.
     /// The pictures of gradients and patterns never keep an export from being made: when it fails
-    /// after drawing some, it is made again with those solids in one color, unless it was canceled.
+    /// after drawing some or passing a limit with one, it is made again with those solids in one color,
+    /// where equal sides share a picture, unless it was canceled.
     pub fn export<T, E>(mut make: impl FnMut(&mut Self) -> Result<T, E>) -> Result<(T, Self), E> {
         let mut budget = Self::default();
         let mut made = make(&mut budget);
-        if made.is_err() && budget.painted.0 > 0 && !cancel::is_cancelled() {
+        if made.is_err() && (budget.painted.0 > 0 || budget.plain) && !cancel::is_cancelled() {
             budget = Self { colors_only: true, ..Self::default() };
             made = make(&mut budget);
         }
         made.map(|made| (made, budget))
     }
 
-    /// Take the lines of the outline of `art`, which a gradient follows ([`MeshPaint::traced`]), drawn
-    /// at `scale` pixels a point: a gradient along or across a stroke is drawn in slices, one or more
-    /// for each. False, taking none, past [`MAX_TRACED_LINES`], as soon as the count passes it.
+    /// Take the lines of the outline of `art` drawn at `scale` pixels a point. A gradient along or
+    /// across a stroke is drawn in slices, one or more for each line. False, taking none, past
+    /// [`MAX_TRACED_LINES`], as soon as the count passes it.
     fn trace(&mut self, art: &Node, scale: f64) -> bool {
         let steps = match art.appearance.items.first() {
             Some(AppearanceItem::Stroke(s)) => s.profile.as_ref().map_or(0, |p| p.points.len()),
@@ -812,6 +877,18 @@ impl TextureBudget {
         true
     }
 
+    /// Return the steps left for laying a paint out on a side ([`Layout::take`]). If the pixels or
+    /// minimum steps do not fit, or the export uses only colors, record `plain` and return `None`.
+    /// These pixels count only toward the share for gradients and patterns.
+    fn lay_room(&mut self, pixels: u64, min_steps: u64) -> Option<u64> {
+        let painted = self.painted.0.saturating_add(pixels);
+        if self.colors_only || painted > MAX_TEXTURE_PIXELS / 2 || self.steps.saturating_add(min_steps) > MAX_STEPS {
+            self.plain = true;
+            return None;
+        }
+        Some(MAX_STEPS - self.steps)
+    }
+
     /// Take `pixels` for a picture, with `graphics` or without; false, taking none, past the limit.
     fn draw(&mut self, pixels: u64, graphics: bool) -> bool {
         let (all, painted) = (self.pixels.saturating_add(pixels), self.painted.0.saturating_add(pixels));
@@ -826,7 +903,8 @@ impl TextureBudget {
         true
     }
 
-    /// Take `bytes` for the PNG files of a picture, as [`TextureBudget::draw`] takes its pixels.
+    /// Take `bytes` for the PNG files of a picture, as [`TextureBudget::draw`] takes its pixels. A side's
+    /// picture with a gradient or pattern laid out under its graphics counts as one without `graphics`.
     fn keep(&mut self, bytes: usize, graphics: bool) -> bool {
         let limit = library_materials::MAX_IMAGE_BYTES;
         let (all, painted) = (self.bytes.saturating_add(bytes), self.painted.1.saturating_add(bytes));
@@ -932,10 +1010,12 @@ fn paint_frame(p: &MeshPaint) -> Option<Rect> {
     })
 }
 
+/// The color of a part, the opacity of its face and the opacity of its object.
+type FaceColors = ([f32; 4], f32, f32);
+
 /// A picture [`textures`] drew, and what it was drawn from.
 struct Drawn {
-    /// The part's color, the opacity of its face and the opacity of its object.
-    colors: ([f32; 4], f32, f32),
+    colors: FaceColors,
     /// The gradient or pattern drawn in place of the color, the box it fits ([`MeshPaint::fit`]), and
     /// the art whose outline it follows ([`MeshPaint::traced`]).
     paint: Option<(Paint, Option<Rect>, Option<Arc<Node>>)>,
@@ -965,15 +1045,16 @@ enum Ground<'a> {
     Color,
     /// A pattern, or a gradient placed on a box.
     Fitted(FittedPaint<'a>),
-    /// A gradient that follows an outline.
+    /// A gradient that follows an outline, or a paint laid out on a side unrolled.
     Traced(TracedPixels),
 }
 
 /// The pixels a picture draws past each side of its frame, so that its edge pixels are covered.
 const MARGIN: u32 = 2;
 
-/// A gradient that follows the outline of some art ([`MeshPaint::traced`]) in every pixel of a
-/// picture and of [`MARGIN`] more on each side, premultiplied.
+/// A gradient that follows the outline of some art ([`MeshPaint::traced`]), or a paint laid out on a
+/// side unrolled ([`Layout::pixels`]), in every pixel of a picture and of [`MARGIN`] more on each side,
+/// premultiplied.
 struct TracedPixels {
     shown: vectorcraft_render::Rendered,
     /// The same without the opacity of the gradient's stops, when some are transparent.

@@ -32,8 +32,7 @@ const MAX_ADDED: usize = 65_536;
 /// paint, whose places follow the facet's positions. At most 65,536 triangles are added, and none past the 2,000,000 of one
 /// asset: the facets are divided less where that runs short.
 pub fn divide_mapped<'a>(parts: &mut [SolidMesh], uvs: impl IntoIterator<Item = Option<&'a mut Vec<[f64; 2]>>>) {
-    let total: usize = parts.iter().map(|p| p.mesh.triangles.len()).sum();
-    let mut spare = MAX_MESH_TRIANGLES.saturating_sub(total).min(MAX_ADDED);
+    let mut spare = mapped_spare(parts);
     for (part, uv) in parts.iter_mut().zip(uvs) {
         let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && g.face == PlanarFace::Side) else { continue };
         let Some(uv) = uv else { continue };
@@ -41,6 +40,46 @@ pub fn divide_mapped<'a>(parts: &mut [SolidMesh], uvs: impl IntoIterator<Item = 
             (part.mesh, g.art, *uv) = (mesh, art, places);
         }
     }
+}
+
+/// How many triangles [`divide_mapped`] may add to `parts`, the meshes of one 3D asset.
+pub fn mapped_spare(parts: &[SolidMesh]) -> usize {
+    let total: usize = parts.iter().map(|p| p.mesh.triangles.len()).sum();
+    MAX_MESH_TRIANGLES.saturating_sub(total).min(MAX_ADDED)
+}
+
+/// Triangles, and for each of their corners its point of the surface laid out flat and the point of the
+/// art it is made from.
+pub type MappedFacets = (Vec<[u32; 3]>, Vec<Point>, Vec<Point>);
+
+/// The facets of `part` as [`divide_mapped`] divides them. `art` holds a point of the art for each
+/// position of the part. A point moves with its position, so a cell's corner has the one of its place on
+/// the facet. `spare` holds how many triangles may still be added: [`mapped_spare`] for the first part of
+/// an asset, and what one part that shows its Map Art leaves for the next. `None` for a part without Map
+/// Art on a wall or a bevel, and for one whose facets stay whole.
+pub fn mapped_facets(part: &SolidMesh, art: &[Point], spare: &mut usize) -> Option<MappedFacets> {
+    let flat = mapped_side(part)?;
+    if art.len() != part.mesh.positions.len() {
+        return None;
+    }
+    // The texture coordinates of a corner move with its position too.
+    let mesh = Mesh { uvs: art.iter().map(|p| [p.x, p.y]).collect(), ..part.mesh.clone() };
+    let (mesh, on, _) = divided(&mesh, flat, &mesh.uvs, spare)?;
+    Some((mesh.triangles, on, mesh.uvs.into_iter().map(|[x, y]| Point::new(x, y)).collect()))
+}
+
+/// Take from `spare` the triangles that [`divide_mapped`] adds to `part`, which shows its Map Art,
+/// without dividing its facets.
+pub fn spend_mapped(part: &SolidMesh, spare: &mut usize) {
+    if let Some(flat) = mapped_side(part).filter(|flat| flat.len() == part.mesh.positions.len()) {
+        // The number of cells does not depend on the places.
+        let _ = cells(&Source { mesh: &part.mesh, art: flat, places: &vec![[0.0; 2]; flat.len()] }, spare);
+    }
+}
+
+/// The points of the flat surface of `part`, when it is a wall or a bevel with Map Art.
+fn mapped_side(part: &SolidMesh) -> Option<&[Point]> {
+    part.graphics.as_ref().filter(|g| g.map.is_some() && g.face == PlanarFace::Side).map(|g| g.art.as_slice())
 }
 
 /// A corner of a facet: its position, normal, texture coordinates, point of the flat surface and place
@@ -73,23 +112,7 @@ pub(super) fn divided(mesh: &Mesh, art: &[Point], places: &[[f64; 2]], spare: &m
         return None;
     }
     let source = Source { mesh, art, places };
-    let mut quads = vec![];
-    let mut k = 0;
-    while k < mesh.triangles.len() {
-        let quad = source.quad(k);
-        k += if quad.is_some() { 2 } else { 1 };
-        quads.push(quad);
-    }
-    let count = quads.iter().flatten().count();
-    let (mut across, mut along) = quads.iter().flatten().map(Quad::cuts).fold((1, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
-    let added = |across: usize, along: usize| count.saturating_mul(2 * (across * along - 1));
-    while added(across, along) > *spare {
-        if across > along { across = across.div_ceil(2) } else { along = along.div_ceil(2) }
-    }
-    if (across, along) == (1, 1) {
-        return None;
-    }
-    *spare -= added(across, along);
+    let (quads, across, along) = cells(&source, spare)?;
     let (mut out, mut points, mut pictured) = (Mesh::default(), vec![], vec![]);
     let mut k = 0;
     for quad in quads {
@@ -123,6 +146,30 @@ pub(super) fn divided(mesh: &Mesh, art: &[Point], places: &[[f64; 2]], spare: &m
         }
     }
     Some((out, points, pictured))
+}
+
+/// The facets of `source` in order, `None` for a triangle that is not half of one, and the cells each
+/// facet is divided into along its edges and across them, whose triangles are taken from `spare`. `None`
+/// when the facets stay whole.
+fn cells(source: &Source, spare: &mut usize) -> Option<(Vec<Option<Quad>>, usize, usize)> {
+    let mut quads = vec![];
+    let mut k = 0;
+    while k < source.mesh.triangles.len() {
+        let quad = source.quad(k);
+        k += if quad.is_some() { 2 } else { 1 };
+        quads.push(quad);
+    }
+    let count = quads.iter().flatten().count();
+    let (mut across, mut along) = quads.iter().flatten().map(Quad::cuts).fold((1, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+    let added = |across: usize, along: usize| count.saturating_mul(2 * (across * along - 1));
+    while added(across, along) > *spare {
+        if across > along { across = across.div_ceil(2) } else { along = along.div_ceil(2) }
+    }
+    if (across, along) == (1, 1) {
+        return None;
+    }
+    *spare -= added(across, along);
+    Some((quads, across, along))
 }
 
 /// A mesh with the point of the flat surface and the place in the picture of each position.

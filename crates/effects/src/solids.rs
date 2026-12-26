@@ -55,7 +55,7 @@ pub mod rendered;
 pub(crate) mod material;
 pub use material::MATERIAL;
 mod map_cells;
-pub use map_cells::divide_mapped;
+pub use map_cells::{MappedFacets, divide_mapped, mapped_facets, mapped_spare, spend_mapped};
 mod material_textures;
 mod mesh_paint;
 pub use mesh_paint::MeshPaint;
@@ -1134,6 +1134,17 @@ fn region(path: &PathData, rule: FillRule, item: &AppearanceItem) -> (PathData, 
         AppearanceItem::Stroke(s) if s.width > 0.0 && s.width.is_finite() => (crate::stroke::outline_region(path, rule, s), FillRule::EvenOdd),
         _ => (path.clone(), rule),
     }
+}
+
+/// An opaque path covering the region the item's paint occupies on the flat art.
+fn paint_area(shape: &Profile, item: &AppearanceItem) -> Arc<Node> {
+    let (path, fill_rule) = region(&shape.path, shape.rule, item);
+    let white = Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 1.0, 1.0));
+    let mut area = Node::path(NodeId(0), path, Appearance::basic(white, Paint::None, 0.0));
+    if let NodeKind::Path { rule, .. } = &mut area.kind {
+        *rule = fill_rule;
+    }
+    Arc::new(area)
 }
 
 /// One part of [`solid_parts`]: a fill or stroke, its shape's opacity, the region it paints and its
@@ -3500,8 +3511,8 @@ pub struct SolidMesh {
     /// for a pattern.
     pub color: [f32; 4],
     /// The gradient or pattern the mesh is painted with, over the art it is built from; `None` for
-    /// a solid color or a library surface. A side that shows graphics takes one color instead
-    /// ([`MeshGraphics::unrolled`]).
+    /// a solid color or a library surface. On a side with graphics its points are of the art's plane,
+    /// and those of the graphics are of the side unrolled ([`MeshGraphics::unrolled`]).
     pub paint: Option<MeshPaint>,
     /// Is the mesh painted with a gradient or pattern that it shows as its [`Self::color`] because
     /// it has no place on the mesh ([`MeshPaint`])?
@@ -3810,11 +3821,15 @@ fn meshes_for(
             (LaidMesh::Side(mesh), _) => split_graphics(&fx.id, &p, bounds, mesh, (color, opacity)),
         };
         let traced = if surface.is_none() { MeshPaint::outline_art(item, shape) } else { None };
+        let mut area = None;
         parts.into_iter().try_for_each(|mut part| {
+            let unrolled = part.graphics.as_ref().is_some_and(|g| g.unrolled);
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
-            let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
+            let bare = maps.as_ref().is_some_and(|m| m.bare) && unrolled;
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let area = unrolled.then_some(&mut area);
+            let at = |mesh: &Mesh| art_of(mesh, bounds);
+            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), area, opacity, &part.mesh, at) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {

@@ -223,8 +223,9 @@ The exported files write the normals and the texture coordinates of every corner
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
-point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
-that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The texture of the side of an
+Extrude & Bevel or a Revolve that shows graphics has the paint under them, where each point of the side shows the same
+point of the art. Some paints are exported in one color
 wherever they lie, such as a freeform gradient that an effect before the 3D effect moves; mcp.md lists them all. On the canvas, a gradient that was not placed
 by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
@@ -792,9 +793,11 @@ warning: its surfaces show the material's own maps.
   In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
   PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
   has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
-  count a picture again when another color or factor gives an equal one. When an asset passes these limits, which are
-  VectorCraft's own, an export that drew gradients or patterns without graphics is made again with them in one color and
-  a warning. It is refused when it still passes a limit, and so is any other export past these limits.
+  count a picture again when another color or factor gives an equal one. These limits are VectorCraft's own. When an
+  asset passes one, an export that drew gradients or patterns without graphics, or laid them out under the graphics or
+  the mapped art of a side, is made again with those in one color and a warning. A gradient or pattern under the
+  graphics of a flat face is part of that face's picture, and the second export does not force it to one color. The export
+  is refused when it still passes a limit, and so is any other export past these limits.
 
 Wireframe retains the editable effect and shows its edges.
 
