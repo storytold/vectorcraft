@@ -1714,6 +1714,52 @@ fn ignored_font_settings_leave_the_ones_they_follow() {
     }
 }
 
+/// `revert-layer` in a `style` attribute leaves what the rules set, over the attribute's other
+/// declarations of the property, and in a rule what the presentation attribute sets. A later or an
+/// important value overrides it.
+#[test]
+fn revert_layer_leaves_the_settings_of_the_layer_below() {
+    let d = open(
+        r#"<style>.r { font-feature-settings: 'dlig'; font-size: 20px } .i { font-feature-settings: 'dlig' !important } .l { font-feature-settings: revert-layer } .m { font-feature-settings: revert-layer !important }</style>
+        <text y="20" style="font-feature-settings: 'liga' 0; font-size: 30px">a<tspan class="r" style="font-feature-settings: revert-layer; font-size: revert-layer">b</tspan><tspan class="r" style="font-feature-settings: 'smcp' !important; font-feature-settings: Revert-Layer !important; font-size: 9px; font-size: revert-layer">c</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp'; font-size: 9px !important; font-size: revert-layer">d</tspan><tspan class="r" style="font-feature-settings: revert-layer; font-feature-settings: 'smcp' nope">e</tspan><tspan class="i r" style="font-feature-settings: revert-layer !important">f</tspan><tspan style="font-feature-settings: revert-layer">g</tspan><tspan class="r l" font-feature-settings="'smcp'">h</tspan><tspan class="r m" style="font-feature-settings: 'smcp'">i</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, size) in [
+        ('a', "-liga", 30.0),
+        ('b', "dlig", 20.0),
+        ('c', "dlig", 20.0),
+        ('d', "smcp", 9.0),
+        ('e', "dlig", 20.0),
+        ('f', "dlig", 20.0),
+        ('g', "-liga", 30.0),
+        ('h', "smcp", 20.0),
+        ('i', "-liga", 20.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.size), (features, size), "{c}");
+    }
+}
+
+/// A value that isn't a size, a weight or a style overrides none, and `revert-layer` before it still
+/// leaves what the rules set.
+#[test]
+fn a_font_value_that_is_none_overrides_nothing() {
+    let sheet = "text{font-family:'Source Sans 3'}.r{font-size:20px;font-weight:bold;font-style:italic}";
+    for (style, size, name) in [
+        ("font-size:bogus;font-weight:bogus;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:-1px;font-weight:0;font-style:12deg", 20.0, "Bold Italic"),
+        ("font-size:1bogus", 20.0, "Bold Italic"),
+        ("font-size:9px;font-size:revert-layer;font-size:bogus", 20.0, "Bold Italic"),
+        ("font-weight:normal;font-weight:revert-layer;font-weight:bogus", 20.0, "Bold Italic"),
+        ("font-style:normal;font-style:revert-layer;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:revert-layer;font-weight:revert-layer;font-size:9px;font-weight:normal", 9.0, "Italic"),
+    ] {
+        let d = open(&format!(r#"<style>{sheet}</style><text y="20" class="r" style="{style}">a</text>"#));
+        let st = &only_text(&d).runs[0].style;
+        assert_eq!((st.size, st.font_style.as_str()), (size, name), "{style}");
+    }
+}
+
 /// The `font` shorthand sets the font features and variation settings back to none, with a variable
 /// in it too, and settings after it are kept.
 #[test]

@@ -283,15 +283,59 @@ fn inherits(v: &str) -> bool {
     ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
 }
 
-/// Whether CSS reads `v` as a value of `property`. Only `font-feature-settings` and
-/// `font-variation-settings` are checked: any value of another property is taken to be one.
+/// Whether `v` is one of `keywords` or a function (`calc(1px + 1em)`), which CSS may read where import
+/// doesn't.
+fn is_keyword_or_function(v: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|k| v.eq_ignore_ascii_case(k)) || v.contains('(')
+}
+
+/// The units of a CSS length (<https://www.w3.org/TR/css-values-4/#lengths>, and
+/// <https://www.w3.org/TR/css-conditional-5/#container-lengths> for those of a container), import reads only
+/// some of which.
+const LENGTH_UNITS: [&str; 49] = [
+    "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "svw", "lvw", "dvw", "vh", "svh", "lvh", "dvh", "vi",
+    "svi", "lvi", "dvi", "vb", "svb", "lvb", "dvb", "vmin", "svmin", "lvmin", "dvmin", "vmax", "svmax", "lvmax", "dvmax", "cqw", "cqh", "cqi", "cqb",
+    "cqmin", "cqmax", "cm", "mm", "q", "in", "pt", "pc", "px",
+];
+
+/// Whether `v` is a `font-size` (<https://www.w3.org/TR/css-fonts-4/#font-size-prop>): a number from 0
+/// counts with one of [`LENGTH_UNITS`] or a `%`, and without a unit, as in an attribute.
+fn is_font_size(v: &str) -> bool {
+    const SIZES: [&str; 12] =
+        ["initial", "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger", "math"];
+    let number = v.strip_suffix('%').unwrap_or_else(|| v.trim_end_matches(|c: char| c.is_ascii_alphabetic()));
+    let unit = v.strip_prefix(number).unwrap_or_default();
+    let is_unit = ["", "%"].contains(&unit) || LENGTH_UNITS.iter().any(|u| unit.eq_ignore_ascii_case(u));
+    // `inf` is a number to `parse` alone.
+    let is_number = || number.ends_with(|c: char| c.is_ascii_digit()) && number.parse::<f64>().is_ok_and(|n| n >= 0.0);
+    is_keyword_or_function(v, &SIZES) || (is_unit && is_number())
+}
+
+/// Whether `v` is a `font-weight` (<https://www.w3.org/TR/css-fonts-4/#font-weight-prop>).
+fn is_font_weight(v: &str) -> bool {
+    is_keyword_or_function(v, &["initial", "normal", "bold", "bolder", "lighter"]) || v.parse::<f64>().is_ok_and(|w| (1.0..=1000.0).contains(&w))
+}
+
+/// Whether `v` is a `font-style` (<https://www.w3.org/TR/css-fonts-4/#font-style-prop>). The angle that
+/// may follow `oblique` isn't checked.
+fn is_font_style(v: &str) -> bool {
+    let style = v.split_whitespace().next().unwrap_or_default();
+    is_keyword_or_function(v, &["initial", "normal", "italic"]) || style.eq_ignore_ascii_case("oblique")
+}
+
+/// Whether CSS reads `v` as a value of `property`. Only `font-size`, `font-weight`, `font-style`,
+/// `font-feature-settings` and `font-variation-settings` are checked: any value of another property is
+/// taken to be one.
 pub(super) fn is_value(property: &str, v: &str) -> bool {
-    let is_settings = match property {
+    let is_own = match property {
+        "font-size" => is_font_size(v.trim()),
+        "font-weight" => is_font_weight(v.trim()),
+        "font-style" => is_font_style(v.trim()),
         "font-feature-settings" => feature_settings(v).is_some(),
         "font-variation-settings" => variation_settings(v).is_some(),
         _ => return true,
     };
-    is_settings || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
+    is_own || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
 }
 
 /// Leave out the optical size setting of `st` that its face, an installed one, has without it. Export
