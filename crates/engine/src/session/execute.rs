@@ -240,7 +240,9 @@ impl Session {
         self.restoring_selection |= restoration;
         let r = self.revealing(|s| {
             let saved = s.replaying;
-            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
+            // The exports a command makes measure type against their pages' edges only with the preference on.
+            let edges = s.prefs.warn_type_over_artboard_edge;
+            cmd::reading_saved_step(saved, || cmd::rasterfx::checking_type_edges(edges, || s.execute_unwatched(id, params, run_spec, preview)))
         });
         self.restoring_selection = was_restoring;
         if r.is_err()

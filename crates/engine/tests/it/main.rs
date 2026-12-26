@@ -64,3 +64,4 @@ mod several_handles;
 mod stroke_visibility;
 mod text_stroke_scale;
 mod three_d_light_color;
+mod type_over_artboard_edge;

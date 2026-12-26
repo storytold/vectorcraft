@@ -579,6 +579,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
     ),
     (
+        "warnTypeOverArtboardEdge",
+        "An export that crops to its artboards or pages warns about type whose letters run over an edge, naming the objects, as the part past the edge isn't drawn; off, type isn't checked against the edges.",
+    ),
+    (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
     ),

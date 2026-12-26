@@ -582,6 +582,12 @@ pub struct Prefs {
     /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge: an export that crops to its
+    /// pages or artboards (PDF, EPS and SVG of chosen artboards, EMF, HP-GL, the raster formats)
+    /// warns about the type whose glyphs run over the edge of one, as the part past the edge isn't
+    /// drawn, naming the objects (#3784). Off by default; off, no type is measured.
+    #[serde(deserialize_with = "saved_true")]
+    pub warn_type_over_artboard_edge: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -1230,6 +1236,7 @@ impl Default for Prefs {
             export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
+            warn_type_over_artboard_edge: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),

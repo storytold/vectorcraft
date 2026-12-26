@@ -57,7 +57,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
@@ -1971,7 +1971,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
+            let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let (img, warnings) =
+                checking_type_edges(edges, || with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts)));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),

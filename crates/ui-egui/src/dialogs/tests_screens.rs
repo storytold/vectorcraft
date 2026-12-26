@@ -2802,3 +2802,39 @@ fn screen_exports_reject_aliased_output_destinations_before_commit() {
         }
     }
 }
+
+/// #3784: File › Export As and Export for Screens warn about type cut off at an artboard's edge
+/// only with File Handling › Warn When Type Runs Over an Artboard's Edge on, whether Background
+/// Export writes the files or they are written at once.
+#[test]
+fn export_as_and_export_for_screens_warn_about_type_over_the_edge_with_the_preference() {
+    let dir = temp_folder("type-edge");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    std::fs::create_dir_all(&dir).unwrap();
+    let edge = |app: &VectorcraftApp| {
+        app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.contains("runs over the edge of its artboard")))
+    };
+    for background in [false, true] {
+        for warn in [false, true] {
+            let gate = Gate::default();
+            gate.open();
+            let (mut app, _, _) = app_with_worker(1, &gate);
+            app.run("text.create", json!({"x": 5, "y": 30, "text": "This line is much too long for the artboard", "size": 12})).unwrap();
+            let prefs = json!({"values": {"backgroundExport": background, "warnTypeOverArtboardEdge": warn}});
+            app.session.execute("prefs.set", &prefs).unwrap();
+            let what = format!("background {background}, warning {warn}");
+            app.ui.status_notes = None;
+            let r = app.run("file.exportAs", json!({"format": "png", "path": format!("{folder}/{background}-{warn}.png")})).unwrap();
+            assert_eq!(r["background"] == true, background, "Export As, {what}: {r}");
+            background::wait_all(&mut app);
+            assert_eq!(edge(&app), warn, "Export As, {what}: {:?}", app.ui.status_notes);
+            app.ui.status_notes = None;
+            let p = json!({"folder": format!("{folder}/{background}-{warn}"), "formats": [{"format": "png"}, {"format": "pdf"}]});
+            let r = app.run("file.exportForScreens", p).unwrap();
+            assert_eq!(r["background"] == true, background, "Export for Screens, {what}: {r}");
+            background::wait_all(&mut app);
+            assert_eq!(edge(&app), warn, "Export for Screens, {what}: {:?}", app.ui.status_notes);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

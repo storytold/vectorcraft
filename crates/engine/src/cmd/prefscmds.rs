@@ -600,6 +600,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Export Selection: One Asset Per Object",
         bool
     ),
+    p!("warnTypeOverArtboardEdge", "File Handling", "", "Warn When Type Runs Over an Artboard's Edge", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),

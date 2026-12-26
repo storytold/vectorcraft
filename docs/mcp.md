@@ -1652,7 +1652,8 @@ match) and adds `diffPath` to the reply. As in a PNG export, linked images and p
 from their files rather than from the previews saved for them, the artboard's background color is drawn behind
 its art, the temporary layer of symbol or opacity mask editing is left out, and pure CMYK black is drawn as the
 `blackOutput` preference sets it. The reply's `warnings` are a
-PNG export's, in the same order: type on the artboard that doesn't fit its frame, an embedded image that
+PNG export's, in the same order: type on the artboard that doesn't fit its frame, type that runs over the artboard's edge (with the
+`warnTypeOverArtboardEdge` preference on), an embedded image that
 couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked
 file that can't be read (its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
 write root. The command does not change the document, and it is not available in the web app.
@@ -23655,6 +23656,17 @@ PDF, EPS and SVG exports also say once when type that they draw has too much rub
 readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
 documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
 draws from its own file count too.
+
+With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
+pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
+the type whose glyphs run over the edge of an artboard they are drawn on, where the part past the edge isn't drawn. The
+type is measured as drawn: its own effects applied (a 3D effect as its solid), where the group, envelope, blend or
+Repeat around it draws it, each run with its own stroke, and without its painted frame (of each copy) or the runs that
+paint nothing. A PDF with printer's marks measures against the bleed box, where it clips the art. WMF and CMX write the
+art past the edge too and give no such warning. Type wholly off every artboard, cut only by its own clipping path or an
+opacity mask that clips (each glyph against it), or cut away by a compound shape or Pathfinder effect, is left out of
+it. With the preference off, no type is
+measured.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"fit":"shrinkText","fitMinPercent":60}}}

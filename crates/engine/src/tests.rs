@@ -144,6 +144,7 @@ mod turn_direction;
 mod turnedkeys;
 mod typearea;
 pub(super) mod typeclip;
+mod typeedge;
 mod typepath;
 mod undo_during_drag;
 mod variables;

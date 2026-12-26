@@ -3867,3 +3867,29 @@ fn an_options_dialog_runs_nothing_when_its_values_are_unchanged() {
     answer_options_dialog(&mut a, Some(("removeRedundantPoints", json!(!current.as_bool().expect("a flag")))));
     assert_eq!(runs(&a), before + 1, "OK with a changed value runs the command once");
 }
+
+/// File Handling › Warn When Type Runs Over an Artboard's Edge (#3784): off by default, a row of the
+/// File Handling page, and OK turns an export's warning about type cut off at the edge on and off.
+#[test]
+fn warn_type_over_artboard_edge_turns_the_export_warning_on_and_off() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let long = "This line is much too long for a 300 pt wide artboard";
+    a.run("text.create", json!({"x": 20, "y": 100, "text": long, "size": 24})).unwrap();
+    let warns = |a: &mut VectorcraftApp| {
+        let v = a.run("document.export", json!({"format": "png"})).unwrap();
+        v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("runs over the edge of its artboard"))
+    };
+    assert!(!a.session.prefs.warn_type_over_artboard_edge, "off by default");
+    assert!(!warns(&mut a));
+    for on in [true, false] {
+        open(&mut a, Some("File Handling"));
+        assert_eq!(page(&a), Some("File Handling"));
+        assert_eq!(row_state(&mut a, "warnTypeOverArtboardEdge").map(|(enabled, _)| enabled), Some(true), "the row shows");
+        built_row(&mut a, "warnTypeOverArtboardEdge", |row| assert_eq!(row.label, "Warn When Type Runs Over an Artboard's Edge"));
+        set_field(&mut a, "warnTypeOverArtboardEdge", json!(on)).unwrap();
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.warn_type_over_artboard_edge, on);
+        assert_eq!(warns(&mut a), on, "on: {on}");
+    }
+}
