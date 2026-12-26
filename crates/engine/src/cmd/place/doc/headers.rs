@@ -10,29 +10,20 @@
 //!   story of its kind in the section before. A story with text ends with a paragraph mark that
 //!   guards it and is not part of its content.
 //! - The even pages have their own when the document says so (`fFacingPages` of the Dop, §2.7.2), and
-//!   a section's first page when the section does (`sprmSFTitlePage`, §2.6.4). The PlcfSed (§2.8.26)
-//!   locates the sections' properties.
+//!   a section's first page when the section does ([`super::sections`]).
 
-use super::boxes::{anchor_places, clipped, entries};
+use super::boxes::{anchor_places, clipped};
 use super::notes::places;
-use super::{Char, Fib, Piece, Result, bytes_at, each_prl, main_text, spend, text, too_long, u16_at, u32_at};
+use super::sections::{self, Section, Sections};
+use super::{Char, Fib, Piece, Result, main_text, text, too_long, u32_at};
 
-/// The FibRgFcLcb97 pairs of the sections, the header document's stories and the document's
-/// properties.
-const PLCF_SED: usize = 6;
+/// The FibRgFcLcb97 pairs of the header document's stories and the document's properties.
 const PLCF_HDD: usize = 11;
-const DOP: usize = 31;
-/// The sizes of a CP and of a Sed.
+pub(super) const DOP: usize = 31;
+/// The size of a CP.
 const CP: usize = 4;
-const SED: usize = 12;
-/// `Sed.fcSepx` of a section with the default properties.
-const NO_SEPX: u32 = u32::MAX;
-/// `sprmSFTitlePage`: the section's first page has its own header and footer.
-const TITLE_PAGE: u16 = 0x300A;
 /// The stories before the first section's, and the stories of each section.
 const GROUP: usize = 6;
-/// The most sections whose headers and footers are read.
-const MAX_SECTIONS: usize = 100_000;
 /// The order a section's stories are placed in: the headers of its first page, odd pages and even
 /// pages, then its footers.
 const ORDER: [usize; GROUP] = [4, 1, 0, 5, 3, 2];
@@ -51,16 +42,15 @@ pub(super) struct Headers {
 
 /// Adds the text of each header and footer the sections use to `text`, once: section after section,
 /// each one where its own text is stored. The WordDocument stream is `wd`, and the tables are in the
-/// stream `table`; the sections' properties are taken from `prl_left`. None, and `text` as it was,
-/// when the headers and footers are damaged or the document has more than [`MAX_SECTIONS`] sections.
-/// The characters of the header document, also of headers and footers that are not placed, are added
-/// to `stored`, which may be [`text::MAX_TEXT`].
+/// stream `table`. None, and `text` as it was, when the headers and footers are damaged or the
+/// `sections` can't all be read. The characters of the header document, also of headers and footers
+/// that are not placed, are added to `stored`, which may be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
-    prl_left: &mut usize,
+    sections: Option<&Sections>,
     stored: &mut usize,
     cmd: &str,
 ) -> Result<Option<Headers>> {
@@ -68,11 +58,11 @@ pub(super) fn append(
     if len == 0 {
         return Ok(Some(Headers::default()));
     }
-    let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
-    let Some(sections) = entries(plc, SED).filter(|n| *n <= MAX_SECTIONS) else { return Ok(None) };
-    let Some(cps) = listed(table, len, sections, fib, cmd) else { return Ok(None) };
+    // A property a section lost can be the one that gives its first page its own header and footer.
+    let sections = sections.and_then(|s| s.list.as_ref()).filter(|list| list.iter().all(|s| !s.cut_short));
+    let Some(sections) = sections else { return Ok(None) };
+    let Some(cps) = listed(table, len, sections.len(), fib, cmd) else { return Ok(None) };
     let end = cps.last().copied().unwrap_or_default();
-    let Some(title_pages) = title_pages(wd, plc, sections, prl_left, cmd)? else { return Ok(None) };
     let facing = match fib.part(table, DOP, cmd) {
         Ok(dop) => dop.and_then(|dop| dop.first()).is_some_and(|b| b & 1 != 0),
         Err(_) => return Ok(None),
@@ -92,8 +82,8 @@ pub(super) fn append(
     let mut out = Headers::default();
     // The stories placed: where each starts in the header document and in the text, and its length.
     let mut placed: Vec<(usize, usize, usize)> = vec![];
-    let shown = shown(&stories, &title_pages, facing);
-    for section in 1..=title_pages.len() {
+    let shown = shown(&stories, sections, facing);
+    for section in 1..=sections.len() {
         for slot in ORDER {
             let i = GROUP * section + slot;
             let Some(story) = stories.get(i).and_then(|&(from, to)| chars.get(from..to)).filter(|s| !s.is_empty()) else { continue };
@@ -118,6 +108,13 @@ pub(super) fn append(
     Ok(Some(out))
 }
 
+/// Whether the list of the stories of the header document can be read, for as many sections as the
+/// document lists. The sections' properties aren't looked at.
+pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
+    let [_, len, ..] = fib.stories;
+    sections::count(table, fib, cmd).is_some_and(|n| listed(table, len, n, fib, cmd).is_some())
+}
+
 /// The CPs of the header document's stories, and the one the last story ends at, from the Plcfhdd
 /// of a header document of `len` characters in a document of `sections` sections; None when it is
 /// missing or damaged.
@@ -135,33 +132,6 @@ fn listed(table: &[u8], len: u32, sections: usize, fib: &Fib, cmd: &str) -> Opti
     (cps.first() == Some(&0) && cps.is_sorted() && end <= len && end.saturating_add(1) >= len).then_some(cps)
 }
 
-/// Whether the first page of each of the `n` sections the PlcfSed `plc` lists has its own header and
-/// footer; None when the sections can't be read.
-fn title_pages(wd: &[u8], plc: &[u8], n: usize, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<bool>>> {
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
-        let mut title_page = false;
-        if fc != NO_SEPX {
-            // A Sepx: the size of its Prls, a signed integer, then the Prls.
-            let at = fc as usize;
-            let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
-            let Some(grpprl) = grpprl else { return Ok(None) };
-            spend(prl_left, grpprl.len(), cmd)?;
-            let whole = each_prl(grpprl, |sprm, op| {
-                if sprm == TITLE_PAGE {
-                    title_page = op.first().is_some_and(|b| *b != 0);
-                }
-            });
-            if !whole {
-                return Ok(None);
-            }
-        }
-        out.push(title_page);
-    }
-    Ok(Some(out))
-}
-
 /// Where each story starts and ends in `chars`, the text of the header document, from the stories'
 /// `cps`; None when a story starts inside a surrogate pair.
 fn stories(chars: &[Char], cps: &[u32]) -> Option<Vec<(usize, usize)>> {
@@ -174,21 +144,21 @@ fn stories(chars: &[Char], cps: &[u32]) -> Option<Vec<(usize, usize)>> {
     cps.iter().zip(cps.iter().skip(1)).map(|(from, to)| Some((place(from)?, place(to)?))).collect()
 }
 
-/// Which of `stories` a page of the document can show, in sections whose first pages have their own
-/// headers and footers when `title_pages` says so; `facing`: even pages have their own.
-fn shown(stories: &[(usize, usize)], title_pages: &[bool], facing: bool) -> Vec<bool> {
+/// Which of `stories` a page of the document can show in its `sections`; `facing`: even pages have
+/// their own headers and footers.
+fn shown(stories: &[(usize, usize)], sections: &[Section], facing: bool) -> Vec<bool> {
     let mut out = vec![false; stories.len()];
     for slot in 0..GROUP {
         // The story of this kind the section has: its own, or that of a section before it.
         let mut story = None;
-        for (section, title_page) in title_pages.iter().enumerate() {
-            let own = GROUP * (section + 1) + slot;
+        for (i, section) in sections.iter().enumerate() {
+            let own = GROUP * (i + 1) + slot;
             if stories.get(own).is_some_and(|(from, to)| from < to) {
                 story = Some(own);
             }
             let on = match slot {
                 0 | 2 => facing,
-                4 | 5 => *title_page,
+                4 | 5 => section.title_page,
                 _ => true,
             };
             if on && let Some(flag) = story.and_then(|i| out.get_mut(i)) {

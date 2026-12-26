@@ -1956,11 +1956,12 @@ fn a_doc_note_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing
 }
 
 #[test]
-fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_about() {
+fn a_doc_note_marked_with_a_symbol_or_a_field_places_with_its_mark() {
     // The first footnote's mark is a symbol, at 1 and at 16 in the note; the second's reference is
     // the start of the field at 3, whose result is "*".
-    let symbol = prls(&[(0x6A09, &[1, 0, 0x2A, 0xF0]), (0x0855, &[1])]);
+    let symbol = symbol_prls(1, 0xF02A);
     let doc = Word97 {
+        fonts: vec!["Times New Roman", "Wingdings"],
         pieces: vec![("a(b\u{13} SYMBOL \u{14}*\u{15}\r( p\r* q\r\r", true)],
         ccp_text: Some(16),
         stories: [9, 0, 0, 0, 0, 0],
@@ -1969,12 +1970,9 @@ fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_abou
         chpx: vec![(1, 2, symbol.clone()), (16, 17, symbol)],
         ..Word97::default()
     };
-    let warnings = json!([
-        "the Word document's symbols that name their own font were left out",
-        "the Word document's fields were placed as the text of their results",
-        "the Word document's footnotes were placed after its text",
-    ]);
-    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*\n p\n* q".into(), warnings)));
+    let warnings =
+        json!(["the Word document's fields were placed as the text of their results", "the Word document's footnotes were placed after its text"]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("a\u{F02A}b*\n\u{F02A} p\n* q".into(), warnings)));
 }
 
 #[test]
@@ -1996,6 +1994,346 @@ fn a_doc_note_referred_to_at_the_start_of_a_field_without_a_result_is_left_out()
         "the Word document's footnotes referred to in hidden or deleted text or in a field's instructions were left out",
     ]);
     assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*c1d\n* q\n1 r".into(), warnings)));
+}
+
+/// The character properties of a symbol: character `code` of font `font` of the font table
+/// (`sprmCSymbol`), marked as a special character (`sprmCFSpec`).
+fn symbol_prls(font: u16, code: u16) -> Vec<u8> {
+    let operand = [font.to_le_bytes(), code.to_le_bytes()].concat();
+    prls(&[(0x6A09, &operand), (0x0855, &[1])])
+}
+
+#[test]
+fn doc_symbols_place_as_their_characters_in_the_fonts_they_name() {
+    // Two symbols of a symbol font, by the codes 0xF0A7 and 0x85, one in bold by the code 0xA7, a
+    // symbol of another font at 5, and a parenthesis at 6. The "a" is in all caps, and so is the
+    // symbol at 5, which is in small caps too: U+03B1, whose capital is another character.
+    let doc = Word97 {
+        pieces: vec![("a(((b((\r", true)],
+        chpx: vec![
+            (0, 1, prls(&[(0x083B, &[1])])),
+            (1, 2, symbol_prls(1, 0xF0A7)),
+            (2, 3, symbol_prls(1, 0x85)),
+            (3, 4, [symbol_prls(1, 0xA7), prls(&[(0x0835, &[1])])].concat()),
+            (5, 6, [symbol_prls(2, 0x03B1), prls(&[(0x083B, &[1]), (0x083A, &[1])])].concat()),
+        ],
+        fonts: vec!["Times New Roman", "Wingdings", "Arial"],
+        symbol_fonts: vec![1],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_style.as_str())).collect();
+    assert_eq!(
+        runs,
+        [
+            ("a", "Times New Roman", "Regular"),
+            ("\u{F0A7}\u{F085}", "Wingdings", "Regular"),
+            ("\u{F0A7}", "Wingdings", "Bold"),
+            ("b", "Times New Roman", "Regular"),
+            ("α", "Arial", "Regular"),
+            ("(", "Times New Roman", "Regular"),
+        ]
+    );
+    let caps: Vec<_> = t.runs.iter().filter(|r| r.style.all_caps || r.style.small_caps.is_some()).map(|r| r.text.as_str()).collect();
+    assert_eq!(caps, ["a"]);
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn doc_symbols_are_read_wherever_character_properties_are() {
+    let mut s = session();
+    let symbol = || symbol_prls(1, 0xF0A7);
+    let doc = || Word97 { pieces: vec![("(", true), ("\r", true)], fonts: vec!["Times New Roman", "Wingdings"], ..Word97::default() };
+    // Character style 10 is a symbol.
+    let mut styles = vec![Some((1, 0x0FFF, vec![], vec![]))];
+    styles.resize_with(10, || None);
+    styles.push(Some((2, 0x0FFF, vec![], symbol())));
+    // A piece's sprmCMajority, which gives bold text its paragraph's weight.
+    let majority = prls(&[(0xCA47, &[3, 0x35, 0x08, 1])]);
+    for (case, doc) in [
+        ("a run", Word97 { chpx: vec![(0, 1, symbol())], ..doc() }),
+        ("a run made plain", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x2A33, &[0])])].concat())], ..doc() }),
+        ("a run given a style", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x4A30, &[10, 0])])].concat())], ..doc() }),
+        ("a character style", Word97 { chpx: vec![(0, 1, prls(&[(0x4A30, &[10, 0])]))], styles, ..doc() }),
+        ("a paragraph style", Word97 { styles: vec![Some((1, 0x0FFF, vec![], symbol()))], ..doc() }),
+        ("a piece", Word97 { prms: vec![prm1(0)], prcs: vec![symbol()], ..doc() }),
+        ("a piece with sprmCMajority", Word97 { prms: vec![prm1(0)], prcs: vec![[symbol(), majority].concat()], ..doc() }),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc), Ok(("\u{F0A7}".into(), json!([]))), "{case}");
+    }
+}
+
+#[test]
+fn doc_symbols_place_in_tables_text_boxes_and_headers() {
+    let mut s = session();
+    // Every character has the properties of a symbol, and only the U+0028s stand for one.
+    let doc = |doc| Word97 { chpx_fn: Some(|_| symbol_prls(1, 0xF02A)), fonts: vec!["Times New Roman", "Wingdings"], ..doc };
+    let table = doc(with_headers("(\u{7}(\r", &[["", "(\r", "", "", "", ""]]));
+    let warnings = json!(["the Word document's tables were placed as paragraphs with their cells separated by tabs", HEADERS_PLACED]);
+    assert_eq!(place_doc(&mut s, &table), Ok(("\u{F02A}\t\u{F02A}\n\u{F02A}".into(), warnings)));
+    // The main text has the anchor of shape 5 at 1, and the text box is characters 3 and 4.
+    let boxed = doc(Word97 {
+        pieces: vec![("(\u{8}\r(\r\r", true)],
+        ccp_text: Some(3),
+        stories: [0, 0, 0, 0, 3, 0],
+        box_cps: vec![0, 2, 3],
+        boxes: vec![(0, 5), (1, 0)],
+        anchors: vec![(1, 5)],
+        ..Word97::default()
+    });
+    let warnings = json!(["the Word document's text boxes were placed after its text"]);
+    assert_eq!(place_doc(&mut s, &boxed), Ok(("\u{F02A}\n\u{F02A}".into(), warnings)));
+}
+
+#[test]
+fn doc_symbols_that_cant_be_read_are_left_out_with_a_warning() {
+    let mut s = session();
+    let doc = |text, properties| Word97 {
+        pieces: vec![(text, true)],
+        chpx: vec![(1, 2, properties)],
+        fonts: vec!["Times New Roman", "Wingdings", ""],
+        symbol_fonts: vec![1],
+        ..Word97::default()
+    };
+    let warnings = json!(["the Word document's symbols whose font or character can't be read were left out"]);
+    for (case, properties) in [
+        ("a font past the table", symbol_prls(3, 0xF0A7)),
+        ("the last number of a font", symbol_prls(u16::MAX, 0xF0A7)),
+        ("a font without a name", symbol_prls(2, 0xF0A7)),
+        ("a control character", symbol_prls(1, 0x0A)),
+        ("a control character past 0x7F", symbol_prls(0, 0x85)),
+        ("half of a surrogate pair", symbol_prls(1, 0xD800)),
+        ("no font and character", prls(&[(0x0855, &[1])])),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc("a(b\r", properties)), Ok(("ab".into(), warnings.clone())), "{case}");
+    }
+    // Other text with a symbol's font and character is placed as it is.
+    let warnings = json!(["the Word document's text that names a symbol but isn't marked as one was placed as it is"]);
+    let unmarked = prls(&[(0x6A09, &[1, 0, 0xA7, 0xF0])]);
+    assert_eq!(place_doc(&mut s, &doc("a(b\r", unmarked)), Ok(("a(b".into(), warnings.clone())), "a parenthesis that is not special");
+    for (stored, placed) in [("a*b\r", "a*b"), ("a\tb\r", "a\tb"), ("a\u{1E}b\r", "a\u{2011}b"), ("a\u{1F}b\r", "a\u{AD}b")] {
+        let doc = doc(stored, symbol_prls(1, 0xF0A7));
+        assert_eq!(place_doc(&mut s, &doc), Ok((placed.into(), warnings.clone())), "{stored:?}, a special character of another kind");
+    }
+    // Hidden, it is left out like other hidden text.
+    let hidden = [symbol_prls(3, 0xF0A7), prls(&[(0x083C, &[1])])].concat();
+    assert_eq!(place_doc(&mut s, &doc("a(b\r", hidden)), Ok(("ab".into(), json!([]))));
+}
+
+/// A document of one paragraph for each section, which refers to as many automatically numbered notes
+/// of `kind` (0: footnotes, 1: endnotes) as `counts` says, each with a comma after it. The notes' text
+/// is their number. The sections have the default properties, and `nFibNew` is that of Word 2002.
+fn numbered(kind: usize, counts: &[usize]) -> Word97 {
+    let (mut main, mut section_cps) = (String::new(), vec![]);
+    for n in counts {
+        section_cps.push(main.len() as u32);
+        main.push_str(&"\u{2},".repeat(*n));
+        main.push('\r');
+    }
+    let notes = counts.iter().sum::<usize>() as u32;
+    let mut doc = Word97 {
+        pieces: vec![(format!("{main}{}\r", "\u{2}\r".repeat(notes as usize)).leak(), true)],
+        ccp_text: Some(main.len() as u32),
+        sections: vec![None; counts.len()],
+        section_cps,
+        nfib_new: 0x0101,
+        ..Word97::default()
+    };
+    doc.stories[[0, 3][kind]] = 2 * notes + 1;
+    doc.note_refs[kind] = (0u32..).zip(main.chars()).filter(|(_, c)| *c == '\u{2}').map(|(cp, _)| (cp, 1)).collect();
+    doc.note_cps[kind] = (0..=notes).map(|i| 2 * i).chain([2 * notes + 1]).collect();
+    doc
+}
+
+/// Places `doc`, which [`numbered`] built with `sections` sections: the notes' numbers, which are the
+/// same at the references and in the notes, and the warnings.
+fn numbers_of(s: &mut Session, doc: &Word97, sections: usize) -> (String, Value) {
+    let (text, warnings) = place_doc(s, doc).unwrap();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (main, notes) = lines.split_at(sections);
+    let references: Vec<&str> = main.iter().flat_map(|line| line.split_terminator(',')).collect();
+    assert_eq!(references, notes);
+    (notes.join(" "), warnings)
+}
+
+/// How a section or a document numbers the notes of one kind: the format, the starting number and
+/// where the numbers restart.
+type NoteNumbers = (u16, u16, u8);
+
+/// Sections that number the notes of one kind: how many notes each refers to, and its numbers.
+type NoteSections = &'static [(usize, NoteNumbers)];
+
+/// The section properties that number the notes of `kind`.
+fn number_prls(kind: usize, (format, start, restart): NoteNumbers) -> Vec<u8> {
+    let [nfc, n, rnc] = [[0x5040, 0x503F, 0x303C], [0x5042, 0x5041, 0x303E]][kind];
+    prls(&[(nfc, &format.to_le_bytes()), (n, &start.to_le_bytes()), (rnc, &[restart])])
+}
+
+/// The warning that the notes `name` were placed, numbered from `from` when their numbers run on.
+fn notes_placed(name: &str, from: Option<&str>) -> String {
+    let numbered = from.map(|n| format!(", numbered from {n}")).unwrap_or_default();
+    format!("the Word document's {name} were placed after its text{numbered}")
+}
+
+const NOTE_KINDS: [&str; 2] = ["footnotes", "endnotes"];
+
+#[test]
+fn doc_notes_have_the_numbers_their_sections_give_them() {
+    let mut s = session();
+    let cases: [(&str, NoteSections, &str, Option<&str>); _] = [
+        ("formats", &[(2, (1, 1, 0)), (2, (3, 1, 0)), (1, (4, 1, 0)), (2, (0x16, 1, 0))], "I II C D e 06 07", None),
+        ("a starting number", &[(2, (0, 5, 0)), (1, (0, 5, 0))], "5 6 7", Some("5")),
+        ("a starting number in the second section", &[(2, (0, 1, 0)), (1, (0, 5, 0))], "1 2 7", None),
+        ("restarts, which ignore the starting number", &[(2, (0, 9, 1)), (1, (0, 9, 1))], "1 2 1", None),
+        ("a restart, then numbers that run on from it", &[(1, (0, 1, 0)), (2, (0, 1, 1)), (1, (0, 3, 0))], "1 1 2 5", None),
+        ("a starting number of 0", &[(2, (0, 0, 0)), (1, (0, 0, 0))], "0 1 2", Some("0")),
+        ("a starting number of 0 in letters", &[(2, (4, 0, 0))], "0 a", Some("0")),
+        ("starting numbers out of range", &[(1, (0, 16_384, 0)), (1, (0, 16_384, 0))], "1 2", Some("1")),
+        ("the largest starting number", &[(1, (0, 16_383, 0)), (1, (0, 16_383, 0))], "16383 16384", Some("16383")),
+        ("a restart of no kind", &[(1, (0, 1, 3)), (1, (0, 1, 3))], "1 2", Some("1")),
+        ("page restarts with one note", &[(0, (0, 1, 2)), (1, (0, 1, 2))], "1", Some("1")),
+    ];
+    for (kind, name) in NOTE_KINDS.into_iter().enumerate() {
+        let doc = |sections: &[(usize, NoteNumbers)]| Word97 {
+            sections: sections.iter().map(|(_, n)| Some(number_prls(kind, *n))).collect(),
+            ..numbered(kind, &sections.iter().map(|(count, _)| *count).collect::<Vec<_>>())
+        };
+        for (case, sections, numbers, from) in cases {
+            let warnings = json!([notes_placed(name, from)]);
+            assert_eq!(numbers_of(&mut s, &doc(sections), sections.len()), (numbers.into(), warnings), "{name}: {case}");
+        }
+        // Without settings, and with settings for the other kind.
+        let (first, both) = [("1", "1 2"), ("i", "i ii")][kind];
+        let warnings = json!([notes_placed(name, Some(first))]);
+        let other = Word97 { sections: vec![Some(number_prls(1 - kind, (3, 7, 1))); 2], ..numbered(kind, &[1, 1]) };
+        for doc in [numbered(kind, &[1, 1]), other] {
+            assert_eq!(numbers_of(&mut s, &doc, 2), (both.into(), warnings.clone()), "{name}");
+        }
+        // Restarts on each page, which can hold notes of more than one section.
+        let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
+        let warnings = json!([notes_placed(name, None), paged]);
+        for (first, numbers) in [(1, "1 1"), (2, "1 2 1")] {
+            assert_eq!(numbers_of(&mut s, &doc(&[(first, (0, 1, 2)), (1, (0, 1, 2))]), 2), (numbers.into(), warnings.clone()), "{name}");
+        }
+        // Ordinals, and no numbers at all.
+        let style = ["1, 2, 3", "i, ii, iii"][kind];
+        let replaced = format!("the Word document's {name} in a number format VectorCraft doesn't have were numbered {style}");
+        let warnings = json!([notes_placed(name, Some(first)), replaced]);
+        for format in [0x05, 0xFF] {
+            assert_eq!(numbers_of(&mut s, &doc(&[(2, (format, 1, 0))]), 1), (both.into(), warnings.clone()), "{name}: {format}");
+        }
+    }
+}
+
+#[test]
+fn notes_of_docs_up_to_word_2000_have_the_numbers_of_the_document_properties() {
+    let mut s = session();
+    let dop = |kind: usize, (format, start, restart): NoteNumbers| {
+        let mut dop = vec![0; 500];
+        // nfcEdnRef: lower roman numerals.
+        dop[494] = 2;
+        let (numbers, nfc) = [(2, 492), (52, 494)][kind];
+        dop[numbers..numbers + 2].copy_from_slice(&((start << 2) | u16::from(restart)).to_le_bytes());
+        dop[nfc..nfc + 2].copy_from_slice(&format.to_le_bytes());
+        Some(dop)
+    };
+    for (kind, name) in NOTE_KINDS.into_iter().enumerate() {
+        let (first, both) = [("1", "1 2 3"), ("i", "i ii iii")][kind];
+        // Sections that say otherwise, which these documents don't use.
+        let sections = vec![Some(number_prls(kind, (1, 9, 0))); 2];
+        for nfib_new in [0, 0x00D9] {
+            let old = || Word97 { sections: sections.clone(), nfib_new, ..numbered(kind, &[2, 1]) };
+            for (case, numbers, expected, from) in [
+                ("a format and a starting number", (3, 4, 0), "D E F", Some("D")),
+                ("restarts at the starting number", (0, 4, 1), "4 5 4", None),
+                ("a starting number of 0", (0, 0, 0), "1 2 3", Some("1")),
+            ] {
+                let doc = Word97 { dop: dop(kind, numbers), ..old() };
+                let warnings = json!([notes_placed(name, from)]);
+                assert_eq!(numbers_of(&mut s, &doc, 2), (expected.into(), warnings), "{name}, {nfib_new:#x}: {case}");
+            }
+            let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
+            let doc = Word97 { dop: dop(kind, (0, 4, 2)), ..old() };
+            assert_eq!(numbers_of(&mut s, &doc, 2), ("4 5 4".into(), json!([notes_placed(name, None), paged])), "{name}, {nfib_new:#x}");
+            let warnings = json!([notes_placed(name, Some(first))]);
+            assert_eq!(numbers_of(&mut s, &old(), 2), (both.into(), warnings), "{name}, {nfib_new:#x}: no document properties");
+        }
+        // Newer documents don't use the document's.
+        let new = Word97 { dop: dop(kind, (3, 4, 1)), ..numbered(kind, &[2, 1]) };
+        assert_eq!(numbers_of(&mut s, &new, 2), (both.into(), json!([notes_placed(name, Some(first))])), "{name}");
+    }
+}
+
+#[test]
+fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
+    let mut s = session();
+    let dop = |restart: u8| {
+        let mut dop = vec![0; 500];
+        dop[2] = (5 << 2) | restart;
+        Some(dop)
+    };
+    let new = || Word97 { sections: vec![Some(number_prls(0, (1, 9, 1))); 2], ..numbered(0, &[2, 1]) };
+    let old = |restart| Word97 { nfib_new: 0, dop: dop(restart), ..new() };
+    let outside = Some(0x00FF_0000);
+    // The format of the sections' numbers is there, and the starting number after it is cut short.
+    let cut = |doc: Word97| {
+        let section = [prls(&[(0x5040, &[1, 0])]), vec![0x3F, 0x50, 9]].concat();
+        Word97 { sections: vec![Some(section); 2], ..doc }
+    };
+    let unread = "the Word document's settings for the numbers of its footnotes can't all be read, so its own numbers may be others";
+    for (case, doc, numbers, from, warned) in [
+        ("no list of sections", Word97 { sections: vec![], ..new() }, "1 2 3", "1", false),
+        ("section properties outside the file", Word97 { fc_sepx: outside, ..new() }, "1 2 3", "1", true),
+        ("sections that fall", Word97 { section_cps: vec![5, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start together", Word97 { section_cps: vec![0, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start after the text does", Word97 { section_cps: vec![1, 5], ..new() }, "1 2 3", "1", true),
+        ("sections that end before the text does", Word97 { section_cps: vec![0, 5, 7], ..new() }, "1 2 3", "1", true),
+        ("section properties cut short", cut(new()), "I II III", "I", true),
+        ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
+        ("document properties cut short", Word97 { dop: Some(vec![0x15; 495]), ..old(0) }, "1 2 3", "1", true),
+        ("a document's own numbers, which need no sections", Word97 { fc_sepx: outside, ..old(0) }, "5 6 7", "5", false),
+        ("a document's own restarts, which need to know where they start", Word97 { section_cps: vec![5, 0], ..old(1) }, "5 6 7", "5", true),
+    ] {
+        let warnings = [notes_placed("footnotes", Some(from))].into_iter().chain(warned.then(|| unread.to_string())).collect::<Vec<_>>();
+        assert_eq!(numbers_of(&mut s, &doc, 2), (numbers.into(), json!(warnings)), "{case}");
+    }
+    // A section whose properties have a size below 0 has the default numbers, and the other keeps its own.
+    let (damaged, good) = (Some(vec![0; 0x8000]), Some(number_prls(0, (1, 9, 1))));
+    let warnings = json!([notes_placed("footnotes", None), unread]);
+    for (sections, numbers) in [(vec![damaged.clone(), good.clone()], "1 2 I"), (vec![good, damaged], "I II 3")] {
+        assert_eq!(numbers_of(&mut s, &Word97 { sections, ..new() }, 2), (numbers.into(), warnings.clone()));
+    }
+    // A document's own restarts don't need the sections' properties.
+    let restarts = Word97 { fc_sepx: outside, ..old(1) };
+    assert_eq!(numbers_of(&mut s, &restarts, 2), ("5 6 5".into(), json!([notes_placed("footnotes", None)])));
+    // Neither do its numbers: more than 16 MB of properties, in 513 sections that share one list, refuse
+    // only a document that takes its numbers from them.
+    let properties = [&[0x08, 0xD6, 0xFC, 0x7F][..], &[0; 32_763]].concat();
+    let counts = [vec![0; 512], vec![1]].concat();
+    let shared = |nfib_new| Word97 { sections: vec![Some(properties.clone()); 513], nfib_new, dop: dop(0), ..numbered(0, &counts) };
+    assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
+    let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // Neither do they when the places of the sections can't be read.
+    let unplaced = Word97 { section_cps: vec![0; 513], ..shared(0x0101) };
+    assert_eq!(place_doc(&mut s, &unplaced).map(|r| r.0.trim_start().to_string()), Ok("1,\n1".into()));
+    // Notes whose lists or text are damaged or that are marked with text of their own don't take numbers
+    // either.
+    let mut own_marks = shared(0x0101);
+    own_marks.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
+    let main: &str = format!("{}\u{2},\r", "\r".repeat(512)).leak();
+    let half = Word97 { pieces: vec![(main, true), ("\u{2}\u{FFFF}\r", false)], ..shared(0x0101) };
+    for doc in [Word97 { note_cps: Default::default(), ..shared(0x0101) }, half, own_marks] {
+        assert!(place_doc(&mut s, &doc).is_ok_and(|r| r.0.trim_start().starts_with(',')));
+    }
+    // Notes marked with text of their own have no numbers to warn about.
+    let mut marked = Word97 { fc_sepx: outside, ..new() };
+    marked.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
+    let warnings = place_doc(&mut s, &Word97 { pieces: vec![("*,*,\r*,\r*\r*\r*\r\r", true)], ..marked }).unwrap().1;
+    assert_eq!(warnings, json!([notes_placed("footnotes", None)]));
 }
 
 #[test]
@@ -2406,6 +2744,14 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let e = place_doc(&mut s, &shared(513)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     assert_eq!(place_doc(&mut s, &shared(512)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
+    // The properties aren't read when the list of the headers and footers can't be, or after ones that
+    // are cut short.
+    let unlisted = Word97 { header_cps: vec![], ..shared(513) };
+    let cut = [vec![Some(vec![0x0A, 0x30])], vec![Some(properties.clone()); 513]].concat();
+    for doc in [unlisted, Word97 { sections: cut, ..shared(514) }] {
+        let left_out = json!(["the Word document's headers and footers were left out"]);
+        assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), left_out)));
+    }
 }
 
 #[test]

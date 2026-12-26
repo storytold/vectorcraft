@@ -20035,9 +20035,15 @@ numbers and bullets are left out. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
-the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
-for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
-document sets. A note whose own text is blank or hidden still counts when its reference is placed. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+the number in the note's text, are placed as the note's number, with the number format, the starting number and the
+restarts the document gives the notes of each section, or 1, 2, 3 for footnotes and i, ii, iii for endnotes when it
+gives none. In files of Word 2002 and later, the numbers of a section that restart start at 1 whatever its starting
+number is. The notes whose references are placed are counted, also ones whose own text is blank or hidden, and letters
+and roman numerals past 3,999 are digits, as in numbered lists. With a warning, numbers in a format other than digits (01, 02, 03 included), letters and roman numerals are placed as 1, 2, 3 or i, ii, iii,
+numbers that restart on each page restart at each section instead, and settings of the numbers that can't be read are
+the ones of a document that gives none. In files up to Word 2000, which give the numbers for the whole document, sections
+that can't be read lose only the restarts. The headers and footers come last,
+each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
 those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
 section takes from the section before it is not placed again, a header that several sections each hold a copy of places
 once for each copy, and one for first or even pages that no section uses is left out, with a warning when it has text.
@@ -20045,8 +20051,13 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
-symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. A symbol, the mark of a note included, places as its character in the font it names, without
+all caps and small caps. In a font the file marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to
+U+F0FF. The type keeps that font and character when the font isn't installed or doesn't have the character
+(`text.missingFonts` lists fonts that aren't available).
+Text that names a symbol but that the file doesn't mark as one places as it is, with a warning. Hidden and deleted
+text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols whose font or character can't be read and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -20057,8 +20068,9 @@ position that holds no anchor; the text boxes of headers and footers have a list
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
 `warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
-group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
-changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+group or filling a shape, floating pictures and shapes that can't be read, symbols that can't be read, text that names
+a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
+differ from the document's, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
 an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
@@ -20081,7 +20093,7 @@ are refused, and so are a stream of text, formatting or floating pictures larger
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
 and those in field instructions counted) or runs of
-placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
+placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left

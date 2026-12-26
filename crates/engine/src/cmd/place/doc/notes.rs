@@ -11,19 +11,22 @@
 //!   place of its reference in the main text, and whether the note is numbered automatically. The
 //!   reference of such a note is a U+0002, and so is the place of its number in its own text. The
 //!   mark of any other note is part of the text in both places; a mark that is a symbol
-//!   (`sprmCSymbol`) is left out, as symbols are anywhere.
-//! - Footnotes are numbered 1, 2, 3 and endnotes i, ii, iii through the whole document, counting
-//!   the ones whose references are placed, also a note whose own text is blank or hidden. An endnote
-//!   past 3,999 has its number in digits, as numbered lists have ([`note_number`]). Starting
-//!   numbers, restarts at pages or sections and other number formats (section properties) are not
-//!   read. This numbering is VectorCraft's own.
+//!   (`sprmCSymbol`) is placed as symbols are anywhere.
+//! - The numbers have the format, the starting number and the restarts the document gives them
+//!   ([`super::numbers`]). Only the notes whose references are placed are counted, also a note whose
+//!   own text is blank or hidden, which is VectorCraft's own rule.
 
-use super::super::stories::note_number;
+use vectorcraft_doc::text::NumberStyle;
+
+use super::super::stories::NOTE_NAMES;
 use super::boxes::{clipped, entries};
+use super::numbers::{Numbering, Rule};
 use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pairs of the footnotes' and the endnotes' references and text.
 const PLCS: [(usize, usize); 2] = [(2, 3), (46, 47)];
+/// The first three numbers of the kinds in the style that replaces a format VectorCraft doesn't have.
+const REPLACEMENTS: [&str; 2] = ["1, 2, 3", "i, ii, iii"];
 /// The sizes of a CP and of an aFtnIdx or aEndIdx.
 const CP: usize = 4;
 const INDEX: usize = 2;
@@ -34,8 +37,12 @@ pub(super) struct Note {
     pub(super) at: usize,
     /// Where its reference is in the main text.
     reference: usize,
+    /// The CP of its reference.
+    cp: u32,
     /// It is numbered automatically (else its mark is text).
     automatic: bool,
+    /// How the notes of its section are numbered, once [`set_rules`] has given it.
+    rule: Option<Rule>,
     /// Its reference has been read, in text that is placed.
     pub(super) shown: bool,
     /// Its reference is in a cell that a merged cell covers.
@@ -50,8 +57,19 @@ pub(super) struct Notes {
     list: Vec<Note>,
     /// The note whose reference is the next one of the main text.
     next: usize,
-    /// How many automatic numbers have been given.
+    /// How many automatic numbers have been given to the notes counted from section `from`.
     count: u32,
+    from: usize,
+    /// The last automatic number given, and its style.
+    last: Option<(u32, NumberStyle)>,
+    /// An automatic number doesn't follow the one before it.
+    broken: bool,
+    /// Notes were numbered in place of a format VectorCraft doesn't have, and by section where the
+    /// numbers restart on each page.
+    replaced: bool,
+    paged: bool,
+    /// The document has settings for the numbers that can't be read.
+    unread: bool,
 }
 
 impl Notes {
@@ -63,9 +81,41 @@ impl Notes {
         self.list.get(i)
     }
 
-    /// The first automatic number, when any has been given.
+    /// The first automatic number, when any has been given and each one follows the one before it.
     pub(super) fn numbered_from(&self) -> Option<&str> {
-        self.list.iter().find_map(|n| n.number.as_deref())
+        self.list.iter().find_map(|n| n.number.as_deref()).filter(|_| !self.broken)
+    }
+
+    /// Gives a note numbered by `rule` its number, the next one.
+    fn number_next(&mut self, rule: Rule) -> String {
+        if self.from != rule.from {
+            self.from = rule.from;
+            self.count = 0;
+        }
+        let number = u32::from(rule.start) + self.count;
+        self.count += 1;
+        self.broken |= self.last.is_some_and(|(last, style)| (last + 1, style) != (number, rule.style));
+        // Its page can hold an earlier note, of its section or of the one before.
+        self.paged |= rule.paged && self.last.is_some();
+        self.last = Some((number, rule.style));
+        self.replaced |= rule.replaced;
+        rule.style.format(number)
+    }
+
+    /// A warning for each way the numbers of the notes, of kind `kind`, differ from the document's.
+    pub(super) fn number_warnings(&self, kind: usize) -> Vec<String> {
+        let (Some(name), Some(numbers), Some(_)) = (NOTE_NAMES.get(kind), REPLACEMENTS.get(kind), self.last) else { return vec![] };
+        let mut out = vec![];
+        if self.replaced {
+            out.push(format!("the Word document's {name} in a number format VectorCraft doesn't have were numbered {numbers}"));
+        }
+        if self.paged {
+            out.push(format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead"));
+        }
+        if self.unread {
+            out.push(format!("the Word document's settings for the numbers of its {name} can't all be read, so its own numbers may be others"));
+        }
+        out
     }
 
     /// The automatic number of note `i`.
@@ -90,16 +140,20 @@ pub(super) fn cover(notes: &mut [Notes; 2], at: usize) {
 /// as. The characters are asked about in their order.
 pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
     let mut mark = None;
-    for (index, kind) in notes.iter_mut().enumerate() {
+    for kind in notes {
         while kind.list.get(kind.next).is_some_and(|n| n.reference < at) {
             kind.next += 1;
         }
         let Some(note) = kind.list.get_mut(kind.next).filter(|n| n.reference == at && !n.covered) else { continue };
         note.shown = true;
-        if note.automatic {
-            kind.count += 1;
-            note.number = Some(note_number(index, kind.count));
-            mark = mark.or_else(|| note.number.clone());
+        if !note.automatic {
+            continue;
+        }
+        let Some(rule) = note.rule else { continue };
+        let number = kind.number_next(rule);
+        mark = mark.or_else(|| Some(number.clone()));
+        if let Some(note) = kind.list.get_mut(kind.next) {
+            note.number = Some(number);
         }
     }
     mark
@@ -109,7 +163,8 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
 /// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
-/// before the notes' text is read, and counts text that can't be read.
+/// before the notes' text is read, and counts text that can't be read. [`set_rules`] says how the
+/// notes are numbered.
 pub(super) fn append(
     text: &mut Vec<Char>,
     main: usize,
@@ -142,29 +197,51 @@ pub(super) fn append(
         let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };
         let Some(places) = places(&chars, &starts) else { continue };
         let from = text.len();
-        let list = notes
-            .into_iter()
-            .zip(places)
-            .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, covered: false, number: None })
-            .collect();
-        *slot = Some(Notes { list, next: 0, count: 0 });
+        let note = |((reference, automatic, cp), at): ((usize, bool, u32), usize)| Note {
+            at: from + at,
+            reference,
+            cp,
+            automatic,
+            rule: None,
+            shown: false,
+            covered: false,
+            number: None,
+        };
+        *slot = Some(Notes { list: notes.into_iter().zip(places).map(note).collect(), ..Notes::default() });
         text.extend(chars);
     }
     Ok(out)
 }
 
+/// Is a note of `notes` numbered automatically?
+pub(super) fn any_automatic(notes: &[Option<Notes>; 2]) -> bool {
+    notes.iter().flatten().any(|kind| kind.list.iter().any(|n| n.automatic))
+}
+
+/// Gives the footnotes and the endnotes of `notes` the rules that `numbering` has for their numbers.
+pub(super) fn set_rules(notes: &mut [Option<Notes>; 2], numbering: &Numbering) {
+    for (kind, notes) in notes.iter_mut().enumerate() {
+        let Some(notes) = notes else { continue };
+        notes.unread = numbering.unread(kind);
+        for note in &mut notes.list {
+            note.rule = numbering.rule(kind, note.cp);
+        }
+    }
+}
+
 /// The notes the lists of one kind give.
 struct Listed {
-    /// Each one's reference's place in the main text, and whether it is numbered automatically.
-    notes: Vec<(usize, bool)>,
+    /// Each one's reference's place in the main text, whether it is numbered automatically, and the
+    /// CP of the reference.
+    notes: Vec<(usize, bool, u32)>,
     /// The CPs their text starts at, and the one it ends at.
     starts: Vec<u32>,
     end: u32,
 }
 
 /// The notes the lists `refs` (PlcffndRef or PlcfendRef) and `txt` (PlcffndTxt or PlcfendTxt) give
-/// a document of the main text `main`, whose notes of this kind are `len` characters long. None
-/// when the lists are damaged.
+/// a document of the main text `main`, whose notes of this kind are `len` characters long. None when
+/// the lists are damaged.
 fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
     // Each note has a character of its own in the main text and in the story, so more notes than
     // either has characters are damaged, and nothing is kept for them.
@@ -186,12 +263,13 @@ fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
         return None;
     }
     let mut notes = vec![];
-    for (i, place) in places(main, &cps(refs)?)?.into_iter().enumerate() {
+    let references = cps(refs)?;
+    for (i, (place, cp)) in places(main, &references)?.into_iter().zip(references).enumerate() {
         let automatic = u16_at(refs, CP * (n + 1) + INDEX * i)? != 0;
         if automatic && main.get(place)?.0 != '\u{2}' {
             return None;
         }
-        notes.push((place, automatic));
+        notes.push((place, automatic, cp));
     }
     Some(Listed { notes, starts, end })
 }
@@ -214,15 +292,44 @@ pub(super) fn places(text: &[Char], cps: &[u32]) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Chars, Reader, Sheet};
     use super::*;
 
+    /// `n` automatically numbered notes of one kind, each referred to at the character of its index
+    /// and numbered by the rule `rule` gives for it.
+    fn notes(n: usize, rule: impl Fn(usize) -> Rule) -> Notes {
+        let note = |i| Note { at: n, reference: i, cp: 0, automatic: true, rule: Some(rule(i)), shown: false, covered: false, number: None };
+        Notes { list: (0..n).map(note).collect(), ..Notes::default() }
+    }
+
     #[test]
-    fn endnotes_past_3999_are_numbered_in_digits_at_the_reference_and_in_the_note() {
-        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, covered: false, number: None };
-        let endnotes = Notes { list: vec![note(4), note(9)], next: 0, count: 3998 };
-        let mut notes = [Notes::default(), endnotes];
-        let marks = [refer(&mut notes, 4), refer(&mut notes, 9)];
+    fn letters_and_roman_numerals_past_3999_are_digits_at_the_reference_and_in_the_note() {
+        let rule = |_| Rule { style: NumberStyle::LowerRoman, replaced: false, start: 3999, paged: false, from: 0 };
+        let mut notes = [Notes::default(), notes(2, rule)];
+        let marks = [refer(&mut notes, 0), refer(&mut notes, 1)];
         assert_eq!(marks, [Some("mmmcmxcix".to_string()), Some("4000".to_string())]);
         assert_eq!([notes[1].number(0), notes[1].number(1)], [Some("mmmcmxcix"), Some("4000")]);
+    }
+
+    #[test]
+    fn long_numbers_repeated_at_many_notes_count_toward_the_limit_on_text() {
+        // Each note is the first of a section whose numbers restart at 3,978: the letter z 153 times.
+        let most = text::MAX_TEXT / 153;
+        let rule = |from| Rule { style: NumberStyle::LowerLetters, replaced: false, start: 3978, paged: false, from };
+        let sheet = Sheet::default();
+        let mut r = Reader::new(&sheet, &[], &[]);
+        r.notes = [notes(most + 2, rule), Notes::default()];
+        let refer = |r: &mut Reader, references: std::ops::Range<usize>| {
+            for at in references {
+                r.at = at;
+                r.character('\u{2}', Chars::default(), false);
+            }
+            (r.len, r.full)
+        };
+        assert_eq!(refer(&mut r, 0..most), (153 * most, false));
+        assert!(refer(&mut r, most..most + 1).1, "one more number is past the limit");
+        // The notes referred to after it get no number.
+        refer(&mut r, most + 1..most + 2);
+        assert_eq!([most, most + 1].map(|i| r.notes[0].number(i).map(str::len)), [Some(153), None]);
     }
 }

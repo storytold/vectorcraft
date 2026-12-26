@@ -37,6 +37,8 @@ struct Word97 {
     /// A style count `Stshif.cstd` to write instead of the styles'.
     cstd: Option<u16>,
     fonts: Vec<&'static str>,
+    /// The fonts of `fonts` with the symbol character set.
+    symbol_fonts: Vec<usize>,
     /// FibBase's flags and `nFib` (0: 0x00C1).
     flags: u16,
     nfib: u16,
@@ -63,10 +65,17 @@ struct Word97 {
     /// The sections' properties, one section or more when the document has headers; None: the
     /// default ones (`fcSepx` 0xFFFFFFFF).
     sections: Vec<Option<Vec<u8>>>,
+    /// The character positions the sections start at, instead of 0, 1, 2 and so on; one more is where
+    /// the last section ends, instead of the main text's end.
+    section_cps: Vec<u32>,
     /// A place of every section's properties to write instead of theirs.
     fc_sepx: Option<u32>,
     /// Even pages have their own headers and footers.
     facing: bool,
+    /// The document's properties (Dop), instead of ones that say only whether it is `facing`.
+    dop: Option<Vec<u8>>,
+    /// `nFibNew` (0: none).
+    nfib_new: u16,
     /// The PlcfHdrtxbxTxt's character positions, `fReusable` and `lid` of its FTXBXSs, and the
     /// header document's PlcfSpa.
     header_box_cps: Vec<u32>,
@@ -77,7 +86,7 @@ struct Word97 {
     rects: Vec<[i32; 4]>,
     /// The OfficeArtContent, which holds the shapes of the anchors; empty: there is none.
     drawing: Vec<u8>,
-    /// Bytes the WordDocument stream holds from its byte 900 on.
+    /// Bytes the WordDocument stream holds from its byte 900 on (904 with an `nfib_new`).
     delayed: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
     ccp_extra: u32,
@@ -168,8 +177,9 @@ impl Word97 {
             lists.push((11, self.header_cps.iter().flat_map(|cp| cp.to_le_bytes()).collect()));
         }
         if !self.sections.is_empty() {
-            let starts = (0..self.sections.len() as u32).chain([ccp_text]);
-            let mut sections: Vec<u8> = starts.flat_map(u32::to_le_bytes).collect();
+            let starts = if self.section_cps.is_empty() { (0..self.sections.len() as u32).collect() } else { self.section_cps.clone() };
+            let cps = starts.into_iter().chain([ccp_text]).take(self.sections.len() + 1);
+            let mut sections: Vec<u8> = cps.flat_map(u32::to_le_bytes).collect();
             let mut last: Option<(&Vec<u8>, u32)> = None;
             for properties in &self.sections {
                 let at = match (properties, last) {
@@ -188,14 +198,14 @@ impl Word97 {
             }
             lists.push((6, sections));
         }
-        if self.facing {
-            lists.push((31, vec![1, 0, 0, 0]));
-        }
+        let facing = self.facing.then(|| vec![1, 0, 0, 0]);
+        lists.extend(self.dop.clone().or(facing).map(|dop| (31, dop)));
         lists
     }
 
     fn build(&self) -> Vec<u8> {
-        let mut wd = vec![0u8; 900];
+        // The file information block, with fibRgCswNew's two values when it has them.
+        let mut wd = vec![0u8; if self.nfib_new == 0 { 900 } else { 904 }];
         wd.extend(&self.delayed);
         let mut stored = vec![0u32; self.pieces.len()];
         for (i, (text, compressed)) in self.pieces.iter().enumerate().rev() {
@@ -292,10 +302,12 @@ impl Word97 {
             stsh.extend(std);
         }
         let mut ffn = words(&[self.fonts.len() as u16, 0]);
-        for name in &self.fonts {
+        for (i, name) in self.fonts.iter().enumerate() {
             let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
             ffn.push((39 + 2 * units.len()) as u8);
-            ffn.extend([0u8; 39]);
+            // The family, the weight and the character set, then the rest.
+            ffn.extend([0, 0, 0, if self.symbol_fonts.contains(&i) { 2 } else { 0 }]);
+            ffn.extend([0u8; 35]);
             ffn.extend(words(&units));
         }
         let mut table = vec![];
@@ -327,6 +339,9 @@ impl Word97 {
         put(152, &words(&[0x5D]));
         for (i, (fc, lcb)) in pairs.iter().enumerate() {
             put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
+        }
+        if self.nfib_new != 0 {
+            put(898, &words(&[2, self.nfib_new]));
         }
         let mut streams = vec![("WordDocument", wd.as_slice()), (if self.zero_table { "0Table" } else { "1Table" }, &table)];
         if !self.data.is_empty() {
