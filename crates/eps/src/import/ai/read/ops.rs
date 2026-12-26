@@ -1232,6 +1232,7 @@ impl<'a> Reader<'a> {
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
+        take_image_mask(look, &object, &self.alpha_masked);
         if !hidden {
             self.drawn_looks += 1;
         }
@@ -1316,6 +1317,35 @@ pub(super) fn take_attributes(look: &mut Node, object: &Node) {
             l.data.extend(a.data.into_iter().take(room));
         });
     }
+}
+
+/// The opacity mask of `object`, an image whose drawn look `look` stands for it, goes to the look when
+/// nothing in the look has one: the file can have it on the image alone. The alpha channels of
+/// `alpha_masked`, which are opacity masks too, are apart from it ([`written_mask`]).
+fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
+    let image = matches!(object.kind, NodeKind::Image(_));
+    let mask = written_mask(object, alpha_masked).filter(|_| image && !holds_written_mask(look, alpha_masked, 0));
+    let Some(mask) = mask.cloned().map(Box::new) else { return };
+    let own_alpha = alpha_masked.contains(&look.id);
+    let mut extras = look.extras_mut();
+    match &mut extras.mask {
+        Some(alpha) if own_alpha => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(mask),
+        slot => *slot = Some(mask),
+    }
+}
+
+/// The opacity mask that `n` has in the file. That of an image in `alpha_masked` is its alpha channel,
+/// whose art has the file's.
+fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a vectorcraft_doc::OpacityMask> {
+    let mask = n.extras().mask.as_deref();
+    if alpha_masked.contains(&n.id) { mask?.art.extras().mask.as_deref() } else { mask }
+}
+
+/// Does `n` or anything in it have a [`written_mask`]? Deeper than [`MAX_DEPTH`] counts as yes.
+fn holds_written_mask(n: &Node, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
+    depth > MAX_DEPTH
+        || written_mask(n, alpha_masked).is_some()
+        || n.children().into_iter().flatten().any(|c| holds_written_mask(c, alpha_masked, depth + 1))
 }
 
 /// Whether `look`'s paths don't all paint the same.
@@ -3366,6 +3396,52 @@ mod tests {
             let st = effects_style(effects, "0 0");
             assert_eq!((st.effects.len(), st.plain, st.image_shape), (effects.len(), true, false), "{effects:?}");
             assert!(styled(&image, &look, &st, &paints).is_none(), "{effects:?}");
+        }
+    }
+
+    /// The drawn look kept for an image takes the image's opacity mask, unless something in the look has
+    /// one. An alpha channel, in the image or in the look, isn't that mask: the look takes only the
+    /// one on the channel's art, and has it beside its own channel.
+    #[test]
+    fn the_look_kept_for_an_image_takes_its_opacity_mask() {
+        // GUARDS: the opacity mask of an image went with it when its drawn look was kept.
+        let mask = |id: u64, nested: Option<u64>| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
+            if let Some(nested) = nested {
+                let nested = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(nested), vec![]), true);
+                Arc::make_mut(&mut mask.art).extras_mut().mask = Some(Box::new(nested));
+            }
+            Some(Box::new(mask))
+        };
+        let object =
+            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = |id: u64, own: Option<Box<vectorcraft_doc::OpacityMask>>| {
+            let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(object.clone())));
+            n.extras_mut().mask = own;
+            n
+        };
+        let look_of = |member: Arc<Node>| Node::group(NodeId(1), vec![member]);
+        let pieces = || look_of(square(2, Paint::None));
+        let mut path = Node::clone(&square(3, Paint::None));
+        path.extras_mut().mask = mask(20, None);
+        // Images 10 and 11 have an alpha channel.
+        let alpha_masked = HashSet::from([NodeId(10), NodeId(11)]);
+        let cases = [
+            ("a mask", image(4, mask(20, None)), pieces(), (Some(20), None)),
+            ("no mask", image(4, None), pieces(), (None, None)),
+            ("a mask in the look", image(4, mask(20, None)), look_of(Arc::new(image(5, mask(30, None)))), (None, None)),
+            ("a mask on the look", image(4, mask(20, None)), image(5, mask(30, None)), (Some(30), None)),
+            ("an alpha channel", image(10, mask(20, None)), pieces(), (None, None)),
+            ("an alpha channel under a mask", image(10, mask(20, Some(21))), pieces(), (Some(21), None)),
+            ("alpha in the look", image(10, mask(20, Some(21))), look_of(Arc::new(image(11, mask(30, None)))), (Some(21), None)),
+            ("alpha on the look", image(10, mask(20, Some(21))), image(11, mask(30, None)), (Some(30), Some(21))),
+            ("a path", path, pieces(), (None, None)),
+        ];
+        for (what, object, mut look, want) in cases {
+            take_image_mask(&mut look, &object, &alpha_masked);
+            let own = look.extras().mask.as_deref().map(|m| &m.art);
+            let nested = own.and_then(|art| art.extras().mask.as_deref()).map(|m| m.art.id.0);
+            assert_eq!((own.map(|art| art.id.0), nested), want, "{what}");
         }
     }
 
