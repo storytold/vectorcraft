@@ -25,7 +25,9 @@
 //!   receiver, or the call the receiver is bound to), when nothing changes the source or a local
 //!   the receiver passes as a selector (`r.items(active)`) in between;
 //!   and a call to a function of the file that lists every row of a non-empty constant table
-//!   without filtering it. A change anywhere in the test counts as a change to the hit;
+//!   without filtering it. A change anywhere in the test counts as a change to the hit.
+//!   `assert!(xs.is_subset(&ys))` and `assert!(ys.is_superset(&xs))` pass for an empty `xs` too and
+//!   are reported in the same way ([`subset`]);
 //! * `only-weak`: every assertion is `is_ok()`, `is_some()`, `!is_empty()` or `len() > 0`, and the
 //!   test calls no asserting helper;
 //! * `self-compare`: `assert_eq!(x, x)` or `assert_ne!(x, x)` on the same expression, when that
@@ -303,6 +305,7 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod subset;
 mod tag_count;
 mod thread_limit;
 mod timed_gate;
@@ -3780,15 +3783,13 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
     if checked {
         return vec![];
     }
+    let members = subset::members(v);
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
-        .filter(|a| {
+        .filter_map(|a| {
             let at = a.at - v.t.open;
             let (any_item, item_roots) = first_item_guard(&body, &sizes, at);
-            if any_item {
-                return false;
-            }
             let end = a.args.last().map_or(at, |&(_, to)| to - v.t.open);
             let cond = v.first_arg(a);
             // The body offset of each byte of `cond`, which has no whitespace.
@@ -3847,22 +3848,49 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     root.is_none_or(|r| r == name) && least >= need && unchanged
                 })
             };
-            if alls.is_empty() {
-                return item_roots.is_empty() && !guards(None, 1, at);
-            }
-            !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
-        })
-        .filter(|a| {
-            let cond = v.first_arg(a);
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
-            unguarded_all(&cond, &v.file.m[v.t.open..a.at], &sizes)
-        })
-        .map(|a| {
-            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!(…all(…)) with no length or emptiness check in the test", a.name));
+            let test_body = &v.file.m[v.t.open..a.at];
+            let all = !any_item
+                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
+                && unguarded_all(&cond, test_body, &sizes);
+            // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
+            // and nothing between the two assertions may remove it.
+            let has_member = |source: &str| {
+                members.iter().any(|(name, from, to)| {
+                    name == source
+                        && subset::same_local(&body, name, *from, at)
+                        && if *to < at {
+                            subset::always_runs(&body[..at], *from, name) && !may_shrink(&body[..at], name.as_bytes(), *to)
+                        } else {
+                            // A `return` before a later assertion can end the test without it.
+                            *from <= at
+                                || (subset::always_runs(&body, *from, name)
+                                    && words(&body, b"return", end, *from).is_empty()
+                                    && !may_change(&body[..*from], name.as_bytes(), end, false))
+                        }
+                })
+            };
+            // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
+            // guards `.all(…)` only.
+            let shown = |set: &str, call: usize| {
+                !may_be_empty(set, 1, test_body, &sizes)
+                    || panicking_first_binding(&body)
+                    || subset::sources(set, test_body).iter().any(|source| {
+                        subset::has_item(source, test_body, &sizes) || has_member(source) || (plain_local(source) && guards(Some(source), 1, call))
+                    })
+            };
+            let what = if all {
+                "…all(…)"
+            } else if subset::sites(&cond).into_iter().any(|(i, set)| !shown(set, offsets.get(i).copied().unwrap_or(at))) {
+                "a subset check"
+            } else {
+                return None;
+            };
+            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!({what}) with no length or emptiness check in the test", a.name));
             h.first = v.file.lines.of(v.t.attr);
             h.last = v.file.lines.of(v.t.close);
-            h
+            Some(h)
         })
         .collect()
 }
@@ -6736,24 +6764,28 @@ fn panicking_first_binding(body: &[u8]) -> bool {
 /// negations or `!=` comparisons joined only by `&&`), and a collection the test shows cannot be
 /// empty ([`least_items`]).
 fn unguarded_all(cond: &str, body: &[u8], sizes: &Sizes) -> bool {
-    all_with_polarity(cond, true, body, sizes)
+    let mut operands = vec![];
+    boolean_operands(cond, true, 0, &mut operands);
+    operands.into_iter().any(|(positive, _, op)| positive && positive_all(op, body, sizes))
 }
 
-/// Tracks negation through boolean operands and comparisons with `false`.
-fn all_with_polarity(cond: &str, positive: bool, body: &[u8], sizes: &Sizes) -> bool {
+/// The operands that `&&` and `||` join in `cond`, which starts at `at` of the whole condition, each
+/// with whether it has to hold (tracking negation and comparisons with `false`) and where it starts.
+fn boolean_operands<'a>(cond: &'a str, positive: bool, at: usize, out: &mut Vec<(bool, usize, &'a str)>) {
     if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
-        return all_with_polarity(&cond[1..cond.len() - 1], positive, body, sizes);
+        boolean_operands(&cond[1..cond.len() - 1], positive, at + 1, out);
+    } else if let Some(split) = boolean_split(cond) {
+        boolean_operands(&cond[..split], positive, at, out);
+        boolean_operands(&cond[split + 2..], positive, at + split + 2, out);
+    } else if let Some(expr) = cond.strip_suffix("==false") {
+        boolean_operands(expr, !positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("false==") {
+        boolean_operands(expr, !positive, at + "false==".len(), out);
+    } else if let Some(expr) = cond.strip_prefix('!') {
+        boolean_operands(expr, !positive, at + 1, out);
+    } else {
+        out.push((positive, at, cond));
     }
-    if let Some(at) = boolean_split(cond) {
-        return all_with_polarity(&cond[..at], positive, body, sizes) || all_with_polarity(&cond[at + 2..], positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_suffix("==false").or_else(|| cond.strip_prefix("false==")) {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_prefix('!') {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    positive && positive_all(cond, body, sizes)
 }
 
 /// Finds a boolean operator outside parentheses, brackets and braces.
@@ -6776,11 +6808,17 @@ fn positive_all(cond: &str, test_body: &[u8], sizes: &Sizes) -> bool {
         let body = arg.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(arg, |(_, body)| body);
         let none_match = not_equal_conjunction(body);
         let (receiver, need) = receiver_need(&cond[..i], sizes);
-        // A parenthesized range of literals or constants: `(0..3).all(…)`.
-        let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
-        let known = least_items(receiver, test_body, sizes).max(range);
-        !none_match && known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
+        !none_match && may_be_empty(receiver, need, test_body, sizes)
     })
+}
+
+/// Whether the test does not show that `receiver`, a collection without its iterator method, has the
+/// `need` items that a check of every item needs to read one.
+fn may_be_empty(receiver: &str, need: usize, test_body: &[u8], sizes: &Sizes) -> bool {
+    // A parenthesized range of literals or constants: `(0..3).all(…)`.
+    let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
+    let known = least_items(receiver, test_body, sizes).max(range);
+    known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
 }
 
 /// Whether an earlier equality assertion compares what `receiver` is made from with a non-empty
@@ -7493,8 +7531,21 @@ fn collection_operand(operand: &str) -> &str {
     operand.strip_suffix(".as_slice()").or_else(|| operand.strip_suffix("[..]")).unwrap_or(operand)
 }
 
-/// The length of an operand that is wholly an array literal or `vec![…]`, else 0.
+/// Where the argument list of a collection's `from` or `from_iter` opens in the expression `e`, which
+/// starts with that call: `BTreeSet::from([1, 2])`.
+fn built_from(e: &str) -> Option<usize> {
+    let at = e.find("::from")?;
+    let after = &e[at + "::from".len()..];
+    let open = e.len() - after.strip_prefix("_iter").unwrap_or(after).len();
+    (e.as_bytes().get(open) == Some(&b'(') && known_collection(&e[..at].replace("::<", "<"))).then_some(open)
+}
+
+/// The length of an operand that is wholly an array literal or `vec![…]`, one for a collection built
+/// from such a literal ([`built_from`]), else 0.
 fn literal_len(operand: &str, sizes: &Sizes) -> usize {
+    if built_from(operand).is_some() {
+        return expr_len(operand, sizes, "");
+    }
     let b = operand.strip_prefix("vec!").unwrap_or(operand).as_bytes();
     if b.first() == Some(&b'[') && matching(b, 0) == Some(b.len() - 1) { array_len(&b[1..b.len() - 1], sizes) } else { 0 }
 }
@@ -7634,12 +7685,17 @@ fn statement_end(body: &[u8], from: usize) -> usize {
 /// a literal range, either followed only by methods that keep at least one item of a non-empty
 /// input (`map`, `iter`, `into_iter`, `cloned`, `copied`, `enumerate`, `rev`, `chain`, `to_vec`,
 /// `to_owned`, `clone`, and `collect` into a known collection or `step_by`, after which at least
-/// one is known). Only a final `collect` without a turbofish can use the binding's type. 0 for
-/// anything else.
+/// one is known). Only a final `collect` without a turbofish, or a final `into`, can use the
+/// binding's type. A collection built from such an expression ([`built_from`]) has one known item,
+/// since a set keeps equal items once. 0 for anything else.
 fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
     let e = e.strip_prefix("vec!").unwrap_or(e);
     let b = e.as_bytes();
     let (mut n, mut rest) = match b.first() {
+        _ if let Some(open) = built_from(e) => {
+            let Some(close) = matching(b, open) else { return 0 };
+            (expr_len(&e[open + 1..close], sizes, "").min(1), &e[close + 1..])
+        }
         Some(b'[') => {
             let Some(close) = matching(b, 0) else { return 0 };
             (array_len(&b[1..close], sizes), &e[close + 1..])
@@ -7675,7 +7731,7 @@ fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
         let Some(close) = matching(tail.as_bytes(), open) else { return 0 };
         match method {
             "map" | "iter" | "into_iter" | "cloned" | "copied" | "enumerate" | "rev" | "chain" | "to_vec" | "to_owned" | "clone" => {}
-            "collect" => {
+            "collect" | "into" => {
                 let target = if open > end {
                     &tail[end + 3..open - 1]
                 } else if close + 1 == tail.len() {
@@ -7880,6 +7936,12 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         "join",
         "keys",
         "values",
+        "is_subset",
+        "is_superset",
+        "is_disjoint",
+        "difference",
+        "intersection",
+        "union",
     ];
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let local = std::str::from_utf8(name).is_ok_and(plain_local);
@@ -7920,7 +7982,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             }
             target
         };
+        // A second `let` with a type (`let xs: Vec<_> = …`) replaces the local as `let xs = …` does.
+        let binding = prefix.strip_suffix(b"mut").map_or(prefix, <[u8]>::trim_ascii_end);
+        let rebound = after.starts_with(b":") && binding.strip_suffix(b"let").is_some_and(|head| !head.last().copied().is_some_and(is_ident));
         let assigned = plain_assign(method_call)
+            || rebound
             || destructured
             || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| method_call.starts_with(op.as_bytes()));
         let called = if method_call.first() == Some(&b'.') {
