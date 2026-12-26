@@ -1498,6 +1498,43 @@ impl Session {
         }
     }
 
+    /// Gives `start` the parts of `now` that differ from `was`; the parts that are the same keep
+    /// `start`'s. The pattern lists every field, so a field added to `PaintDefaults` does not
+    /// compile until it is handled here.
+    fn take_paint_changes(
+        start: &mut vectorcraft_tools::PaintDefaults,
+        now: &vectorcraft_tools::PaintDefaults,
+        was: &vectorcraft_tools::PaintDefaults,
+    ) {
+        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
+        start.patterns.take(patterns, &was.patterns, *fill != was.fill, *stroke != was.stroke, *appearance != was.appearance);
+        if *fill != was.fill {
+            start.fill.clone_from(fill);
+        }
+        if *stroke != was.stroke {
+            start.stroke.clone_from(stroke);
+        }
+        if *stroke_width != was.stroke_width {
+            start.stroke_width = *stroke_width;
+        }
+        if *appearance != was.appearance {
+            start.appearance.clone_from(appearance);
+        }
+        if *opacity != was.opacity {
+            start.opacity = *opacity;
+        }
+        if *blend != was.blend {
+            start.blend = *blend;
+        }
+        if *style != was.style || *style_doc != was.style_doc {
+            start.style.clone_from(style);
+            start.style_doc = *style_doc;
+        }
+        if *inherited != was.inherited {
+            start.inherited = *inherited;
+        }
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
     /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
@@ -1543,39 +1580,10 @@ impl Session {
             self.restore_drag_selection_paints(uid, &it, &paint);
         }
         // A change the command made to the new-art paints stays when the next preview or a cancel
-        // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
-        // parts it left alone keep the interaction's. The pattern lists every field, so a field
-        // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
-        // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
-            &self.paint;
+        // puts back the paints the interaction began with (the Live Paint Bucket's colors). The
+        // paints a preview took its new-art paints over from take the change as well.
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
-            start.patterns.take(patterns, &paint.patterns, *fill != paint.fill, *stroke != paint.stroke, *appearance != paint.appearance);
-            if *fill != paint.fill {
-                start.fill.clone_from(fill);
-            }
-            if *stroke != paint.stroke {
-                start.stroke.clone_from(stroke);
-            }
-            if *stroke_width != paint.stroke_width {
-                start.stroke_width = *stroke_width;
-            }
-            if *appearance != paint.appearance {
-                start.appearance.clone_from(appearance);
-            }
-            if *opacity != paint.opacity {
-                start.opacity = *opacity;
-            }
-            if *blend != paint.blend {
-                start.blend = *blend;
-            }
-            if *style != paint.style || *style_doc != paint.style_doc {
-                start.style.clone_from(style);
-                start.style_doc = *style_doc;
-            }
-            if *inherited != paint.inherited {
-                start.inherited = *inherited;
-            }
+            Self::take_paint_changes(start, &self.paint, &paint);
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
