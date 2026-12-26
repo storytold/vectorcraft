@@ -25,9 +25,9 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
 /// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    // Option types characters on macOS, and AltGr, which comes as Ctrl+Alt, on Windows and Linux.
-    let types = fired.mods.alt || !(fired.mods.cmd || fired.mods.ctrl);
-    if app.canvas.typed_first_text && fired.source == FireSource::Key && fired.phase != FirePhase::Release && types {
+    // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
+    let types = || !(fired.mods.cmd || fired.mods.ctrl) || fired.mods.alt && alt_gr(ctx, fired);
+    if app.canvas.typed_first_text && fired.source == FireSource::Key && fired.phase != FirePhase::Release && types() {
         return;
     }
     // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
@@ -233,6 +233,31 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if picked {
         crate::palette::record_pick(app, command);
     }
+}
+
+/// Whether the Alt of `fired`'s chord may be AltGr. A browser on Windows reports AltGr as Ctrl and Alt held, with the
+/// right Alt key down. A desktop window reports AltGr as no modifier.
+fn alt_gr(ctx: &egui::Context, fired: &Fired) -> bool {
+    if !cfg!(target_arch = "wasm32") || crate::keymap::platform().is_mac() {
+        return false;
+    }
+    right_alt_held(&keys::pass_events(ctx), fired.place, ctx.input(|i| i.key_down(egui::Key::AltRight)))
+}
+
+/// Whether the right Alt key was down at `chord_place` among a pass's `events`, or at the pass's end without a place.
+/// `down_now` tells whether it is down after them.
+fn right_alt_held(events: &[(usize, egui::Event)], chord_place: Option<usize>, down_now: bool) -> bool {
+    let mut held = None;
+    for (place, event) in events {
+        let egui::Event::Key { physical_key: Some(egui::Key::AltRight), pressed, .. } = event else { continue };
+        if chord_place.is_none_or(|at| *place < at) {
+            held = Some(*pressed);
+        } else {
+            // The first press or release after the chord tells what the key was before it.
+            return held.unwrap_or(!*pressed);
+        }
+    }
+    held.unwrap_or(down_now)
 }
 
 /// A physical release or loss of focus ends the current temporary selection-tool choice.

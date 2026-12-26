@@ -801,7 +801,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<e
 }
 
 /// Types the text of the pass's events in the edited text, and deletes there with Backspace and Delete, in the order they
-/// came. The keys run no command ([`crate::caches::CanvasCache::typed_first_text`]).
+/// came. The keys that type run no command ([`crate::caches::CanvasCache::typed_first_text`]).
 fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
     use egui::Event;
     for event in ctx.input(|i| i.events.clone()) {
