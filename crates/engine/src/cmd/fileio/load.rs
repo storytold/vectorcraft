@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::source_icc::{InkSource, watch_inks};
+use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
@@ -121,6 +121,10 @@ pub struct RasterImage {
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
     /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
     pub icc_left_out: bool,
+    /// What the object that shows the image gets as [`vectorcraft_doc::NodeExtras::embedded_profile`],
+    /// as Color Settings' CMYK policy has it ([`ImagePolicies::choose_shown_profile`]). `None` when
+    /// no policy was applied: an object that shows another image already keeps what it has.
+    pub embedded_profile: Option<bool>,
 }
 
 /// The error of a `layerComp` that `document.open` can't apply.
@@ -1660,9 +1664,9 @@ fn converts_as(now: &Cms, then: &Cms) -> bool {
         && [ProfileKind::Rgb, ProfileKind::Cmyk].into_iter().all(|kind| now.same_source_profile(then, kind))
 }
 
-/// A document of a file, other than a raster image file, that shows linked files whose inks became RGB
-/// as they were read, to read them again when the color settings the document opens with changed before
-/// it opens ([`ReadFile::read_links_again`]).
+/// A document of a file, other than a raster image file, that shows linked files whose inks became RGB,
+/// in their pixels or their preview, as they were read, to read them again when the color settings the
+/// document opens with changed before it opens ([`ReadFile::read_links_again`]).
 struct LinkedInks {
     /// The color settings the inks last went through.
     inks: InkSource,
@@ -1840,11 +1844,11 @@ impl TakenImages {
 
 /// Reads the linked files of `doc` with the color settings the document opens with
 /// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
-/// of a file became RGB as it was read.
+/// of a file became RGB, in its pixels or its preview, as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
     // A linked file's type is measured where it is placed, once: in the installed fonts.
     let _wait = FontWait::current().waiting().enter();
-    watch_inks(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
+    watch_inks_and_previews(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
@@ -2437,7 +2441,7 @@ impl ReadFile {
         let mut doc = taken.doc.clone();
         // The kept document shows its images as the CMYK policy it was read with says.
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
-        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, now.cmyk_policy(), now.chosen(true), &mut doc);
+        let mut notes = show_embedded_cmyk_profiles(&now, &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
         notes.extend(images);
         self.loaded.doc = doc;
@@ -2500,11 +2504,12 @@ impl ReadFile {
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
-        // The images of a raster image file, with the answer in the place of the policy it is about.
-        let images =
-            image_policies(&self.loaded, &working).map(|policies| policies.answered(ImageAnswer::of(question.as_ref(), self.choice.as_ref())));
-        let (cmyk_policy, chosen) = images.as_ref().map_or((working.cmyk_policy, false), |images| (images.cmyk_policy(), images.chosen(true)));
-        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, cmyk_policy, chosen, &mut self.loaded.doc);
+        // The images of a raster image file, with the answer in the place of the policy it is about, for
+        // the mode the document opens in, which it is converted to below.
+        let mode = rest.color_mode.unwrap_or(self.loaded.doc.color_mode);
+        let answer = ImageAnswer::of(question.as_ref(), self.choice.as_ref());
+        let images = image_policies(&self.loaded, &working).map(|policies| policies.opening_in(mode).answered(answer));
+        let shown_notes = images.as_ref().map(|images| show_embedded_cmyk_profiles(images, &mut self.loaded.doc)).unwrap_or_default();
         self.loaded.warnings.extend(shown_notes.iter().cloned());
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
@@ -2526,38 +2531,26 @@ impl ReadFile {
 pub const OLD_INK_COLORS: &str =
     "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
-/// The note for the answer to use the CMYK profile of a file that is not a TIFF.
+/// The note for the answer to use the CMYK profile of a file that opens as a CMYK document.
 const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and its inks show through the working CMYK profile";
 
-/// When `d` was read from a file of format `format` that is a TIFF and Color Settings' CMYK policy
-/// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
-/// images set to show their inks through the CMYK profile their file embeds
+/// When `d`, read from a raster image file, opens as an RGB document and its images keep their CMYK
+/// profiles by `policies` (File › Open and File › New from Template): its CMYK images set to show
+/// their inks through the CMYK profile their file embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, or the one the document is
-/// assigned, with a note saying so → the notes. Other formats and policies are left as they are, with
-/// a note for a file of another format when the policy is `chosen`, the answer to its question.
-fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, chosen: bool, d: &mut Document) -> Vec<String> {
-    if policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
-        return Vec::new();
-    }
-    if format != "tiff" {
+/// assigned, with a note saying so → the notes, each once. Under other policies the images are left as
+/// they are, and so are those of a document that opens in CMYK mode, which shows every image's inks
+/// through its own profile, with a note when the answer to the file's question keeps their profile.
+fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Vec<String> {
+    if !policies.own_profiles() {
+        let chosen = policies.keeps_cmyk_profiles() && policies.chosen(true);
         let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
         return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
     }
-    let working = vectorcraft_color::cms::working();
-    let shown = if d.color_profiles.cmyk.is_some() { "the document's" } else { "the working" };
-    let mut notes = Vec::new();
-    let mut keys = std::collections::HashSet::new();
-    for (key, blob) in &d.images {
-        let Some(icc) = blob.cmyk_icc_profile() else { continue };
-        match working.with_cmyk_icc(&icc) {
-            Ok(_) => {
-                keys.insert(key.clone());
-            }
-            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through {shown} CMYK profile")),
-        }
-    }
+    let other = if d.color_profiles.cmyk.is_some() { super::imagepolicy::DOCUMENT_PROFILE } else { "working CMYK profile" };
+    let (keys, notes) = super::imagepolicy::shown_through_own_profile(other, &d.images);
     if !keys.is_empty() {
         d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
     }
@@ -2710,7 +2703,7 @@ fn open_loaded(
     let Loaded {
         mut doc,
         format,
-        warnings,
+        mut warnings,
         restored,
         converted,
         preview_only,
@@ -2796,6 +2789,7 @@ fn open_loaded(
     let opened = &s.documents()[index];
     let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
     s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
+    warnings.extend(links.warnings.iter().cloned());
     Ok(super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),
@@ -3215,7 +3209,7 @@ pub(super) fn stored(
     }
     let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false })
+    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -3552,6 +3546,7 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 
 /// Some files that are there, resolved once so that many others can be compared with them as
 /// [`same_file`] does.
+#[derive(Default)]
 pub(crate) struct KnownFiles {
     paths: std::collections::HashSet<std::path::PathBuf>,
     /// The [`file_id`] of each.
@@ -3563,6 +3558,14 @@ impl KnownFiles {
         let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| real_file(f.as_ref())).collect();
         let ids = paths.iter().filter_map(|p| file_id(p)).collect();
         Self { paths, ids }
+    }
+
+    /// Adds the file `file`, when it is there.
+    pub(crate) fn add(&mut self, file: &str) {
+        if let Some(path) = real_file(file.as_ref()) {
+            self.ids.extend(file_id(&path));
+            self.paths.insert(path);
+        }
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have

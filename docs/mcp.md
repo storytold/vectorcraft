@@ -4150,19 +4150,29 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   of that model into the working space with the intent and black point compensation and take it off (`convert`; a
   profile that is not available stays). The reply's `warnings` name each profile, and a document a policy changed
   opens with unsaved changes. A profile that is the working space stays whatever the policy. `document.open`'s
-  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK TIFF that
-  `document.open` or `file.newFromTemplate` reads with `cmykPolicy` `preserveEmbedded` shows its inks on screen and in
-  RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
-  file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
-  profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
+  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK image that keeps
+  its inks when it is read, such as a CMYK TIFF or JPEG, or a merged CMYK PSD or PSB image, without transparency, and
+  that an RGB document takes in with `cmykPolicy` `preserveEmbedded` shows its inks on screen
+  and in RGB raster exports through the CMYK ICC profile its file embeds: the inks, the profile and the CMYK output stay
+  as the file has them, the document is not assigned the profile, and the choice is saved with the image.
+  `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
+  `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
+  the one the image has. The preview kept of a linked image, which shows while its file is missing, has the colors of the
+  choice its file was last read with. An embedded CMYK profile that can't convert leaves the document's CMYK profile in
+  use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
+  link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
+  as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
+  `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
+  can't be used, an RGB one in a CMYK TIFF included. A CMYK image with transparency becomes RGB when it is read (below): it keeps
+  neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
+  image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
   not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
   (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
   `discard` take the place of its model's policy for an image whose profile is not the working space
-  (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
-  the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
+  (`useEmbedded` shows a CMYK image's inks through its profile as `preserveEmbedded` does; with `colorMode` `cmyk` it
+  keeps the profile, and a warning says that the inks show through the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
   usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
   CMYK profile, and a shape layer of a PSD or PSB file that comes in as a path keeps the color it was read with). A
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
@@ -11034,8 +11044,11 @@ bound in one story apply in the order they are defined, and the one defined last
 When no object is bound to a variable that the data set has a value for, for example after `dataset.import` defines
 new variables without binding them, `dataset.select`, `dataset.next` and `dataset.prev` apply nothing and add
 `warning`, which the app's status bar shows: "nothing in data set A was applied: no object is bound to a variable it
-has a value for". A data set with a value for a bound variable gives no warning even when every object bound to it is
-locked; `skipped` counts those objects.
+has a value for". A data set with a value for a bound variable doesn't give that `warning` even when every object bound
+to it is locked; `skipped` counts those objects. In an RGB document with `cmykPolicy` `preserveEmbedded`, `warnings`
+names each CMYK image file whose embedded CMYK profile can't convert, once however many objects show it. Files of one
+name in different folders are named by their paths; a path outside the automation read roots is given as the file name
+alone.
 
 A `dataset.import` error about a value says why it was refused: a visibility value other than true, false, 1, 0, yes
 or no, or a graph value longer than 262,144 bytes.
@@ -11750,7 +11763,8 @@ pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized ima
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
-with one gray channel, so a PDF writes it in gray.
+with one gray channel, so a PDF writes it in gray. They and `edit.colors.toIndexed` convert the colors an image shows: a
+CMYK image's inks through the CMYK profile it embeds when the object shows it that way, else through the document's.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
@@ -26213,7 +26227,8 @@ of the plug-in that ran, and the desktop app shows it in the status bar after th
 installing it needs a person's approval. It is also given the objects of those kinds in the resolved scope to read, in paint order from the
 bottom, with at most 16 MiB of pixels and 16 MiB of type runs over one run (an object that doesn't fit what the objects
 before it left comes with `pixelsOmitted` or `truncated`; an image that reaches the decoder counts toward the pixels
-even when decoding fails). Every object counts toward the input's half of the plug-in's memory cap, ids, bounds,
+even when decoding fails, and an image that would show through a 17th embedded CMYK profile, counting ones that can't convert, comes with
+`pixelsOmitted` too). Every object counts toward the input's half of the plug-in's memory cap, ids, bounds,
 transforms and names included: pixels and runs that don't fit come the same way, and an object whose other fields don't
 fit makes `plugin.run` return a memory-budget error naming the object and its size, with nothing changed. A path or compound path that doesn't fit makes it return the
 memory-budget error `the selection is too large to hand over`, `the layer is too large to hand over`, or
