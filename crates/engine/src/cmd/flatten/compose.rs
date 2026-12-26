@@ -835,8 +835,11 @@ pub(super) fn grown_clip(clip: PathData, by: f64, join: po::Join) -> PathData {
 }
 
 /// Whether `g` can paint nothing in places: it has a stop or a freeform point at 0% opacity, or none
-/// at all.
+/// at all, or it clears where it is paper white ([`GradientPaint::clears_paper`]).
 fn fades_out(g: &GradientPaint) -> bool {
+    if g.clears_paper() {
+        return true;
+    }
     match &g.freeform {
         Some(f) if g.gradient.kind == GradientKind::Freeform => f.points.is_empty() || f.points.iter().any(|p| p.opacity <= 0.0),
         _ => g.gradient.stops.is_empty() || g.gradient.stops.iter().any(|s| s.opacity <= 0.0),

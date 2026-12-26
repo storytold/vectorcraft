@@ -206,7 +206,8 @@ fn overprints_are_kept_where_a_plate_is_flattened() {
 fn art_under_an_overprinting_gradient_stays_where_the_gradient_is_flattened() {
     let mut s = session();
     square(&mut s, 60.0, 40.0, red_ink());
-    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "swatch": "Red Ink"}]);
+    let paper = json!({"c": 0, "m": 0, "y": 0, "k": 0});
+    let stops = json!([{"offset": 0, "color": paper}, {"offset": 0.5, "color": paper}, {"offset": 1, "swatch": "Red Ink"}]);
     square(&mut s, 50.0, 130.0, json!({"gradient": {"kind": "linear", "stops": stops}}));
     run(&mut s, "object.setOverprint", json!({"fill": true}));
     square(&mut s, 140.0, 50.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
@@ -214,7 +215,73 @@ fn art_under_an_overprinting_gradient_stays_where_the_gradient_is_flattened() {
     let red = plate(&mut s, "postscript", "Red Ink", "medium").0;
     let (over, beside) = (ink_at(&red, (70, 70)), ink_at(&red, (70, 120)));
     assert!(over >= 95, "{over}% Red Ink where the gradient is over the square");
-    assert!(beside < 40, "{beside}% Red Ink beside the square");
+    assert!(beside <= 3, "{beside}% Red Ink beside the square");
+}
+
+/// An overprinting gradient leaves the ink under its paper white parts and replaces it where it
+/// prints, the same where it is flattened as where it stays live.
+#[test]
+fn an_overprinting_gradient_replaces_the_ink_under_it_only_where_it_prints() {
+    let paper = json!({"c": 0, "m": 0, "y": 0, "k": 0});
+    let ends_white = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 1, "color": paper}]);
+    let starts_white = json!([{"offset": 0, "color": paper}, {"offset": 1, "swatch": "Red Ink"}]);
+    let holds_white = json!([{"offset": 0, "color": paper}, {"offset": 0.5, "color": paper}, {"offset": 1, "swatch": "Red Ink"}]);
+    // The stops, where the gradient runs from and to across the page, and the places the paper
+    // white and the ink of the gradient cover the solid ink.
+    for (stops, (from, to), white, inked) in
+        [(starts_white, (100.0, 160.0), 80, 130), (ends_white, (70.0, 130.0), 150, 100), (holds_white, (50.0, 170.0), 90, 140)]
+    {
+        let mut s = session();
+        square(&mut s, 50.0, 120.0, red_ink());
+        let id = square(&mut s, 50.0, 130.0, json!({"gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "object.setOverprint", json!({"fill": true}));
+        s.edit("Place Gradient", |d, _| {
+            let fill = d.node_mut(vectorcraft_doc::NodeId(id)).and_then(|n| n.appearance.fill_mut());
+            let Some(vectorcraft_color::Paint::Gradient(g)) = fill.map(|f| &mut f.paint) else { panic!("a gradient fill") };
+            g.geom = Some(vectorcraft_color::GradientGeom::fit(vectorcraft_color::GradientKind::Linear, Rect::new(from, 50.0, to, 180.0), 0.0));
+            Ok(())
+        })
+        .unwrap();
+        let at = |s: &mut Session| {
+            let red = plate(s, "postscript", "Red Ink", "medium").0;
+            [white, inked].map(|x| ink_at(&red, (x, 100)))
+        };
+        let live = at(&mut s);
+        // See-through art on another ink, over a corner of the gradient, flattens both.
+        square(&mut s, 160.0, 30.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let flattened = at(&mut s);
+        assert!(live[0] >= 97 && (30..=70).contains(&live[1]), "{stops}: {live:?}% Red Ink live");
+        for (live, flattened) in live.into_iter().zip(flattened) {
+            assert!((live - flattened).abs() <= 3, "{stops}: {live}% Red Ink live and {flattened}% flattened");
+        }
+    }
+}
+
+/// An artboard that holds only fully transparent art adds no sheet for any ink with Skip Blank
+/// Artboards, in the job, its preview and its page limit.
+#[test]
+fn skip_blank_leaves_out_an_artboard_of_fully_transparent_art() {
+    let mut s = session();
+    run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+    square(&mut s, 20.0, 100.0, red_ink());
+    let clear = square(&mut s, 50.0, 100.0, black());
+    run(&mut s, "transparency.set", json!({"opacity": 0}));
+    run(&mut s, "object.move", json!({"ids": [clear], "dx": 300, "dy": 0}));
+    let settings = json!({"skipBlank": true, "output": {"mode": "separations"}});
+    let sheets = |settings: &Value| json!({"format": "postscript", "settings": settings});
+    let shown = run(&mut s, "print.preview", sheets(&settings));
+    let v = run(&mut s, "file.print", sheets(&settings));
+    // Red Ink prints on the first artboard alone, with a sheet for every ink of the job.
+    let all = run(&mut s, "file.print", sheets(&json!({"output": {"mode": "separations"}})));
+    let pages = v["pages"].as_u64().unwrap();
+    assert!(pages > 0);
+    assert_eq!(all["pages"].as_u64(), Some(2 * pages));
+    assert_eq!(shown["pages"], v["pages"]);
+    let mut limited = sheets(&settings);
+    limited["maxPages"] = json!(pages);
+    let limited = run(&mut s, "file.print", limited);
+    assert!(limited["dataBase64"].is_string(), "{limited}");
 }
 
 /// The art of a placed document takes each plate's ink where it is flattened, and loses its

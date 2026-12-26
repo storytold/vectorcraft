@@ -272,8 +272,8 @@ fn plan_noting(
 
 /// Draw the overprinting art `nodes` of `plate`, a plate of PostScript separations
 /// ([`FlattenOptions::plate`]), over the ink it leaves as it is
-/// ([`vectorcraft_doc::overprint::darken_uneven_overprints`]). Characters and brushed strokes do so
-/// as they are drawn ([`vectorcraft_doc::BrushPlate::drawn`]).
+/// ([`vectorcraft_doc::overprint::darken_uneven_overprints`]). Brushed strokes do so as they are
+/// drawn ([`vectorcraft_doc::BrushPlate::drawn`]).
 fn darken_plate_nodes<'a>(plate: &Document, nodes: impl Iterator<Item = &'a mut Arc<Node>>) {
     let brushes = BrushLookup::default();
     for n in nodes {
@@ -281,14 +281,13 @@ fn darken_plate_nodes<'a>(plate: &Document, nodes: impl Iterator<Item = &'a mut 
     }
 }
 
-/// Do characters or brushed strokes of `n`, art of `plate` after [`darken_plate_nodes`], overprint?
-/// They show the ink under them as they are drawn.
+/// Do brushed strokes of `n`, art of `plate` after [`darken_plate_nodes`], overprint? They show the
+/// ink under them as they are drawn.
 fn darkens_as_drawn(plate: &Document, n: &Node) -> bool {
     let brushes = BrushLookup::default();
     let mut found = false;
     n.walk(&mut |n| {
-        found |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.overprint && brushes.stroke(plate, st).is_some()))
-            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke));
+        found |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.overprint && brushes.stroke(plate, st).is_some()));
     });
     found
 }
@@ -395,7 +394,11 @@ fn plan_keeping(
         let mut drawn = darkened_plate(&baked);
         drawn.brush_plate = drawn.brush_plate.as_ref().map(vectorcraft_doc::BrushPlate::drawn);
         let plain = darkened_nodes(&baked, plain);
-        joining.iter_mut().zip(&plain).for_each(|(joins, n)| *joins |= reads_backdrop(n) || darkens_as_drawn(&baked, n));
+        // The parts of an overprinting gradient that leave ink are clear now.
+        joining
+            .iter_mut()
+            .zip(&plain)
+            .for_each(|(joins, n)| *joins |= reads_backdrop(n) || o.shows_transparency(&baked, n) || darkens_as_drawn(&baked, n));
         (plain, darkened_nodes(&baked, art), drawn)
     } else {
         (plain, art, baked)

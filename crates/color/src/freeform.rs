@@ -81,6 +81,23 @@ pub struct Freeform {
     /// Draw: how the Gradient tool adds points.
     #[serde(default, skip_serializing_if = "FreeformMode::is_points")]
     pub mode: FreeformMode,
+    /// An overprinting gradient on a plate leaves cells clear where their color and opacity
+    /// round to no ink. Set while a plate is prepared, never saved.
+    #[serde(skip)]
+    pub clears_paper: bool,
+}
+
+/// Whether the ink of `c` at `opacity` rounds to zero at the 256 levels used to print freeform
+/// cells ([`Freeform::clears_paper`]). For RGB and Lab, ink is measured as the distance from full
+/// light in each display RGB channel.
+pub fn is_paper(c: &Color, opacity: f32) -> bool {
+    let opacity = opacity.clamp(0.0, 1.0);
+    let no_ink = |v: f32| (v.clamp(0.0, 1.0) * opacity * 255.0).round() as u8 == 0;
+    match *c {
+        Color::Gray { k } => no_ink(k),
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(no_ink),
+        Color::Rgb { .. } | Color::Lab { .. } => c.to_rgb().into_iter().all(|v| no_ink(1.0 - v)),
+    }
 }
 
 /// The length spreads are fractions of: half the larger side of the painted box.
