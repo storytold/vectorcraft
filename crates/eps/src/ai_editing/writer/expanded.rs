@@ -92,13 +92,13 @@ fn only_moved(n: &Node) -> Option<Vec2> {
 }
 
 /// Can art `n` be baked in a copy of the document and written from `doc`, the document itself? Not when
-/// it places a symbol that `doc` doesn't have, holds opacity masks whose art needs baking, which is
-/// baked apart from their objects, or has a color adjustment that can make new images, which only the
-/// copy would have.
+/// it places a symbol that `doc` doesn't have, holds template sublayers, which the effects around them
+/// don't read, or opacity masks whose art needs baking, which is baked apart from their objects, or has
+/// a color adjustment that can make new images, which only the copy would have.
 fn bakes_apart(n: &Node, doc: &Document) -> bool {
     let (mut known, mut pictures, mut adjusted) = (true, false, false);
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        known &= n.extras().mask.as_ref().is_none_or(|m| !vectorcraft_effects::needs_bake(&m.art));
+        known &= !n.is_template() && n.extras().mask.as_ref().is_none_or(|m| !vectorcraft_effects::needs_bake(&m.art));
         adjusted |= vectorcraft_effects::has_adjustment(n);
         pictures |= inline_type(n);
         match &n.kind {
@@ -122,29 +122,58 @@ fn bakes_more_than_type(n: &Node) -> bool {
     }
 }
 
-/// Whether placement cuts the art (`check_art`) or the art of a linked mask in `reshaped_masks`.
-fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, check_art: bool, reshaped_masks: &HashSet<NodeId>) -> bool {
-    if map.one_cell(art, doc).is_some() {
+/// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
+/// masks included: no effect of the object, or of one around it (`reshaped`), changes its geometry.
+/// Objects with one id keep theirs only when all of them do.
+fn note_kept_shapes(n: &Node, reshaped: bool, kept: &mut HashMap<NodeId, bool>) {
+    let reshaped = reshaped
+        || if members(n).is_some() {
+            // What the container has itself, whatever its members hold.
+            let mut own = n.clone();
+            if let Some(children) = own.children_mut() {
+                children.clear();
+            }
+            vectorcraft_effects::needs_reshaping(&own)
+        } else {
+            vectorcraft_effects::needs_reshaping(n)
+        };
+    kept.entry(n.id).and_modify(|k| *k &= !reshaped).or_insert(!reshaped);
+    n.children().into_iter().flatten().for_each(|c| note_kept_shapes(c, reshaped, kept));
+    if let Some(m) = n.extras().mask.as_ref() {
+        note_kept_shapes(&m.art, reshaped, kept);
+    }
+}
+
+/// Whether placement cuts an object of `art` or of its linked masks that baking has reshaped: one that
+/// `kept` ([`note_kept_shapes`]) doesn't tell keeps its shape. Type that still has its geometry effects
+/// is baked after placement ([`Writer::placed_type`]).
+fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<NodeId, bool>) -> bool {
+    if map.one_cell(art, doc).is_some() || (is_type(art) && vectorcraft_effects::needs_reshaping(art)) {
         return false;
     }
+    let reshaped = kept.get(&art.id) != Some(&true);
     let plain = || art.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }));
     let children: &[Arc<Node>] = match &art.kind {
         NodeKind::Path { .. } if plain() => {
-            if check_art {
+            if reshaped {
                 return true;
             }
             &[]
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children,
         NodeKind::Compound { children, .. } if plain() => children,
-        _ => return check_art && map.most_placed(art, doc) > art.count_with_masks() as u64,
+        _ => {
+            if map.most_placed(art, doc) <= art.count_with_masks() as u64 {
+                return false;
+            }
+            if reshaped {
+                return true;
+            }
+            &[]
+        }
     };
-    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, check_art, reshaped_masks))
-        || art
-            .extras()
-            .mask
-            .as_ref()
-            .is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, reshaped_masks.contains(&m.art.id), reshaped_masks))
+    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, kept))
+        || art.extras().mask.as_ref().is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, kept))
 }
 
 impl Writer<'_> {
@@ -168,16 +197,17 @@ impl Writer<'_> {
         self.nest -= 1;
     }
 
-    /// Place the stained art through the live symbol's guide box. For unbaked art, check the estimate
-    /// before placement and charge for the final art, including type baked in place.
+    /// Place the stained art through the live symbol's guide box. The placed objects are charged before
+    /// any of them is baked, and stay charged when baking leaves fewer or the art is left out. The
+    /// objects that baking adds to unbaked art are charged after it, those of type baked in place among
+    /// them.
     fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<(Arc<Node>, StyledMap)> {
         let live = self.placing_doc(symbol);
         let map = live.symbol_slice_map(symbol, xf);
         let (stained, type_objects, unbaked) = self.instance_source(n, symbol, source, map.is_some());
         let count = |art: &Node| if map.is_some() { art.count_with_masks() as u64 } else { art.count() as u64 };
         let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, live)).saturating_add(type_objects);
-        let mut used = self.symbol_nodes;
-        let placed = charge_symbol_art(&mut used, most, || {
+        let (placed, charged) = charge_symbol_art(&mut self.symbol_nodes, most, || {
             let art = if let Some(map) = map {
                 map.place(&stained, live)
             } else {
@@ -186,12 +216,11 @@ impl Writer<'_> {
                 art
             };
             let charged = count(&art).saturating_add(if unbaked { 0 } else { type_objects });
-            (art, charged)
+            ((art, charged), charged)
         })?;
         let mut art = if unbaked {
             self.baked_where_placed(placed, on_layers)
         } else {
-            self.symbol_nodes = used;
             self.warn_sliced_effects(symbol, &stained, map, live);
             placed
         };
@@ -200,8 +229,8 @@ impl Writer<'_> {
         art.name = None;
         let (art, lent) = self.placed_type(art, on_layers);
         if unbaked {
-            let actual = art.count_with_masks() as u64;
-            charge_symbol_art(&mut self.symbol_nodes, actual, || ((), actual))?;
+            let added = (art.count_with_masks() as u64).saturating_sub(charged);
+            charge_symbol_art(&mut self.symbol_nodes, added, || ((), added))?;
         }
         Some((art, lent))
     }
@@ -210,14 +239,9 @@ impl Writer<'_> {
     fn warn_sliced_effects(&mut self, symbol: &str, art: &Node, map: Option<NineSliceMap>, live: &Document) {
         let Some(map) = map else { return };
         let Some(source) = self.live.symbols.iter().find(|s| s.name == symbol) else { return };
-        let check_art = bakes_more_than_type(&source.art);
-        let mut reshaped_masks = HashSet::new();
-        vectorcraft_doc::swatches::walk_with_masks(&source.art, &mut |n| {
-            if let Some(m) = n.extras().mask.as_ref().filter(|m| m.linked && vectorcraft_effects::needs_reshaping(&m.art)) {
-                reshaped_masks.insert(m.art.id);
-            }
-        });
-        if (check_art || !reshaped_masks.is_empty()) && cut_by_guides(art, map, live, check_art, &reshaped_masks) {
+        let mut kept = HashMap::new();
+        note_kept_shapes(&source.art, false, &mut kept);
+        if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept) {
             self.warn(SYMBOL_SLICE_EFFECTS);
         }
     }
@@ -347,5 +371,124 @@ impl Placing<'_> {
             styled.insert(id, Arc::new(with_id((*n).clone())));
         }
         Some(with_id(as_baked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, LayerColor, MAX_SYMBOL_NODES, Symbol, SymbolNineSlice};
+
+    use super::*;
+
+    fn fx(id: &str, params: serde_json::Value) -> Effect {
+        vectorcraft_effects::new_effect(id, &params).unwrap()
+    }
+
+    fn square(doc: &mut Document, r: Rect) -> Node {
+        Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    }
+
+    /// A document with the symbol `Badge`, of default 9-slice guides, whose art is a group of paths over
+    /// `boxes` with `effect`.
+    fn badge(boxes: &[Rect], effect: Effect) -> Document {
+        let mut doc = Document::new(300.0, 300.0);
+        let members = boxes.iter().map(|b| Arc::new(square(&mut doc, *b))).collect();
+        let mut art = Node::group(doc.alloc_id(), members);
+        art.appearance.effects = vec![effect];
+        doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Badge", Some(SymbolNineSlice::default()));
+        doc
+    }
+
+    /// An instance of `Badge` at twice its width, and its transform.
+    fn wide_instance(doc: &mut Document) -> (Node, Affine) {
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        (Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf }), xf)
+    }
+
+    /// Each instance whose art a Pathfinder effect joins into fewer objects counts as all the objects that
+    /// were placed.
+    #[test]
+    fn placed_art_that_effects_shrink_stays_charged() {
+        let boxes: Vec<Rect> = (0..40).map(f64::from).map(|i| Rect::new(i, i, 100.0 - i, 100.0 - i)).collect();
+        let mut doc = badge(&boxes, fx("pathfinder.add", serde_json::json!({})));
+        let (one, xf) = wide_instance(&mut doc);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        for times in 1..=3 {
+            let (art, _) = w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).expect("room for the instance");
+            assert!(art.count_with_masks() < 41, "{art:?}");
+            // The group and its 40 squares.
+            assert_eq!(w.symbol_nodes, times * 41);
+        }
+    }
+
+    /// Art that has room as it is placed, and not with the pieces that a Pathfinder effect cuts it into, is
+    /// left out, and what was placed stays charged.
+    #[test]
+    fn art_that_effects_grow_past_the_symbol_limit_is_left_out_and_charged() {
+        let bars = (0..12).map(|i| f64::from(i) * 10.0);
+        let boxes: Vec<Rect> = bars.flat_map(|at| [Rect::new(at, 0.0, at + 5.0, 120.0), Rect::new(0.0, at, 120.0, at + 5.0)]).collect();
+        let mut doc = badge(&boxes, fx("pathfinder.divide", serde_json::json!({})));
+        let (one, xf) = wide_instance(&mut doc);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        // Room for the 250 objects that the 25 placed ones may be written as, and not for the 432 pieces.
+        let start = MAX_SYMBOL_NODES - 300;
+        w.symbol_nodes = start;
+        assert!(w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).is_none());
+        assert_eq!(w.symbol_nodes, start + 25);
+    }
+
+    /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an
+    /// instance's art baked where it is placed.
+    #[test]
+    fn a_hidden_member_of_a_pathfinder_group_stays_in_an_instances_baked_art() {
+        let boxes = [Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(40.0, 40.0, 100.0, 100.0)];
+        let mut doc = badge(&boxes, fx("pathfinder.add", serde_json::json!({})));
+        let mut hidden = square(&mut doc, Rect::new(5.0, 5.0, 10.0, 10.0));
+        hidden.name = Some("Unseen".into());
+        hidden.visible = false;
+        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
+        let art = (*doc.symbols[0].art).clone();
+        let baked = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)).baked_where_placed(art, true);
+        assert!(!vectorcraft_effects::needs_bake(&baked), "{baked:?}");
+        let mut unseen = vec![];
+        baked.walk(&mut |n| {
+            if n.name.as_deref() == Some("Unseen") {
+                unseen.push(n.visible);
+            }
+        });
+        assert_eq!(unseen, [false], "{baked:?}");
+    }
+
+    /// Art with a template sublayer isn't baked by itself: the effect around the sublayer would take in
+    /// its art, which the file's pages leave out.
+    #[test]
+    fn art_with_a_template_sublayer_is_not_baked_apart() {
+        for is_template in [false, true] {
+            let mut doc = Document::new(300.0, 300.0);
+            let (shown, traced) = (square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0)), square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0)));
+            let mut sublayer = Node::layer(doc.alloc_id(), "Traced", LayerColor::Preset(1));
+            if let NodeKind::Layer { template, children, .. } = &mut sublayer.kind {
+                *template = is_template;
+                children.push(Arc::new(traced));
+            }
+            let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+            art.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 3.0}))];
+            art.children_mut().unwrap().extend([Arc::new(shown), Arc::new(sublayer)]);
+            assert_eq!(bakes_apart(&art, &doc), !is_template);
+        }
+    }
+
+    /// An instance only moves its art with a Transform that makes no copies.
+    #[test]
+    fn a_transform_with_copies_does_more_than_move_an_instance() {
+        let mut doc = Document::new(300.0, 300.0);
+        for (copies, moved) in [(0, Some(Vec2::new(10.0, 20.0))), (2, None)] {
+            let (mut one, _) = wide_instance(&mut doc);
+            one.appearance.effects = vec![fx("distort.transform", serde_json::json!({"copies": copies, "moveH": 10.0, "moveV": 20.0}))];
+            assert_eq!(only_moved(&one), moved, "{copies} copies");
+        }
     }
 }
