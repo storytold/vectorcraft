@@ -9,8 +9,8 @@ use vectorcraft_engine::Session;
 
 use super::super::plates_section;
 use super::*;
-use crate::tests::panel_harness::Panel;
 use crate::testing::in_own_process;
+use crate::tests::panel_harness::Panel;
 
 const PREVIEW: &str = "Overprint Preview (separations)";
 const WARNING: &str = "A placed file has not been read in full, so its inks may be missing.";

@@ -1986,8 +1986,11 @@ impl PlacedFile {
         let allowed = |path: &String| READ_CHECK.get().is_none_or(|ok| ok(path));
         let readable = files.iter().all(|file| file.paths.is_empty() || file.paths.iter().any(allowed));
         let cut = files.len() < kept.1.files.len();
-        (self.links.iter().any(at_hand) && readable)
-            .then(|| FileScan { files: files.to_vec(), complete: kept.1.complete && !cut, limited: kept.1.limited || cut })
+        (self.links.iter().any(at_hand) && readable).then(|| FileScan {
+            files: files.to_vec(),
+            complete: kept.1.complete && !cut,
+            limited: kept.1.limited || cut,
+        })
     }
 
     /// Try the path that `p`, another placement of this file, links it by too.
@@ -2142,8 +2145,11 @@ impl Document {
             }
             let id = file.id();
             if files.remove(&id) {
-                let source = (file.blob.is_proxy() && file.kept.is_none())
-                    .then(|| PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
+                let source = (file.blob.is_proxy() && file.kept.is_none()).then(|| PlacedSource {
+                    links: file.links.clone(),
+                    blob: file.blob.clone(),
+                    cached: false,
+                });
                 let scan = file.scan(PlacedFiles::Every, dependencies, nested);
                 nested += scan.nested();
                 each(id, scan.complete && source.is_none_or(|source| source.full_bytes_available()));
