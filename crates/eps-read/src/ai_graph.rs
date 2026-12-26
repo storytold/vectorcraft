@@ -411,12 +411,7 @@ pub(crate) struct Edges {
 
 impl Edges {
     pub(crate) fn with(self, other: Self) -> Self {
-        Self {
-            left: self.left | other.left,
-            right: self.right | other.right,
-            bottom: self.bottom | other.bottom,
-            zero: self.zero | other.zero,
-        }
+        Self { left: self.left | other.left, right: self.right | other.right, bottom: self.bottom | other.bottom, zero: self.zero | other.zero }
     }
 
     /// Those of these edges that a path has which is in a series' group (`in_series`) or not. A series of zeros

@@ -51,8 +51,8 @@ use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Re
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
     axis_stroke, band_outline, cmyk_default, columns_per_series, copies_in_own_paint, default_strokes, design_of, drawn_line_style, drawn_styles,
-    draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint,
-    square, stroke_shows,
+    draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout,
+    series_overprint, square, stroke_shows,
 };
 use crate::ai_ops::in_mode;
 
