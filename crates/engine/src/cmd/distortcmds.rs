@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move in Perspective",
             [],
             None,
-            "{ids?|id?, from: [x,y], to: [x,y], plane?, copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; Transform Again repeats it",
+            "{ids?|id? (default: the selection. Leave out objects past their plane's horizon only if another selected object has bounds on its plane or is outside perspective. An empty group in perspective does not count.), from: [x,y], to: [x,y], plane?, copy?: bool (move copies, as Alt-dragging does), perpendicular?: bool (move along the plane's normal instead, as pressing 5 while dragging does), snap?: bool (default: View › Perspective Grid › Snap to Grid), constrain?: bool (default false; constrain each in-plane move to its plane's nearest axis or 45° diagonal), skipPastHorizon?: bool (apply the horizon rule when neither ids nor id is given. Default true. A saved step without it skips this filter.)} slide objects within their own planes (unattached objects attach to `plane`/the active plane first); snapping pulls the nearer edge of the first plane's joint bounds toward a gridline within a quarter cell while preserving the constrained direction, and moves every object on that plane, at any depth, by the same plane offset; Transform Again repeats it → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}",
             has_doc,
             persp_move
         ),
@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform in Perspective",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?} transform objects within their own planes (Perspective Selection tool handles; unattached objects attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
+            "{ids?|id? (default: the selection. Leave out objects past their plane's horizon only if another selected object has bounds on its plane or is outside perspective. An empty group in perspective does not count.), matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?, onePlane?: bool (transform only the objects on the plane of the first object in perspective with measurable bounds on its plane, or every target if none has measurable bounds; default: on without ids and id for a matrix that does more than move, otherwise off; a saved step without it transforms them all), skipPastHorizon?: bool (as perspective.move's)} transform objects within their own planes (Perspective Selection tool handles; unattached objects that `onePlane` does not leave out attach to `plane`/the active plane first); Transform Again repeats it → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}",
             has_doc,
             persp_transform
         ),
@@ -185,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Nudge in Perspective",
             [],
             None,
-            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool} move the selection in perspective by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids}",
+            "{dx, dy: arrow direction (-1, 0 or 1), big?: bool (×10), fine?: bool (÷10; with big, one increment), copy?: bool, skipPastHorizon?: bool (as perspective.move's)} move the selection in perspective, less its objects that reach past their plane's horizon, by the keyboard increment (Snap to Grid doesn't apply), as the arrow keys do with the Perspective Selection tool → {ids, skipped?: [{id, reason}] (the selected objects left as they are), warning?}; an error when no selected object has bounds on its plane",
             has_selection,
             persp_nudge
         ),

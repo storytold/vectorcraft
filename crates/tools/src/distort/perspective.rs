@@ -15,9 +15,9 @@
 //!   both vanishing points.
 //! - 3-point: as 2-point, but verticals converge to `vpVertical`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
@@ -475,9 +475,9 @@ impl PerspectiveGrid {
         doc.node(id).and_then(attachment).or_else(|| self.attached_plane(id).map(|p| (p, 0.0)))
     }
 
-    /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
-    /// one: (that plane, the first one's depth, bounds). Symbol instances are measured by their
-    /// symbols' art.
+    /// The first attached object with bounds on its plane sets the plane and depth. Return these
+    /// with the combined plane-space bounds of the attached objects in `ids` on that plane.
+    /// Measure symbol instances by their symbols' art. Leave out objects past the horizon.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
         let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
@@ -486,14 +486,94 @@ impl PerspectiveGrid {
             if out.is_some_and(|o| o.0 != pl) {
                 continue;
             }
-            let hi = self.homography_at(pl, depth).and_then(|h| h.inverse());
-            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi, &symbols)) else { continue };
+            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &symbols) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
             });
         }
         out
+    }
+
+    /// The bounds of object `id` on the plane and at the depth `at`; `None` when it has no geometry.
+    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+        let hi = self.homography_at(at.0, at.1).and_then(|h| h.inverse()).ok_or(PastHorizon)?;
+        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, symbols))
+    }
+
+    /// The objects among the `targets` of a selection ([`Self::selection_targets`]) that an edit of the
+    /// selection leaves as they are: the ones that reach past the horizon of their plane, which
+    /// [`Self::plane_bounds`] leaves out of the perspective box. None when that leaves no object to
+    /// edit, or only attached ones without geometry. An object that is not in perspective yet counts as
+    /// one before the horizon: the edit attaches it.
+    pub fn left_out(&self, doc: &Document, targets: &[NodeId]) -> Vec<NodeId> {
+        if targets.len() < 2 {
+            return vec![];
+        }
+        let symbols = doc.symbol_boxes();
+        let (mut past, mut others) = (vec![], false);
+        for id in targets {
+            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &symbols)) {
+                Some(Err(PastHorizon)) => past.push(*id),
+                Some(Ok(None)) => {}
+                Some(Ok(Some(_))) | None => others = true,
+            }
+        }
+        if others { past } else { vec![] }
+    }
+
+    /// The `targets` of a selection that an edit of the selection acts on: all of them but the ones
+    /// [`Self::left_out`].
+    pub fn editable_together(&self, doc: &Document, mut targets: Vec<NodeId>) -> Vec<NodeId> {
+        let out: HashSet<_> = self.left_out(doc, &targets).into_iter().collect();
+        targets.retain(|id| !out.contains(id));
+        targets
+    }
+
+    /// The objects that an edit of `ids` in perspective acts on, in the order first listed,
+    /// each once. Follow compound path parents while the parent is in perspective or the current
+    /// object is unattached. An object inside another target goes with that target on any plane.
+    pub fn edit_targets(&self, doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+        let paths = doc.index_paths(ids.iter().copied());
+        let in_perspective = |id: NodeId| self.attachment_of(doc, id).is_some();
+        let mut listed = HashSet::new();
+        // Each target with the objects above it, from its layer down.
+        let mut lines: Vec<(NodeId, Vec<NodeId>)> = vec![];
+        for id in ids {
+            let Some(path) = paths.get(id) else { continue };
+            let Some(mut above) = doc.ancestry_at(path) else { continue };
+            above.pop();
+            let mut target = *id;
+            while let Some(parent) = doc.node_at(&path[..above.len()]) {
+                if !matches!(parent.kind, NodeKind::Compound { .. }) || (in_perspective(target) && !in_perspective(parent.id)) {
+                    break;
+                }
+                target = parent.id;
+                above.pop();
+            }
+            if listed.insert(target) {
+                lines.push((target, above));
+            }
+        }
+        let outermost = lines.into_iter().filter(|(_, above)| !above.iter().any(|a| listed.contains(a)));
+        outermost.map(|(id, _)| id).collect()
+    }
+
+    /// The selection's edit targets, omitting layers and any selected objects that went with them.
+    pub fn selection_targets(&self, doc: &Document, selected: &[NodeId]) -> Vec<NodeId> {
+        let mut targets = self.edit_targets(doc, selected);
+        targets.retain(|id| doc.node(*id).is_some_and(|n| !n.is_layer()));
+        targets
+    }
+
+    /// The objects that a resize of the selection `ids` in perspective scales: the ones of
+    /// [`Self::edit_targets`] at any depth on the plane returned by applying [`Self::plane_bounds`]
+    /// to those targets. Returns `None` when there is no such box.
+    pub fn resized_together(&self, doc: &Document, ids: &[NodeId]) -> Option<Vec<NodeId>> {
+        let mut targets = self.edit_targets(doc, ids);
+        let (plane, ..) = self.plane_bounds(doc, &targets)?;
+        targets.retain(|id| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == plane));
+        Some(targets)
     }
 
     /// Plane-coordinate extent of a plane: the left plane is `extent` wide, the right one
@@ -792,43 +872,92 @@ pub fn release(n: &mut Node) {
     }
 }
 
+/// The message about `n` selected objects that an edit in perspective leaves as they are
+/// ([`PerspectiveGrid::left_out`]); `None` when it leaves none.
+pub fn left_out_message(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 selected object stays as it is: it reaches past the horizon of its perspective plane".into()),
+        _ => Some(format!("{n} selected objects stay as they are: they reach past the horizon of their perspective planes")),
+    }
+}
+
+/// An object reaches past the horizon of its plane, or its plane lies behind the viewer: it has no
+/// bounds on the plane.
+struct PastHorizon;
+
+/// The bounds of `c` mapped by `hi`, halved up to `depth` times until every piece maps with its handles;
+/// `None` when the curve reaches the horizon.
+fn curve_bounds(c: CubicBez, hi: &Homography, depth: u32) -> Option<Rect> {
+    let (a, b) = (hi.apply(c.p0)?, hi.apply(c.p3)?);
+    if let (Some(p), Some(q)) = (hi.apply(c.p1), hi.apply(c.p2)) {
+        return Some(CubicBez::new(a, p, q, b).bounding_box());
+    }
+    let depth = depth.checked_sub(1)?;
+    let (first, second) = c.subdivide();
+    Some(curve_bounds(first, hi, depth)?.union(curve_bounds(second, hi, depth)?))
+}
+
 /// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
-/// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
-/// when their projection puts part of that box behind the viewer, other objects by their boxes'
-/// corners. `None` when part of it maps beyond the horizon.
-fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
+/// of the box their art is drawn in ([`Node::projected_corners`]), other objects by their boxes'
+/// corners with the instances in them measured the same way. Where their projection puts part of
+/// that box behind the viewer, or `hi` maps part of it beyond the horizon, the corners of
+/// [`Node::geometric_bounds`] stand in for it. The content of an envelope does not count, nor does what
+/// a clip group or a clipping layer clips. `None` when `n` has no geometry, [`PastHorizon`] when a path
+/// or one of those corners maps beyond the horizon.
+fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
-    n.walk(&mut |c| match &c.kind {
+    super::walk_measured(n, &mut |c| match &c.kind {
         NodeKind::Path { path, .. } => {
-            let mut path = path.clone();
-            for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+            let mut mapped = path.clone();
+            let mut whole = true;
+            for a in mapped.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
                 for q in [&mut a.p, &mut a.h_in, &mut a.h_out] {
                     match hi.apply(*q) {
                         Some(v) => *q = v,
+                        None => whole = false,
+                    }
+                }
+            }
+            if whole {
+                acc = craft_geom::union_opt(acc, mapped.bounds());
+                return;
+            }
+            // A direction handle can reach past the horizon while its curve stays before it.
+            for sp in &path.subpaths {
+                let points = sp.anchors.iter().map(|a| hi.apply(a.p).map(|p| Rect::from_points(p, p)));
+                for b in points.chain((0..sp.segment_count()).map(|i| curve_bounds(sp.segment(i), hi, 16))) {
+                    match b {
+                        Some(b) => acc = craft_geom::union_opt(acc, Some(b)),
                         None => ok = false,
                     }
                 }
             }
-            acc = craft_geom::union_opt(acc, path.bounds());
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
         NodeKind::SymbolInstance { .. } => {
+            let mapped = |corners: [Point; 4]| {
+                let [p, q, r, s] = corners.map(|corner| hi.apply(corner));
+                Some(Rect::from_points(p?, q?).union(Rect::from_points(r?, s?)))
+            };
             let square = || c.geometric_bounds().map(|b| [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
-            for q in c.projected_corners(symbols).or_else(square).into_iter().flatten() {
-                match hi.apply(q) {
-                    Some(v) => acc = craft_geom::union_opt(acc, Some(Rect::from_points(v, v))),
-                    None => ok = false,
-                }
+            match c.projected_corners(symbols).and_then(mapped).or_else(|| square().and_then(mapped)) {
+                Some(b) => acc = craft_geom::union_opt(acc, Some(b)),
+                None => ok = false,
             }
         }
-        _ => match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b)) {
-            Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
-            Some(None) => ok = false,
-            None => {}
-        },
+        _ => {
+            let before_horizon = || hi.map_rect_bbox(super::bounds_before_horizon(c, symbols, hi)?);
+            let by_squares = || hi.map_rect_bbox(c.geometric_bounds()?);
+            match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b).or_else(before_horizon).or_else(by_squares)) {
+                Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
+                Some(None) => ok = false,
+                None => {}
+            }
+        }
     });
-    if ok { acc } else { None }
+    if ok { Ok(acc) } else { Err(PastHorizon) }
 }
 
 /// Is `p` inside the convex quad `q` (either winding; a point on an edge is inside)?
@@ -1498,6 +1627,165 @@ mod tests {
                 assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
             }
         }
+    }
+
+    /// A symbol instance whose art reaches past the horizon of its plane keeps a perspective box: the box
+    /// of the 20 pt square that an instance without art has. So does a repeat of one, and an instance beside
+    /// it in the repeat still counts by its art.
+    #[test]
+    fn plane_bounds_keep_an_instance_whose_art_reaches_past_the_horizon() {
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        for (name, art) in [("Long", Rect::new(-1e5, -10.0, 1e5, 10.0)), ("Beside", Rect::new(20.0, 10.0, 40.0, 30.0))] {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(art), vectorcraft_doc::Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+        }
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let hi = g.homography_at(Plane::Left, 0.0).unwrap().inverse().unwrap();
+        assert!([-1e5, 1e5].iter().any(|x| hi.apply(Point::new(150.0 + x, 150.0)).is_none()), "the art reaches past the horizon");
+        for (repeated, beside) in [(false, false), (true, false), (true, true)] {
+            let [long, none] = ["Long", "None"].map(|symbol| {
+                let instance =
+                    |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((150.0, 150.0)) });
+                let mut n = instance(d.alloc_id(), symbol);
+                if repeated {
+                    let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 150.0) };
+                    let mut source = vec![std::sync::Arc::new(n)];
+                    if beside {
+                        source.push(std::sync::Arc::new(instance(d.alloc_id(), "Beside")));
+                    }
+                    n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }));
+                }
+                set_attachment(&mut n, Plane::Left, 0.0);
+                let id = n.id;
+                d.insert(Some(layer), 0, n).unwrap();
+                id
+            });
+            let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
+            assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
+        }
+    }
+
+    /// A path that reaches past the horizon is left out of an edit of it and other objects, and so are
+    /// a group that holds such a path and the members of that group, unless the group clips the path
+    /// before the horizon. Objects on other planes, flat ones and an empty group stay in. A selection of
+    /// nothing else is edited.
+    #[test]
+    fn edits_leave_out_a_path_past_the_horizon_beside_other_objects() {
+        let (mut d, left) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let mut add = |rect: Rect, plane: Option<Plane>| {
+            let id = d.alloc_id();
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(rect), vectorcraft_doc::Appearance::default_art());
+            if let Some(plane) = plane {
+                set_attachment(&mut n, plane, 0.0);
+            }
+            d.insert(Some(layer), 0, n).unwrap();
+            id
+        };
+        // The horizon of the left plane is the upright line through its vanishing point, at x 16.
+        let crossing = add(Rect::new(0.0, 100.0, 60.0, 140.0), Some(Plane::Left));
+        let right = add(Rect::new(500.0, 300.0, 560.0, 340.0), Some(Plane::Right));
+        let flat = add(Rect::new(300.0, 20.0, 340.0, 60.0), None);
+        set_attachment(d.node_mut(left).unwrap(), Plane::Left, 0.0);
+        let mut add_group = |rects: &[Rect], clip: bool| {
+            let children: Vec<_> = rects
+                .iter()
+                .map(|r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(*r), vectorcraft_doc::Appearance::default_art()))
+                .map(std::sync::Arc::new)
+                .collect();
+            let member = children.first().map(|c| c.id);
+            let mut n = Node::new(d.alloc_id(), NodeKind::Group { children, clip });
+            set_attachment(&mut n, Plane::Left, 0.0);
+            let id = n.id;
+            d.insert(Some(layer), 0, n).unwrap();
+            (id, member)
+        };
+        let (empty, _) = add_group(&[], false);
+        let held = [Rect::new(100.0, 300.0, 140.0, 340.0), Rect::new(0.0, 300.0, 60.0, 340.0)];
+        let (group, member) = add_group(&held, false);
+        let member = member.unwrap();
+        let (clipping, clip_path) = add_group(&held, true);
+        let (clipped, _) = add_group(&[held[1], held[0]], true);
+        let clip_path = clip_path.unwrap();
+        set_attachment(d.node_mut(clip_path).unwrap(), Plane::Left, 0.0);
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        assert_eq!(g.plane_bounds(&d, &[crossing]), None);
+        assert_eq!(g.plane_bounds(&d, &[crossing, left]), g.plane_bounds(&d, &[left]), "the box leaves it out");
+        assert_eq!(g.plane_bounds(&d, &[clipping]), g.plane_bounds(&d, &[clip_path]), "a clip group is measured by its clipping path");
+        let edited = |ids: &[NodeId]| {
+            let targets = g.selection_targets(&d, ids);
+            (g.left_out(&d, &targets), g.editable_together(&d, targets))
+        };
+        assert_eq!(edited(&[crossing, left, right, flat, empty]), (vec![crossing], vec![left, right, flat, empty]));
+        assert_eq!(edited(&[right, crossing]), (vec![crossing], vec![right]));
+        assert_eq!(edited(&[crossing, flat]), (vec![crossing], vec![flat]));
+        assert_eq!(edited(&[member, left, group]), (vec![group], vec![left]), "a member stays with its group");
+        assert_eq!(edited(&[clipping, clipped, left]), (vec![clipped], vec![clipping, left]), "a clipping path decides");
+        for ids in [vec![crossing], vec![group], vec![crossing, empty], vec![flat], vec![]] {
+            assert_eq!(edited(&ids), (vec![], ids));
+        }
+    }
+
+    /// A curve that stays before the horizon has bounds although a direction handle reaches past it. One
+    /// that reaches the horizon has none.
+    #[test]
+    fn a_handle_past_the_horizon_leaves_its_curve_measured() {
+        let g = grid(2);
+        let hi = g.homography(Plane::Left).unwrap().inverse().unwrap();
+        // The horizon of the left plane is the upright line through its vanishing point.
+        let at = |x: f64, y: f64| Point::new(g.vp_left + x, y);
+        let curve = |reach: f64| {
+            let path = craft_geom::PathData::from_bezpath(&{
+                let mut b = craft_geom::BezPath::new();
+                b.move_to(at(60.0, 300.0));
+                b.curve_to(at(reach, 310.0), at(reach, 330.0), at(60.0, 340.0));
+                b
+            });
+            Node::path(NodeId(1), path, vectorcraft_doc::Appearance::default_art())
+        };
+        let measure = |reach: f64| mapped_bounds(&curve(reach), &hi, &Document::new(800.0, 600.0).symbol_boxes()).ok().flatten();
+        // The curve comes three quarters of the way to its handles: to 7.5 before the horizon, then to 7.5 past it.
+        assert!(hi.apply(at(-10.0, 310.0)).is_none(), "the handles are past the horizon");
+        let b = measure(-10.0).expect("the curve stays before the horizon");
+        let tip = hi.apply(at(7.5, 320.0)).unwrap();
+        assert!(b.inflate(1e-6, 1e-6).contains(tip), "{b:?} holds the tip of the curve, {tip:?}");
+        assert_eq!(measure(-30.0), None, "the curve reaches past the horizon");
+    }
+
+    /// Compound paths are edited whole according to their attachments, including when nested.
+    /// A listed object goes with its listed ancestor, including a layer.
+    #[test]
+    fn edit_targets_are_the_outermost_objects_with_compound_paths_whole() {
+        let (mut d, rect) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let [compound, path, group] = [(); 3].map(|_| d.alloc_id());
+        let member =
+            Node::path(path, craft_geom::shapes::rectangle(Rect::new(500.0, 300.0, 540.0, 340.0)), vectorcraft_doc::Appearance::default_art());
+        let kind = NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() };
+        d.insert(Some(layer), 0, Node::group(group, vec![std::sync::Arc::new(Node::new(compound, kind))])).unwrap();
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let targets = |d: &Document, ids: &[NodeId]| g.edit_targets(d, ids);
+        assert_eq!(targets(&d, &[path, rect, compound, path]), [compound, rect], "each once, in the order listed");
+        assert_eq!(targets(&d, &[path, rect, group]), [rect, group]);
+        assert_eq!(targets(&d, &[layer, rect]), [layer]);
+        set_attachment(d.node_mut(path).unwrap(), Plane::Right, 0.0);
+        assert_eq!(targets(&d, &[path]), [path], "only the path is in perspective");
+        set_attachment(d.node_mut(compound).unwrap(), Plane::Left, 0.0);
+        assert_eq!(targets(&d, &[path]), [compound]);
+
+        let outer = d.alloc_id();
+        let inner = d.remove(compound).unwrap();
+        let kind = NodeKind::Compound { children: vec![inner], rule: Default::default() };
+        let mut outer_node = Node::new(outer, kind);
+        set_attachment(&mut outer_node, Plane::Right, 0.0);
+        d.insert(Some(group), 0, outer_node).unwrap();
+        let nested_targets = targets(&d, &[path]);
+        assert_eq!(nested_targets, [outer]);
+        assert_eq!(targets(&d, &nested_targets), nested_targets);
     }
 
     #[test]
