@@ -981,10 +981,11 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
 
 /// The placed files that the layers of `d` show, a file after those placed in it, each with the
 /// deepest level ([`LEVEL`]) at which its art takes the place of a placed document: also in the art of
-/// symbols, as their instances show it. What the export does not write is left out ([`unwritten`]), and
-/// hidden objects in a bake that places no symbols, except in a blend. So are clipping paths, in which
-/// a placed document clips by its frame. `clear`: also those at 0% opacity ([`undrawn`]) and those among
-/// the sources of a Template Repeater that no area draws. `masks`: also those in enabled opacity masks.
+/// symbols, as their instances and the inline graphics in type show it. What the export does not write is
+/// left out ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend. So
+/// are clipping paths, in which a placed document clips by its frame. `clear`: also those at 0% opacity
+/// ([`undrawn`]), those among the original shapes of a Shaper group and those among the sources of a
+/// Template Repeater that no area draws. `masks`: also those in enabled opacity masks.
 fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
     /// ([`symbol_overrides::SymbolOverride::path`]), and whether that hides them. Without them where
@@ -1003,30 +1004,70 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
         clear: bool,
         masks: bool,
         symbol_art: HashMap<&'a str, &'a Arc<Node>>,
-        /// Where the symbols and files looked through are in `parts`.
+        /// The sizes of the inline graphics in type, each symbol measured once.
+        inline_bounds: vectorcraft_doc::InlineBounds<'a>,
+        /// Where the symbols and files found are in `parts`.
         symbols: HashMap<ShownSymbol, usize>,
         files: HashMap<String, usize>,
         parts: Vec<Part>,
-        /// The places in `parts`, each after those it shows.
-        order: Vec<usize>,
+        /// The parts that are not looked through yet, each with its art unless that is a placed file's,
+        /// which may be a copy that is made when its turn comes. Symbols can show one another in type
+        /// however deep, so each part is looked through on its own.
+        left: Vec<(usize, Option<Arc<Node>>)>,
     }
     impl Files<'_> {
-        /// Looks through `art` as a new part, whose place is told to `known` first.
-        fn part(&mut self, file: Option<String>, art: &[Arc<Node>], known: impl FnOnce(&mut Self, usize)) -> usize {
+        /// A new part to be looked through: the art of the placed file `file`, else `art`.
+        fn part(&mut self, file: Option<String>, art: Option<Arc<Node>>) -> usize {
             let at = self.parts.len();
             self.parts.push(Part { file, shows: vec![] });
-            known(self, at);
-            for n in art {
-                self.add(n, false, at, 1);
-            }
-            self.order.push(at);
+            self.left.push((at, art));
             at
+        }
+
+        /// The places in `parts` that the layers show, each after those it shows.
+        fn order(&self) -> Vec<usize> {
+            let (mut order, mut seen) = (vec![], HashSet::from([0]));
+            // The parts from the layers to the one being looked at, with how many of those it shows are done.
+            let mut around = vec![(0, 0)];
+            while let Some((at, done)) = around.last_mut() {
+                let at = *at;
+                if let Some(&(shown, _)) = self.parts.get(at).and_then(|part| part.shows.get(*done)) {
+                    *done += 1;
+                    if seen.insert(shown) {
+                        around.push((shown, 0));
+                    }
+                } else {
+                    order.push(at);
+                    around.pop();
+                }
+            }
+            order
         }
 
         fn shows(&mut self, part: usize, shown: usize, below: usize) {
             if let Some(part) = self.parts.get_mut(part) {
                 part.shows.push((shown, below));
             }
+        }
+
+        /// `part` shows the art of the symbol named `symbol`, as an instance with `overrides` that is
+        /// `level` deep in it does.
+        fn symbol(&mut self, symbol: &str, overrides: &[symbol_overrides::SymbolOverride], part: usize, level: usize) {
+            let hides = overrides.iter().filter(|_| !self.clear).filter_map(|o| Some((o.path.clone(), o.opacity? <= 0.0))).collect();
+            let key: ShownSymbol = (symbol.to_owned(), hides);
+            let shown = if let Some(&shown) = self.symbols.get(&key) {
+                shown
+            } else {
+                let Some(art) = self.symbol_art.get(symbol) else { return };
+                let mut art = symbol_overrides::root_shown(art);
+                if !key.1.is_empty() {
+                    symbol_overrides::apply(Arc::make_mut(&mut art), overrides);
+                }
+                let shown = self.part(None, Some(art));
+                self.symbols.insert(key, shown);
+                shown
+            };
+            self.shows(part, shown, level);
         }
 
         /// Looks through `n`, `level` deep in the art of `part`.
@@ -1040,35 +1081,25 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             }
             let members: Cow<[Arc<Node>]> = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
-                    let known = self.files.get(&p.key).copied();
-                    let file = known.or_else(|| {
-                        let art = Arc::new(self.doc.placed_file_art(&p.key)?);
-                        Some(self.part(Some(p.key.clone()), &[art], |s, at| {
-                            s.files.insert(p.key.clone(), at);
-                        }))
-                    });
+                    let file = if let Some(&file) = self.files.get(&p.key) {
+                        file
+                    } else {
+                        let file = self.part(Some(p.key.clone()), None);
+                        self.files.insert(p.key.clone(), file);
+                        file
+                    };
                     // The art takes the place of the placed document.
-                    if let Some(file) = file {
-                        self.shows(part, file, level - 1);
-                    }
-                    return;
+                    return self.shows(part, file, level - 1);
                 }
-                NodeKind::SymbolInstance { symbol, .. } => {
-                    let overrides = &n.extras().symbol_overrides;
-                    let hides = overrides.iter().filter(|_| !self.clear).filter_map(|o| Some((o.path.clone(), o.opacity? <= 0.0))).collect();
-                    let key: ShownSymbol = (symbol.clone(), hides);
-                    let known = self.symbols.get(&key).copied();
-                    let shown = known.or_else(|| {
-                        let mut art = symbol_overrides::root_shown(self.symbol_art.get(symbol.as_str())?);
-                        if !key.1.is_empty() {
-                            symbol_overrides::apply(Arc::make_mut(&mut art), overrides);
+                NodeKind::SymbolInstance { symbol, .. } => return self.symbol(symbol, &n.extras().symbol_overrides, part, level),
+                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => {
+                    // The graphics that the layout places, each an instance in the group of the outlined
+                    // type. How many of them deep in one another draw depends on the writer.
+                    let t = self.inline_bounds.resolve(t);
+                    for graphic in vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines {
+                        if let Some(art) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) {
+                            self.symbol(&art.symbol, &[], part, level + 1);
                         }
-                        Some(self.part(None, &[art], |s, at| {
-                            s.symbols.insert(key, at);
-                        }))
-                    });
-                    if let Some(shown) = shown {
-                        self.shows(part, shown, level);
                     }
                     return;
                 }
@@ -1080,26 +1111,50 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             let live = matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
             let inside = level + if live { 3 } else { 1 };
             let blend = shows_hidden_members(n, in_blend);
-            for c in members.iter().skip(usize::from(n.clips())) {
+            // The original shapes that a Shaper group keeps at 0% opacity do not draw, and the steps of a
+            // blend do not show them either.
+            let first = usize::from(n.clips() || !self.clear && n.extras().shaper.is_some());
+            for c in members.iter().skip(first) {
                 self.add(c, blend, part, inside);
             }
         }
     }
-    let mut files =
-        Files { doc: d, clear, masks, symbol_art: HashMap::new(), symbols: HashMap::new(), files: HashMap::new(), parts: vec![], order: vec![] };
+    let mut files = Files {
+        doc: d,
+        clear,
+        masks,
+        symbol_art: HashMap::new(),
+        inline_bounds: d.inline_bounds(),
+        symbols: HashMap::new(),
+        files: HashMap::new(),
+        parts: vec![Part { file: None, shows: vec![] }],
+        left: vec![],
+    };
     // The first of two of one name is the one drawn.
     for s in &d.symbols {
         files.symbol_art.entry(&s.name).or_insert(&s.art);
     }
-    files.part(None, &d.layers, |_, _| ());
+    // The layers are the first part.
+    for l in &d.layers {
+        files.add(l, false, 0, 1);
+    }
+    while let Some((at, art)) = files.left.pop() {
+        let art = art.or_else(|| d.placed_file_art(files.parts[at].file.as_ref()?).map(Arc::new));
+        match art {
+            Some(art) => files.add(&art, false, at, 1),
+            // The file has no art, so it is not one to bake.
+            None => files.parts[at].file = None,
+        }
+    }
+    let order = files.order();
     // How deep the root of each part starts, worked out before those it shows.
     let mut starts = vec![0; files.parts.len()];
-    for &at in files.order.iter().rev() {
+    for &at in order.iter().rev() {
         for &(shown, below) in &files.parts[at].shows {
             starts[shown] = starts[shown].max(starts[at] + below);
         }
     }
-    files.order.iter().filter_map(|&at| Some((files.parts[at].file.clone()?, starts[at] + 1))).collect()
+    order.iter().filter_map(|&at| Some((files.parts[at].file.clone()?, starts[at] + 1))).collect()
 }
 
 /// The placed files of a [`Document::with_placed_art`] copy whose art shows a distorted Repeater, while
@@ -1110,8 +1165,8 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
 struct PlacedFiles {
     /// The files that draw, as [`shown_files`] gives them.
     drawn: Vec<(String, usize)>,
-    /// The files only at 0% opacity, in opacity masks that the export leaves out, or among the sources
-    /// that a Template Repeater does not draw.
+    /// The files only at 0% opacity, in opacity masks that the export leaves out, among the original
+    /// shapes of a Shaper group, or among the sources that a Template Repeater does not draw.
     others: Vec<(String, usize)>,
     /// [`PLACED_NODES`] and [`DROPPED_NODES`] for the art of the files, which has a count of its own:
     /// the instances in it take nothing from what those of the document may hold.

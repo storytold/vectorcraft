@@ -13176,14 +13176,18 @@ opacity mask. Print as Bitmap draws each Repeater with its distortion and effect
 distorted Repeater that it includes undistorted, with the same warning. In the other files, a Repeater in the art of a
 linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
 and once however often the file is placed, also when the file is only in an opacity mask of the document. The Repeaters of
-a file that does not draw count after the document's own: one placed only at 0% opacity, only among the sources of a
-Template Repeater that no area draws, or only in opacity masks when the export leaves those out, as SVG Tiny 1.2, EPS,
-DXF, EMF, WMF, PICT and HP-GL do. A file at 0% opacity that a visible blend of two or more keys can show in its steps
-counts as one that draws. A Repeater in an opacity mask or a pattern tile
-of the placed art is written undistorted, with the warning. Where a PDF file or print job has no room left for the
-distorted copies of a file, it writes the art as the file holds it, without live geometry effects, and leaves out the
-copies of a Repeater that do not fit either. A second warning says that the placed artwork exceeded the limit. When a file whose art holds a distorted Repeater is placed in another placed file, the
-distances of effects such as Roughen in it do not follow the Transform effects around it. Outside placed documents, the
+a file that does not draw count after the document's own: one placed only at 0% opacity, only among the original shapes
+of a Shaper group, only among the sources of a Template Repeater that no area draws, or only in opacity masks when the
+export leaves those out, as SVG Tiny 1.2, EPS, DXF, EMF, WMF, PICT and HP-GL do. A file at 0% opacity that a visible blend
+of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,
+also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
+more than four deep in one another. A Repeater in an opacity mask or a pattern tile of the
+placed art is written undistorted, with the warning, when the export writes that mask or tile. An export that leaves the
+mask or tile out does not write the Repeater and gives no warning about it. Where a PDF file or print job has no room left
+for the distorted copies of a file, it writes the art as the file holds it, without live geometry effects, when that art
+fits in what is left, and leaves out the copies of a Repeater that do not fit either. When that art does not fit, the
+placed document is left out. In both cases a warning says that the placed artwork exceeded the limit. When a file whose
+art holds a distorted Repeater is placed in another placed file, the distances of effects such as Roughen in it do not follow the Transform effects around it. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
 in color separations with `colorizer: "backdropContent"`, or one whose repeated art holds such a Repeater or a symbol
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the

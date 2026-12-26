@@ -2858,6 +2858,107 @@ fn placed_documents_in_symbols_take_the_allowance_as_their_instances_show_them()
     }
 }
 
+/// The Repeater of a placed document that only an inline graphic in type shows is baked, before those of
+/// the document. An overset graphic does not draw, so its file takes nothing.
+#[test]
+fn placed_documents_in_the_inline_graphics_of_type_are_baked() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for overset in [false, true] {
+        let mut d = alone.clone();
+        let n = placed_repeater(&mut d, "repeater-allowance-inline", 701, Affine::IDENTITY);
+        add_symbol(&mut d, "S", n.clone());
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        if overset {
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 2.0)) };
+        }
+        text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("S"), CharStyle::default()));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(710), NodeKind::Text(Box::new(text)))).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+        assert_eq!((own, found(&out, &n)), (!overset, overset), "overset: {overset}");
+    }
+}
+
+/// The art of a file that an inline graphic shows sits as deep as an instance in the group of the outlined
+/// type.
+#[test]
+fn placed_documents_in_inline_graphics_are_as_deep_as_the_art_of_the_graphic() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let n = placed_repeater(&mut d, "repeater-inline-depth", 701, Affine::IDENTITY);
+    add_symbol(&mut d, "S", n);
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("S"), CharStyle::default()));
+    let layer = d.layers[0].id;
+    let inline = Node::new(NodeId(710), NodeKind::Text(Box::new(text)));
+    let outlined = Node::group(NodeId(711), vec![Arc::new(instance(712, "S", Affine::IDENTITY))]);
+    let levels = [inline, outlined].map(|n| {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        shown_files(&d.with_placed_art(), false, true)
+    });
+    assert_eq!(levels[0].len(), 1, "{levels:?}");
+    assert_eq!(levels[0], levels[1]);
+}
+
+/// Some writers draw inline graphics more than [`vectorcraft_doc::MAX_INLINE_DEPTH`] deep in one another,
+/// so a placed document in one that deep takes the allowance before the Repeaters of the document too.
+#[test]
+fn placed_documents_in_nested_inline_graphics_are_baked() {
+    let mut d = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&d, &distorted_repeater(900));
+    let type_showing = |id, symbol: String| {
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), CharStyle::default()));
+        Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+    };
+    let deepest = vectorcraft_doc::MAX_INLINE_DEPTH + 1;
+    let n = placed_repeater(&mut d, "repeater-allowance-inline-deep", 701, Affine::IDENTITY);
+    add_symbol(&mut d, "S1", n.clone());
+    for depth in 2..=deepest {
+        add_symbol(&mut d, &format!("S{depth}"), type_showing(710 + u64::from(depth), format!("S{}", depth - 1)));
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, type_showing(730, format!("S{deepest}"))).unwrap();
+    let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+    let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+    assert_eq!((own, found(&out, &n)), (true, false));
+}
+
+/// The original shapes that a Shaper group keeps do not draw, in the steps of a blend either. A placed
+/// document among them takes the allowance after the Repeaters of the document. One in the result of the
+/// group draws.
+#[test]
+fn placed_documents_in_the_original_shapes_of_a_shaper_group_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    for (in_blend, original, first) in [(false, true, false), (true, true, false), (true, false, true)] {
+        let mut d = alone.clone();
+        let n = placed_repeater(&mut d, "repeater-allowance-shaper", 701, Affine::IDENTITY);
+        let (kept, result) = if original { (n.clone(), square(702)) } else { (square(702), n.clone()) };
+        let mut sources = Node::group(NodeId(703), vec![Arc::new(kept)]);
+        sources.opacity = 0.0;
+        let mut shaper = Node::group(NodeId(704), vec![Arc::new(sources), Arc::new(result)]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        let shown = if in_blend {
+            let spec = Box::new(vectorcraft_doc::BlendSpec::default());
+            Node::new(NodeId(705), NodeKind::Blend { children: vec![Arc::new(shaper), Arc::new(square(706))], spec })
+        } else {
+            shaper
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, shown).unwrap();
+        let what = format!("in a blend: {in_blend}, an original shape: {original}");
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+        assert_eq!((own, found(&out, &n)), (first, !first), "{what}");
+        let out = with_repeater_allowance(100 * cost, || bake(&d, None)).unwrap();
+        assert!(!found(&out, &n), "{what}, with room for all");
+    }
+}
+
 /// A placed document among the sources of a Template Repeater takes the allowance last when no area of
 /// the template draws it, and is baked when enough is left, so that no writer finds its Repeater.
 #[test]
