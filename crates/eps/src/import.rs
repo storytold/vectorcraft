@@ -474,7 +474,9 @@ pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when
-/// most process colours were.
+/// most process colours were. An ink with the name of a default swatch takes that swatch's place, as
+/// a named color of an Illustrator file does, so it keeps its name and its plate. None and
+/// Registration, which are reserved, keep theirs.
 fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     let mut doc = out.doc;
     if out.cmyk > out.rgb {
@@ -484,15 +486,24 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     }
     // `taken` holds the names `Document::swatch` finds: each swatch's name, and Registration.
     let mut taken: HashSet<String> = doc.swatches_iter().map(|s| s.name.clone()).chain([REGISTRATION.to_string()]).collect();
+    // The default swatches no ink has taken the place of yet.
+    let mut defaults: HashSet<String> = doc.swatches_iter().filter(|s| !s.is_reserved()).map(|s| s.name.clone()).collect();
     for (name, color) in out.spots {
-        if taken.insert(name.clone()) {
-            doc.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
+        let default = defaults.remove(&name);
+        let swatch = Swatch { name, paint: Paint::solid(color), global: true, spot: true };
+        if taken.insert(swatch.name.clone()) {
+            doc.swatches.push(swatch);
+        } else if default && let Some(place) = doc.swatch_mut(&swatch.name) {
+            *place = swatch;
         }
     }
-    // Tiling patterns are pattern swatches.
-    for name in doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>() {
-        if taken.insert(name.clone()) {
-            doc.swatches.push(Swatch { paint: Paint::Pattern { pattern: name.clone(), xf: Affine::IDENTITY }, name, global: false, spot: false });
+    // Tiling patterns are pattern swatches, numbered when an ink has the pattern's name.
+    drop(taken);
+    if !doc.patterns.is_empty() {
+        let mut names = doc.free_swatch_names();
+        for pattern in doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>() {
+            let name = names.take(&pattern);
+            doc.swatches.push(Swatch { name, paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, global: false, spot: false });
         }
     }
     doc.layers = layers;

@@ -1376,26 +1376,30 @@ fn eps_unread_group_uses_printed_page_art() {
 }
 
 /// An unread object whose page art is an image mask in a spot ink takes that art colorized by the
-/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own.
+/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own, or only
+/// the default one of its name, whose place it takes.
 #[test]
 fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let page = format!(
-        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
-         gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
-        page_square(10, 10)
-    );
-    let result = import(&eps(&page, &art)).unwrap();
-    assert_eq!(names(&result.document), ["Live", "Mixed"], "{:?}", result.warnings);
-    let mut found = vec![];
-    result.document.walk(|n| {
-        if matches!(n.kind, NodeKind::Image(_)) {
-            found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
-        }
-    });
-    let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "Spot Red");
-    assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{found:?}");
-    assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
+    for name in ["Spot Red", "Red"] {
+        let page = format!(
+            "{}\n[/Separation ({name}) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
+             gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
+            page_square(10, 10)
+        );
+        let result = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&result.document), ["Live", "Mixed"], "{name}: {:?}", result.warnings);
+        let mut found = vec![];
+        result.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
+            }
+        });
+        let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == name);
+        assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{name}: {found:?}");
+        let swatches: Vec<bool> = result.document.swatches_iter().filter(|s| s.name == name).map(|s| s.spot).collect();
+        assert_eq!(swatches, [true], "{name}: the ink's swatch comes with the page art");
+    }
 }
 
 /// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
@@ -1679,14 +1683,17 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_keeps_the_swatches_of_its_palette() 
     let art = native(&format!("{PALETTE}{}", layer("Texture", true, &format!("{}\n{image}", square(10, 10)))));
     let mut part = pdf_part(10.0, 86.0);
     let gold = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.2, 0.9, 0.1));
-    part.swatches.push(vectorcraft_color::swatch::Swatch { name: "Gold ink".into(), paint: gold, global: true, spot: true });
+    let ink = |name: &str| vectorcraft_color::swatch::Swatch { name: name.into(), paint: gold.clone(), global: true, spot: true };
+    part.swatches.push(ink("Gold ink"));
+    // An ink in the place of a default swatch of a color group.
+    *part.swatch_mut("Bright Red").unwrap() = ink("Bright Red");
     // An image past 2^25 pixels isn't read here, and the page has no art of its own in its box.
     let (d, warnings, read) = crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || {
         crate::layered_ai(&private(&art), part, vec![], false, true, 1.0).unwrap()
     });
     assert!(!read, "the PDF part is used: {warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(swatches, ["[None]", "White", "Gold ink"], "{warnings:?}");
+    assert_eq!(swatches, ["[None]", "White", "Gold ink", "Bright Red"], "{warnings:?}");
     let groups: Vec<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(groups, ["Inks"]);
     assert!(d.swatch("Red ink").is_some_and(|s| s.spot));

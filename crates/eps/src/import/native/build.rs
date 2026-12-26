@@ -1832,15 +1832,27 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
     }
     for name in swatches {
         let Some(source) = page.swatch(&name) else { return Err(format!("page art is missing swatch {name}")) };
-        if let Some(existing) = doc.swatch(&name) {
-            if existing != source {
-                return Err(format!("page art conflicts with swatch {name}"));
+        match doc.swatch(&name) {
+            Some(existing) if existing == source => {}
+            // The page's ink takes a default swatch's place. The layers' art links to none: the
+            // swatches of the colors it links to are global.
+            Some(existing) if source.spot && is_default_swatch(doc, existing) => {
+                if let Some(place) = doc.swatch_mut(&name) {
+                    place.clone_from(source);
+                }
             }
-        } else {
-            doc.swatches.push(source.clone());
+            Some(_) => return Err(format!("page art conflicts with swatch {name}")),
+            None => doc.swatches.push(source.clone()),
         }
     }
     Ok(())
+}
+
+/// Whether `swatch` is one that a new document in `doc`'s color mode has, None and Registration
+/// aside.
+fn is_default_swatch(doc: &Document, swatch: &vectorcraft_color::Swatch) -> bool {
+    let (swatches, groups) = vectorcraft_color::default_swatches(doc.color_mode.model());
+    !swatch.is_reserved() && swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|d| d == swatch)
 }
 
 /// The PDF importer keeps group transparency on a group, or folds it into its only child.
@@ -5467,6 +5479,27 @@ mod candidate_tests {
             craft_geom::shapes::rectangle(rect),
             vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0),
         )
+    }
+
+    /// A spot ink of the page's art takes the place of a default swatch, and not of another swatch of
+    /// its name, which the layers' art may link to.
+    #[test]
+    fn page_art_replaces_only_a_default_swatch_of_its_ink() {
+        use vectorcraft_color::{Color, Paint, Swatch};
+        let ink = |color| Swatch { name: "Red".into(), paint: Paint::solid(color), global: true, spot: true };
+        let (theirs, own) = (ink(Color::cmyk(0.0, 1.0, 0.5, 0.0)), ink(Color::cmyk(0.0, 1.0, 1.0, 0.2)));
+        let mut page = Document::new(100.0, 100.0);
+        *page.swatch_mut("Red").unwrap() = theirs.clone();
+        let mut node = filled_rect(&mut page, Rect::new(0.0, 0.0, 9.0, 9.0), Color::BLACK);
+        node.appearance.set_fill(Paint::Solid { color: Color::cmyk(0.0, 1.0, 0.5, 0.0), swatch: Some("Red".into()), tint: 1.0 });
+
+        let mut doc = Document::new(100.0, 100.0);
+        assert_eq!(copy_page_resources(&mut doc, &page, &[&node]), Ok(()));
+        assert_eq!(doc.swatch("Red"), Some(&theirs));
+
+        *doc.swatch_mut("Red").unwrap() = own.clone();
+        assert!(copy_page_resources(&mut doc, &page, &[&node]).is_err());
+        assert_eq!(doc.swatch("Red"), Some(&own));
     }
 
     #[test]

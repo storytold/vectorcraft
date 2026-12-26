@@ -2,6 +2,7 @@
 //! the strings, names and arrays that describe it are.
 
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{ColorMode, Document};
 
 use super::obj::{Op, PsError, VALUES_COPIED};
 use super::tests::{fill, objects, read};
@@ -126,6 +127,82 @@ fn indexed_colors_over_inks_go_through_the_tint_transform() {
     );
     let fills: Vec<Paint> = objects(&r.document).iter().map(|n| fill(n).unwrap().clone()).collect();
     assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)].map(Paint::solid));
+}
+
+/// The spot ink `name`, 100% magenta and 50% yellow at full tint, as a color space.
+fn spot_ink(name: &str) -> String {
+    format!("[/Separation ({name}) /DeviceCMYK {{ 0 exch dup 0.5 mul 0 }}]")
+}
+
+/// The swatches of `d` called `name`: their color when solid, and whether they are global and spot.
+fn swatches_named(d: &Document, name: &str) -> Vec<(Option<Color>, bool, bool)> {
+    d.swatches_iter().filter(|s| s.name == name).map(|s| (s.paint.color(), s.global, s.spot)).collect()
+}
+
+/// A spot ink with the name of a default swatch, in a color group or not, takes its place: fills and
+/// gradient stops link to a spot swatch, which has a plate. The other default swatches stay.
+#[test]
+fn a_spot_ink_named_like_a_default_swatch_takes_its_place() {
+    let full = Color::cmyk(0.0, 1.0, 0.5, 0.0);
+    // Process art in CMYK opens the file in CMYK, with that mode's default swatches.
+    for (process, mode) in [("", ColorMode::Rgb), ("1 0 0 0 setcmykcolor 0 0 5 5 rectfill", ColorMode::Cmyk)] {
+        for name in ["Red", "Bright Red"] {
+            let ink = spot_ink(name);
+            let d = read(&format!("{process} {ink} setcolorspace 0.5 setcolor 0 0 9 9 rectfill")).document;
+            assert_eq!(d.color_mode, mode);
+            let link = Paint::Solid { color: full.tinted(0.5), swatch: Some(name.into()), tint: 0.5 };
+            assert_eq!(objects(&d).last().and_then(|n| fill(n)), Some(&link), "{name}");
+            assert_eq!(swatches_named(&d, name), [(Some(full), true, true)], "{name} in {mode:?}");
+            assert!(vectorcraft_doc::inks::plates(&d).iter().any(|p| p.name == name && p.spot), "{name} has a plate");
+            assert!(d.swatch("Blue").is_some_and(|s| !s.spot), "the other default swatches stay");
+
+            let shading = format!(
+                "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {ink} /Coords [0 0 100 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> matrix makepattern setpattern"
+            );
+            let d = read(&format!("{process} {shading} 0 0 100 100 rectfill")).document;
+            let drawn = objects(&d);
+            let Some(Paint::Gradient(g)) = drawn.last().and_then(|n| fill(n)) else { panic!("{name}: {drawn:?}") };
+            assert!(g.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some(name)), "{name}: {:?}", g.gradient.stops);
+            assert_eq!(swatches_named(&d, name), [(Some(full), true, true)], "{name} in a gradient");
+        }
+    }
+}
+
+/// Art in the Separation space of a process ink prints its tint on that ink's plate alone, whatever
+/// the alternate space, and the ink gets no plate of its own.
+#[test]
+fn a_separation_of_a_process_ink_prints_on_its_plate() {
+    let d = read("[/Separation /Black /DeviceRGB { 1 exch sub dup dup }] setcolorspace 0.5 setcolor 0 0 9 9 rectfill").document;
+    let drawn = objects(&d);
+    let Some(Paint::Solid { color, swatch: Some(name), tint }) = fill(&drawn[0]) else { panic!("{:?}", fill(&drawn[0])) };
+    let cms = vectorcraft_color::cms::active();
+    let ink = vectorcraft_doc::inks::inks(&d, &cms, color, Some((name, *tint)), vectorcraft_color::cms::Intent::RelativeColorimetric);
+    assert_eq!(ink.cmyk, [0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(vectorcraft_doc::inks::plates(&d).len(), 4);
+}
+
+/// The swatch None is reserved: an ink with its name doesn't take its place.
+#[test]
+fn an_ink_named_like_a_reserved_swatch_leaves_it() {
+    let d = read(&format!("{} setcolorspace 1 setcolor 0 0 9 9 rectfill", spot_ink("[None]"))).document;
+    assert!(d.swatch("[None]").is_some_and(|s| s.paint.is_none()));
+    assert_eq!(swatches_named(&d, "[None]").len(), 1);
+}
+
+/// A tiling pattern has a swatch also when a spot ink has the name the pattern gets.
+#[test]
+fn a_pattern_named_like_a_spot_ink_has_a_numbered_swatch() {
+    let d = read(&format!(
+        "{} setcolorspace 1 setcolor 0 0 9 9 rectfill \
+         << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /PaintProc {{ pop 0 0 2 2 rectfill }} >> \
+         matrix makepattern setpattern 20 20 9 9 rectfill",
+        spot_ink("Pattern 1")
+    ))
+    .document;
+    assert!(d.swatch("Pattern 1").is_some_and(|s| s.spot));
+    let painted = d.swatch("Pattern 1 2").map(|s| &s.paint);
+    assert!(matches!(painted, Some(Paint::Pattern { pattern, .. }) if pattern == "Pattern 1"), "{painted:?}");
 }
 
 /// A tint transform that leaves too few values is the same error in an indexed space as in the inks'
