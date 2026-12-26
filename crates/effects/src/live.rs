@@ -1054,20 +1054,30 @@ mod tests {
         assert!(points > 0, "no mesh");
     }
 
-    /// Bending the evaluated tiles does not go on into a symbol that shows itself, past the depth at
-    /// which evaluating them stopped.
+    /// Bending the evaluated tiles does not go on into the symbols nested past the depth at which
+    /// evaluating them stopped.
     #[test]
-    fn an_envelope_expands_a_symbol_in_a_pattern_to_one_depth() {
-        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::IDENTITY });
-        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-        let square = Node::path(NodeId(5), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), look);
-        let mut doc = tiled_doc(Node::group(NodeId(6), vec![Arc::new(square.clone()), Arc::new(instance.clone())]));
-        let art = Node::group(NodeId(7), vec![Arc::new(square), Arc::new(instance)]);
-        doc.symbols.push(Symbol { name: "Loop".into(), dynamic: false, art: Arc::new(art) });
-        // Four times the size, one tile covers the square.
-        let (squares, _) = painted(&expand_live_deep(Some(&doc), &enveloped_tiles(Affine::scale(4.0))));
+    fn an_envelope_expands_the_symbols_in_a_pattern_to_one_depth() {
         let depth = live::MAX_HOOK_DEPTH as usize;
+        // Each symbol shows a square and an instance of the next one.
+        let art = |next: usize| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let square = Node::path(NodeId(5), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), look);
+            let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: format!("S{next}"), xf: Affine::IDENTITY });
+            Node::group(NodeId(6), vec![Arc::new(square), Arc::new(instance)])
+        };
+        let mut doc = tiled_doc(art(0));
+        for i in 0..3 * depth {
+            doc.symbols.push(Symbol { name: format!("S{i}"), dynamic: false, art: Arc::new(art(i + 1)) });
+        }
+        // One tile of this size reaches the square.
+        doc.patterns[0].tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let art = expand_live_deep(Some(&doc), &enveloped_tiles(Affine::scale(4.0)));
+        let (squares, _) = painted(&art);
         assert!(squares.len() > 1 && squares.len() <= depth + 1, "{} squares", squares.len());
+        let mut left = 0;
+        art.walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(left, 1, "the instance past the depth stays");
     }
 
     /// A brushed stroke and the strokes of type stay strokes, as wide as the pattern's placement draws
@@ -1119,6 +1129,8 @@ mod tests {
         let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
         for art in [square.clone(), instance] {
             let mut doc = tiled_doc(art);
+            // One tile of this size reaches the square, also with the instance in it.
+            doc.patterns[0].tile = Rect::new(0.0, 0.0, 20.0, 20.0);
             doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(square.clone()) });
             doc.patterns.push(PatternDef::new("Inner", vec![Arc::new(stroked_line(|_| {}))]));
             for origin in [Vec2::ZERO, Vec2::new(100.0, 0.0)] {
