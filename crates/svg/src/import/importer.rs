@@ -410,6 +410,9 @@ impl Importer {
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
+        // Nothing is left to check pixels with here ([`Self::with_pixels_checked`]): the real
+        // import checks them.
+        let checked = std::mem::replace(&mut self.checked, u64::MAX);
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -425,6 +428,7 @@ impl Importer {
         self.warnings.truncate(warnings);
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
+        self.checked = checked;
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -1530,6 +1534,28 @@ mod tests {
             assert_eq!(object.link.is_some(), linked);
             assert_eq!(blob.proxy.is_some(), linked);
         }
+    }
+
+    /// An image converted twice, as a guide's layer in a filtered group is, has its pixels checked
+    /// once.
+    #[test]
+    fn filter_clip_discovery_skips_embedded_image_pixel_checks() {
+        let href = data_url("image/png", &png(3, 2, 1)[..33]);
+        let svg = svg_of(&format!(
+            r#"<defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+  <feGaussianBlur stdDeviation="2"/>
+</filter></defs>
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+  <vc:guide orientation="vertical" position="12" layer="Destination"/>
+</vc:settings></metadata>
+<g id="Parent"><g filter="url(#Blur)"><g id="Destination" data-vc-layer="sublayer">
+  <image href="{href}" width="20" height="20"/>
+</g></g></g>"#
+        ));
+        let (_, warnings, checks) = import_counting_pixel_checks(&svg, &Default::default());
+        assert_eq!(checks, 1);
+        let damaged = "images can't be shown: their pixels can't be read, and the files may be damaged";
+        assert_eq!(warnings.iter().filter(|w| w.as_str() == damaged).count(), 1, "{warnings:?}");
     }
 
     /// A little-endian, uncompressed 1 × 1 CMYK TIFF of the inks `cmyk`.
