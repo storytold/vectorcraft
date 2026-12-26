@@ -3090,6 +3090,59 @@ fn retained_result_descendants_evaluate_geometry_before_blank_pruning() {
     }
 }
 
+/// A Trap effect keeps the group inside it, whose own Transform effect moves the image that a Transform
+/// effect after Rasterize turns: the bounds take in the corners of that image where the canvas draws them.
+#[test]
+fn a_group_kept_by_a_trap_effect_is_measured_with_its_members_turned_image() {
+    let effect = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let trap = || effect("pathfinder.trap", serde_json::json!({}));
+    let moved = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by}));
+    for container in ["group", "clipping layer", "moved layer"] {
+        let mut d = Document::new(300.0, 100.0);
+        // The diamond turns into a square 28 pt wide, and the square image of it into a diamond 57 pt wide.
+        let corners = [Point::new(50.0, 30.0), Point::new(70.0, 50.0), Point::new(50.0, 70.0), Point::new(30.0, 50.0)];
+        let diamond = PathData::single(SubPath::polyline(&corners, true));
+        let mut member = Node::path(d.alloc_id(), diamond, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        member.appearance.effects =
+            vec![effect("rasterize", serde_json::json!({"background": "white"})), effect("distort.transform", serde_json::json!({"rotate": 45}))];
+        let mut inner = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        inner.appearance.effects = vec![moved(if container == "moved layer" { 60.0 } else { 100.0 })];
+        let mut outer = vec![Arc::new(inner)];
+        match container {
+            "group" => {
+                let mut group = Node::group(d.alloc_id(), outer);
+                group.appearance.effects = vec![trap(), effect("blur.gaussian", serde_json::json!({"radius": 1}))];
+                outer = vec![Arc::new(group)];
+            }
+            "clipping layer" => {
+                outer.insert(0, path(&mut d, rect(Rect::new(0.0, 0.0, 20.0, 20.0)), FillRule::NonZero));
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                layer.set_clips(true);
+                layer.appearance.effects = vec![trap()];
+            }
+            _ => Arc::make_mut(&mut d.layers[0]).appearance.effects = vec![trap(), moved(40.0)],
+        }
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = outer;
+
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let image = Renderer::new().render(&d, 300, 100, Affine::IDENTITY, &opts);
+        assert!(image.pixel(174, 50)[3] > 0, "{container}: the turned image");
+        assert_eq!(image.pixel(174, 60), CLEAR, "{container}: beside the corner of the turned image");
+        let symbols = d.symbol_boxes();
+        for (what, bounds) in [
+            ("effect bounds", crate::effect_bounds(&symbols, &d.layers[0])),
+            ("the renderer's effect bounds", Renderer::new().effect_bounds(&symbols, &d.layers[0])),
+            ("drawn bounds", crate::drawn_bounds(&d, &d.layers[0])),
+            ("art bounds", crate::encode::art_bounds(&d)),
+        ] {
+            assert!(bounds.is_some_and(|b| b.contains((174.0, 50.0)) && b.x1 < 190.0), "{container}, {what}: {bounds:?}");
+        }
+        let board = Rect::new(172.0, 45.0, 176.0, 55.0);
+        assert!(crate::encode::art_bounds_on(&d, board).is_some(), "{container}: the artboard over the corner has art");
+        assert!(Renderer::new().art_bounds_on(&d, board).is_some(), "{container}: so it has with kept bounds");
+    }
+}
+
 #[test]
 fn retained_result_paint_generators_keep_blank_source_geometry() {
     for effect in ["cropMarks", "svg.filter"] {

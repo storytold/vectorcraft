@@ -395,6 +395,30 @@ mod tests {
         n.appearance.effects.iter().map(|e| e.id.as_str()).collect()
     }
 
+    /// The objects in `n` with the effect `id` of their own, in paint order.
+    fn carrying<'a>(n: &'a Node, id: &str) -> Vec<&'a Node> {
+        let mut out = vec![];
+        n.walk(&mut |c| {
+            if ids(c).contains(&id) {
+                out.push(c);
+            }
+        });
+        out
+    }
+
+    /// The path or compound path that `art` draws of the member of [`group`] when its image is made of its
+    /// reshaped shape: the one member of a group with the id of that member and the Rasterize effect.
+    fn reshaped_member(art: &Node) -> &Node {
+        let made = carrying(art, crate::RASTERIZE);
+        let [image] = made.as_slice() else { panic!("{} images", made.len()) };
+        assert!(matches!(image.kind, NodeKind::Group { .. }), "the image is of a group");
+        assert_eq!((image.id, ids(image)), (NodeId(1), vec![crate::RASTERIZE]));
+        assert_eq!(carrying(art, "distort.transform").len(), 0, "no Transform effect places the image");
+        let Some([path]) = image.children().map(Vec::as_slice) else { panic!("one path in the image") };
+        assert_eq!(ids(path), [""; 0]);
+        path
+    }
+
     /// The composed map of the Transform effects of `n`.
     fn placement_map(n: &Node) -> Affine {
         n.appearance.effects.iter().filter(|e| e.id == "distort.transform").fold(Affine::IDENTITY, |map, e| {
@@ -498,10 +522,7 @@ mod tests {
         let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 200, "scaleV": 200}))];
         let g = group(json!({"scaleH": 0}), list, stroke(), vec![]);
         let art = drawn_container(None, &g).unwrap();
-        let made = paths(&art);
-        let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
-        assert_eq!(ids(image), [crate::RASTERIZE]);
-        let AppearanceItem::Stroke(s) = &image.appearance.items[0] else { panic!("a stroke") };
+        let AppearanceItem::Stroke(s) = &reshaped_member(&art).appearance.items[0] else { panic!("a stroke") };
         assert_eq!(s.width, 2.0);
     }
 
@@ -545,8 +566,10 @@ mod tests {
         let art = drawn_container(None, &group(scale, vec![], stroke(), list)).unwrap();
         let made = paths(&art);
         let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
-        assert_eq!(ids(image), [crate::RASTERIZE]);
+        // The stroke's own Rasterize effect stays with the stroke, and no Transform effect places its image.
+        assert_eq!(ids(image), [""; 0]);
         let AppearanceItem::Stroke(s) = &image.appearance.items[0] else { panic!("a stroke") };
+        assert_eq!(s.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [crate::RASTERIZE]);
         assert!((s.width - 4.0).abs() < 1e-9, "{}", s.width);
         assert_near(image.geometric_bounds().unwrap().origin(), (12.0, 8.0), "turned");
     }
@@ -554,7 +577,7 @@ mod tests {
     #[test]
     fn a_groups_scale_with_objects_off_remakes_an_image_with_rasterize_padding() {
         let scale = json!({"scaleH": 200, "scaleV": 200, "objects": false, "strokes": true});
-        for (room, want) in [(4, vec![crate::RASTERIZE]), (0, vec![crate::RASTERIZE, "distort.transform"])] {
+        for room in [4, 0] {
             let list = vec![fx(crate::RASTERIZE, json!({"addAround": room})), transform(json!({"rotate": 90}))];
             let mut g = group(scale.clone(), list, fill(), vec![]);
             if room == 0 {
@@ -564,9 +587,13 @@ mod tests {
                 member.appearance.items.push(AppearanceItem::Stroke(hidden));
             }
             let art = drawn_container(None, &g).unwrap();
-            let made = paths(&art);
-            let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
-            assert_eq!(ids(image), want, "addAround {room}");
+            if room == 0 {
+                let made = paths(&art);
+                let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
+                assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"], "the image stays where it is placed");
+            } else {
+                assert_near(reshaped_member(&art).geometric_bounds().unwrap().origin(), (12.0, 8.0), "turned");
+            }
         }
     }
 
@@ -598,15 +625,7 @@ mod tests {
         let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90}))];
         let g = group(json!({"moveH": 5, "copies": MAX_IMAGES}), list, fill(), vec![]);
         let art = drawn_container(None, &g).unwrap();
-        let mut images = vec![];
-        art.walk(&mut |n| {
-            if n.appearance.effects.iter().any(|e| e.id == crate::RASTERIZE) {
-                images.push(n);
-            }
-        });
-        let [image] = images.as_slice() else { panic!("{} images", images.len()) };
-        assert_eq!(ids(image), [crate::RASTERIZE]);
-        assert_eq!(leaf_geometry(image).unwrap().0.subpaths.len(), MAX_IMAGES + 1);
+        assert_eq!(leaf_geometry(reshaped_member(&art)).unwrap().0.subpaths.len(), MAX_IMAGES + 1);
     }
 
     /// Group copies of a member with its own copies count toward the member's image limit.
