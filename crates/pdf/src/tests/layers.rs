@@ -6,7 +6,7 @@ use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Knockout, LayerColor, Node, NodeKind, TextObject};
 
 use crate::*;
 
@@ -232,6 +232,46 @@ fn sublayers_in_a_hidden_clipping_group_are_not_pdf_layers() {
         oc_properties(&r.bytes, None, |props, xref| {
             assert_eq!(names(xref, props.expect("/OCProperties").get(b"OCGs")), expected, "visible: {visible}");
         });
+    }
+}
+
+/// A sublayer whose clipping path is off the page has its content in the file also in a layer whose
+/// members knock each other out: one in a clip group that does not, and one that clips itself.
+#[test]
+fn a_sublayer_clipped_off_the_page_is_written_in_a_knockout_layer() {
+    for in_group in [true, false] {
+        let fills = [Knockout::Off, Knockout::On].map(|knockout| {
+            let mut d = Document::new(200.0, 100.0);
+            d.layers.clear();
+            let clip = rect(&mut d, 400.0, GREEN);
+            let art = rect(&mut d, 50.0, BLUE);
+            let mut sub = Node::layer(d.alloc_id(), "Sub", LayerColor::Preset(0));
+            let member = if in_group {
+                *sub.children_mut().unwrap() = vec![art.into()];
+                let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), sub.into()], clip: true });
+                group.knockout = Knockout::Off;
+                group
+            } else {
+                *sub.children_mut().unwrap() = vec![clip.into(), art.into()];
+                sub.set_clips(true);
+                sub
+            };
+            let mut main = Node::layer(d.alloc_id(), "Main", LayerColor::Preset(0));
+            main.knockout = knockout;
+            *main.children_mut().unwrap() = vec![rect(&mut d, 10.0, RED).into(), member.into()];
+            d.layers.push(main.into());
+            let r = export(&d, json!({"createLayers": true, "compression": {"compressText": false}}));
+            let what = format!("{knockout:?}, in a clip group: {in_group}");
+            oc_properties(&r.bytes, None, |props, xref| {
+                assert_eq!(names(xref, props.expect("/OCProperties").get(b"OCGs")), ["Main", "Sub"], "{what}");
+            });
+            // The resource that marks the second layer's content is there only where content uses it.
+            let text = String::from_utf8_lossy(&r.bytes);
+            assert!(text.contains("/VCoc1 "), "{what}: the sublayer has content");
+            text.matches("\nf\n").count()
+        });
+        // The red rectangle and the sublayer's blue one.
+        assert_eq!(fills, [2, 2], "filled paths, in a clip group: {in_group}");
     }
 }
 
