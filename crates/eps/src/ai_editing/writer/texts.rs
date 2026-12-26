@@ -2331,11 +2331,11 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
     /// it keeps ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
@@ -2758,7 +2758,7 @@ mod tests {
     /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
     fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
         let members = ids.iter().map(|id| doc.node(*id)).collect();
-        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+        w.thread(ids, members, &HashMap::<NodeId, ()>::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
     }
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.

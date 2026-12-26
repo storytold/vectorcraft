@@ -13,10 +13,11 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::bez::subpaths;
-use craft_geom::{BezPath, FillRule, Rect, Shape};
+use craft_geom::{BezPath, FillRule, Point, Rect, Shape};
 use serde_json::Value;
+use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, StrokeLayer,
     TextObject,
@@ -377,7 +378,7 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 /// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
 /// image that can't be compared takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
-    let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[]));
+    let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false));
     let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
     if alike == Some(false) {
         *checks_left = checks_left.saturating_sub(1);
@@ -477,14 +478,24 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only hold type's paints, its colors' swatch links and its patterns
-    /// ([`Writer::type_paint_style`]): written only when the text document names them.
-    type_paints: HashSet<String>,
+    /// The object styles that no object is written with: those that only hold type's paints, its
+    /// colors' swatch links and its patterns ([`Writer::type_paint_style`]), and those of objects left
+    /// out. They are written only when the text document names them.
+    unwritten: HashSet<String>,
     /// The style each frame of a thread written as type has, until the frame is written
     /// ([`Writer::plan_thread`]).
-    frames: HashMap<NodeId, String>,
+    frames: HashMap<NodeId, FrameStyle>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
+}
+
+/// The style of a frame of a thread, found before the frame is written.
+struct FrameStyle {
+    name: String,
+    /// The gradient definitions it uses first ([`Writer::hold_gradients`]).
+    gradients: Vec<usize>,
+    /// The warnings about what it holds.
+    warnings: Vec<String>,
 }
 
 /// The most style texts [`Parsed`] keeps parsed in one save.
@@ -548,8 +559,9 @@ impl Styles {
         Self { parsed: Parsed { ppi: doc.raster_ppi().round(), ..Parsed::default() }, ..Self::default() }
     }
 
-    /// The name of an object style of `text`: a style with the same text already written, else a
-    /// new one named `Anon` and a number no other style has.
+    /// The name of an object style of `text`: a style with the same text already there, else a
+    /// new one named `Anon` and a number no other style has, unwritten until an object is written
+    /// with it.
     fn object_style(&mut self, text: String) -> String {
         if let Some(name) = self.by_text.get(&text) {
             return name.clone();
@@ -562,6 +574,7 @@ impl Styles {
             }
         };
         self.names.insert(name.clone());
+        self.unwritten.insert(name.clone());
         self.by_text.insert(text.clone(), name.clone());
         self.known.push((name.clone(), text));
         name
@@ -572,6 +585,7 @@ impl Styles {
     fn forget(&mut self, known: usize, next_anon: u64) {
         for (name, text) in self.known.drain(known.min(self.known.len())..) {
             self.names.remove(&name);
+            self.unwritten.remove(&name);
             self.by_text.remove(&text);
         }
         self.next_anon = next_anon;
@@ -774,9 +788,7 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let name = same.then(|| self.styles.object_style(text))?;
-        self.styles.type_paints.insert(name.clone());
-        Some(name)
+        same.then(|| self.styles.object_style(text))
     }
 
     /// A fill style holding a color, as an effect's entry `key` or a fill's own.
@@ -815,14 +827,28 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint, a shifted
-    /// profile that cannot be expressed in path coordinates, or any profile in version 14 data, which
-    /// is older than them.
-    fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
+    /// brush, the brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
+    /// instance on the stroke (`1 Bb`), placed on the outline of `on`. `None` for other paint, a
+    /// gradient on no object, a shifted profile that cannot be expressed in path coordinates, a
+    /// profile in version 14 data, or a gradient in version 14 or 15 data, which are older than them.
+    fn stroke_filter(
+        &mut self,
+        s: &mut String,
+        st: &StrokeLayer,
+        visible: bool,
+        on: Option<(&BezPath, FillRule)>,
+        closed: Option<bool>,
+    ) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (!self.version.holds(15) && st.profile.is_some()) {
+        let graded = matches!(st.paint, Paint::Gradient(_)) && st.path_gradient().is_none();
+        if !(graded || matches!(st.paint, Paint::Solid { .. }))
+            || st.overprint
+            || !ai_ops::dash_fits(st)
+            || (graded && !self.version.holds(16))
+            || (st.profile.is_some() && !self.version.holds(15))
+        {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -846,13 +872,22 @@ impl Writer<'_> {
                 }
             }
         };
-        let ops = self.color_ops(&st.paint, true);
+        // A color comes before the paint state, a gradient's instance after it.
+        let (ops, gradient) = if graded {
+            let (path, _) = on?;
+            let Paint::Gradient(placed) = self.placed(&st.paint, st.paint_bounds(path.bounding_box())) else { return None };
+            (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
+        } else {
+            (self.color_ops(&st.paint, true), String::new())
+        };
         basic(s, "Stroke Style Filter", false, visible);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n");
         s.push_str(&ops);
         s.push_str("0 1 0 0 0 Xy\n");
         ai_ops::line_style(s, st);
-        s.push_str("0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n");
+        s.push_str("0 XR\n1 0 Xd\n");
+        s.push_str(&gradient);
+        s.push_str("/Def ; \n (StrokeStyle) ,\n");
         if let Some(p) = &rotated {
             // Written in full: ends are told apart from a smooth seam by whether they have the width
             // of the curve through the other points, and rounding could take them on or off it.
@@ -878,8 +913,8 @@ impl Writer<'_> {
     }
 
     /// A gradient instance's focal point (`Bh`, radial gradients only) and its `flag (name) x y
-    /// angle length a b c d tx ty 1 Bg` line for placed gradient `g` on `path`, as a fill's style
-    /// holds them ([`Self::instance_head`]).
+    /// angle length a b c d tx ty 1 Bg` line for placed gradient `g` on `path`, as a fill's or a
+    /// stroke's style holds them ([`Self::instance_head`]).
     fn gradient_bg(&mut self, g: &vectorcraft_color::GradientPaint, path: &BezPath) -> Option<String> {
         let saved = std::mem::take(&mut self.body);
         self.instance_head(g, false, path);
@@ -897,7 +932,7 @@ impl Writer<'_> {
         let visible = item.visible() || !plain;
         match item {
             AppearanceItem::Fill(f) => self.fill_filter(&mut basic_text, f, visible, on)?,
-            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible, closed)?,
+            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible, on, closed)?,
         }
         if plain {
             s.push_str(&basic_text);
@@ -915,7 +950,7 @@ impl Writer<'_> {
 
     /// The text of a style of appearance `ap` and transparency `xy` (after its name): the chain
     /// of its stack (the fills and strokes that paint, the top one first, the contents among them
-    /// where the appearance puts them), its effects and its blend filter. A gradient fill is
+    /// where the appearance puts them), its effects and its blend filter. A gradient is
     /// placed on the outline of `on`, and a fill fills by its rule (`None`: the non-zero rule, on no
     /// object). `None` when a fill, stroke or effect isn't one written here.
     pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: Option<(&BezPath, FillRule)>) -> Option<String> {
@@ -1227,10 +1262,8 @@ impl Writer<'_> {
     /// to when it has that style's appearance and transparency, the panel's style is written and
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
-    /// either. Gradient fills are placed on `n`'s outline, as the object draws them; those in a stack
-    /// ([`paint_stack`]) on an outline that the object's effects leave empty, or too small there
-    /// for the written decimals ([`keeps_its_place`]), have no place in the drawn look for the reader
-    /// to take. A style of its own that isn't written leaves no gradient definition or warning behind.
+    /// either, or has no place for one of its gradients ([`placed_gradients`]). A style of its own
+    /// that isn't written leaves no gradient definition or warning behind.
     /// An image with Transforms, or with a Warp and other effects, has one only where it draws as its
     /// drawn look `n` ([`draws_as_look`]); a comparison that finds it doesn't takes one of the checks
     /// left, so a save makes no more of them than the reader.
@@ -1267,26 +1300,13 @@ impl Writer<'_> {
         if !styled || !held {
             return None;
         }
-        let gradients = || orig.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_)));
-        // One gradient fill is read as the object's own, and several only in a paint stack.
-        if !paint_stack(orig) && gradients().filter(|i| i.is_fill()).count() > 1 {
-            return None;
-        }
-        let graded = gradients().next().is_some();
-        let path = drawn_outline(n, orig);
-        // Is each of the stack's gradients large enough on the outline to be read back?
-        let placeable = |p: &BezPath| {
-            let bounds = p.bounding_box();
-            gradients().all(|i| !matches!(i.paint(), Paint::Gradient(g) if !keeps_its_place(g, bounds)))
-        };
-        if graded && paint_stack(orig) && !path.as_ref().is_some_and(|p| !p.is_empty() && placeable(p)) {
-            return None;
-        }
+        let (appearance, path) = placed_gradients(n, orig)?;
+        let graded = appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
         let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
         let rule = object_rule(orig);
         let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
-            .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
+            .style_text(&appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
             .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed))
             .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts)))
             .filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
@@ -1518,27 +1538,27 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
-            let charges = self.charges();
+            let (mark, warned) = (self.style_mark(), self.warnings.len());
             let Some(name) = self.object_style(n, orig) else { return false };
+            let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
             // The definitions that its opacity masks and those in its brushes' art ask for stay when it
             // is taken out again; the stories of type in those masks go with it. They take their checks
             // before the object does.
             self.define_mask_symbols(orig);
             // An image with Transforms, checked before them, needs one that they left.
             let unchecked = self.checks_left == 0 && shaped_image(orig);
-            if unchecked {
-                self.drawn_warps += 1;
-                self.warn(WARPED_IMAGES);
-            }
             let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked) else {
-                self.compare_back(charges);
+                self.style_taken_back(mark, &told);
+                if unchecked {
+                    self.drawn_warps += 1;
+                    self.warn(WARPED_IMAGES);
+                }
                 return false;
             };
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
             let styling = self.styled_object(&look, orig, &name, None, copies_left);
             if styling != Styling::Written {
-                // Its style took comparisons for its own brush.
-                self.compare_back(charges);
+                self.style_taken_back(mark, &told);
             }
             if styling == Styling::Cut {
                 // Its drawn look, which may hold an object with its id, has no style.
@@ -1565,13 +1585,18 @@ impl Writer<'_> {
             self.define_mask_symbols(orig);
             let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
+            let (mark, warned) = (self.style_mark(), self.warnings.len());
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
+            let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
             let styling = match (&name, &typed) {
                 (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left)),
                 _ => None,
             };
             if styling != Some(Styling::Written) {
                 self.texts_back(before, definitions);
+                if styling.is_some() {
+                    self.style_taken_back(mark, &told);
+                }
             } else if distorts_apart(&orig.appearance) {
                 self.warn(TYPE_DISTORTS);
             }
@@ -1584,6 +1609,22 @@ impl Writer<'_> {
         }
         // Without room for its objects, the type is left out, as other objects are.
         name.is_some()
+    }
+
+    /// What an object's style takes beside its text, for [`Self::style_taken_back`].
+    fn style_mark(&self) -> StyleMark {
+        StyleMark { charges: self.charges(), gradients: self.gradient_mark(), definitions: self.definition_objects }
+    }
+
+    /// An object isn't written with the style found since `mark`: the comparisons for its own brush,
+    /// its gradient definitions and its warnings, `told`, go too. The gradients and warnings stay when a
+    /// definition has been written since, which may use them.
+    fn style_taken_back(&mut self, mark: StyleMark, told: &[String]) {
+        self.compare_back(mark.charges);
+        if self.definition_objects == mark.definitions {
+            self.gradient_rollback(mark.gradients);
+            self.warnings.retain(|w| !told.contains(w));
+        }
     }
 
     /// [`Self::with_style`] for `orig`, type `t` on the layers and a frame of `thread`: written with
@@ -1622,9 +1663,18 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(name) = self.styles.frames.remove(&orig.id) else { return false };
+        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
+        let (mark, warned) = (self.style_mark(), self.warnings.len());
+        self.use_gradients(&style.gradients);
+        for warning in &style.warnings {
+            self.warn(warning);
+        }
+        let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
         let typed = StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame };
-        let styling = self.styled_object(n, orig, &name, Some(&typed), self.copies_left);
+        let styling = self.styled_object(n, orig, &style.name, Some(&typed), self.copies_left);
+        if styling != Styling::Written {
+            self.style_taken_back(mark, &told);
+        }
         if styling == Styling::Cut {
             // Nothing is written in its place.
             self.leave_out(false);
@@ -1657,11 +1707,12 @@ impl Writer<'_> {
 
     /// Write the story of `thread` for all its frames ([`texts::TextDoc::thread`]), when every
     /// frame with fills, strokes or effects of its own has an art style that the reader reads as its
-    /// appearance ([`Self::object_style`], kept in [`Styles::frames`]). As for type outside a thread
+    /// appearance ([`Self::object_style`], kept in [`Styles::frames`] with its gradient definitions
+    /// and warnings, which count only when the frame is written). As for type outside a thread
     /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
     /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
-    /// story and no style left behind, when the thread isn't one story of type: all its frames
-    /// are then written as their outlines.
+    /// story, style or gradient definition left behind, when the thread isn't one story of type: all
+    /// its frames are then written as their outlines.
     fn plan_thread(&mut self, thread: &[NodeId]) -> bool {
         let doc = self.doc;
         // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
@@ -1679,14 +1730,17 @@ impl Writer<'_> {
             return false;
         }
         let (known, next_anon, warned) = (self.styles.known.len(), self.styles.next_anon, self.warnings.len());
+        let gradients = self.gradient_mark();
         let mut styled = HashMap::new();
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let before = self.gradient_mark();
             if type_of(orig).is_some_and(|t| !self.texts.loses_in_story(t))
-                && let Some(name) = self.object_style(orig, orig)
+                && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
             {
-                styled.insert(orig.id, name);
+                let warnings = self.warnings.split_off(warned.min(self.warnings.len()));
+                styled.insert(orig.id, FrameStyle { name, gradients: self.hold_gradients(&before), warnings });
             }
         }
         // A frame without a style is written as baking left it.
@@ -1694,6 +1748,7 @@ impl Writer<'_> {
         let writable = |id| !super::cut_to_clipping_object(doc, id);
         if !self.texts.thread(thread, members, &styled, self.canvas, &writable, &self.wraps_held) {
             self.styles.forget(known, next_anon);
+            self.gradient_rollback(gradients);
             self.warnings.truncate(warned);
             return false;
         }
@@ -1776,6 +1831,7 @@ impl Writer<'_> {
             self.replaced_since(charges);
             return Styling::Cut;
         }
+        self.styles.unwritten.remove(name);
         let shaped = shaped_image(orig);
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
@@ -1989,8 +2045,9 @@ impl Writer<'_> {
 
     /// The art styles written, in a non-printing block: `%AI9_BeginArtStyles`, each style,
     /// `%AI9_EndArtStyles`.
-    /// A style that only holds a paint of type is written when the text document names it: type
-    /// whose story isn't written (written as its outlines instead) leaves none behind.
+    /// A style that no object is written with is written when the text document names it for a paint
+    /// of type: type whose story isn't written (written as its outlines instead) leaves none behind,
+    /// and neither does an object left out.
     ///
     /// So is an object's own style, once art was left out for the object limit, only when an object
     /// in the definitions `s` holds or on the layers names it: an object taken out again
@@ -2009,7 +2066,7 @@ impl Writer<'_> {
                 return true;
             }
             let marked = || used.as_ref().is_none_or(|u| u.contains(format!("1 {} XW", ps::bytes(name.as_bytes())).as_str()));
-            !self.styles.type_paints.contains(name) && (self.styles.listed.contains(name) || marked())
+            !self.styles.unwritten.contains(name) && (self.styles.listed.contains(name) || marked())
         };
         let written: Vec<&(String, String)> = self.styles.known.iter().filter(|(name, _)| keeps(name)).collect();
         if written.is_empty() {
@@ -2040,6 +2097,14 @@ impl Writer<'_> {
 /// The deepest opacity mask whose objects are tried with their art styles again after a cut
 /// ([`Writer::with_style`]).
 const MAX_RETRY_NEST: u32 = 2;
+
+/// What there was before an object's style was found ([`Writer::style_mark`]).
+struct StyleMark {
+    charges: super::Charges,
+    gradients: super::paints::GradientMark,
+    /// [`Writer::definition_objects`].
+    definitions: usize,
+}
 
 /// What [`Writer::styled_object`] did with an object.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2088,6 +2153,102 @@ fn type_of(n: &Node) -> Option<&TextObject> {
     }
 }
 
+/// The appearance of type `orig` (object type `t`; `n` as baking left it) with the gradients of its
+/// fills and strokes placed where the type draws them, on the box of its layout in the document
+/// ([`vectorcraft_effects::outline_text`]), and that box. The reader takes each gradient's place from
+/// the drawn look by the gradient's name, so `None` when the look has a gradient of the type
+/// anywhere else: moved by an effect, or painting a fill and a stroke, whose boxes differ. A placed
+/// gradient that the look doesn't have (hidden, say) gives `None` too: the reader fits it to the
+/// type. So does a gradient that repeats or reflects, whose stops the look repeats over each piece's
+/// own box, and one too small for the written decimals ([`keeps_its_place`]).
+fn type_gradients(n: &Node, orig: &Node, t: &TextObject) -> Option<(Appearance, BezPath)> {
+    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    let mut placed = (*orig.appearance).clone();
+    placed.pin_gradients(bounds);
+    let outlines;
+    let look = if matches!(n.kind, NodeKind::Text(_)) {
+        outlines = vectorcraft_effects::outline_text(n)?;
+        &outlines
+    } else {
+        n
+    };
+    let mut drawn: Vec<&GradientPaint> = vec![];
+    look_gradients(look, &mut drawn);
+    for (item, placed) in orig.appearance.items.iter().zip(&placed.items) {
+        let (Paint::Gradient(own), Paint::Gradient(placed)) = (item.paint(), placed.paint()) else { continue };
+        // The reader takes a stroke that shows only with its gradient in a look that draws anything.
+        let shows = || matches!(item, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0) && look.visual_bounds().is_some();
+        if placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
+            return None;
+        }
+        let place = placed.geom?;
+        // Gradients written with the same stops share a name in the file.
+        let written = super::paints::curve_as_stops(&placed.gradient);
+        let mut same = drawn.iter().filter(|g| super::paints::curve_as_stops(&g.gradient) == written).peekable();
+        let fitted = same.peek().is_none();
+        if (fitted && (own.geom.is_some() || shows())) || !same.all(|g| g.geom.is_some_and(|g| same_place(&g, &place))) {
+            return None;
+        }
+    }
+    Some((placed, bounds.to_path(0.1)))
+}
+
+/// The appearance that the style of object `orig` (`n` before baking left it so) is written with, and
+/// the outline its gradients are placed on. Gradient fills are placed on `n`'s outline, as the object
+/// draws them, and the gradients of type where the type draws them ([`type_gradients`]). `None` when
+/// the reader wouldn't read one of them: on an object other than type, a gradient on a stroke, several
+/// outside a stack ([`paint_stack`]), or one in a stack on an outline that the object's effects leave
+/// empty, or too small there for the written decimals ([`keeps_its_place`]), which has no place in the
+/// drawn look for the reader to take.
+fn placed_gradients<'n>(n: &Node, orig: &'n Node) -> Option<(Cow<'n, Appearance>, Option<BezPath>)> {
+    let gradients = || orig.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_)));
+    let graded = gradients().next().is_some();
+    if graded && let NodeKind::Text(t) = &orig.kind {
+        let (placed, bounds) = type_gradients(n, orig, t)?;
+        return Some((Cow::Owned(placed), Some(bounds)));
+    }
+    let stack = paint_stack(orig);
+    if gradients().any(|i| !i.is_fill()) || (!stack && gradients().count() > 1) {
+        return None;
+    }
+    let path = drawn_outline(n, orig);
+    if graded && stack {
+        let bounds = path.as_ref().filter(|p| !p.is_empty())?.bounding_box();
+        if gradients().any(|i| matches!(i.paint(), Paint::Gradient(g) if !keeps_its_place(g, bounds))) {
+            return None;
+        }
+    }
+    Some((Cow::Borrowed(&*orig.appearance), path))
+}
+
+/// Adds the gradients that the fills and strokes in drawn look `n` paint with to `out`, each
+/// gradient at each place once in a row.
+fn look_gradients<'n>(n: &'n Node, out: &mut Vec<&'n GradientPaint>) {
+    for item in super::visible_items(n) {
+        if let Paint::Gradient(g) = item.paint()
+            && out.last().is_none_or(|last| **last != **g)
+        {
+            out.push(g);
+        }
+    }
+    for c in n.children().into_iter().flatten() {
+        look_gradients(c, out);
+    }
+}
+
+/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point, and run the
+/// same way however short they are, as the reader asks of them?
+fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
+    let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
+    let focal = match (a.focal, b.focal) {
+        (Some(p), Some(q)) => near(p, q),
+        (p, q) => p.is_none() && q.is_none(),
+    };
+    let (u, v) = (a.end - a.start, b.end - b.start);
+    let same_way = u.cross(v).abs() <= 0.1 * u.dot(v);
+    focal && near(a.start, b.start) && near(a.end, b.end) && same_way && (a.aspect - b.aspect).abs() <= 1e-6
+}
+
 /// The outline a path's or compound path's style places a gradient fill on.
 fn object_outline(n: &Node) -> Option<BezPath> {
     match &n.kind {
@@ -2132,7 +2293,7 @@ fn panel_reads(doc: &Document, g: &GraphicStyle, text: &str, parsed: &mut Parsed
     if g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none())) {
         return false;
     }
-    let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[])) else { return false };
+    let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false)) else { return false };
     // The opacity within the written number's precision.
     read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
         && same_appearance(&read.appearance, &in_document_colors(doc, &g.appearance))
@@ -2206,24 +2367,27 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
 /// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
 /// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
-/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
-/// has them. A Free Distort that would draw another outline once reopened ([`distorts_apart`]) is
-/// read as it is on type only, which stays type with a warning ([`Writer::with_style`]). `parsed`
-/// holds the texts already parsed.
+/// Pathfinder effects that has a fill, a stroke or an effect and no gradient on a stroke whose place
+/// the drawn look can't tell, with its characters where the style has them. A Free Distort that would
+/// draw another outline once reopened ([`distorts_apart`]) is read as it is on type only, which stays
+/// type with a warning ([`Writer::with_style`]). `parsed` holds the texts already parsed.
 fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     if !matches!(n.kind, NodeKind::Text(_)) && distorts_apart(&n.appearance) {
         return false;
     }
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is
-    // ([`Writer::styled_outline`]), and its drawn look with each of several.
-    let own: Vec<&Paint> =
-        n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).filter(|p| matches!(p, Paint::Gradient(_))).collect();
-    let Some(mut read) = crate::import::read_parsed_style(st, &own) else { return false };
+    // ([`Writer::styled_outline`]), and its drawn look with each of several, as type's is with each
+    // of its gradients.
+    let own: Vec<&Paint> = n.appearance.items.iter().map(AppearanceItem::paint).filter(|p| matches!(p, Paint::Gradient(_))).collect();
+    let Some(mut read) = crate::import::read_parsed_style(st, &own, matches!(n.kind, NodeKind::Text(_))) else { return false };
     if matches!(n.kind, NodeKind::Text(_)) {
         // The reader leaves the style, and its link, off type when it reads nothing in it.
         let empty = read.appearance.items.is_empty() && read.appearance.effects.is_empty();
-        return !empty && !read.pathfinder && same_appearance(&read.appearance, &in_document_colors(doc, &n.appearance));
+        return !empty
+            && !read.pathfinder
+            && !read.unplaced_gradient_stroke
+            && same_appearance(&read.appearance, &in_document_colors(doc, &n.appearance));
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));

@@ -1,5 +1,6 @@
 use super::*;
 use vectorcraft_color::Color;
+use vectorcraft_doc::AppearanceItem;
 
 fn paint_op(f: &mut Filter, op: &str, vals: &[V]) {
     super::paint_op(f, op, vals, &mut Names::default());
@@ -1613,19 +1614,64 @@ fn warp_numbers_are_the_dialogs_order() {
     assert_eq!((warp_style(0), warp_style(16), warp_number("arcs"), warp_number("")), (None, None, None, None));
 }
 
+/// A stroke filter's gradient instance on the stroke (`1 Bb`) is its paint, naming its swatch at its
+/// angle; the stroke's last paint counts. Only type and graphic styles are read with one: the style
+/// is plain, and neither a simple style nor a path's stack.
+#[test]
+fn a_stroke_filter_paints_with_its_gradient() {
+    let ramp = "1 Bb\n2 (Ramp) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let color = "0 0 0 0 1 0 0 XA";
+    let read = |paint: &str, under: &[String]| {
+        let kids = [&[stroke(paint)][..], under].concat();
+        let root = compound("Chain Style Filter", &[compound("Stack Style Filter", &kids)]);
+        art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}").as_bytes()).remove("S").unwrap()
+    };
+    let under = [fill("0 0 0 0 1 0 0 Xa"), fill("0 0 0 0 0 1 0 Xa")];
+    for (paint, under) in [(ramp.to_string(), &under[..0]), (format!("{color}\n{ramp}"), &under[..1]), (format!("{dots}\n{ramp}"), &under[..])] {
+        let st = read(&paint, under);
+        let Some(StyleItem::Stroke { paint: Paint::Gradient(g), pattern: None, width, .. }) = st.items.last() else { panic!("{paint}: {st:?}") };
+        assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 30.0, None, 2.0), "{paint}");
+        assert_eq!(st.items.len(), 1 + under.len(), "{paint}");
+        assert!(st.plain && !st.simple && !st.stacked, "{paint}: {st:?}");
+    }
+    // A color or a pattern after the gradient, one without a name that is read included, is the paint.
+    let unnamed = "1 Bb\n2 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for gradient in [ramp, unnamed] {
+        let solid = read(&format!("{gradient}\n{color}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Solid { color: got, .. }, pattern: None, width, .. }] = solid.items.as_slice() else {
+            panic!("{gradient}: {solid:?}")
+        };
+        assert_eq!((*got, *width, solid.plain), (vectorcraft_color::Color::rgb(1.0, 0.0, 0.0), 2.0, true), "{gradient}");
+        let patterned = read(&format!("{gradient}\n{dots}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Pattern { pattern, .. }, pattern: Some(_), width, .. }] = patterned.items.as_slice() else {
+            panic!("{gradient}: {patterned:?}")
+        };
+        assert_eq!((pattern.as_str(), *width, patterned.plain), ("Dots", 2.0, true), "{gradient}");
+    }
+    // Without a paint after it, a gradient without a name isn't read. Neither is a stroke filter that
+    // has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
+    let on_fill = format!("Bb\n{}\n{color}", ramp.trim_start_matches("1 Bb\n"));
+    for paint in [unnamed.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")] {
+        let st = read(&paint, &[]);
+        assert!(!st.plain, "{paint}: {st:?}");
+    }
+}
+
 /// Several gradient fills of a style as a writer checks them: the object's own gradients, bottom
 /// first, among its other fills, when each has a name of its own; nothing when two share a name,
-/// when one has no name or when the object has fewer.
+/// when one has no name or when the object has fewer. Type is read with two of one name.
 #[test]
 fn a_style_of_several_gradients_is_read_as_a_writer_checks_it() {
-    let read = |rows: &[&str], own: &[&Paint]| {
+    let read_on = |rows: &[&str], own: &[&Paint], on_type: bool| {
         let rows: Vec<String> = rows.iter().map(|r| fill(r)).collect();
         let data = format!(
             "/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}",
             compound("Chain Style Filter", &[compound("Stack Style Filter", &rows), blend(0, 1.0)])
         );
-        crate::import::parse_art_style(data.as_bytes(), "Odd", DEFAULT_PPI).and_then(|st| crate::import::read_parsed_style(&st, own))
+        crate::import::parse_art_style(data.as_bytes(), "Odd", DEFAULT_PPI).and_then(|st| crate::import::read_parsed_style(&st, own, on_type))
     };
+    let read = |rows: &[&str], own: &[&Paint]| read_on(rows, own, false);
     let (g, h) = ("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", "Bb\n1 (H) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let (white, black) = (Paint::solid(vectorcraft_color::Color::WHITE), Paint::solid(vectorcraft_color::Color::BLACK));
     // The rows of a style are written top first.
@@ -1638,20 +1684,23 @@ fn a_style_of_several_gradients_is_read_as_a_writer_checks_it() {
     assert!(read(&[g, h], &[&white]).is_none());
     assert!(read(&[g, h], &[]).is_none());
     assert!(read(&[g, "Bb\n1 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB"], &[&white, &black]).is_none());
+    let on_type = read_on(&[g, g], &[&white, &black], true).expect("one name on type");
+    assert_eq!(on_type.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&white, &black]);
+    assert!(read_on(&[g, g], &[&white], true).is_none());
 }
 
-/// A style as a writer checks it: the reader's appearance, with a gradient fill as the object's own,
+/// A style as a writer checks it: the reader's appearance, with its gradients as the object's own,
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
     let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
-    let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own.as_slice()));
+    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, true));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let stack = compound("Stack Style Filter", std::slice::from_ref(&gradient));
     let data = style(&[stack, blend(1, 0.5)]);
     let own = Paint::solid(vectorcraft_color::Color::WHITE);
-    let got = read(&data, Some(&own)).unwrap();
+    let got = read(&data, &[&own]).unwrap();
     assert_eq!(got.appearance.items.len(), 1);
     assert_eq!(got.appearance.items[0].paint(), &own);
     assert_eq!(got.transparency.map(|t| (t.0, t.1)), Some((0.5, BlendMode::Multiply)));
@@ -1659,22 +1708,37 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);
-    let first = crate::import::read_parsed_style(&parsed, &[&own]).unwrap();
-    let second = crate::import::read_parsed_style(&parsed, &[&black]).unwrap();
+    let first = crate::import::read_parsed_style(&parsed, &[&own], false).unwrap();
+    let second = crate::import::read_parsed_style(&parsed, &[&black], false).unwrap();
     assert_eq!((first.appearance.items[0].paint(), second.appearance.items[0].paint()), (&own, &black));
     assert_eq!(parsed.style, parse(&data, "Odd").unwrap().style);
-    // A gradient that isn't the object's own, a pattern, another name, one gradient twice: nothing.
-    assert!(read(&data, None).is_none());
+    // A gradient that isn't the object's own, a pattern, another name, more or fewer gradients than
+    // the object has: nothing.
+    assert!(read(&data, &[]).is_none());
+    assert!(read(&data, &[&own, &black]).is_none());
     let pattern = style(&[compound("Stack Style Filter", &[fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])]);
-    assert!(read(&pattern, None).is_none());
+    assert!(read(&pattern, &[]).is_none());
     assert!(parse(&data, "Even").is_none());
-    assert!(read(&style(&[compound("Stack Style Filter", &[gradient.clone(), gradient])]), Some(&own)).is_none());
+    // Two gradient fills under a gradient stroke, the top one first: each takes the object's own,
+    // bottom first.
+    let line = stroke("1 Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
+    let several = style(&[compound("Stack Style Filter", &[line, gradient.clone(), gradient])]);
+    assert!(read(&several, &[&own]).is_none());
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let got = read(&several, &[&own, &black, &red]).unwrap();
+    let [AppearanceItem::Fill(bottom), AppearanceItem::Fill(top), AppearanceItem::Stroke(line)] = got.appearance.items.as_slice() else {
+        panic!("{:?}", got.appearance.items)
+    };
+    assert_eq!((&bottom.paint, &top.paint, &line.paint, line.width), (&own, &black, &red, 2.0));
     // Damaged text: every cut of the style, and stray bytes, without a panic.
     for cut in 0..data.len() {
-        let _ = read(data.get(..cut).unwrap_or_default(), Some(&own));
+        let _ = read(data.get(..cut).unwrap_or_default(), &[&own]);
+    }
+    for cut in 0..several.len() {
+        let _ = read(several.get(..cut).unwrap_or_default(), &[&own, &black, &red]);
     }
     for junk in ["(", ")", ";", "/KnownStyle :\n(Odd) /Name ,\n;;;;", "/KnownStyle :\n(Odd) /Name ,\n/Array : 1 /Real , ; (x) ,"] {
-        let _ = read(junk, Some(&own));
+        let _ = read(junk, &[&own]);
     }
 }
 
