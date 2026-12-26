@@ -90,7 +90,7 @@ pub(super) fn encode_flattening(
     }
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     // The writer finds only the finished pixels of raster effects.
-    lost.note_over(doc, Some(&rects), hidden, &mut enc.warnings);
+    lost.note_over(doc, Some(&rects), hidden, true, &mut enc.warnings);
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     enc.warnings.extend(band.map(str::to_owned));
     enc.areas = Some(regions);

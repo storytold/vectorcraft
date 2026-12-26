@@ -172,6 +172,28 @@ fn metafiles_note_an_image_without_pixels_in_a_raster_effect() {
     }
 }
 
+/// An EMF, WMF or PICT holds no opacity masks, so an image missing from the art of one gives only
+/// the warning about the mask.
+#[test]
+fn metafiles_skip_the_missing_image_note_for_an_omitted_mask() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    let mask = super::tests_pdf::image_in_effect(&mut s, missing, (20.0, 20.0), &blur);
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+
+    for format in ["emf", "wmf", "pict"] {
+        let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let warnings = r["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w == "opacity masks are left out"), "{format}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == NOTE), "{format}: {warnings:?}");
+    }
+}
+
 #[test]
 fn metafiles_open_and_place() {
     let mut s = two_boards();

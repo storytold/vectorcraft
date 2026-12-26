@@ -69,19 +69,22 @@ impl LostImages {
     /// Add the undecoded image note to `warnings`, once, when an export of `doc` over `regions`
     /// (document space; `None`: all of it) misses an image that the raster effects of the art it
     /// writes draw: one as [`Self::missing_from`] describes, or one whose pixels `doc` doesn't
-    /// hold. `hidden` names the hidden objects the file holds. Raster effects are prepared for the
-    /// whole document, and the writer finds only the finished pixels. A canceled check adds no
-    /// note, so the caller has to check for cancellation afterwards.
-    pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, warnings: &mut Vec<String>) {
-        if !self.by_object.is_empty() && !warnings.iter().any(|w| w == UNDECODED) && self.missing_over(doc, regions, hidden).unwrap_or(false) {
+    /// hold. `hidden` names the hidden objects the file holds. With `omit_masks`, for a file without
+    /// opacity masks, only those inside an object drawn as an image count. Raster effects are
+    /// prepared for the whole document, and the writer finds only the finished pixels. A canceled
+    /// check adds no note, so the caller has to check for cancellation afterwards.
+    pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
+        if !self.by_object.is_empty()
+            && !warnings.iter().any(|w| w == UNDECODED)
+            && self.missing_over(doc, regions, hidden, omit_masks).unwrap_or(false)
+        {
             warnings.push(UNDECODED.into());
         }
     }
 
-    fn missing_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork) -> Result<bool> {
+    fn missing_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool) -> Result<bool> {
         let Some(which) = self.which else { return Ok(false) };
         let mounted = doc.with_placed_art();
-        let omit_masks = matches!(which, Which::Pixel { filters: false, .. });
         let written = exported_art(&mounted, regions, hidden, omit_masks, &|n| imaged(n, which));
         // Effects that the preparation leaves alone (a hidden object's, or those SVG draws live)
         // lose nothing, whatever is lost in art the file leaves out.
@@ -132,7 +135,7 @@ mod tests {
         for (which, count) in [(Which::Pixel { cmyk: false, filters: true }, 0), (Which::All, 1)] {
             let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
             let mut warnings = vec![];
-            lost.note_over(&doc, None, HiddenArtwork::Omitted, &mut warnings);
+            lost.note_over(&doc, None, HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings.len(), count, "{warnings:?}");
         }
     }
@@ -156,11 +159,15 @@ mod tests {
         doc.insert(Some(doc.layers[0].id), 0, masked).unwrap();
 
         let piece = NodeId(doc.peek_next_id());
-        for (filters, expected) in [(false, vec![]), (true, vec![UNDECODED])] {
-            let which = Which::Pixel { cmyk: false, filters };
+        for (which, omit_masks, expected) in [
+            (Which::Pixel { cmyk: false, filters: false }, true, vec![]),
+            (Which::Pixel { cmyk: false, filters: true }, false, vec![UNDECODED]),
+            (Which::All, true, vec![]),
+            (Which::All, false, vec![UNDECODED]),
+        ] {
             let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
             let mut warnings = vec![];
-            lost.note_over(&doc, None, HiddenArtwork::Omitted, &mut warnings);
+            lost.note_over(&doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
             assert_eq!(warnings, expected);
         }
     }
