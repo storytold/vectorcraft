@@ -34,6 +34,10 @@ impl Parts {
     }
 
     fn open_layout(self, layout: Option<&str>) -> Imported {
+        self.open_with(ImportOptions { layout: layout.map(str::to_string), ..ImportOptions::default() })
+    }
+
+    fn open_with(self, options: ImportOptions) -> Imported {
         let sections =
             [("HEADER", self.header), ("TABLES", self.tables), ("BLOCKS", self.blocks), ("ENTITIES", self.entities), ("OBJECTS", self.objects)];
         let mut s = String::new();
@@ -46,8 +50,7 @@ impl Parts {
         }
         s.push_str("  0\nEOF\n");
         // Points at 1:1, not centred: drawing (x, y) lands at document (x, artboard height − y).
-        let layout = layout.map(str::to_string);
-        let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, layout, ..ImportOptions::default() };
+        let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..options };
         import(s.as_bytes(), &o).unwrap()
     }
 }
@@ -1737,6 +1740,23 @@ fn the_first_layer_of_a_name_says_whether_a_blocks_points_show() {
     p.blocks.extend([(0, "POINT"), (8, "Walls"), (10, "50"), (20, "60"), (0, "ENDBLK")]);
     p.header = vec![(9, "$PDMODE"), (70, "2"), (9, "$PDSIZE"), (40, "4")];
     assert_eq!(p.open().document.symbols.len(), 1);
+}
+
+#[test]
+fn merged_layers_hide_and_lock_the_group_of_an_entitys_parts() {
+    // A leader's line and arrowhead on a layer that is off, locked or neither.
+    for (name, flags, color, state) in [("Off", "0", "-1", (false, false)), ("Locked", "4", "1", (true, true)), ("Notes", "0", "1", (true, false))] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(overrides(&[("41", (1040, "12"))]));
+        p.entities.iter_mut().filter(|t| t.0 == 8).for_each(|t| t.1 = name);
+        p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, name), (70, flags), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")];
+        let r = p.open_with(ImportOptions { merge_layers: true, ..ImportOptions::default() });
+        let art = art(&r.document);
+        let [group] = &art[..] else { panic!("{} objects on {name}", art.len()) };
+        assert_eq!((group.visible, group.locked), state, "{name}");
+        let NodeKind::Group { children, .. } = &group.kind else { panic!("not a group: {:?}", group.kind) };
+        assert_eq!(children.iter().map(|n| (n.visible, n.locked)).collect::<Vec<_>>(), [(true, false); 2], "{name}");
+    }
 }
 
 #[test]
