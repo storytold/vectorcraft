@@ -1009,7 +1009,7 @@ mod tests {
         let reflect = vectorcraft_color::GradientSpread::Reflect;
         // Stops (offset, ink), and places along the gradient with whether it prints there.
         type Case<'a> = (vectorcraft_color::GradientSpread, &'a [(f32, f32)], &'a [(f32, bool)]);
-        let cases: [Case; 9] = [
+        let cases: &[Case] = &[
             (pad, &[(0.0, 0.2), (1.0, 0.6)], &[(-1.0, true), (0.5, true), (2.0, true)]),
             (pad, &[(0.0, 0.0), (1.0, 0.6)], &[(-1.0, false), (0.1, true), (2.0, true)]),
             (pad, &[(0.0, 0.6), (1.0, 0.0)], &[(-1.0, true), (0.9, true), (2.0, false)]),
@@ -1022,7 +1022,7 @@ mod tests {
             (pad, &[(0.0, 0.6), (0.5, 0.0), (1.0, 0.6)], &[(0.4, true), (0.5, true), (0.6, true)]),
             (reflect, &[(0.0, 0.0), (1.0, 0.6)], &[(0.0, true), (0.5, true)]),
         ];
-        for (spread, inks, places) in cases {
+        for &(spread, inks, places) in cases {
             let mut g = vectorcraft_color::GradientPaint::new(Default::default());
             g.gradient.spread = spread;
             g.gradient.stops = inks.iter().map(|&(at, k)| GradientStop::new(at, Color::Gray { k })).collect();
