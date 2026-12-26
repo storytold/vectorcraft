@@ -900,17 +900,11 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
 /// make; one that would pass it stays a blend.
 pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
     let mut room = live::MAX_GENERATED;
-    bake_blends(d, n, around, (bakes, left), &mut room)
+    bake_blends(d, n, around, bakes, left, &mut room)
 }
 
 /// [`with_baked_blends`], whose objects are taken from `room`.
-fn bake_blends(
-    d: &mut Document,
-    n: &Node,
-    around: bool,
-    (bakes, left): (&dyn Fn(&Effect) -> bool, &HashSet<NodeId>),
-    room: &mut usize,
-) -> Option<Node> {
+fn bake_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>, room: &mut usize) -> Option<Node> {
     if joins_members(n) || (!around && left.contains(&n.id)) {
         return None;
     }
@@ -926,7 +920,7 @@ fn bake_blends(
         fix_ids(d, &mut drawn);
         return Some(drawn);
     }
-    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| bake_blends(d, c, baked, (bakes, left), room)).collect();
+    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| bake_blends(d, c, baked, bakes, left, room)).collect();
     if made.iter().all(Option::is_none) {
         return None;
     }
