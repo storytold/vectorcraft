@@ -698,13 +698,10 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, ids: &[NodeId], mut f: impl Fn
 /// The IDs of wrap objects with area type below them in their layer, regardless of their outlines.
 pub fn wrap_ids_with_area_type_below(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
     doc.layers.iter().flat_map(|layer| {
-        items_of([layer.as_ref()])
-            .into_iter()
-            .skip_while(|item| !matches!(item, Item::Text(_)))
-            .filter_map(|item| match item {
-                Item::Wrap(source) => Some(source.node.id),
-                Item::Text(_) => None,
-            })
+        items_of([layer.as_ref()]).into_iter().skip_while(|item| !matches!(item, Item::Text(_))).filter_map(|item| match item {
+            Item::Wrap(source) => Some(source.node.id),
+            Item::Text(_) => None,
+        })
     })
 }
 
