@@ -2418,8 +2418,7 @@ fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) ->
     let (mut moves, mut stays) = (vec![], vec![]);
     let mut known = true;
     group.walk(&mut |n| {
-        if matches!(n.kind, NodeKind::Group { clip: false, .. })
-            && (has_effects(n) || n.appearance.paints_members() || !n.has_default_transparency())
+        if matches!(n.kind, NodeKind::Group { clip: false, .. }) && (has_effects(n) || n.appearance.paints_members() || !n.has_default_transparency())
         {
             known = false;
         }
@@ -6093,10 +6092,8 @@ mod tests {
         past_own.symbols.iter_mut().find(|s| s.name == "Dot").unwrap().art = Arc::new(blend);
         let outline = |left: u64| {
             let (mut d, mut work) = (past_own.clone(), LiveClipWork { graphics: Cell::new(left), ..Default::default() });
-            let out = vectorcraft_doc::live::with_generation_budget(1, || {
-                outline_text_in_place(&mut d, texts[3], &mut work, &|_| false, &|_| {})
-            })
-            .unwrap();
+            let out =
+                vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| false, &|_| {})).unwrap();
             (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], true, out.as_ref()))
         };
         let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);

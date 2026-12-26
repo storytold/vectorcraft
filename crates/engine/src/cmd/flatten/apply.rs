@@ -4636,9 +4636,11 @@ fn outline_kept(
                 unoutlined.push(id);
             }
             if let Some(out) = out {
-                unoutlined.extend(out.painted.iter().filter_map(|n| {
-                    (matches!(n.kind, NodeKind::Text(_)) && d.is_visible(n.id) && reported.insert(n.id)).then_some(n.id)
-                }));
+                unoutlined.extend(
+                    out.painted
+                        .iter()
+                        .filter_map(|n| (matches!(n.kind, NodeKind::Text(_)) && d.is_visible(n.id) && reported.insert(n.id)).then_some(n.id)),
+                );
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -4720,10 +4722,7 @@ fn outline_kept_text(
         // there, one that clips for a group or layer at 0% opacity counts when strokes become
         // outlines.
         Err(TooManyLiveObjects)
-            if regions.is_none()
-                && d.is_visible(id)
-                && !clips_nothing_shown(d, id)
-                && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
+            if regions.is_none() && d.is_visible(id) && !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
         {
             Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()))
         }

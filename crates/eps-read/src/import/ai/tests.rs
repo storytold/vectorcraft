@@ -9190,16 +9190,10 @@ fn painted_legacy_linked_area_type_used_as_a_mask_takes_the_transparency_of_its_
 #[test]
 fn painted_linked_type_in_a_compound_wraparound_mask_takes_opacity_as_a_group() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
-    for (mode, own, knockout, expected, warnings) in [
-        ("4", "", 0, Knockout::Off, 0),
-        ("4", "", 1, Knockout::On, 0),
-        ("6", "", 0, Knockout::Off, 1),
-        ("4", "0 1 0 0 0 Xy\n", 1, Knockout::Off, 0),
-    ] {
-        let r = legacy_read(&format!(
-            "q\n*w\n0 0 0 1 k\n1 0 0 XA\n1 w\n*u\n{}*U\n{own}*W\n0 0.5 0 {knockout} 0 Xy\n{square}Q\n",
-            linked_type(mode)
-        ));
+    for (mode, own, knockout, expected, warnings) in
+        [("4", "", 0, Knockout::Off, 0), ("4", "", 1, Knockout::On, 0), ("6", "", 0, Knockout::Off, 1), ("4", "0 1 0 0 0 Xy\n", 1, Knockout::Off, 0)]
+    {
+        let r = legacy_read(&format!("q\n*w\n0 0 0 1 k\n1 0 0 XA\n1 w\n*u\n{}*U\n{own}*W\n0 0.5 0 {knockout} 0 Xy\n{square}Q\n", linked_type(mode)));
         let a = art(&r.doc);
         let (clip, clipped) = clip_and_art(&a[0]);
         assert_eq!((linked_clip_frames(clip).len(), clip.extras().clip_pieces, clipped.len()), (2, true, 1), "{clip:?}");

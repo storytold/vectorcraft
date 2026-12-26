@@ -607,13 +607,8 @@ const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path make
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    const REFUSALS: [&str; 5] = [
-        RUBY_LAYOUT_OMITTED,
-        INCOMPLETE_PLANE_OUTLINES,
-        INCOMPLETE_CLIPPING_OUTLINES,
-        SELECT_LINKED_CLIPPING_TYPE,
-        TOO_MANY_CLIPPING_OBJECTS,
-    ];
+    const REFUSALS: [&str; 5] =
+        [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, SELECT_LINKED_CLIPPING_TYPE, TOO_MANY_CLIPPING_OBJECTS];
     matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
@@ -1011,8 +1006,8 @@ fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut sup
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| false, &|_| {})
-        .map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    let region =
+        super::flatten::outline_text_in_place(d, tid, work, &|_| false, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
     Ok(region.map(|region| region.id))
 }
 
@@ -1231,9 +1226,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             // What the type to outline in a group of clipping type paints becomes art of its own. The
             // copies of the type there are outlined too.
             let outlined = |id: NodeId| id == tid || queued.contains(&id);
-            if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined)
-                .map_err(|error| clipping_piece_error(error, on_plane))?
-            {
+            if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined).map_err(|error| clipping_piece_error(error, on_plane))? {
                 for id in parts.art {
                     let mut frames = true;
                     d.node(id).into_iter().for_each(|n| n.walk(&mut |c| frames &= !matches!(c.kind, NodeKind::Text(_))));

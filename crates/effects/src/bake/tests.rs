@@ -952,13 +952,8 @@ fn baking_a_clipping_story_keeps_the_groups_paints_on_the_inner_clip() {
 
     vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
     let mut d = Document::new(400.0, 400.0);
-    let style = CharStyle {
-        font_family: HEIGHT_FAMILY.into(),
-        size: 30.0,
-        stroke: Paint::solid(Color::BLACK),
-        stroke_width: 1.0,
-        ..Default::default()
-    };
+    let style =
+        CharStyle { font_family: HEIGHT_FAMILY.into(), size: 30.0, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
     let text = TextObject::point(Point::new(20.0, 60.0), "I", style);
     let mut frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     frame.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));

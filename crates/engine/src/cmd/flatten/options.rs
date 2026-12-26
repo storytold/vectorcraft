@@ -451,10 +451,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
-    let left_warnings = [
-        unread_warning(left.unread),
-        (!left.unoutlined_clipping_text.is_empty()).then(|| super::apply::UNOUTLINED_CLIPPING_TEXT.to_owned()),
-    ];
+    let left_warnings =
+        [unread_warning(left.unread), (!left.unoutlined_clipping_text.is_empty()).then(|| super::apply::UNOUTLINED_CLIPPING_TEXT.to_owned())];
     if left_warnings.iter().any(Option::is_some) {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
         details.extend(left_warnings.into_iter().flatten().map(Value::String));
