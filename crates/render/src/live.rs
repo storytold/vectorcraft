@@ -288,6 +288,19 @@ fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDoc
     shown.placed = true;
 }
 
+/// Mount the resources for art that shows a placed document, refreshing placed-file reads for the
+/// active color settings when requested.
+pub(crate) fn placed_resources_for_art(symbols: &SymbolBoxes, a: &Node, refresh: bool) -> Option<Arc<vectorcraft_doc::Document>> {
+    if !symbols.document().images.is_empty() && crate::placed_document::shows_placed_document(symbols, a) {
+        if refresh && !vectorcraft_doc::placed_document::crossed() {
+            hash_resources(symbols, a, &mut Shown::default(), &mut DefaultHasher::new());
+        }
+        symbols.placed_resources()
+    } else {
+        None
+    }
+}
+
 /// Is `address` not in `seen` yet? It is added when it isn't.
 fn first_seen(seen: &mut Vec<usize>, address: usize) -> bool {
     let first = !seen.contains(&address);
@@ -573,15 +586,7 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
-        let placed = if !symbols.document().images.is_empty() && crate::placed_document::shows_placed_document(symbols, a) {
-            if resources.is_none() && !vectorcraft_doc::placed_document::crossed() {
-                // Refresh placed-file reads for the active color settings before mounting them.
-                hash_resources(symbols, a, &mut Shown::default(), &mut DefaultHasher::new());
-            }
-            symbols.placed_resources()
-        } else {
-            None
-        };
+        let placed = placed_resources_for_art(symbols, a, resources.is_none());
         let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
         let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
