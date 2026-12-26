@@ -887,6 +887,7 @@ fn move_to_layer_above(s: &mut Session, ids: &[u64]) -> NodeId {
 /// art of the layer below.
 #[test]
 fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
+    use vectorcraft_color::BlendMode;
     use vectorcraft_doc::{Appearance, Effect, Knockout, OpacityMask};
     let _settings = settings_lock();
     for kind in ["opacity", "blend", "mask", "isolate", "isolated symbol", "knockout", "effect", "fill", "clip", "sublayer"] {
@@ -996,6 +997,7 @@ fn see_through_art_in_a_clipping_layer_shows_the_art_of_a_knockout_layer_below()
 /// mask, Isolate Blending or any Knockout Group setting.
 #[test]
 fn only_a_top_layer_that_shows_its_own_transparency_flattens_as_one_object() {
+    use vectorcraft_color::BlendMode;
     use vectorcraft_doc::{Knockout, OpacityMask};
     let _settings = settings_lock();
     for (kind, kept) in [("opacity", false), ("disabled mask", true), ("isolated", true), ("knockout", true), ("knockout off", true)] {
