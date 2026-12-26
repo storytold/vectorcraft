@@ -308,6 +308,9 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Opt
     let tint = super::paint::tint_param(source, cmd)?;
     if let Some(v) = source.get("pattern").filter(|v| !v.is_null()) {
         let name = v.as_str().ok_or_else(|| bad(cmd, "`pattern` must be a string"))?;
+        if super::given(source, "patternMatrix").is_some() {
+            return Err(bad(cmd, "a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke"));
+        }
         return match s.doc()?.doc.pattern(name) {
             Some(_) if tint.is_some() => Err(bad(cmd, "`tint` needs a global or spot colour")),
             Some(_) => Ok(Some(pattern_paint(name))),
@@ -1254,6 +1257,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     check_switches(p, &["spot", "global"], C)?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("patternMatrix") {
+        return Err(bad(C, "a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke"));
+    }
     let any_kind = switch_or(p, "anyKind", false, C)?;
     if any_kind && (!given("paint") || ["mode", "global", "spot"].iter().any(|k| given(k))) {
         return Err(bad(C, "`anyKind` goes with `paint`, and without mode, global and spot"));

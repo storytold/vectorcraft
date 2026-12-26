@@ -344,6 +344,8 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Documen
 std::thread_local! {
     /// Placed documents read for drawing on this thread, for tests that count work.
     pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The keys of the placed documents opened to prepare output on this thread, in order.
+    pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -587,6 +589,65 @@ fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'
     (out, warnings)
 }
 
+/// `d` for measuring its output: the placed documents that count in its size
+/// ([`vectorcraft_render::encode::measured_placed_keys`]) get their files back as
+/// [`full_documents`] gives them, and the files that only hidden art shows are not opened. A linked
+/// image has the same box with its preview.
+fn full_placed_documents(d: &Document) -> Cow<'_, Document> {
+    with_placed_files_of(d, d, &vectorcraft_render::encode::measured_placed_keys(d))
+}
+
+/// `d` with the files of `links` back, some of those that the objects of `part` hold
+/// ([`placed_links`]); `part` has some of the objects of `d`. Only the links in `part` are looked
+/// through, as when `part` is exported.
+pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &PlacedLinks) -> Cow<'a, Document> {
+    with_placed_files_of(d, part, &links.keys().cloned().collect())
+}
+
+/// The path, relative path and hash of the links to each placed document, by its key. Each link is
+/// there once, in the order the art holds them: the first that finds the file gives its art.
+pub(crate) type PlacedLinks = BTreeMap<String, Vec<(String, Option<String>, Option<String>)>>;
+
+/// The links [`with_placed_files`] looks through for the files that the objects of `part` hold. No
+/// file is opened.
+pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
+    let keys = vectorcraft_render::encode::held_placed_keys(part);
+    let mut links = PlacedLinks::new();
+    if keys.is_empty() {
+        return links;
+    }
+    let mut seen = HashSet::new();
+    super::super::links::with_brush_art(part).visit_stored(|n, _| {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && keys.contains(&p.key)
+        {
+            let link = (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
+            if seen.insert((p.key.clone(), link.clone())) {
+                links.entry(p.key.clone()).or_default().push(link);
+            }
+        }
+    });
+    links
+}
+
+/// `d` with the files of its placed documents of `keys` back, found through the links in `part`.
+fn with_placed_files_of<'a>(d: &'a Document, part: &Document, keys: &HashSet<String>) -> Cow<'a, Document> {
+    let mut out = Cow::Borrowed(d);
+    if !keys.is_empty() {
+        let art = super::super::links::OutputArt::Placed(keys);
+        recover_placed(&mut out, part, part, LinkBase::default(), &mut vec![], (None, PlacementPass::All), art);
+    }
+    out
+}
+
+/// What `measure` finds of `d` as output draws it, with its placed files back
+/// ([`full_placed_documents`]): the size of a page chosen before the encoder prepares the document.
+pub(crate) fn measured_full<T>(d: &Document, measure: impl FnOnce(&Document) -> T) -> T {
+    let full = full_placed_documents(d);
+    let _reads = full.use_prepared_placed_reads();
+    measure(&full)
+}
+
 /// SVG link output resolves readable image paths independently of saved-pixel recovery.
 pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     d: &'a Document,
@@ -635,6 +696,7 @@ fn recover_placed(
 ) {
     use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
 
+    let in_files = art.in_placed_files();
     let mut previews = BTreeSet::new();
     let mut recoverable = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
@@ -694,11 +756,11 @@ fn recover_placed(
                     }
                     let mut exhausted = false;
                     let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-                    if let Some(file) = load_placed_file(p, blob, (base, search), remaining, art, &mut exhausted) {
+                    if let Some(file) = load_placed_file(p, blob, (base, search), remaining, in_files, &mut exhausted) {
                         recoverable.remove(&p.key);
                         if remaining.is_some() {
                             staged.loaded.push(((**p).clone(), file));
-                        } else if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
+                        } else if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, in_files) {
                             apply_placed_file(out, p, file, &mut recovered, &mut previews);
                         }
                     } else if exhausted {
@@ -714,7 +776,7 @@ fn recover_placed(
     }
     for (p, file) in staged.loaded {
         let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-        if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, art) {
+        if let Some(file) = finish_placed_file(file, copies, base, warnings, remaining, in_files) {
             apply_placed_file(out, &p, file, &mut recovered, &mut previews);
         }
     }
@@ -805,6 +867,8 @@ fn load_placed_file(
         (p.link.clone(), preview.bytes.clone())
     };
     let name = link.name();
+    #[cfg(test)]
+    OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
     let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));

@@ -243,6 +243,15 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = shown.as_ref().unwrap_or(doc);
+    // The strokes in placed files find their brushes in those files, as a brush with art of its own
+    // draws under a clear gradient ([`top_stroke`]). A plot draws no brush art, so the files placed in
+    // that art are not read.
+    let scoped = doc.has_placed().then(|| {
+        let mut d = doc.clone();
+        d.scope_placed_brushes(|_, _| vec![]);
+        d
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
     let outlined = with_outlines(doc, &Default::default(), &doc.layers).map(|layers| {
         let mut d = doc.clone();
         d.layers = layers;

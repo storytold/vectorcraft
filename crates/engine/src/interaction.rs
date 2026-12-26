@@ -525,7 +525,8 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running batch tracks for paint inheritance and rollback ([`Session::batch_stash`]).
+/// What a running `command.batch` keeps for its steps, for paint inheritance and remembered paints, or for an error to
+/// bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
     /// A step since the last paint note (or batch start) neither chose nor kept the defaults.
@@ -540,6 +541,9 @@ pub(crate) struct BatchStash {
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
+    /// Otherwise only the last paint of the batch does, as it ends.
+    pub(crate) remembers_each_paint: bool,
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
