@@ -2595,6 +2595,48 @@ fn a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back() {
     assert_eq!(shown(), [255; 4], "the art of the new read");
 }
 
+/// An envelope whose evaluation is not kept, as in a thumbnail, bends a placed file read in the active
+/// color settings, not an earlier read in other settings.
+#[test]
+fn an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process(
+        "tests::placed_document::an_envelope_evaluated_without_the_cache_reads_its_placed_file_in_the_active_color_settings",
+    ) {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let _serial = serial();
+    let key = "enveloped-uncached-inks";
+    let mut d = doc_with(key, b"enveloped uncached inks");
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed document") };
+    let p = (**p).clone();
+    let bent = Arc::new(envelope(placed, Default::default()));
+    let [first, second] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    // The earlier read is black; reading the file makes it blue.
+    cms::with_active(first.clone(), || {
+        let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        vectorcraft_doc::placed_document::prime_with_inks(&p, bytes, inks, (Document::new(40.0, 20.0), page, frame));
+    });
+    let fills = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let mut fills = vec![];
+            for n in Renderer::new().live_expanded(&d.symbol_boxes(), &bent, false).iter() {
+                n.walk(&mut |m| fills.push(m.appearance.fill_paint()));
+            }
+            fills.retain(|f| !f.is_none());
+            fills
+        })
+    };
+    assert_eq!(fills(&first), [Paint::solid(Color::BLACK)], "the earlier read in its own settings");
+    assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
+}
+
 /// Display placement preserves the source mode used by pixel effects, including its fourth channel.
 #[test]
 fn placed_bitmaps_keep_the_source_effect_color_mode() {

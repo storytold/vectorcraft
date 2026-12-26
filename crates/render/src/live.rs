@@ -202,7 +202,7 @@ struct Shown {
 /// ([`vectorcraft_doc::placed_document::read_in_active_colors`]).
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
-    let mut todo = vec![];
+    let (mut todo, mut files) = (vec![], vec![]);
     let mut next = Some(n);
     while let Some(art) = next {
         art.walk(&mut |c| {
@@ -236,28 +236,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 }
             }
             match &c.kind {
-                NodeKind::PlacedDocument(p) => {
-                    // A prepared document draws the reads it holds.
-                    if !doc.prepared_placement(&p.key) {
-                        vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
-                    }
-                    let (read, scoped_brushes) = p.art_read(Some(doc));
-                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
-                    // The art is the crossed box instead in some Outline frames.
-                    vectorcraft_doc::placed_document::crossed().hash(h);
-                    shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    let mounted = symbols.placed_resources();
-                    let effective = mounted.as_deref().unwrap_or(doc);
-                    for (key, read) in effective.nested_resource_reads(&p.key) {
-                        key.hash(h);
-                        read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
-                        shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    }
-                    // Its art, which is not walked, can hold type and plug-in effects.
-                    shown.text = true;
-                    shown.plugins = true;
-                    shown.placed = true;
-                }
+                NodeKind::PlacedDocument(p) => files.push(&**p),
                 NodeKind::Text(_) => shown.text = true,
                 // The address of the pixels the document holds for the image, which Update Link
                 // replaces under the same key ([`DocInputs`] holds them weakly).
@@ -273,6 +252,40 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
         });
         next = todo.pop();
     }
+    hash_placed_files(symbols, &files, shown, h);
+}
+
+/// Hash the reads of the placed `files` for [`hash_resources`]. All of them are read again where the
+/// color settings need it before their resources are mounted, so that they are mounted once.
+fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDocument], shown: &mut Shown, h: &mut DefaultHasher) {
+    if files.is_empty() {
+        return;
+    }
+    let doc = symbols.document();
+    for p in files {
+        // A prepared document draws the reads it holds.
+        if !doc.prepared_placement(&p.key) {
+            vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
+        }
+    }
+    // The art is the crossed box instead in some Outline frames.
+    vectorcraft_doc::placed_document::crossed().hash(h);
+    let mounted = symbols.placed_resources();
+    let effective = mounted.as_deref().unwrap_or(doc);
+    for p in files {
+        let (read, scoped_brushes) = p.art_read(Some(doc));
+        read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
+        shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        for (key, read) in effective.nested_resource_reads(&p.key) {
+            key.hash(h);
+            read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+            shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        }
+    }
+    // Their art, which is not walked, can hold type and plug-in effects.
+    shown.text = true;
+    shown.plugins = true;
+    shown.placed = true;
 }
 
 /// Is `address` not in `seen` yet? It is added when it isn't.
@@ -560,7 +573,15 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
-        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed = if !symbols.document().images.is_empty() && crate::placed_document::shows_placed_document(symbols, a) {
+            if resources.is_none() && !vectorcraft_doc::placed_document::crossed() {
+                // Refresh placed-file reads for the active color settings before mounting them.
+                hash_resources(symbols, a, &mut Shown::default(), &mut DefaultHasher::new());
+            }
+            symbols.placed_resources()
+        } else {
+            None
+        };
         let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
         let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
