@@ -80,6 +80,20 @@ pub(crate) fn file_info_in(pdf: &Pdf) -> FileInfo {
     f
 }
 
+/// The names of this app in the Producer of the PDF files it wrote: its present one and its first one.
+const PRODUCERS: [&str; 2] = [crate::APP, "DrawCraft"];
+
+/// Whether this app wrote `pdf`: the information dictionary names it as the Producer or, in a file
+/// that gives none there (PDF 2.0), the XMP packet does.
+pub(crate) fn written_here(pdf: &Pdf) -> bool {
+    match &pdf.metadata().producer {
+        Some(name) => PRODUCERS.contains(&text_string(name).as_str()),
+        None => {
+            packet(pdf).as_deref().and_then(xml_text).is_some_and(|t| PRODUCERS.iter().any(|name| t.contains(&format!(">{name}</pdf:Producer>"))))
+        }
+    }
+}
+
 /// The catalog's metadata stream, decoded; `None` past [`MAX_XMP`] bytes.
 fn packet(pdf: &Pdf) -> Option<Vec<u8>> {
     let xref = pdf.xref();

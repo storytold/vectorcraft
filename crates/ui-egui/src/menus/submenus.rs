@@ -1,4 +1,5 @@
 use super::{Node, Sep, c, cp, heading, json, named, sub, todo};
+use crate::i18n::LangExt as _;
 
 /// Type → Size presets.
 pub(super) const TYPE_SIZES: [(&str, u32); 14] = [
@@ -61,13 +62,14 @@ pub(super) fn insert_items(list: &[(&'static str, &'static str)]) -> Vec<Node> {
 }
 
 /// Type → Font: one item per available family, the installed fonts included. Built again only when
-/// the fonts or Show Font Names in English change. The command still sets the English
-/// family name ([`vectorcraft_text::FontDb::canonical`]). Until the installed fonts are scanned it
-/// lists the fonts already loaded, by their English names, rather than wait for the scan: the menu
-/// bar is drawn in the window's first frame, which a large font library would otherwise hold up
-/// past the first-frame watchdog (#5483).
+/// the fonts, Show Font Names in English or, with that off, the interface language change. The
+/// command still sets the English family name ([`vectorcraft_text::FontDb::canonical`]). Until the
+/// installed fonts are scanned it lists the fonts already loaded, by their English names, rather
+/// than wait for the scan: the menu bar is drawn in the window's first frame, which a large font
+/// library would otherwise hold up past the first-frame watchdog (#5483).
 pub(super) fn font_items(english_names: bool) -> Vec<Node> {
-    static ITEMS: std::sync::Mutex<(u64, bool, bool, Vec<Node>)> = std::sync::Mutex::new((u64::MAX, true, false, Vec::new()));
+    static ITEMS: std::sync::Mutex<(u64, Option<&str>, bool, Vec<Node>)> = std::sync::Mutex::new((u64::MAX, None, false, Vec::new()));
+    let native = (!english_names).then(|| crate::i18n::current().code());
     let db = vectorcraft_text::FontDb::global();
     // Read first: fonts that load meanwhile make the next frame build the list again. The scan
     // ends between changing the generation and counting as cataloged, so both are kept.
@@ -75,17 +77,17 @@ pub(super) fn font_items(english_names: bool) -> Vec<Node> {
     let generation = db.generation();
     let fams = db.menu_family_list_now();
     let Ok(mut items) = ITEMS.lock() else { return vec![] };
-    if items.0 != generation || items.1 != english_names || items.2 != cataloged {
+    if items.0 != generation || items.1 != native || items.2 != cataloged {
         let list = fams
             .iter()
             .map(|f| {
                 let english = f.as_str();
                 // A native name may be the catalog's, which isn't there to read yet.
-                let shown = if cataloged { db.family_display_name(english, english_names) } else { english.to_string() };
+                let shown = if cataloged { db.family_display_name(english, native) } else { english.to_string() };
                 named(shown, "text.setStyle", json!({ "font": english }))
             })
             .collect();
-        *items = (generation, english_names, cataloged, list);
+        *items = (generation, native, cataloged, list);
     }
     items.3.clone()
 }

@@ -204,6 +204,10 @@ ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
 
+# The time the process has spent on the processor, which `cargo xtask reader-growth` compares.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
+
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
