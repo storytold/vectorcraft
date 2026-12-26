@@ -941,7 +941,7 @@ fn finish(
     // A save that asks about files it would replace ends here: what follows it waits for that question's OK, with the
     // save's own file access, whichever request takes its result in.
     if let Some(follow) = follow {
-        scope.run(|| run_followed(app, uid, follow, |_| Some(out.clone())));
+        scope.within_current().run(|| run_followed(app, uid, follow, |_| Some(out.clone())));
     }
 }
 
@@ -2153,9 +2153,14 @@ fn save_before_close_with(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     if let Some(r) = follow_flow(app) {
         return Ok(r);
     }
+    let reverts = reverts(app);
     let asked = first.path.as_deref().and_then(|path| {
         ask_before_losing_with(app, path, p, |app, message, detail, params| {
-            dialogs::confirm::ask_in_document_then(app, message, detail, Box::new(move |app| save_before_close_with(app, &params)));
+            let save = move |app: &mut VectorcraftApp| {
+                not_reverted(app, reverts)?;
+                save_before_close_with(app, &params)
+            };
+            dialogs::confirm::ask_in_document_then(app, message, detail, Box::new(save));
         })
     });
     if let Some(r) = asked {

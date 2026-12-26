@@ -1038,6 +1038,43 @@ fn a_request_that_accepts_the_losses_is_asked_about_a_changed_file() {
     assert!(packaged.is_file(), "{}", app.ui.status);
 }
 
+/// A document closes once its save is written after OK in the question about what replacing its file loses. Cancel keeps
+/// the document open.
+#[test]
+fn a_close_follows_the_question_about_what_replacing_the_file_loses() {
+    use craft::quit::CloseAnswer;
+    use craft::ui::dialog::HostedUnsavedChangesDialog;
+    for proceed in [false, true] {
+        let dir = Folder::new(if proceed { "close-losing-ok" } else { "close-losing-cancel" });
+        let mut app = saved(&dir);
+        let doc = dir.path("card.vectorcraft");
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(doc.clone());
+        st.import_losses = vec!["hidden type".into()];
+        let before = std::fs::read(&doc).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("file.close", json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedUnsavedChangesDialog>().expect("the close asks").set_answer(CloseAnswer::Save);
+            host.confirm::<HostedUnsavedChangesDialog>(&ctx);
+        });
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(confirm::open_question(&app).is_some(), "the save asks first: {}", app.ui.status);
+        let id = question_id(&app).unwrap();
+        if proceed {
+            crate::tests::picks::answer_dialog(&mut app, id, &[], true)
+        } else {
+            crate::tests::picks::cancel_dialog(&mut app, id)
+        }
+        crate::io::save::wait_for_checks(&mut app);
+        background::wait_all(&mut app);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(std::fs::read(&doc).unwrap() != before, proceed, "OK {proceed}: {}", app.ui.status);
+        assert_eq!(app.session.documents().is_empty(), proceed, "OK {proceed}: {}", app.ui.status);
+    }
+}
+
 /// Package follows an earlier Save As over the document's own file, which another app changed. After Replace, that save
 /// asks for the format's options: their OK writes the document and then the package, and Cancel writes neither.
 #[test]
