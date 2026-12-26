@@ -46,9 +46,10 @@ impl SymbolOverride {
     }
 
     /// Whether path or compound path `n` has a visible fill or stroke with a blend mode other than
-    /// Normal and a paint once this override's paints are on it.
+    /// Normal, an opacity above 0% and a paint once this override's paints are on it. The opacity of
+    /// `n` itself doesn't matter: another override can change it.
     fn paints_a_blend(&self, n: &Node) -> bool {
-        let blends = |i: &AppearanceItem| i.visible() && i.blend() != BlendMode::Normal;
+        let blends = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && i.blend() != BlendMode::Normal;
         if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.items.iter().any(blends) {
             return false;
         }
@@ -56,7 +57,7 @@ impl SymbolOverride {
         let mut alone = Node::new(n.id, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
         alone.appearance = n.appearance.clone();
         self.apply(&mut alone, None);
-        alone.blends_through()
+        alone.appearance.items.iter().any(|i| blends(i) && !i.paint().is_none())
     }
 
     /// Put this override's changes on object `n`.

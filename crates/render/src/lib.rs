@@ -132,9 +132,14 @@ type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
-/// A container, its [`Node::blends_through_in`], the frame that last asked
-/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
-type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
+/// An object, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows art by name, what the answer was found from:
+/// the document's symbols and images, its brushes ([`Document::unknown`]), the files read
+/// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
+/// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
+type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel

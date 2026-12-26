@@ -4427,6 +4427,29 @@ fn nested_brushes_are_removed_from_stamp_text_frames() {
     }
 }
 
+/// [`drawn_tile`] keeps of a tile what the pieces of a stroke draw: not an instance whose symbol draws
+/// with a brush, and nothing of a tile at no opacity.
+#[test]
+fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(20.0, 20.0);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let brushed = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), look);
+    for (name, art) in [("Brushed", brushed), ("Plain", rect_art(4.0, 4.0))] {
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let shown = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    assert!(drawn_tile(&doc, &shown("Brushed")).is_none(), "the tile is such an instance");
+    let mut tile = Node::group(NodeId(0), vec![Arc::new(shown("Brushed")), Arc::new(shown("Plain"))]);
+    let drawn = drawn_tile(&doc, &tile).unwrap();
+    let [kept] = drawn.children().unwrap().as_slice() else { panic!("one member is left") };
+    assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Plain"));
+    tile.opacity = 0.0;
+    assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
@@ -4999,4 +5022,91 @@ fn a_calligraphic_stroke_draws_profile_steps_and_a_moved_start() {
     };
     let (narrow, wide) = (reach(quarter), reach(three_quarters));
     assert!(near(narrow, 5.0, 0.2) && near(wide, 15.0, 0.2), "the widest point is a quarter past the profile's start: {narrow}, {wide}");
+}
+
+/// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
+/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+#[test]
+fn drawn_art_is_the_tiles_that_the_path_takes() {
+    let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
+    let tile = |i: usize| {
+        let look = Appearance::basic(Paint::solid(colors[i]), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let around = |points: [(f64, f64); 4]| {
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        points[1..].iter().for_each(|p| path.line_to(*p));
+        path.close_path();
+        path
+    };
+    let clockwise = around([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+    let counterclockwise = around([(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0)]);
+    let shallow = BezPath::from_svg("M0 0 L50 0 L100 5").unwrap();
+    let doc = Document::new(1.0, 1.0);
+    let auto = Some(CornerSource::AutoCentered);
+    for (corners, sources) in [([true, true], None), ([true, false], None), ([false, true], None), ([false, true], auto), ([true, false], auto)] {
+        let kind = BrushKind::Pattern(PatternBrush {
+            side: tile(0),
+            outer_corner: corners[0].then(|| tile(1)),
+            inner_corner: corners[1].then(|| tile(2)),
+            outer_source: sources,
+            inner_source: sources,
+            start: Some(tile(3)),
+            end: Some(tile(4)),
+            colorization: Colorization::None,
+            ..Default::default()
+        });
+        let brush = Brush { name: "Tiles".into(), kind };
+        for (what, path, ends) in [
+            ("line", &line(0.0, 0.0, 100.0, 0.0), true),
+            ("shallow bend", &shallow, true),
+            ("clockwise", &clockwise, false),
+            ("counterclockwise", &counterclockwise, false),
+        ] {
+            let what = format!("{what}, corners {corners:?}, {sources:?}");
+            let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+            let numbers = |n: &Node| brush.drawn_art(n, &stroke(1.0), || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+            let drawn = numbers(&n);
+            assert_eq!([3, 4].map(|i| drawn.contains(&i)), [ends; 2], "{what}: the start and the end");
+            let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
+            let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
+            assert_eq!(drawn, seen, "{what}");
+            assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
+            assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");
+        }
+    }
+}
+
+/// An end tile whose art or frame has no width is not drawn, and [`Brush::drawn_art`] leaves it out.
+#[test]
+fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
+    let look = |gray: u8| Appearance::basic(Paint::solid(Color::rgb8(gray, gray, gray)), Paint::None, 0.0);
+    let tile = |gray: u8| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look(gray));
+    let upright = Node::path(NodeId(0), shapes::line((0.0, -2.0).into(), (0.0, 2.0).into()), look(110));
+    let thin = Some(Rect::new(1.0, -2.0, 1.0, 2.0));
+    let (doc, path) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
+    let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), Appearance::default());
+    for (what, start, start_frame, end, end_frame, want) in [
+        ("both", tile(110), None, tile(160), None, vec![0, 3, 4]),
+        ("upright start", upright.clone(), None, tile(160), None, vec![0, 4]),
+        ("upright end", tile(160), None, upright, None, vec![0, 3]),
+        ("thin start frame", tile(110), thin, tile(160), None, vec![0, 4]),
+        ("thin end frame", tile(160), None, tile(110), thin, vec![0, 3]),
+    ] {
+        let tiles = PatternBrush {
+            side: tile(10),
+            start: Some(start),
+            start_frame,
+            end: Some(end),
+            end_frame,
+            colorization: Colorization::None,
+            ..Default::default()
+        };
+        let brush = Brush { name: "Ends".into(), kind: BrushKind::Pattern(tiles) };
+        let drawn: Vec<usize> = brush.drawn_art(&n, &stroke(1.0), || Some(path.clone())).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(drawn, want, "{what}");
+        assert_eq!(art_colors(&stroke_pieces(&doc, &brush, &path, &stroke(1.0))).len(), want.len(), "{what}: the tiles that are drawn");
+    }
 }

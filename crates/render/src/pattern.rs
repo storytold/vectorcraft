@@ -611,7 +611,12 @@ fn rasterize_as<T>(
     let pattern_images_left_out = images_left_out();
     r.check_plugins(doc);
     r.check_symbols(doc);
-    let symbols = doc.symbol_boxes().quick();
+    let symbols = doc
+        .symbol_boxes()
+        .quick()
+        .with_darkened_files(proof.is_some())
+        .with_brush_plate(tile.brush_plate.is_some_and(|plate| !plate.is_postscript()))
+        .with_brush_check(vectorcraft_brush::is_brush);
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.contour_fallbacks = 0;

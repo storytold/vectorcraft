@@ -300,9 +300,23 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
-    /// Whether blending in the art of each symbol checked so far reaches the art below its
-    /// instances, by symbol name ([`Self::art_blends`]).
-    blending: RefCell<HashMap<String, bool>>,
+    /// Whether blending in the art of each symbol and brush checked so far reaches the art below what
+    /// shows it ([`Self::art_blends`]).
+    blending: RefCell<HashMap<blending::Shown, bool>>,
+    /// Checks whether an entry can be read as a brush when numbering brushes of the same name.
+    is_brush: Option<fn(&serde_json::Value) -> bool>,
+    /// Takes out of a brush tile what strokes do not draw of it ([`Self::with_drawn_tiles`]).
+    drawn_tile: Option<fn(&Document, &Node) -> Option<Node>>,
+    /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
+    file_depth: usize,
+    /// Whether an answer about blending came from a file placed in the document
+    /// ([`Self::in_file`]).
+    reads_files: Cell<bool>,
+    /// Set in boxes made by [`Self::with_darkened_files`], and in those of the files placed in them.
+    darkens_files: bool,
+    /// Whether the document is a print plate that brushed strokes are blended with as they are drawn
+    /// ([`Document::brush_plate`]), or a file placed in one.
+    brush_plate: bool,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -733,6 +747,12 @@ impl Document {
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
             blending: RefCell::default(),
+            is_brush: None,
+            drawn_tile: None,
+            file_depth: 0,
+            reads_files: Cell::new(false),
+            darkens_files: false,
+            brush_plate: self.brush_plate.as_ref().is_some_and(|plate| !plate.is_postscript()),
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,

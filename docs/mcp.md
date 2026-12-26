@@ -22207,16 +22207,21 @@ becomes a pass-through group, and so do the sublayers and groups in it that hold
 pixel layer with its own blend mode and opacity, and each stretch of art between them is one pixel layer named after the
 layer or group. A layer whose blending meets nothing below it (the bottom layer, an isolated one) stays one pixel layer.
 A layer also stays one pixel layer when PSD layers can't hold the blending in it: a blend mode on a fill or stroke or in
-a symbol's art; one inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside
-an object with a blend mode of its own; or more blending objects, counting the groups that hold them, than are left of
-the 2000 that one file splits out of its layers. An inline graphic that its type doesn't draw, such as one past the end
-of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
-instance may draw it). When the layers split this way would pass what a file holds (4 GB of layers, 32767 layer
-records), every layer with blending objects stays one pixel layer; when the whole layers pass it too, the export is an
-error. When that art overlaps the layers below it, `warnings` names the layer: a reader that shows the layers no longer
-blends the art with them, while the merged image is right. The art doesn't blend with the `background` color, so layers
-with blend modes over a `Background` layer are in one group in normal blending, `Artwork`. In `gray`, a reader
-blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
+the art of a symbol, of a placed document or of a brush, in the tiles that an opaque stroke in Normal mode draws; one
+inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside an object with a
+blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
+file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
+for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
+path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
+symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
+A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
+and brushes, every inline graphic and saved preview counts. When the layers split this
+way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
+pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
+`warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is
+right. The art doesn't blend with the `background` color, so layers with blend modes over a `Background` layer are in one
+group in normal blending, `Artwork`. In `gray`, a reader blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
 VectorCraft's own rules, for keeping the look described at
 <https://helpx.adobe.com/illustrator/using/exporting-artwork.html>.
 

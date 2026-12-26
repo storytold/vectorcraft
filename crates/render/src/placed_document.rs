@@ -960,7 +960,7 @@ impl Renderer {
     #[inline(never)]
     fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
         fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
-            doc.as_deref().map(|d| d.symbol_boxes().quick())
+            doc.as_deref().map(|d| d.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush))
         }
         let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
         if crate::proof::overprints(f.opts) {
@@ -969,7 +969,12 @@ impl Renderer {
                 proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
             }
         }
-        let symbols = doc.symbol_boxes().quick();
+        let symbols = doc
+            .symbol_boxes()
+            .quick()
+            .with_darkened_files(crate::proof::separates(f.opts))
+            .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
+            .with_brush_check(vectorcraft_brush::is_brush);
         let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
         let frame = Frame {
             doc: &doc,
@@ -1036,7 +1041,8 @@ impl Renderer {
         let mut source = None;
         let mut bitmap_source_doc = None;
         let mut child_plates = None;
-        if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
+        let separates = crate::proof::separates(f.opts);
+        if separates {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
             kept.stamp = self.stamp;
             if kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
@@ -1058,10 +1064,16 @@ impl Renderer {
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
-        let symbols = doc.symbol_boxes().quick();
+        // Brushed strokes in the file are drawn with this frame's plate, which the file does not name.
+        let symbols = doc
+            .symbol_boxes()
+            .quick()
+            .with_darkened_files(separates)
+            .with_brush_plate(f.brush_plate.is_some_and(|plate| !plate.is_postscript()))
+            .with_brush_check(vectorcraft_brush::is_brush);
         let visible = m.inverse().transform_rect_bbox(f.visible);
-        let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
-        let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick());
+        let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
         let inner = Frame {
             exact_pans: true,
             doc,

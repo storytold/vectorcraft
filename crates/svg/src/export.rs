@@ -253,6 +253,7 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
         anonymous: false,
@@ -274,7 +275,7 @@ fn write(
         exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
-        symbol_lookup: doc.symbol_boxes(),
+        symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
         symbol_nodes: 0,
         inline_graphic: None,
@@ -531,6 +532,9 @@ impl PatternNesting {
     }
 }
 
+/// A container, with the blend modes found in it.
+type ContainerBlends = (Arc<Node>, BlendsInside);
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -600,13 +604,15 @@ struct Writer<'a> {
     definition_blends: Option<Vec<(&'static str, bool)>>,
     /// Those warnings by the id of the definition, for the ones that have any.
     shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
-    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
-    /// kept with it, so no other one takes the address.
-    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
-    /// What [`Writer::symbol_blends`] found in the art of each symbol it looked at, with the overrides
-    /// on it.
+    /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
+    /// count. The container is kept with the result to preserve its address.
+    blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
+    changed_paths: std::cell::Cell<bool>,
+    /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
+    /// it, and of each placed file and brush.
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
-    /// The search of symbol art under way ([`Writer::search_symbol_art`]).
+    /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,

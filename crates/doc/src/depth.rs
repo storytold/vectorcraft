@@ -215,16 +215,11 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Isolation has nothing to do for an object that is not a container, shows no symbol, and whose
-    // fills and strokes do not blend. What a container holds can be of any depth, so it isn't looked
-    // into, and neither is the art of a symbol.
+    // Isolation has nothing to do for an object that is not a container, shows no art by name, and
+    // whose fills and strokes do not blend. What a container holds can be of any depth, so it isn't
+    // looked into, and neither is the art of a symbol, a placed document or a brush.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    let shows_symbols = match &c.kind {
-        NodeKind::SymbolInstance { .. } => true,
-        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-        _ => false,
-    };
-    let isolates = n.isolate && (container || shows_symbols || c.blends_through());
+    let isolates = n.isolate && (container || c.shows_named_art() || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {

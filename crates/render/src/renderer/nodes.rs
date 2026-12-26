@@ -778,7 +778,7 @@ impl Renderer {
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let normal = vectorcraft_color::BlendMode::Normal;
         let own = self.object_composite(f, a).1;
-        let inside = !a.isolate && self.blends_through(f.symbols, a);
+        let inside = !a.isolate && self.object_blends(f.symbols, a);
         // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
         // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
         // is an object that only blends as a whole, which saves the copy of its backdrop. An editor

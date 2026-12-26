@@ -773,7 +773,7 @@ const CACHE_BYTES: usize = 256 << 20;
 pub struct ReadDocument {
     key: String,
     /// Read from the preview, not the file.
-    preview: bool,
+    pub(crate) preview: bool,
     /// The bytes read (what tells a cached read is still the one shown).
     bytes: Arc<Vec<u8>>,
     /// The artboard (or art bounds) shown: what the object's box shows.
@@ -1894,6 +1894,23 @@ impl Document {
             || self.symbols.iter().any(|s| s.name.starts_with(&prefix))
             || self.patterns.iter().any(|p| p.name.starts_with(&prefix))
             || self.images.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
+    /// The art of the file this prepared document read under `key`, with the names of this document's
+    /// resources in it and its brushed strokes drawing with the file's brushes. With `darkened`, its
+    /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`]).
+    pub(crate) fn mounted_file_art(&self, key: &str, darkened: bool) -> Option<Arc<Node>> {
+        let file = self.placed_brush_owner(key)?;
+        let (art, prefix) = self.mounted_art(key)?;
+        let mut art = art.clone();
+        if darkened {
+            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::of(&file), &file.images);
+        }
+        // Without a prefix, the art has those names already.
+        if !prefix.is_empty() {
+            rename_resources(Arc::make_mut(&mut art), &prefix, Some(key));
+        }
+        Some(art)
     }
 
     /// Link the colors of `art`, the art of a brush of the file placed under `key`, as the other art

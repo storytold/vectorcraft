@@ -104,6 +104,8 @@ pub mod setup;
 pub mod shaper;
 pub mod slices;
 pub mod source_icc;
+mod stored_brush;
+pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
