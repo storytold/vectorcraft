@@ -7,6 +7,25 @@ use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, P
 
 use crate::*;
 
+/// What a `nested-extent` file reads as ([`blue_page`]).
+fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
+    let mut d = Document::new(40.0, 20.0);
+    let (key, inner) = if bytes.ends_with(b"nib") {
+        ("inner-nib", b"nib".as_slice())
+    } else if bytes.ends_with(b"bad") {
+        ("inner-extent", b"bad".as_slice())
+    } else {
+        ("inner-extent", b"tall".as_slice())
+    };
+    d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
+    let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if bytes.ends_with(b"symbol") {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
+        art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
+    }
+    (d, art, Rect::new(0.0, 0.0, 40.0, 20.0))
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -18,18 +37,47 @@ use crate::*;
 /// 16 pt type in the family named by the rest of its first line, one whose bytes start with
 /// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, one whose
 /// bytes start with `tall` also shows a black 10×40 rectangle at its top left that reaches 20
-/// points below the artboard, one whose bytes end with `clipped` has its art clipped to the
+/// points below the artboard, one whose bytes start with `nib` also shows a black vertical line on
+/// its left edge that its own brush paints 10 points either side, one whose bytes end with `clipped` has its art clipped to the
 /// artboard, and one whose bytes start with `bad` can't be read.
 /// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
 /// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
+/// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
+/// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
+/// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
+/// In one starting with `brushed-stamp` the file's brush of that name scatters a black square symbol.
 /// A file starting with `tiles` also shows the red image of `pict` over its left half, a rectangle
 /// filled with a green pattern from x 20 to 30, and from x 30 to 40 an instance of a symbol whose
 /// art is another such rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    if let Some(file) = bytes.strip_prefix(b"brushed-") {
+        let mut d = Document::new(40.0, 20.0);
+        let instance = |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let brush = if file.starts_with(b"stamp") {
+            let square = shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0));
+            let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(square) });
+            let scatter = vectorcraft_brush::Scatter { art: instance(d.alloc_id(), "Stamp"), ..Default::default() };
+            vectorcraft_brush::Brush { kind: vectorcraft_brush::BrushKind::Scatter(scatter), ..nib(8.0) }
+        } else {
+            nib(if file.starts_with(b"wide") { 8.0 } else { 2.0 })
+        };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(d.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut line = nib_line(d.alloc_id(), 5.0, 35.0, if bytes.ends_with(b"edge") { 20.0 } else { 10.0 });
+        if file.starts_with(b"wide-symbol") || file.starts_with(b"thin-symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+            line = instance(d.alloc_id(), "Line");
+        }
+        let art = Node::group(d.alloc_id(), vec![Arc::new(page), Arc::new(line)]);
+        return Some((d, art, frame));
+    }
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
         let near = Node::path(
@@ -48,15 +96,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     if bytes.starts_with(b"nested-extent") {
-        let mut d = Document::new(40.0, 20.0);
-        let inner = if bytes.ends_with(b"bad") { b"bad".as_slice() } else { b"tall".as_slice() };
-        d.images.insert("inner-extent".into(), ImageBlob::new("application/json", inner.to_vec()));
-        let mut art = placed_node(2, "inner-extent", 40.0, 20.0, Affine::IDENTITY);
-        if bytes.ends_with(b"symbol") {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
-            art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
-        }
-        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        return Some(nested_extent_page(bytes));
     }
     if bytes.starts_with(b"bad") {
         return None;
@@ -178,6 +218,16 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         children.push(Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 40.0)), black)));
     }
+    if bytes.starts_with(b"nib") {
+        let mut lib = vectorcraft_brush::library(&d);
+        let brush = lib.iter_mut().find(|b| b.name == "3 pt. Round")?;
+        let vectorcraft_brush::BrushKind::Calligraphic(nib) = &mut brush.kind else { return None };
+        nib.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut()?.brush = Some("3 pt. Round".into());
+        children.push(Arc::new(Node::path(NodeId(11), shapes::line((0.0, 9.0).into(), (0.0, 11.0).into()), look)));
+    }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
@@ -192,6 +242,19 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         return Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: true }), Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
+}
+
+/// A round calligraphic brush named "Nib" that is `size` points wide.
+fn nib(size: f64) -> vectorcraft_brush::Brush {
+    let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+    vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }
+}
+
+/// A black horizontal line with a 1 pt stroke that uses the brush "Nib".
+fn nib_line(id: NodeId, x0: f64, x1: f64, y: f64) -> Node {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    Node::path(id, shapes::line((x0, y).into(), (x1, y).into()), look)
 }
 
 /// The live-effect plug-in that files read by [`blue_page`] whose bytes start with `plugin` use.
@@ -242,6 +305,9 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, 
         while *shut {
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+    if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
+        return Some(super::widenedcull::far_brushed_file());
     }
     blue_page(p, bytes)
 }
@@ -831,6 +897,139 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// `placed` in the object that `made` names: with a geometry effect of its own, in a group with
+/// that effect, or in an envelope that leaves its shape alone, a `new envelope` with the options new
+/// envelopes get.
+fn reshaped(mut placed: Arc<Node>, made: &str) -> Node {
+    let params = serde_json::json!({"moveH": 4});
+    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    match made {
+        "effect" => {
+            Arc::make_mut(&mut placed).appearance.effects.push(moved);
+            Arc::unwrap_or_clone(placed)
+        }
+        "group effect" => {
+            let mut group = Node::group(NodeId(60), vec![placed]);
+            group.appearance.effects.push(moved);
+            group
+        }
+        _ => {
+            use vectorcraft_doc::live::EnvelopeOptions;
+            let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = NodeKind::Envelope {
+                content: vec![placed],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: if made == "new envelope" { EnvelopeOptions::NEW } else { EnvelopeOptions::default() },
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(NodeId(60), envelope)
+        }
+    }
+}
+
+/// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its
+/// 8 pt brush paints it at least 4 points to each side. The document's own 2 pt brush, or a stroke
+/// without its brush, reaches y 32 at most.
+#[test]
+fn a_reshaped_placed_document_draws_with_the_brushes_of_its_file() {
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let dark = |img: &Rendered, x, y| img.pixel(x, y)[0] < 64;
+    let made = ["effect", "group effect", "envelope", "new envelope"];
+    for (made, holder) in made.map(|made| [(made, ""), (made, "-symbol")]).into_iter().flatten() {
+        for own in [false, true] {
+            let case = format!("{made}{holder}, a brush of that name in the document: {own}");
+            let key = format!("reshaped-brush-{made}{holder}-{own}");
+            let mut d = doc_with(&key, format!("brushed-wide{holder} {case}").as_bytes());
+            let placed = d.remove(NodeId(50)).unwrap();
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, reshaped(placed, made)).unwrap();
+            if own {
+                vectorcraft_brush::store(&mut d, &[nib(2.0)]);
+                d.insert(Some(l), 0, nib_line(NodeId(70), 10.0, 90.0, 80.0)).unwrap();
+            }
+            d.with_placed_art();
+            let mut r = Renderer::new();
+            let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(dark(&img, 50, 30) && dark(&img, 50, 32), "{case}: the file's brush: {:?}", img.pixel(50, 32));
+            assert!(!dark(&img, 50, 45), "{case}: {:?}", img.pixel(50, 45));
+            if own {
+                assert!(dark(&img, 50, 79) || dark(&img, 50, 80), "{case}: the document's own stroke");
+                assert!(!dark(&img, 50, 82), "{case}: the document's own brush draws its own stroke");
+            }
+            let made_once = r.brushes.made;
+            let again = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(again.pixels == img.pixels, "{case}: the next frame draws the same");
+            assert_eq!(r.brushes.made, made_once, "{case}: the next frame keeps the brush art");
+
+            // The file is read again with a thinner brush of the same name.
+            d.images.insert(key.clone(), ImageBlob::new("application/json", format!("brushed-thin{holder} {case}").into_bytes()));
+            d.with_placed_art();
+            let thin = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!(!dark(&thin, 50, 33), "{case}: the brush as read again: {:?}", thin.pixel(50, 33));
+            assert!(thin.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{case}: as a new renderer draws it");
+        }
+    }
+}
+
+/// The art of the placed file's brush shows a symbol of the file, a square that the brush paints 16
+/// points wide along the line at y 30, first around x 44. A document that does not hold the file's
+/// symbols takes its own brush of that name, or none.
+#[test]
+fn a_reshaped_placed_document_draws_with_a_brush_that_shows_a_symbol_of_its_file() {
+    use vectorcraft_brush::{BrushKind, BrushLookup};
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    for own in [false, true] {
+        let key = format!("reshaped-stamp-{own}");
+        let mut d = doc_with(&key, format!("brushed-stamp {own}").as_bytes());
+        let placed = d.remove(NodeId(50)).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, reshaped(placed, "group effect")).unwrap();
+        if own {
+            vectorcraft_brush::store(&mut d, &[nib(48.0)]);
+        }
+        d.with_placed_art();
+        let mut r = Renderer::new();
+        let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(img.pixel(44, 36)[0] < 64, "own brush {own}: the file's symbol: {:?}", img.pixel(44, 36));
+        // The document's nib would paint 48 points to each side of the line.
+        assert!(img.pixel(44, 60)[0] > 192, "own brush {own}: the document's brush: {:?}", img.pixel(44, 60));
+        let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
+        assert!(bounds.y1 < 53.0, "own brush {own}: measured as drawn: {bounds:?}");
+        let made_once = r.brushes.made;
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == img.pixels, "own brush {own}: the next frame draws the same");
+        assert_eq!(r.brushes.made, made_once, "own brush {own}: the next frame keeps the brush art");
+
+        let mut line = nib_line(NodeId(70), 0.0, 10.0, 0.0);
+        let stroke = line.appearance.stroke_mut().unwrap();
+        stroke.brush_placement = Some(Arc::from(key.as_str()));
+        let brush = |d: &Document| BrushLookup::default().stroke(d, stroke);
+        match brush(&d).as_deref().map(|b| &b.kind) {
+            Some(BrushKind::Calligraphic(c)) => assert!(own && c.size == 48.0, "{}", c.size),
+            None => assert!(!own, "the document's own brush"),
+            Some(other) => panic!("a document without the file's symbols: {other:?}"),
+        }
+        let resources = d.symbol_boxes().placed_resources().unwrap();
+        assert!(matches!(brush(&resources).unwrap().kind, BrushKind::Scatter(_)), "own brush {own}: a document that holds them");
+    }
+}
+
+/// The placed file's line runs along the bottom edge of its box, y 50, and its brush reaches past it.
+#[test]
+fn the_drawn_bounds_of_a_reshaped_placed_document_hold_the_brush_art_of_its_file() {
+    let _serial = serial();
+    let mut d = doc_with("reshaped-brush-bounds", b"brushed-wide edge");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, reshaped(placed, "group effect")).unwrap();
+    d.with_placed_art();
+    let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
+    assert!(bounds.y1 > 53.0, "{bounds:?}");
+}
+
 fn envelope(content: Arc<Node>, options: vectorcraft_doc::live::EnvelopeOptions) -> Node {
     let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
     let envelope = NodeKind::Envelope {
@@ -1049,6 +1248,88 @@ fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     assert!(effect.is_some_and(|b| b.union(placed_box) == b), "the effect bounds contain the unread placed box: {effect:?}");
     let painted = crate::painted_bounds(&d, &group);
     assert!(painted.is_some_and(|b| b.union(placed_box) == b), "the painted bounds contain the unread placed box: {painted:?}");
+}
+
+/// The bounds an export crops to hold the brush art of a placed document, made with the file's own
+/// brush, also in a symbol instance; brush art that the file's art is clipped to its artboard
+/// without does not count.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_placed_document() {
+    let _serial = serial();
+    // The box is (10, 10)–(90, 50) at twice the file's size: the nib paints 20 pt left of x 10.
+    let d = doc_with("nib-output", b"nib output");
+    d.with_placed_art();
+    let left = |d: &Document| encode::output_bounds(d).unwrap().x0;
+    assert!((left(&d) + 10.0).abs() < 0.5, "{}", left(&d));
+    assert!(encode::art_bounds(&d).unwrap().x0 > 8.0, "the plain 1 pt stroke");
+
+    let mut held = d.clone();
+    let placed = held.remove(NodeId(50)).unwrap();
+    held.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+    let l = held.layers[0].id;
+    let instance = Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((5.0, 0.0)) });
+    held.insert(Some(l), 0, instance).unwrap();
+    assert!((left(&held) + 5.0).abs() < 0.5, "{}", left(&held));
+
+    let clipped = doc_with("nib-output-clipped", b"nib output clipped");
+    clipped.with_placed_art();
+    assert_eq!(encode::output_bounds(&clipped), encode::art_bounds(&clipped));
+}
+
+/// The Rasterize image of a symbol instance showing a placed file with another file placed in it
+/// takes in the inner file's brush art once that file is read, in a renderer that measured the
+/// image before then.
+#[test]
+fn a_rasterize_image_grows_once_a_file_placed_in_a_placed_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("rasterize-outer", b"nested-extent nib");
+    let bytes = d.images.get("rasterize-outer").unwrap().bytes.clone();
+    let card = d.remove(NodeId(50)).unwrap();
+    let NodeKind::PlacedDocument(p) = &card.kind else { panic!("a placed file") };
+    let outer = vectorcraft_doc::placed_document::read(p, &bytes).expect("the outer file is read");
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: card.clone() });
+    let mut instance = Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((20.0, 0.0)) });
+    instance.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let (inner, inner_bytes) = (&outer.art, outer.doc.images.get("inner-nib").unwrap().bytes.clone());
+    let NodeKind::PlacedDocument(p) = &inner.kind else { panic!("a file placed in the file") };
+    assert!(vectorcraft_doc::placed_document::read(p, &inner_bytes).is_some(), "the inner file is read");
+    // The box starts at x 30, and the inner file's nib paints 20 pt left of it.
+    assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(20, 30), [0, 0, 0, 255]);
+}
+
+/// Two placed files that each hold a file under the same key, placed after the first 4,096
+/// placements, are each measured by their own: the plain one, on the left, adds nothing.
+#[test]
+fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
+    let _serial = serial();
+    let mut d = Document::new(200.0, 100.0);
+    let rect = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), Appearance::default());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Rectangle".into(), art: Arc::new(rect) });
+    let inner = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Rectangle".into(), xf: Affine::IDENTITY });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(inner) });
+    // The nested instances consume the placement budget without drawing brush art.
+    let instance = Arc::new(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY }));
+    let mut children = vec![instance; 4096];
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    for (key, bytes, x) in [("brushed-parent", b"nib".as_slice(), 100.0), ("plain-parent", b"plain".as_slice(), 0.0)] {
+        let mut parent = Document::new(40.0, 20.0);
+        let child = placed_node(4, "shared-child", 40.0, 20.0, Affine::IDENTITY);
+        let NodeKind::PlacedDocument(p) = &child.kind else { panic!("a placed file") };
+        parent.keep_placed_read(p, Arc::new(bytes.to_vec()), blue_page(p, bytes).unwrap());
+        let outer = placed_node(5, key, 40.0, 20.0, Affine::translate((x, 0.0)));
+        let NodeKind::PlacedDocument(p) = &outer.kind else { panic!("a placed file") };
+        d.keep_placed_read(p, Arc::new(bytes.to_vec()), (parent, child, frame));
+        children.push(Arc::new(outer));
+    }
+    let group = Node::group(NodeId(6), children);
+    let _reads = d.use_prepared_placed_reads();
+    let bounds = crate::fx::brush_art_bounds(&d.symbol_boxes(), &group).unwrap();
+    assert!(bounds.x0 > 10.0 && bounds.x0 < 90.5, "only the file with brush art, 10 points left of x 100, counts: {bounds:?}");
 }
 
 /// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,

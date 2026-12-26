@@ -19,7 +19,7 @@ use vectorcraft_doc::{LiveShape, Node, NodeKind};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_edits};
-use crate::panels::{corner_entries, corner_radius_field, corner_radius_row, corner_style};
+use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, corner_style};
 
 /// What a number row counts, which sets its unit, decimals and range.
 #[derive(Clone, Copy)]
@@ -96,10 +96,14 @@ fn under_heading(ui: &mut Ui, heading: Option<&'static str>, mut rows: impl FnMu
     }
 }
 
-/// Runs `object.setLiveShape` with `params`, reporting a refusal in the status bar.
-fn set_live_shape(app: &mut VectorcraftApp, params: Value) {
-    if let Err(e) = app.run("object.setLiveShape", params) {
-        app.status(e);
+/// Runs `object.setLiveShape` with `params`, reporting a refusal in the status bar. Returns whether it succeeded.
+fn set_live_shape(app: &mut VectorcraftApp, params: Value) -> bool {
+    match app.run("object.setLiveShape", params) {
+        Ok(_) => true,
+        Err(e) => {
+            app.status(e);
+            false
+        }
     }
 }
 
@@ -297,7 +301,7 @@ fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: Id
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so
-/// each kind's name shows whole.
+/// each kind's name shows whole. The Corner Tool can take over the kind picked ([`apply_corner_kind`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKind>) {
     let entries = corner_entries();
     let mut edit = None;
@@ -305,7 +309,9 @@ fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKin
         edit = Some(Select::new(tl!("Corner"), Bind::given(kind.map_or(Mixed::Mixed, Mixed::Same)), &entries).sizing(Sizing::Content).show(ui));
     });
     if let Some(edit) = edit {
-        apply_edits(app, &edit, EditPath::Scope, |app, k, _| set_live_shape(app, json!({ "kind": k })));
+        for event in &edit.events {
+            apply_corner_kind(app, event, |app, k| set_live_shape(app, json!({ "kind": k })));
+        }
     }
 }
 

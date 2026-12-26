@@ -27,7 +27,7 @@ use craft::ui::shell::AppShell;
 use egui::{Context, Ui};
 use vectorcraft_engine::guard;
 
-use crate::{VectorcraftApp, canvas, chrome, dialogs, doc_windows, file_access, i18n, io, menus, script_palettes};
+use crate::{VectorcraftApp, application_frame, canvas, chrome, dialogs, doc_windows, file_access, i18n, io, menus, script_palettes};
 
 /// The passes in a row that may panic before the window stops, however many dialogs closed for it.
 const MOST_FAILED: u32 = 4;
@@ -326,7 +326,8 @@ fn stopped_window(app: &mut VectorcraftApp, ui: &mut Ui, error: &str) {
             AppShell::new(WindowKey::main())
                 .title_bar_if(true, |_| None, |ui, _, _| chrome::plain_bar(ui))
                 .window_title(title)
-                .body(|ui, _, _| {
+                .body(|ui, _, app| {
+                    application_frame::fill_window(app, ui);
                     if let Some(status) = &status {
                         Notice::new(Tone::Info, status.clone()).layout(NoticeLayout::Bar).show(ui);
                     }
@@ -337,6 +338,7 @@ fn stopped_window(app: &mut VectorcraftApp, ui: &mut Ui, error: &str) {
     );
     if again {
         app.caught.window = None;
+        application_frame::reopen_documents(app);
         ctx.request_repaint();
     }
     app.pump_dialogs(&ctx);

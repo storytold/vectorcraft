@@ -136,7 +136,8 @@ fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::Docu
             return None;
         }
     }
-    let can_consolidate = app.ui.tiled || !doc_windows::floating_windows(app).is_empty();
+    let can_consolidate = (app.ui.tiled || !doc_windows::floating_windows(app).is_empty())
+        && crate::application_frame::off_reason(app, "window.arrange.consolidateAllWindows").is_none();
     let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
     let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
     let any = !app.session.documents().is_empty();
@@ -343,6 +344,14 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
         Some(view) => json!({ "index": w.0, "view": view }),
         None => json!({ "index": w.0 }),
     })
+}
+
+/// The bars over the current document's canvas, drawn after it: the isolation bar and the bar of a
+/// missing language pack. They lie inside the rulers, so the rulers and scroll bars stay uncovered.
+pub(crate) fn canvas_bars(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(view) = app.canvas_view() else { return };
+    isolation_bar(app, ui, view.rect);
+    crate::language_packs::bar(app, ui, view.rect);
 }
 
 /// The isolation mode breadcrumb bar. It is drawn over the top of `area` (the canvas), after the
