@@ -2441,9 +2441,9 @@ fn hidden_flowed_text_imports_hidden() {
     }
 }
 
-/// Where the style sheet can't move into the elements, as with text or art from an XML entity or with too
-/// many rules for the elements, a hidden nested `<svg>` is left out with a warning, and the visible art keeps
-/// its look.
+/// Where the style sheet can't move into the elements, as with text or art from an XML entity, with too
+/// many rules for the elements or with rules after an XML comment, which usvg doesn't read, a hidden nested
+/// `<svg>` is left out with a warning, and the visible art keeps its look.
 #[test]
 fn a_hidden_nested_svg_is_left_out_where_the_style_sheet_cannot_move() {
     let hidden = r#"<svg display="none"><circle cx="9" cy="9" r="5"/></svg><rect width="9" height="9"/>"#;
@@ -2451,7 +2451,9 @@ fn a_hidden_nested_svg_is_left_out_where_the_style_sheet_cannot_move() {
     let entity = beside_art(&format!("<style>{red}</style>{hidden}&dot;"));
     let entity = format!(r#"<!DOCTYPE svg [<!ENTITY dot "<path d='M50 50H60V60Z'/>">]>{entity}"#);
     let rules = beside_art(&format!("<style>{red}{}</style>{hidden}{}", "line{fill:#00f}".repeat(1000), "<g/>".repeat(1000)));
-    for (what, svg, paths) in [("an entity", entity, 3), ("many rules", rules, 2)] {
+    // Only the rule before the comment applies.
+    let split = beside_art(&format!("<style>rect{{fill:#f00}}<!-- -->rect{{fill:#00f}}</style>{hidden}"));
+    for (what, svg, paths) in [("an entity", entity, 3), ("many rules", rules, 2), ("a comment", split, 2)] {
         let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
         assert_eq!(w, ["hidden art was left out: the style sheet can't be kept when it is shown"], "{what}");
         let mut fills = vec![];

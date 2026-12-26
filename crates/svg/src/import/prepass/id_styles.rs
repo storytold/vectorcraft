@@ -165,10 +165,15 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
 }
 
 /// Checks whether [`preserve_matches`] can move the style sheets within the matching and size limits
-/// and without writing into XML entity values.
+/// and without writing into XML entity values or adding rules usvg doesn't read: it reads only the first
+/// child of a `<style>`, if that is text, and an XML comment splits the text.
 pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
+    let is_unread = |child: XNode| child.text().is_some_and(|text| child.is_text() && !text.trim().is_empty());
+    if !outside_entities(xml) || style_elements(xml).any(|style| style.children().skip(1).any(is_unread)) {
+        return false;
+    }
     let mut warnings = vec![];
-    outside_entities(xml) && preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok() && warnings.is_empty()
+    preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok() && warnings.is_empty()
 }
 
 /// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].
