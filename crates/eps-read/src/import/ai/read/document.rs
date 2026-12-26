@@ -4,13 +4,13 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
-use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
+use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
     Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
-use crate::import::ai::NameEncoding;
 use crate::import::ai::obj::ReadAs;
+use crate::import::ai::{NameEncoding, StepRoom, for_copies};
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -1037,8 +1037,9 @@ pub struct Symbols {
 /// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
 /// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
 /// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
-/// declares none); their blends that would then make another number of steps are their drawn steps.
-/// It isn't asked for data VectorCraft wrote, whose symbols are at their own size.
+/// declares none); their blends that would then make another number of steps are their drawn steps,
+/// or the steps they make now where those weren't kept. It isn't asked for data VectorCraft wrote, whose
+/// symbols are at their own size.
 pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: impl FnOnce(f64) -> Option<f64>) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, true);
@@ -1052,14 +1053,21 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     if scale == Some(r.canvas_scale) && r.has_barred_symbol() {
         return None;
     }
-    let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
-    let steps_back = scale.is_some_and(|k| crate::import::put_back_in_symbols(&mut r.doc, &r.drawn_steps, k, &mut left));
+    let mut room = StepRoom::default();
+    let mut steps_back = false;
+    if let Some(k) = scale {
+        steps_back = crate::import::put_back_in_symbols(&mut r.doc, &r.drawn_steps, k, &mut room);
+        // A blend whose drawn steps weren't kept.
+        room.refill();
+        steps_back |= crate::import::keep_steps_in_symbols(&mut r.doc, k, &mut room);
+    }
     let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
-    let links: HashMap<NodeId, u32> = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
+    let links = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
+    let links = with_copies(links, room.copies());
     if !links.is_empty() {
         for symbol in &mut r.doc.symbols {
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
@@ -1807,11 +1815,13 @@ impl<'a> Reader<'a> {
     /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
     /// blends of the symbols that would then make another number of steps are their drawn steps again.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
-        let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
-        let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut left);
-        if crate::import::scale_read_symbols(doc, k) || back {
+        let mut room = StepRoom::default();
+        let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut room);
+        room.refill();
+        if crate::import::scale_read_symbols(doc, k, &mut room) || back {
             self.warn(crate::import::ai::blend::DRAWN);
         }
+        self.step_copies = room.into_copies();
         for step in self.drawn_steps.objects_mut() {
             crate::import::place_instances_by(step, Affine::scale(1.0 / k));
         }
@@ -2513,8 +2523,9 @@ impl<'a> Reader<'a> {
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
             unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
-        // The patterns of graph designs, which can be patterns of the document again.
-        for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art) {
+        // The patterns of graph designs, which can be patterns of the document again, and the drawn
+        // steps of blends, which can be its art again.
+        for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art).chain(self.drawn_steps.objects_mut()) {
             unset += vectorcraft_doc::swatches::map_shared_paints(n, &mut |p| settle_black(p, black));
         }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
@@ -2522,7 +2533,8 @@ impl<'a> Reader<'a> {
         self.warnings.extend(warning);
         let styles_read = !styles.is_empty();
         if styles_read {
-            let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
+            let links = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
+            let links = with_copies(links, &self.step_copies);
             if !links.is_empty() {
                 link_styles(&mut doc.layers, &links, &styles, 0);
                 for art in doc.symbols.iter_mut().map(|s| &mut s.art).chain(self.drawn_steps.objects_mut()) {
@@ -2672,6 +2684,40 @@ fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links:
         if let Some(members) = look.children_mut() {
             link_styles(members, links, styles, 0);
         }
+    }
+}
+
+/// `links`, the graphic styles of objects by id, with those of the copies `copies` made of them for the
+/// steps of blends ([`StepRoom::copies`]), up to as many as the reader keeps.
+fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)]) -> HashMap<NodeId, u32> {
+    let copied = for_copies(copies, &links);
+    let room = MAX_NODES.saturating_sub(links.len());
+    links.extend(copied.into_iter().take(room));
+    links
+}
+
+/// The objects of `doc`'s layers and symbols and of `steps`, opacity masks included, that are linked to a
+/// graphic style, each with the style's id.
+pub(crate) fn linked_styles<'a>(doc: &'a Document, steps: impl Iterator<Item = &'a Arc<Node>>) -> HashMap<NodeId, u32> {
+    let mut linked = HashMap::new();
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(steps) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| linked.extend(n.extras().graphic_style.map(|style| (n.id, style))));
+    }
+    linked
+}
+
+/// Link the copies `copies` in `doc`'s layers and symbols ([`StepRoom::copies`]) to the graphic styles of
+/// the objects they are made from (`linked`, the [`linked_styles`] before they were copied), each only when
+/// it has the style's look ([`link_styles`]). The art and the styles are in the same units.
+pub(crate) fn link_copies(doc: &mut Document, copies: &[(NodeId, NodeId)], linked: &HashMap<NodeId, u32>) {
+    let links: HashMap<NodeId, u32> = for_copies(copies, linked).into_iter().collect();
+    if links.is_empty() {
+        return;
+    }
+    let Document { layers, symbols, graphic_styles, .. } = doc;
+    link_styles(layers, &links, graphic_styles, 0);
+    for symbol in symbols {
+        link_styles(std::slice::from_mut(&mut symbol.art), &links, graphic_styles, 0);
     }
 }
 

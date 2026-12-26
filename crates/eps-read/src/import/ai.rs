@@ -42,7 +42,7 @@ use crate::ps;
 pub use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
-pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, MAX_RESCALED_OBJECTS, TypedBlends, keep_rescaled_steps, scaled_distance};
+pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
     MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
     laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
@@ -95,8 +95,8 @@ pub use read::{
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use read::{
-    default_black, free_swatch_name, join_and, listed_inks, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame,
-    slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_locks, read_over_page,
+    read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;

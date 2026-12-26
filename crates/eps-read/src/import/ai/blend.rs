@@ -200,17 +200,134 @@ fn makes_steps_of(blend: &NodeKind, before: &NodeKind, k: f64) -> bool {
     steps_scaled(blend, 1.0) == counts && steps_scaled(blend, k) == counts
 }
 
+/// How many more objects a pass over a document's art may lay out for the steps blends make themselves,
+/// and the copies made of objects of their keys for those steps.
+#[derive(Debug)]
+pub(crate) struct StepRoom {
+    left: usize,
+    /// How many more objects may be laid out in all, those of blends that stay live after all too.
+    work: usize,
+    copies: Vec<(NodeId, NodeId)>,
+}
+
+/// Where a [`StepRoom`] was before the blends in a blend's keys were laid out.
+struct StepMark {
+    left: usize,
+    copies: usize,
+}
+
+impl Default for StepRoom {
+    fn default() -> Self {
+        Self::new(MAX_RESCALED_OBJECTS)
+    }
+}
+
+impl StepRoom {
+    /// Room for the steps of `left` objects, keys included. Blends that stay live after all can lay out as
+    /// many objects again.
+    pub(crate) fn new(left: usize) -> Self {
+        Self { left, work: left.saturating_mul(2), copies: vec![] }
+    }
+
+    /// The objects of the steps, each as the id of the key's object it is made from and its own, a copy
+    /// of a copy after it.
+    pub(crate) fn copies(&self) -> &[(NodeId, NodeId)] {
+        &self.copies
+    }
+
+    /// [`Self::copies`], taken.
+    pub(crate) fn into_copies(self) -> Vec<(NodeId, NodeId)> {
+        self.copies
+    }
+
+    /// Room for another pass; the copies made so far are kept.
+    pub(crate) fn refill(&mut self) {
+        let copies = std::mem::take(&mut self.copies);
+        *self = Self { copies, ..Self::default() };
+    }
+
+    /// How many objects are left.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The keys and steps of a blend of `keys`, with the steps between each pair of keys, where there is
+    /// room for the objects they hold ([`blend_expand_within`]). The steps' objects have the ids of the
+    /// keys' objects they are made from.
+    fn lay_out(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(Vec<Node>, Vec<usize>)> {
+        let most = self.left.min(self.work);
+        let mut rest = most;
+        let laid = blend_expand_within(keys, spec, &mut rest, true)?;
+        let cost = most - rest;
+        (self.left, self.work) = (self.left - cost, self.work - cost);
+        Some(laid)
+    }
+
+    fn mark(&self) -> StepMark {
+        StepMark { left: self.left, copies: self.copies.len() }
+    }
+
+    /// What was laid out since `mark` isn't in the art: its room is free again, though not its work.
+    fn undo(&mut self, mark: &StepMark) {
+        self.left = mark.left;
+        self.copies.truncate(mark.copies);
+    }
+
+    /// `step`, whose objects have the ids of the keys' objects they are made from, copied by `reid`. The
+    /// copy has no link to a graphic style: the caller links it, where it has that style's look
+    /// ([`super::link_copies`]).
+    fn copy(&mut self, step: &Node, reid: &mut dyn FnMut(&Node) -> Node) -> Node {
+        let mut copy = reid(step);
+        self.pair(step, &mut copy);
+        copy
+    }
+
+    fn pair(&mut self, from: &Node, copy: &mut Node) {
+        if from.id != NodeId(0) && from.id != copy.id {
+            self.copies.push((from.id, copy.id));
+        }
+        if let Some(extras) = copy.extras_if_any() {
+            extras.graphic_style = None;
+            if let (Some(from), Some(mask)) = (from.extras().mask.as_ref(), extras.mask.as_mut()) {
+                self.pair(&from.art, Arc::make_mut(&mut mask.art));
+            }
+        }
+        if let (Some(from), Some(children)) = (from.children(), copy.children_mut()) {
+            for (from, c) in from.iter().zip(children) {
+                self.pair(from, Arc::make_mut(c));
+            }
+        }
+    }
+}
+
+/// What `known` says of the objects that `copies` ([`StepRoom::copies`]) are made from, for each copy of
+/// one, in the order of `copies`.
+pub(crate) fn for_copies<T: Clone>(copies: &[(NodeId, NodeId)], known: &HashMap<NodeId, T>) -> Vec<(NodeId, T)> {
+    // The object of the file that a copy of a copy is made from.
+    let mut first: HashMap<NodeId, NodeId> = HashMap::new();
+    copies
+        .iter()
+        .filter_map(|(from, copy)| {
+            let from = first.get(from).copied().unwrap_or(*from);
+            let of = known.get(&from)?.clone();
+            first.insert(*copy, from);
+            Some((*copy, of))
+        })
+        .collect()
+}
+
 /// The objects a blend of `keys` lays out, each with whether it is a key; the steps are copied by
 /// `reid`. `ends`: what the keys have become, placed as the keys are. `None` when it would lay out more
-/// objects than are `left`.
+/// objects than there is `room` for.
 fn laid_out(
     keys: &[Arc<Node>],
     ends: Option<&[Arc<Node>]>,
     spec: &BlendSpec,
-    left: &mut usize,
+    room: &mut StepRoom,
     reid: &mut dyn FnMut(&Node) -> Node,
 ) -> Option<Vec<(bool, Arc<Node>)>> {
-    let (laid, counts) = blend_expand_within(keys, spec, left)?;
+    let (laid, counts) = room.lay_out(keys, spec)?;
     let places = if ends.is_some() { blend_key_transforms(keys, spec) } else { vec![] };
     let mut laid = laid.into_iter();
     let mut children = Vec::with_capacity(laid.len());
@@ -225,7 +342,7 @@ fn laid_out(
         });
         children.push((true, Arc::new(end.unwrap_or(key))));
         let steps = laid.by_ref().take(counts.get(i).copied().unwrap_or(0));
-        children.extend(steps.map(|step| (false, Arc::new(reid(&step)))));
+        children.extend(steps.map(|step| (false, Arc::new(room.copy(&step, reid)))));
     }
     Some(children)
 }
@@ -234,13 +351,13 @@ fn laid_out(
 /// it is drawn `k` times as large ([`same_steps_scaled`]) a group of the steps it makes now, each
 /// copied by `reid`; its keys keep their ids. So is a blend that would make another number of them once
 /// blends in its keys are their steps. Whether there is one. A blend that would lay out more
-/// objects than are `left` stays live, with all it holds: the steps of blends in keys are blends
-/// again. Only the objects on the way to a blend are copied.
-pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
-    fn keep_children(n: &mut Node, k: f64, left: &mut usize, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+/// objects than there is `room` for stays live, with all it holds: the steps of blends in keys are blends
+/// again, and their room is free again. Only the objects on the way to a blend are copied.
+pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, room: &mut StepRoom, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+    fn keep_children(n: &mut Node, k: f64, room: &mut StepRoom, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
         let mut kept = false;
         for c in n.children_mut().into_iter().flatten() {
-            kept |= keep_rescaled_steps(c, k, left, reid);
+            kept |= keep_rescaled_steps(c, k, room, reid);
         }
         kept
     }
@@ -252,16 +369,17 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
     let n = Arc::make_mut(n);
     let mut kept = false;
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        kept |= keep_rescaled_steps(&mut mask.art, k, left, reid);
+        kept |= keep_rescaled_steps(&mut mask.art, k, room, reid);
     }
     if !matches!(n.kind, NodeKind::Blend { .. }) {
-        return keep_children(n, k, left, reid) || kept;
+        return keep_children(n, k, room, reid) || kept;
     }
     let live = n.kind.clone();
     let NodeKind::Blend { children: keys, spec } = &live else { return kept };
     let same = same_steps_scaled(&live, k);
+    let mark = room.mark();
     if same {
-        if !keep_children(n, k, left, reid) {
+        if !keep_children(n, k, room, reid) {
             return kept;
         }
         if makes_steps_of(&n.kind, &live, k) {
@@ -269,14 +387,15 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
         }
     }
     let ends = n.children().filter(|_| same).map(|keys| keys.as_slice());
-    let Some(laid) = laid_out(keys, ends, spec, left, reid) else {
+    let Some(laid) = laid_out(keys, ends, spec, room, reid) else {
         n.kind = live;
+        room.undo(&mark);
         return kept;
     };
     let mut children = Vec::with_capacity(laid.len());
     for (key, mut c) in laid {
         if !(key && same) {
-            keep_rescaled_steps(&mut c, k, left, reid);
+            keep_rescaled_steps(&mut c, k, room, reid);
         }
         children.push(c);
     }
@@ -492,7 +611,7 @@ impl DrawnSteps {
     }
 
     /// Are there none?
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
@@ -516,7 +635,7 @@ impl DrawnSteps {
 
     /// The remembered steps: what is done to the document's objects once they are all read is done to
     /// these too.
-    pub(super) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
+    pub(crate) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
         self.0.values().flatten()
     }
 
@@ -532,15 +651,15 @@ impl DrawnSteps {
             return None;
         }
         let mut art = Arc::new(n.clone());
-        self.put_back([&mut art], k, false, &mut 0, &mut Node::clone).then_some(art)
+        self.put_back([&mut art], k, false, &mut StepRoom::new(0), &mut Node::clone).then_some(art)
     }
 
     /// The blends of `art` that would make another number of steps when it is drawn `k` times as
     /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
     /// before it is drawn so. So is a blend whose count changes with its keys, when a blend among them
     /// is its steps again. One of those without remembered steps is the steps it makes itself, copied by
-    /// `reid`, with its keys as they are then; where it would lay out more objects than are `left`, it
-    /// stays live, with all it holds. With `own_size` (the layers of data VectorCraft wrote), the art of
+    /// `reid`, with its keys as they are then; where it would lay out more objects than there is `room`
+    /// for, it stays live, with all it holds. With `own_size` (the layers of data VectorCraft wrote), the art of
     /// a mask that doesn't move with its object is at its size already, unless it is marked as compact.
     /// Is there one? The steps are as the file nests them: the caller holds the document to its caps
     /// after.
@@ -549,13 +668,13 @@ impl DrawnSteps {
         art: impl IntoIterator<Item = &'a mut Arc<Node>>,
         k: f64,
         own_size: bool,
-        left: &mut usize,
+        room: &mut StepRoom,
         reid: &mut dyn FnMut(&Node) -> Node,
     ) -> bool {
         if self.0.is_empty() || k == 1.0 || !(k.is_finite() && k > 0.0) {
             return false;
         }
-        let mut put = PutBack { steps: &self.0, k, own_size, left, reid };
+        let mut put = PutBack { steps: &self.0, k, own_size, room, reid };
         let mut back = false;
         for n in art {
             back |= put.walk(n, k);
@@ -570,7 +689,7 @@ struct PutBack<'a> {
     /// How many times as large the art, and the masks that scale, are drawn.
     k: f64,
     own_size: bool,
-    left: &'a mut usize,
+    room: &'a mut StepRoom,
     reid: &'a mut dyn FnMut(&Node) -> Node,
 }
 
@@ -600,6 +719,7 @@ impl PutBack<'_> {
         }
         let live = n.kind.clone();
         let drawn = self.steps.get(&n.id);
+        let mark = self.room.mark();
         if drawn.is_none() || same_steps_scaled(&live, at) {
             if !self.walk_children(n, at) {
                 return back;
@@ -610,22 +730,25 @@ impl PutBack<'_> {
             }
         }
         if let Some(drawn) = drawn {
+            // The keys leave with the steps laid out in them.
             n.kind = NodeKind::Group { children: drawn.clone(), clip: false };
+            self.room.undo(&mark);
             self.walk_children(n, at);
             return true;
         }
         let laid = match &live {
-            NodeKind::Blend { children: keys, spec } => laid_out(keys, n.children().map(|keys| keys.as_slice()), spec, self.left, self.reid),
+            NodeKind::Blend { children: keys, spec } => laid_out(keys, n.children().map(|keys| keys.as_slice()), spec, self.room, self.reid),
             _ => None,
         };
         let Some(laid) = laid else {
             n.kind = live;
+            self.room.undo(&mark);
             return back;
         };
         let mut children = Vec::with_capacity(laid.len());
         for (key, mut c) in laid {
             if !key {
-                keep_rescaled_steps(&mut c, at, self.left, self.reid);
+                keep_rescaled_steps(&mut c, at, self.room, self.reid);
             }
             children.push(c);
         }
@@ -3312,13 +3435,13 @@ mod tests {
         let NodeKind::Blend { children, spec } = &simple.kind else { panic!("a blend") };
         let steps = blend_steps(children, spec)[0];
         assert!(steps > 0 && !same_steps_scaled(&simple.kind, 0.1), "{steps}");
-        let run = |n: &Arc<Node>, mut left: usize| {
-            let (mut n, mut next) = (n.clone(), 1_000u64);
-            let kept = keep_rescaled_steps(&mut n, 0.1, &mut left, &mut |s| {
+        let run = |n: &Arc<Node>, left: usize| {
+            let (mut n, mut next, mut room) = (n.clone(), 1_000u64, StepRoom::new(left));
+            let kept = keep_rescaled_steps(&mut n, 0.1, &mut room, &mut |s| {
                 next += 1;
                 Node { id: NodeId(next), ..s.clone() }
             });
-            (n, kept, left)
+            (n, kept, room.left())
         };
         // The keys and the steps, each one path.
         let cost = 2 + steps;
@@ -3342,6 +3465,89 @@ mod tests {
         let (n, kept, left) = run(&nested, limit);
         assert!(kept && matches!(n.kind, NodeKind::Group { .. }), "the outer blend has room");
         assert!(n.count_with_masks() <= limit + nested.count_with_masks(), "{left} left");
+    }
+
+    /// A step can hold more objects than both keys do: between compound paths whose members don't have as
+    /// many subpaths as it has, and between groups with a member that is paired with several. Those objects
+    /// need room too.
+    #[test]
+    fn steps_with_more_objects_than_their_keys_need_room_for_them() {
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        // A compound path with a member for each of `members`, of that many bars.
+        let compound = |id: u64, x: f64, members: &[usize], c: Color| {
+            let mut left = (0..).map(|i| x + 2.0 * f64::from(i));
+            let mut bar = || {
+                let x = left.next().expect("a place");
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 1.0, 20.0)).subpaths
+            };
+            let member = |(id, &bars): (u64, &usize)| {
+                let path = PathData::new((0..bars).flat_map(|_| bar()).collect());
+                Arc::new(Node::path(NodeId(id), path, Default::default()))
+            };
+            let children = (id + 1..).zip(members).map(member).collect();
+            let mut n = Node::new(NodeId(id), NodeKind::Compound { children, rule: FillRule::NonZero });
+            n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0).into();
+            Arc::new(n)
+        };
+        let five = (0..5u32).map(|i| compound(100 + 10 * u64::from(i), 20.0 + 4.0 * f64::from(i), &[1], blue)).collect();
+        let five = Arc::new(Node::group(NodeId(200), five));
+        for (what, keys, of_keys, of_step) in [
+            ("more subpaths than members", [compound(20, 0.0, &[10], red), compound(40, 20.0, &[11], blue)], 4, 12),
+            ("one compound path to five", [compound(20, 0.0, &[1; 10], red), five], 22, 56),
+        ] {
+            assert_eq!(keys.iter().map(|key| key.count_with_masks()).sum::<usize>(), of_keys, "{what}");
+            let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+            let steps = blend_steps(&keys, &spec)[0];
+            let blend = Arc::new(Node::new(NodeId(10), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }));
+            assert!(steps > 1 && !same_steps_scaled(&blend.kind, 0.1), "{what}: {steps}");
+            let run = |left: usize| {
+                let (mut n, mut room) = (blend.clone(), StepRoom::new(left));
+                let kept = keep_rescaled_steps(&mut n, 0.1, &mut room, &mut Node::clone);
+                (n, kept, room.left())
+            };
+            let (n, kept, left) = run(MAX_RESCALED_OBJECTS);
+            assert!(kept, "{what}");
+            let made: Vec<usize> = n.children().expect("steps").iter().map(|c| c.count_with_masks()).collect();
+            assert_eq!((made.len(), made[1]), (steps + 2, of_step), "{what}: the step beside the first key");
+            let cost: usize = made.iter().sum();
+            assert!(cost > of_keys * (steps + 1), "{what}: {cost} objects of {steps} steps");
+            assert_eq!(MAX_RESCALED_OBJECTS - left, cost, "{what}");
+            let (_, kept, left) = run(cost);
+            assert_eq!((kept, left), (true, 0), "{what}");
+            let (n, kept, left) = run(cost - 1);
+            assert!(n == blend && !kept, "{what}: one object short");
+            assert_eq!(left, cost - 1, "{what}");
+        }
+    }
+
+    /// The room of steps that leave the art is free again, with no copy of theirs left, until twice the
+    /// room was laid out in all.
+    #[test]
+    fn steps_that_leave_the_art_give_their_room_back() {
+        let keys = [(1, 0.0), (2, 50.0)].map(|(id, x)| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::default_art()))
+        });
+        let [eight, one] = [8, 1].map(|steps| BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() });
+        let mut room = StepRoom::new(10);
+        for _ in 0..2 {
+            let mark = room.mark();
+            let (laid, steps) = room.lay_out(&keys, &eight).expect("room for the keys and eight steps");
+            assert_eq!((laid.len(), steps), (10, vec![8]));
+            assert!(room.lay_out(&keys, &one).is_none(), "no room");
+            room.copies.push((NodeId(1), NodeId(2)));
+            room.undo(&mark);
+            assert_eq!((room.left(), room.copies()), (10, &[][..]));
+        }
+        assert!(room.lay_out(&keys, &one).is_none(), "twice the room was laid out");
+    }
+
+    /// What is known of an object goes to its copies and to theirs.
+    #[test]
+    fn copies_of_copies_have_what_the_first_object_has() {
+        let copies = [(1, 10), (10, 20), (2, 30), (40, 50)].map(|(from, copy)| (NodeId(from), NodeId(copy)));
+        let known = HashMap::from([(NodeId(1), 'a'), (NodeId(2), 'b')]);
+        assert_eq!(for_copies(&copies, &known), [(NodeId(10), 'a'), (NodeId(20), 'a'), (NodeId(30), 'b')]);
     }
 
     /// The blends of remembered steps come out in the order of their ids, the last first, so that a blend

@@ -196,7 +196,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{free_swatch_name, slot_frame, slot_of};
+pub(crate) use document::{free_swatch_name, link_copies, linked_styles, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -215,6 +215,7 @@ pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
+pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub(crate) use types::default_black;
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
@@ -1067,6 +1068,9 @@ struct Reader<'a> {
     /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]): the scale
     /// the file declares may still come, also after its layers.
     barred_steps: super::blend::DrawnSteps,
+    /// The objects copied for the steps the blends of the symbols make themselves
+    /// ([`super::blend::StepRoom::copies`]).
+    step_copies: Vec<(NodeId, NodeId)>,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
@@ -1642,6 +1646,7 @@ impl<'a> Reader<'a> {
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
             barred_steps: Default::default(),
+            step_copies: vec![],
             symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,
