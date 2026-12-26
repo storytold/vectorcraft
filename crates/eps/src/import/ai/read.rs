@@ -200,15 +200,14 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
-pub(crate) use ops::array_slots;
-pub(crate) use ops::show_look_members;
+pub(crate) use ops::{MAX_OUTLINE_LINES, array_slots};
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use ops::{outlines_countable, show_look_members};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
-pub(crate) use types::MAX_PATTERNS;
 pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
@@ -225,9 +224,9 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-// The `.ai` writer defines symbols as this reader keeps them.
+// The `.ai` writer defines symbols and patterns as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
-pub(crate) use types::MAX_SYMBOLS;
+pub(crate) use types::{MAX_PATTERNS, MAX_SYMBOLS};
 // The `.ai` writer writes the Asset Export collection within these.
 pub(crate) use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSET_MEMBERS, MAX_TAGGED as MAX_ASSET_TAGGED};
 // And Objects on Path groups under this name, within these.
@@ -467,11 +466,13 @@ impl<'a> Reader<'a> {
         r
     }
 
-    /// Check no more objects against their drawn looks: each one that would be checked keeps its look. Nor find any more
-    /// areas that compound paths with type clip to.
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look,
+    /// and no geometry effect is worked out to compare one. Nor find any more areas that compound paths
+    /// with type clip to.
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
+        self.envelope_spent.work = vectorcraft_effects::EffectWork::new(0, 0);
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -1011,8 +1012,8 @@ struct Reader<'a> {
     envelope_blocks: Vec<usize>,
     /// Envelopes waiting for their drawn art, innermost last.
     envelopes: Vec<PendingEnvelope>,
-    /// How many more envelopes and warped text objects this import may draw to check
-    /// ([`super::envelope::drawn_alike`]).
+    /// How many more envelopes and images, paths and text objects with a Warp this import may draw to
+    /// check ([`super::envelope::drawn_alike`]).
     envelope_checks: usize,
     /// How far the live envelopes read so far draw from their drawn art ([`super::envelope::Spent`]).
     envelope_spent: super::envelope::Spent,

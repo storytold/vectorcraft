@@ -991,8 +991,9 @@ struct Drawn {
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
-/// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) has a stroke that isn't as
-/// [`drawn_line_style`] says or copies of a design. `cmyk`: the file says it is a CMYK document's.
+/// drawn otherwise than [`as_drawn`], a path has an effect, or a series a customization paints (`painted`)
+/// has a stroke that isn't as [`drawn_line_style`] says or copies of a design. `cmyk`: the file says it is a
+/// CMYK document's.
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn, cmyk: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -1012,7 +1013,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         slot.stroke_overprint = series_overprint(members, false)?;
         let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
-            (as_drawn(p) && (!painted || drawn_line_style(p))).then_some(())?;
+            // A series' paint holds no effect, and the graph would draw the mark again without it.
+            (as_drawn(p) && p.appearance.effects.is_empty() && (!painted || drawn_line_style(p))).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
@@ -1445,6 +1447,29 @@ mod tests {
         let kept = series_paints(&art(one, |_| {}), &tags, false, false).expect("one fill");
         assert_eq!((kept[0].fill.as_ref(), kept[0].stroke.as_ref()), (Some(&red), Some(&Paint::None)));
         assert!(series_paints(&art(two, |_| {}), &tags, false, false).is_none());
+    }
+
+    /// A series whose mark has an effect, on the object or on its fill, isn't drawn again so.
+    #[test]
+    fn a_series_mark_with_an_effect_has_no_series_paint() {
+        let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        assert!(series_paints(&art(plain.clone(), |_| {}), &tags, false, false).is_some());
+        for (id, params) in [
+            ("warp.arc", serde_json::json!({"bend": 40.0})),
+            ("path.offsetPath", serde_json::json!({"offset": 3.0})),
+            ("distort.zigZag", serde_json::json!({"size": 3.0})),
+            ("stylize.dropShadow", serde_json::json!({})),
+        ] {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            let (mut object, mut fill) = (plain.clone(), plain.clone());
+            object.effects.push(effect.clone());
+            for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
+                item.effects_mut().push(effect.clone());
+            }
+            assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "{id} on the object");
+            assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "{id} on the fill");
+        }
     }
 
     /// With filled lines, a band's thin black outline is not the series' stroke: its markers' stroke

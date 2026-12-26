@@ -10,7 +10,7 @@ use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, Laye
 use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
-use crate::import::tests_native::cut_art;
+use crate::import::tests_native::{WarpOn, cut_art, warped_rect_look, warped_style};
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -13249,6 +13249,99 @@ fn listed_styles_replace_the_default_graphic_styles_and_link_their_objects() {
     assert_eq!(a[0].extras().graphic_style, Some(2));
 }
 
+/// A graphic style whose stroke filter paints with a gradient comes in with that gradient on its
+/// stroke, at its angle; a path with the style keeps its drawn look.
+#[test]
+fn a_graphic_style_with_a_gradient_stroke_comes_in() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let rim = "/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+               1 Bb\n2 (Sky) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+               /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n";
+    let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[rim.to_string()], &["Rim"]), layer(&styled_square("Rim"))));
+    assert_eq!(style_names(&r.doc), [("Rim".to_string(), 1)]);
+    let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
+    let Paint::Gradient(g) = &stroke.paint else { panic!("{stroke:?}") };
+    assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.angle, g.geom, stroke.width), (GradientKind::Linear, 2, 90.0, None, 2.0));
+    let graded = |n: &Node| n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    assert!(!r.doc.any_node(graded), "{:#?}", art(&r.doc));
+    assert!(r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0))), "the drawn look's red square: {:#?}", art(&r.doc));
+}
+
+/// Type takes a gradient stroke of its art style where its drawn look has the gradient, linked to its
+/// swatch, and a hidden one, which the look doesn't have, fitted to the type. When the look has the
+/// gradient at two places, a fill has it too or an effect of the style moves it, the stroke's place
+/// isn't known, and a look without it draws a stroke that shows another way: the type takes no style
+/// and the look stays.
+#[test]
+fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let own = on_hidden_lines("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n");
+    let graded = |x: f64| format!("Bb\n1 (Sky) {x} 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let moved = |visible: u8| {
+        format!(
+            "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n{visible} /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
+        )
+    };
+    // `under`: the paint of a fill under the stroke, when it has one.
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| {
+        let under = under.map_or(String::new(), |paint| {
+            format!(
+                "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /FillStyle : 0 O\n{paint}0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
+            )
+        });
+        let edge = format!(
+            "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
+             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+             /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
+        );
+        // The object's own transparency, as files state it: its style's, with a neutral knockout.
+        let object = format!("0 Ae\nu\n{look}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
+        let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[edge], &["Edge"]), layer(&object)));
+        let mut slots = vec![];
+        r.doc.walk(|n| {
+            if slot_of(n.name.as_deref()).is_some() {
+                slots.push(n.clone());
+            }
+        });
+        let [slot] = slots.as_slice() else { panic!("one text object: {:#?}", art(&r.doc)) };
+        // Fitted, the stroke is the panel style's own, and the type links to it.
+        let fitted = slot.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.geom.is_none()));
+        assert_eq!(slot.extras().graphic_style.is_some(), fitted, "{slot:?}");
+        slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
+    };
+    let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
+    let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
+        [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
+        other => panic!("{what}: {other:?}"),
+    };
+    let sky_link = Some("Sky".to_string());
+    let (link, place) = one(read("", &graded(20.0)), "placed once");
+    assert_eq!(link, sky_link);
+    assert!(place.is_some_and(|p| (p.start.x - 20.0).abs() < 1e-6 && (p.end.x - 30.0).abs() < 1e-6), "{place:?}");
+    assert_eq!(one(read("", &format!("{0}{0}", graded(20.0))), "twice at one place").1, place);
+    assert_eq!(one(read(&moved(0), &graded(20.0)), "a hidden effect").1, place);
+    let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link, None));
+    let otherwise = read("", &red);
+    assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
+    let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
+    assert!(apart.is_empty(), "at two places: {apart:?}");
+    let effect = read(&moved(1), &graded(20.0));
+    assert!(effect.is_empty(), "moved by an effect: {effect:?}");
+    // Over a solid fill the stroke is still read; the one place of a gradient that a fill has too may
+    // be the fill's.
+    let over_blue = read_stroke(1, "", Some("0 0 0 0 0 0 1 Xa\n"), &graded(20.0));
+    assert!(matches!(over_blue.as_slice(), [Paint::Solid { .. }, Paint::Gradient(g)] if g.geom == place), "{over_blue:?}");
+    let shared = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &graded(20.0));
+    assert!(shared.is_empty(), "the fill's gradient too: {shared:?}");
+}
+
 #[test]
 fn only_listed_styles_that_are_defined_and_read_come_in_once() {
     // `Lit` paints with a gradient placed on each object; `Missing` has no definition.
@@ -13977,6 +14070,30 @@ fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
     let lib = vectorcraft_brush::library(&r.doc);
     let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
     assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+}
+
+/// A path with a Warp on its fill, shown or hidden, stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn a_warped_path_in_a_brushs_art_stays_the_drawn_outline() {
+    // GUARDS: a live Warp in an Art brush's art leaves the brush unable to bend it.
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let warped = format!("0 A\nu\n{}\nU\n{own}1 (Warped) XW\n", warped_rect_look());
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{warped}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let shown = warped_style(40.0, WarpOn::Fill);
+    let filter = "(Adobe Deform) 0 0 /Filter ,\n";
+    let hidden = shown.replace(&format!("{filter}1 /Visible"), &format!("{filter}0 /Visible"));
+    assert_ne!(shown, hidden);
+    for (style, visible) in [(shown, true), (hidden, false)] {
+        let r = read_ok(&format!("{style}{brush}{}", layer(&warped)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        let warps = |e: &vectorcraft_doc::Effect| e.id == "warp.arc" && e.visible == visible;
+        assert!(object.appearance.items.iter().any(|i| i.effects().iter().any(warps)), "{object:#?}");
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+        assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+    }
 }
 
 /// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
@@ -16224,6 +16341,40 @@ fn warped_type_past_the_budget_comes_in_as_its_look() {
     assert_eq!(kept.extras().wrap, Some(wrap));
 }
 
+/// `work` with an anchor less.
+fn an_anchor_less(work: vectorcraft_effects::EffectWork) -> vectorcraft_effects::EffectWork {
+    vectorcraft_effects::EffectWork::new(work.anchors() - 1, work.lines())
+}
+
+/// What the effects of all warped type make to compare it comes out of one budget: with just enough
+/// for every object all stay type, and with an anchor less the last comes in as its look. One whose
+/// effects need more than is left comes in as its look too, and leaves the others what they need.
+#[test]
+fn warped_type_shares_one_budget_for_its_effects() {
+    use super::envelope::{Spent, WarpedType};
+    use vectorcraft_effects::EffectWork;
+    // Which objects stay type; `copied`: the first has a thousand copies too.
+    let stays = |copied: bool, work: EffectWork| {
+        let (mut doc, looks) = warped_type_doc(3);
+        let slots: Vec<vectorcraft_doc::NodeId> = looks.iter().map(|l| l.slot).collect();
+        if copied {
+            let copies = serde_json::json!({"moveH": 5.0, "copies": 1000});
+            let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: copies, visible: true };
+            doc.node_mut(slots[0]).unwrap().appearance.effects.push(copies);
+        }
+        let warped = WarpedType { looks, checks: 3, spent: Spent::with_work(work), ..Default::default() };
+        warped.settle(&mut doc, Some, &Default::default(), &mut vec![]);
+        slots.iter().map(|id| matches!(doc.node(*id).unwrap().kind, NodeKind::Text(_))).collect::<Vec<bool>>()
+    };
+    let (doc, looks) = warped_type_doc(3);
+    let cost = |slot| EffectWork::new(1_000_000, 1_000_000).work_out(doc.node(slot).unwrap()).unwrap();
+    let all = looks.iter().map(|l| cost(l.slot)).fold(EffectWork::new(0, 0), EffectWork::plus);
+    assert!(all.anchors() > 100, "{all:?}");
+    assert_eq!(stays(false, all), [true, true, true]);
+    assert_eq!(stays(false, an_anchor_less(all)), [true, true, false]);
+    assert_eq!(stays(true, EffectWork::new(20_000, 10_000_000)), [false, true, true]);
+}
+
 /// Warped type in an opacity mask takes its checks from the budget of the type on the layers, in the
 /// order the two were read. The look of a masked text object takes that object's mask, as settled.
 #[test]
@@ -16323,6 +16474,152 @@ fn pages_that_repeat_an_artboard_are_held_once() {
     assert_eq!(r.warped_type.pages, [Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)]);
 }
 
+/// A save keeps a check and a comparison with every page it is on for each envelope and image with a
+/// Warp: shown type that they leave no comparison for doesn't open live, while hidden type, which no
+/// page shows, does. Past as many of them as the reader checks, no type opens live.
+#[test]
+fn a_save_keeps_the_page_comparisons_of_envelopes_and_images() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    // Nine pages for each of 255 envelopes take all 2,048 comparisons.
+    let boxes = || (0..9).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let opens = |save: &mut WarpedTypeSave, i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        (text.visible, save.opens_live(&doc, text, &looks[i].look, text.visible))
+    };
+    let mut few = WarpedTypeSave::new(boxes(), &[None], &[]);
+    assert_eq!(opens(&mut few, 1), (true, true));
+    let mut many = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut many, 1), (true, false));
+    assert_eq!(opens(&mut many, 0), (false, true));
+    many.written();
+    assert_eq!(opens(&mut many, 0), (false, false), "its one check is taken");
+    let off = Some(Rect::new(500.0, 500.0, 510.0, 510.0));
+    let mut elsewhere = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut elsewhere, 1), (true, true));
+    // Art is compared 2 points past its box on each side: one beside the pages is on them within that.
+    for (y, compared) in [(100.5, true), (103.0, false)] {
+        let beside = Some(Rect::new(20.0, y, 120.0, y + 10.0));
+        let mut save = WarpedTypeSave::new(boxes(), &[beside; MAX_CHECKED - 1], &[]);
+        assert_eq!(opens(&mut save, 1), (true, !compared), "at {y}");
+    }
+    let mut full = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED], &[]);
+    assert_eq!(opens(&mut full, 0), (false, false));
+}
+
+/// A save keeps a check for each path with a Warp from the type, and compares the paths within the
+/// comparisons with pages that envelopes and images leave: shown paths that they leave none for don't
+/// open live, while hidden ones do. A path compared and not written takes nothing.
+#[test]
+fn a_save_keeps_the_checks_of_warped_paths_from_type() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    let (doc, looks) = warped_type_doc(2);
+    let type_opens = |save: &mut WarpedTypeSave| save.opens_live(&doc, doc.node(looks[0].slot).unwrap(), &looks[0].look, false);
+    let boxes = || (0..10).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0, "version": WARP_NET}), visible: true });
+    let square = kurbo::Shape::to_path(&Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let path = Node::path(NodeId(900), craft_geom::PathData::from_bezpath(&square), appearance);
+    let mut look = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+    look.id = NodeId(901);
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED]);
+    assert!(!type_opens(&mut save), "every check is a path's");
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED - 1]);
+    assert!(type_opens(&mut save), "one check is left");
+    // 2,040 of the 2,048 comparisons are an envelope's or image's: a path on ten pages has too few.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 52], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    save.path_written();
+    assert!(save.path_opens_live(&doc, &path, &look, false), "a hidden path is compared with no page");
+    // Room for one path on ten pages: compared again until one is written, and after it was left out.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    let before = save.path_written().expect("the path was compared");
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    save.path_taken_back(before);
+    assert!(save.path_opens_live(&doc, &path, &look, true), "a path left out gives back its comparisons");
+    save.path_written();
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    // The comparisons of envelopes on eight pages away from the path's ten count too: 2,040 of them
+    // leave too few, 2,032 leave enough.
+    let away = || (0..8).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));
+    for (envelopes, live) in [(MAX_CHECKED - 1, false), (MAX_CHECKED - 2, true)] {
+        let there = vec![Some(Rect::new(1010.0, 10.0, 1090.0, 90.0)); envelopes];
+        let mut save = WarpedTypeSave::new(boxes().chain(away()), &there, &[Some(Rect::new(0.0, 0.0, 100.0, 90.0))]);
+        assert_eq!(save.path_opens_live(&doc, &path, &look, true), live, "{envelopes} envelopes");
+    }
+    // The path without its Warp is not its look.
+    let mut flat = path.clone();
+    flat.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &flat, false));
+}
+
+/// What effects make for a save's comparisons comes out of one budget, for paths and type written
+/// live or not: with just enough for three comparisons the third opens live, and with an anchor less
+/// it doesn't.
+#[test]
+fn a_save_has_one_budget_for_the_effects_it_compares() {
+    use super::envelope::{WarpedTypeSave, save_work};
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    use vectorcraft_effects::EffectWork;
+    let (doc, looks) = warped_type_doc(1);
+    let text = doc.node(looks[0].slot).unwrap();
+    let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0, "version": WARP_NET}), visible: true });
+    let square = kurbo::Shape::to_path(&Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let path = Node::path(NodeId(900), craft_geom::PathData::from_bezpath(&square), appearance);
+    let mut look = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+    look.id = NodeId(901);
+    let live = |work: EffectWork| {
+        let mut save = WarpedTypeSave::new([], &[], &[None; 2]);
+        save.work = work;
+        let first = save.path_opens_live(&doc, &path, &look, false);
+        let typed = save.opens_live(&doc, text, &looks[0].look, false);
+        [first, typed, save.path_opens_live(&doc, &path, &look, false)]
+    };
+    let cost = |n: &Node| save_work().work_out(n).unwrap();
+    let all = cost(&path).plus(cost(text)).plus(cost(&path));
+    assert_eq!(live(all), [true, true, true]);
+    assert_eq!(live(an_anchor_less(all)), [true, true, false]);
+}
+
+/// A save makes no more comparisons with pages than the reader, counting those made for paths and type
+/// that aren't written after them. Type that no page shows needs none.
+#[test]
+fn a_save_makes_no_more_page_comparisons_than_the_reader() {
+    use super::envelope::{MAX_PAGE_COMPARISONS, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let count = 40;
+    let boxes = (0..count).map(|i| Rect::new(0.0, 0.0, 2000.0 + i as f64, 1000.0));
+    let mut save = WarpedTypeSave::new(boxes, &[], &[]);
+    let mut opens = |i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        save.opens_live(&doc, text, &looks[i].look, text.visible)
+    };
+    let within = (0..=MAX_PAGE_COMPARISONS / count).take_while(|_| opens(1)).count();
+    assert_eq!(within, MAX_PAGE_COMPARISONS / count);
+    assert!(!opens(1), "shown type");
+    assert!(opens(0), "hidden type");
+}
+
+/// A save draws at most as many objects of type to compare them as the reader checks, whatever comes
+/// of each. Type under a Warp whose look paints nothing stays type, as on opening.
+#[test]
+fn a_save_compares_no_more_type_than_the_reader() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(1);
+    let mut blank = doc.node(looks[0].slot).unwrap().clone();
+    let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    let nothing = Node::group(looks[0].look.id, vec![]);
+    let mut save = WarpedTypeSave::new([], &[], &[]);
+    let live = (0..=MAX_CHECKED).filter(|_| save.opens_live(&doc, &blank, &nothing, true)).count();
+    assert_eq!(live, MAX_CHECKED);
+}
+
 /// Type whose Warp is hidden draws no warp, so it stays type even with no check left.
 #[test]
 fn type_with_a_hidden_warp_stays_type() {
@@ -16348,6 +16645,45 @@ fn warped_type_in_a_thread_stays_type() {
     assert!(matches!(doc.node(second).unwrap().kind, NodeKind::Text(_)));
 }
 
+/// `look` with a red square of `side` points at (2, 98 - `side`), which its type doesn't draw. On
+/// [`MARKED_PAGE`], drawn at 4 pixels a point, a square of half a point has no pixel whose neighbors
+/// all differ, and one of a point has 4 of 12,800: more than a quarter of what the page check allows
+/// of them, less than half.
+fn marked_look(look: &Node, side: f64) -> Node {
+    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.0 + side, 2.0 + side))));
+    let mark = art(&mark.doc)[0].clone();
+    let mut look = look.clone();
+    look.visible = true;
+    Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(look), mark])
+}
+
+/// A page that shows the square of [`marked_look`] and little of the second type object of
+/// [`warped_type_doc`].
+const MARKED_PAGE: Rect = Rect::new(0.0, 80.0, 40.0, 100.0);
+
+/// Type under a Warp on a page with an envelope opens live after the envelope spent all it may of the
+/// page's share exactly when the save kept it as type beside the envelope: with up to a quarter of
+/// what the page check allows. Without an envelope it has half.
+#[test]
+fn a_save_keeps_the_type_that_the_reader_keeps_beside_an_envelope() {
+    use super::envelope::{Spent, WarpedLook, WarpedType, WarpedTypeSave};
+    use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
+    let (doc, looks) = warped_type_doc(2);
+    let text = doc.node(looks[1].slot).unwrap();
+    for (side, envelope, live) in [(0.5, true, true), (1.0, true, false), (1.0, false, true)] {
+        let look = marked_look(&looks[1].look, side);
+        let others: &[Option<Rect>] = if envelope { &[None] } else { &[] };
+        let mut save = WarpedTypeSave::new([MARKED_PAGE], others, &[]);
+        assert_eq!(save.opens_live(&doc, text, &look, true), live, "saved: {side} {envelope}");
+        let spent = if envelope { vec![(MARKED_PAGE, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0)] } else { vec![] };
+        let looks = vec![WarpedLook { slot: text.id, look, left_out: None }];
+        let spent = Spent { pages: spent, ..Default::default() };
+        let warped = WarpedType { looks, checks: 1, spent, pages: vec![MARKED_PAGE], ..Default::default() };
+        let replaced = warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![]);
+        assert_eq!(replaced, usize::from(!live), "opened: {side} {envelope}");
+    }
+}
+
 /// What is left of the page's share of the budget decides, and the page's share counts only for
 /// what the document shows.
 #[test]
@@ -16355,14 +16691,11 @@ fn warped_type_on_the_page_spends_what_is_left_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows; the first is hidden. Each look draws a little more than its object.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
-    for (i, w) in looks.iter_mut().enumerate() {
-        w.look.visible = true;
-        w.look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10 - i as u64), vec![Arc::new(w.look.clone()), mark.clone()]);
+    for w in &mut looks {
+        w.look = marked_look(&w.look, 1.0);
     }
     let copy = |w: &super::envelope::WarpedLook| super::envelope::WarpedLook { slot: w.slot, look: w.look.clone(), left_out: None };
-    let page = Rect::new(0.0, 60.0, 60.0, 100.0);
+    let page = MARKED_PAGE;
     let settle = |w: &super::envelope::WarpedLook, spent| {
         let warped = super::envelope::WarpedType { looks: vec![copy(w)], checks: 1, spent, pages: vec![page], ..Default::default() };
         warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![])
@@ -16380,11 +16713,9 @@ fn warped_type_on_a_later_page_spends_that_pages_share_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows. Its look draws a little more than it.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
     let w = looks.remove(1);
-    let look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(w.look.clone()), mark]);
-    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), Rect::new(0.0, 60.0, 60.0, 100.0));
+    let look = marked_look(&w.look, 1.0);
+    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), MARKED_PAGE);
     let settle = |spent| {
         let looks = vec![super::envelope::WarpedLook { slot: w.slot, look: look.clone(), left_out: None }];
         let warped = super::envelope::WarpedType { looks, checks: 1, spent, pages: vec![first, second], ..Default::default() };

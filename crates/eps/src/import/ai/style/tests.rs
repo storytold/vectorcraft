@@ -1,5 +1,6 @@
 use super::*;
 use vectorcraft_color::Color;
+use vectorcraft_doc::AppearanceItem;
 
 fn paint_op(f: &mut Filter, op: &str, vals: &[V]) {
     super::paint_op(f, op, vals, &mut Names::default());
@@ -575,6 +576,137 @@ fn fill(paint: &str) -> String {
 
 fn blend(mode: u8, opacity: f64) -> String {
     basic("Blend Style Filter", &format!("/BlendStyle : {mode} {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n"))
+}
+
+/// The style whose object has the effects `on_object` and the fills and strokes `rows`, the top one
+/// first, over its contents.
+fn style_of(on_object: Vec<String>, rows: Vec<String>) -> ArtStyle {
+    let stack = compound("Stack Style Filter", &rows.into_iter().chain([basic("Conduit Filter", "")]).collect::<Vec<_>>());
+    let root = compound("Chain Style Filter", &on_object.into_iter().chain([stack]).collect::<Vec<_>>());
+    art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}\n/Execution ;\n /Def ;\n").as_bytes()).remove("S").unwrap()
+}
+
+/// Each geometry effect that an object is read with is read on a fill of a path too, shown or hidden:
+/// Convert to Shape for a path or compound path only ([`ArtStyle::plain`]).
+#[test]
+fn a_path_takes_a_style_with_geometry_effects_on_its_fills() {
+    // GUARDS: a path's style with an effect other than a Warp on a fill wasn't read.
+    let red = || fill("0 0 0 0 1 0 0 Xa");
+    // The corners of the object's box, y up, top left, top right, bottom left and bottom right, and
+    // where each goes.
+    let distort = |to: [[f64; 2]; 4]| -> String {
+        let from = [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]];
+        let mut out = String::new();
+        for (which, corners) in [("src", from), ("dst", to)] {
+            for (i, [h, v]) in corners.into_iter().enumerate() {
+                out += &format!("{h} /Real ({which}{i}h) ,\n{v} /Real ({which}{i}v) ,\n");
+            }
+        }
+        out
+    };
+    let (slanted, bent) = (distort([[0.25, 1.0], [1.25, 1.0], [0.0, 0.0], [1.0, 0.0]]), distort([[0.25, 1.0], [1.25, 0.5], [0.0, 0.0], [1.0, 0.0]]));
+    let sized = |shape: u8, absolute: u8| {
+        format!(
+            "{shape} /Int (Shape) ,\n{absolute} /Real (Absolute) ,\n30 /Real (AbsWidth) ,\n20 /Real (AbsHeight) ,\n4 /Real (RelWidth) ,\n3 /Real (RelHeight) ,\n"
+        )
+    };
+    let moved = |copies: u8| {
+        format!("5 /Real (moveH_Pts) ,\n{copies} /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n0 /Bool (randomize) ,\n")
+    };
+    let hatched = "30 /Real (Angle) ,\n0 /Real (EdgeOverlap) ,\n0.5 /Real (EdgeOverlapVariation) ,\n3 /Real (StrokeWidth) ,\n0.05 /Real (Scribbliness) ,\n0 /Real (ScribbleVariation) ,\n5 /Real (Spacing) ,\n0.5 /Real (SpacingVariation) ,\n";
+    let taken = [
+        (basic("Adobe Round Corners", "6 /Real (radius) ,\n"), "stylize.roundCorners"),
+        (basic("Adobe Scribble Fill", hatched), "stylize.scribble"),
+        (basic("Adobe Shape Effects", &sized(0, 0)), "convertToShape.rectangle"),
+        (basic("Adobe Shape Effects", &sized(1, 0)), "convertToShape.roundedRectangle"),
+        (basic("Adobe Shape Effects", &sized(2, 1)), "convertToShape.ellipse"),
+        (basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"), "path.offsetPath"),
+        (basic("Adobe Outline Type", ""), "path.outlineObject"),
+        (basic("Adobe Outline Stroke", ""), "path.outlineStroke"),
+        (basic("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n"), "distort.puckerBloat"),
+        (basic("Adobe Twirl", "45 /Real (angle) ,\n"), "distort.twist"),
+        (basic("Adobe Zigzag", "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n"), "distort.zigZag"),
+        (basic("Adobe Transform", &moved(0)), "distort.transform"),
+        (basic("Adobe Free Distort", &slanted), "distort.freeDistort"),
+    ];
+    for (filter, id) in taken {
+        for visible in [true, false] {
+            let filter = if visible { filter.clone() } else { filter.replacen("1 /Visible", "0 /Visible", 1) };
+            let st = style_of(vec![], vec![compound("Chain Style Filter", &[filter, red()])]);
+            let on_rows: Vec<_> = st.looks.iter().flat_map(|l| &l.effects).map(|e| (e.id.as_str(), e.visible)).collect();
+            assert_eq!(on_rows, [(id, visible)], "{id}");
+            // Type and the Graphic Styles panel read a plain style.
+            let plain = !id.starts_with("convertToShape.");
+            assert_eq!((st.path_warp, st.plain, st.simple, st.stacked), (true, plain, false, false), "{id}, shown {visible}");
+        }
+    }
+    let left = [
+        ("Transform with copies", basic("Adobe Transform", &moved(2))),
+        ("Free Distort to other than a parallelogram", basic("Adobe Free Distort", &bent)),
+        ("an ellipse sized from the object", basic("Adobe Shape Effects", &sized(2, 0))),
+        ("Tweak", basic("Adobe Scribble and Tweak", "0 /Real (horz) ,\n0 /Real (vert) ,\n")),
+        ("Roughen", basic("Adobe Roughen", "5 /Real (amount) ,\n")),
+    ];
+    for (what, filter) in left {
+        let st = style_of(vec![], vec![compound("Chain Style Filter", &[filter, red()])]);
+        assert!(!st.path_warp, "{what}: {:?}", st.looks);
+    }
+    // The count takes in hidden effects.
+    let offset = || basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n").replacen("1 /Visible", "0 /Visible", 1);
+    for (many, reads) in [(MAX_PATH_WARPS, true), (MAX_PATH_WARPS + 1, false)] {
+        let st = style_of(vec![], vec![compound("Chain Style Filter", &(0..many).map(|_| offset()).chain([red()]).collect::<Vec<_>>())]);
+        assert_eq!((st.looks[0].effects.len(), st.path_warp), (many, reads));
+    }
+}
+
+/// A style with Warps on a fill, a stroke or the object, up to [`MAX_PATH_WARPS`] of them, is one a
+/// path takes; one with more, with a Transform with copies on a fill or stroke, an effect on the object
+/// that moves the outline, a blur that would draw otherwise than the file has it, a pattern or nothing
+/// painted is not.
+#[test]
+fn a_path_takes_a_style_of_warps_within_the_limit() {
+    let warp = || basic("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
+    let offset = || basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"); // brand-ok: the filter's name in the files
+    let twirl = || basic("Adobe Twirl", "45 /Real (angle) ,\n"); // brand-ok: the filter's name in the files
+    // A blur saved in a document at the scale `at`.
+    let blur = |at: &str| basic("Adobe PSL Gaussian Blur", &format!("3 /Real (blur) ,\n{at} /Real (PrevDocScale) ,\n")); // brand-ok: the filter's name in the files
+    let red = || fill("0 0 0 0 1 0 0 Xa");
+    let stroke = || {
+        basic("Stroke Style Filter", "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n")
+    };
+    let chain = |kids: Vec<String>| compound("Chain Style Filter", &kids);
+    let read = style_of;
+    // Where each copy goes is the drawn look's.
+    let copied = || basic("Adobe Transform", "5 /Real (moveH_Pts) ,\n2 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n");
+    let most = MAX_PATH_WARPS;
+    let taken = [
+        ("on the fill", read(vec![], vec![chain(vec![warp(), red()])]), 1),
+        ("on the stroke", read(vec![], vec![chain(vec![warp(), stroke()]), red()]), 1),
+        ("on both and the object", read(vec![warp()], vec![chain(vec![warp(), stroke()]), chain(vec![warp(), red()])]), 3),
+        ("beside Offset Path on the object", read(vec![offset(), warp()], vec![red()]), 1),
+        ("before a blur", read(vec![warp(), blur("1")], vec![red()]), 1),
+        ("after a blur that is off", read(vec![blur("10").replacen("1 /Visible", "0 /Visible", 1), warp()], vec![red()]), 1),
+        ("as many as are read", read(vec![], (0..most).map(|_| chain(vec![warp(), red()])).collect()), most),
+    ];
+    for (what, st, want) in taken {
+        let found = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(|e| e.id == "warp.arc").count();
+        assert_eq!((st.path_warp, st.simple, st.stacked, found), (true, false, false, want), "{what}: {:?} {:?}", st.effects, st.looks);
+    }
+    let left = [
+        ("no Warp", read(vec![], vec![red()])),
+        ("Transform with copies on the fill", read(vec![], vec![chain(vec![warp(), copied(), red()])])),
+        ("Twist on the object", read(vec![twirl()], vec![chain(vec![warp(), red()])])),
+        ("a blur before the Warp", read(vec![blur("1"), warp()], vec![red()])),
+        ("a blur at another document scale", read(vec![warp(), blur("10")], vec![red()])),
+        ("a pattern fill", read(vec![], vec![chain(vec![warp(), fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])])),
+        ("nothing painted", read(vec![warp()], vec![])),
+        ("one Warp too many", read(vec![], (0..=most).map(|_| chain(vec![warp(), red()])).collect())),
+        ("Warps on 1,000 fills", read(vec![], (0..1000).map(|_| chain(vec![warp(), red()])).collect())),
+        ("a stack of Warps on one fill", read(vec![], vec![chain((0..=most).map(|_| warp()).chain([red()]).collect())])),
+    ];
+    for (what, st) in left {
+        assert!(!st.path_warp, "{what}: {:?} {:?}", st.effects, st.looks);
+    }
 }
 
 /// A comic-lettering style: a warp over a stack of a textured fill, a gradient, a white rim
@@ -1612,18 +1744,62 @@ fn warp_numbers_are_the_dialogs_order() {
     assert_eq!((warp_style(0), warp_style(16), warp_number("arcs"), warp_number("")), (None, None, None, None));
 }
 
-/// A style as a writer checks it: the reader's appearance, with a gradient fill as the object's own,
+/// A stroke filter's gradient instance on the stroke (`1 Bb`) is its paint, naming its swatch at its
+/// angle; the stroke's last paint counts. Only type and graphic styles are read with one: the style
+/// is plain, and neither a simple style nor a path's stack.
+#[test]
+fn a_stroke_filter_paints_with_its_gradient() {
+    let ramp = "1 Bb\n2 (Ramp) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let color = "0 0 0 0 1 0 0 XA";
+    let read = |paint: &str, under: &[String]| {
+        let kids = [&[stroke(paint)][..], under].concat();
+        let root = compound("Chain Style Filter", &[compound("Stack Style Filter", &kids)]);
+        art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}").as_bytes()).remove("S").unwrap()
+    };
+    let under = [fill("0 0 0 0 1 0 0 Xa"), fill("0 0 0 0 0 1 0 Xa")];
+    for (paint, under) in [(ramp.to_string(), &under[..0]), (format!("{color}\n{ramp}"), &under[..1]), (format!("{dots}\n{ramp}"), &under[..])] {
+        let st = read(&paint, under);
+        let Some(StyleItem::Stroke { paint: Paint::Gradient(g), pattern: None, width, .. }) = st.items.last() else { panic!("{paint}: {st:?}") };
+        assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 30.0, None, 2.0), "{paint}");
+        assert_eq!(st.items.len(), 1 + under.len(), "{paint}");
+        assert!(st.plain && !st.simple && !st.stacked, "{paint}: {st:?}");
+    }
+    // A color or a pattern after the gradient, one without a name that is read included, is the paint.
+    let unnamed = "1 Bb\n2 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for gradient in [ramp, unnamed] {
+        let solid = read(&format!("{gradient}\n{color}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Solid { color: got, .. }, pattern: None, width, .. }] = solid.items.as_slice() else {
+            panic!("{gradient}: {solid:?}")
+        };
+        assert_eq!((*got, *width, solid.plain), (vectorcraft_color::Color::rgb(1.0, 0.0, 0.0), 2.0, true), "{gradient}");
+        let patterned = read(&format!("{gradient}\n{dots}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Pattern { pattern, .. }, pattern: Some(_), width, .. }] = patterned.items.as_slice() else {
+            panic!("{gradient}: {patterned:?}")
+        };
+        assert_eq!((pattern.as_str(), *width, patterned.plain), ("Dots", 2.0, true), "{gradient}");
+    }
+    // Without a paint after it, a gradient without a name isn't read. Neither is a stroke filter that
+    // has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
+    let on_fill = format!("Bb\n{}\n{color}", ramp.trim_start_matches("1 Bb\n"));
+    for paint in [unnamed.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")] {
+        let st = read(&paint, &[]);
+        assert!(!st.plain, "{paint}: {st:?}");
+    }
+}
+
+/// A style as a writer checks it: the reader's appearance, with its gradients as the object's own,
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
     let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
-    let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own));
+    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, None));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let stack = compound("Stack Style Filter", std::slice::from_ref(&gradient));
     let data = style(&[stack, blend(1, 0.5)]);
     let own = Paint::solid(vectorcraft_color::Color::WHITE);
-    let got = read(&data, Some(&own)).unwrap();
+    let got = read(&data, &[&own]).unwrap();
     assert_eq!(got.appearance.items.len(), 1);
     assert_eq!(got.appearance.items[0].paint(), &own);
     assert_eq!(got.transparency.map(|t| (t.0, t.1)), Some((0.5, BlendMode::Multiply)));
@@ -1631,22 +1807,45 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);
-    let first = crate::import::read_parsed_style(&parsed, Some(&own)).unwrap();
-    let second = crate::import::read_parsed_style(&parsed, Some(&black)).unwrap();
+    let first = crate::import::read_parsed_style(&parsed, &[&own], None).unwrap();
+    let second = crate::import::read_parsed_style(&parsed, &[&black], None).unwrap();
     assert_eq!((first.appearance.items[0].paint(), second.appearance.items[0].paint()), (&own, &black));
     assert_eq!(parsed.style, parse(&data, "Odd").unwrap().style);
-    // A gradient that isn't the object's own, a pattern, another name, two gradients: nothing.
-    assert!(read(&data, None).is_none());
+    // A gradient that isn't the object's own, a pattern, another name, more or fewer gradients than
+    // the object has: nothing.
+    assert!(read(&data, &[]).is_none());
+    assert!(read(&data, &[&own, &black]).is_none());
     let pattern = style(&[compound("Stack Style Filter", &[fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])]);
-    assert!(read(&pattern, None).is_none());
+    assert!(read(&pattern, &[]).is_none());
+    // With the tiles of the file's patterns, a pattern among them comes in where the style places it.
+    let with_tiles = |name: &str| {
+        let tiles = std::collections::HashMap::from([(name.to_owned(), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0))]);
+        crate::import::read_parsed_style(&parse(&pattern, "Odd").unwrap(), &[], Some((&tiles, craft_geom::Affine::FLIP_Y)))
+    };
+    let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::translate((0.0, -10.0)) };
+    assert_eq!(with_tiles("Dots").unwrap().appearance.items[0].paint(), &placed);
+    assert!(with_tiles("Checks").is_none());
     assert!(parse(&data, "Even").is_none());
-    assert!(read(&style(&[compound("Stack Style Filter", &[gradient.clone(), gradient])]), Some(&own)).is_none());
+    // Two gradient fills under a gradient stroke, the top one first: each takes the object's own,
+    // bottom first.
+    let line = stroke("1 Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
+    let several = style(&[compound("Stack Style Filter", &[line, gradient.clone(), gradient])]);
+    assert!(read(&several, &[&own]).is_none());
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let got = read(&several, &[&own, &black, &red]).unwrap();
+    let [AppearanceItem::Fill(bottom), AppearanceItem::Fill(top), AppearanceItem::Stroke(line)] = got.appearance.items.as_slice() else {
+        panic!("{:?}", got.appearance.items)
+    };
+    assert_eq!((&bottom.paint, &top.paint, &line.paint, line.width), (&own, &black, &red, 2.0));
     // Damaged text: every cut of the style, and stray bytes, without a panic.
     for cut in 0..data.len() {
-        let _ = read(data.get(..cut).unwrap_or_default(), Some(&own));
+        let _ = read(data.get(..cut).unwrap_or_default(), &[&own]);
+    }
+    for cut in 0..several.len() {
+        let _ = read(several.get(..cut).unwrap_or_default(), &[&own, &black, &red]);
     }
     for junk in ["(", ")", ";", "/KnownStyle :\n(Odd) /Name ,\n;;;;", "/KnownStyle :\n(Odd) /Name ,\n/Array : 1 /Real , ; (x) ,"] {
-        let _ = read(junk, Some(&own));
+        let _ = read(junk, &[&own]);
     }
 }
 

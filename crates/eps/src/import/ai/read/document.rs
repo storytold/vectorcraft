@@ -1051,8 +1051,8 @@ impl Reader<'_> {
 /// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
 /// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
-/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
-/// in a symbol.
+/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's, and works out no geometry
+/// effect for one. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();
@@ -2368,7 +2368,18 @@ fn link_styles(nodes: &mut [Arc<Node>], links: &HashMap<NodeId, u32>, styles: &[
             if !n.is_container() && !matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
                 appearance.contents_index = g.appearance.contents_index;
             }
-            if g.transparency_matches(n) && g.appearance_on(n).approx_eq(&appearance) {
+            let mut styled = g.appearance_on(n).into_owned();
+            // A panel style's gradients name no swatch. One fitted to the object does, and has the
+            // style's stops all the same.
+            for (from, on) in styled.items.iter_mut().zip(&appearance.items) {
+                if let (Paint::Gradient(from), Paint::Gradient(on)) = (from.paint_mut(), on.paint())
+                    && from.swatch.is_none()
+                    && on.geom.is_none()
+                {
+                    from.swatch.clone_from(&on.swatch);
+                }
+            }
+            if g.transparency_matches(n) && styled.approx_eq(&appearance) {
                 let n = Arc::make_mut(n);
                 n.appearance = appearance.into();
                 n.extras_mut().graphic_style = Some(*id);

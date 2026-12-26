@@ -63,6 +63,7 @@ mod type_overlap;
 mod type_reach;
 mod util;
 mod warp;
+mod work;
 
 #[cfg(test)]
 mod tests;
@@ -166,6 +167,7 @@ pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, warp_point, warp_version};
+pub use work::EffectWork;
 
 mod catalog;
 mod geometry;
