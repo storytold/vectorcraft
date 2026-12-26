@@ -38,7 +38,7 @@ use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::{FaceKey, FontUse};
+use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -279,7 +279,9 @@ fn write(
         symbol_nodes: 0,
         inline_graphic: None,
         fonts: Vec::new(),
+        font_places: HashMap::new(),
         face_names: HashMap::new(),
+        carried: Vec::new(),
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
@@ -666,8 +668,12 @@ struct Writer<'a> {
     inline_graphic: Option<f64>,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
+    /// Where each face and description is in [`Self::fonts`].
+    font_places: HashMap<FontPlace, usize>,
     /// How each font that type names is written ([`Writer::face_names`]).
     face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
+    /// The fonts only the document carries that draw the type being written.
+    carried: Vec<CarriedFace>,
     /// The images written, which the ones drawn more than once share.
     images: ImageLog,
     /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether

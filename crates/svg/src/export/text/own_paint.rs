@@ -1,14 +1,13 @@
 //! Type whose characters have no paint, painted by the object's own fill and stroke, as type whose
-//! characters have that paint, where SVG text draws the same picture. So is filled type over a
-//! stroke of the object's own.
+//! characters have that paint, where SVG text draws the same picture. So is filled type over or
+//! under a stroke of the object's own.
 
-use super::{
-    Affine, AppearanceItem, BlendMode, CharStyle, FontDb, FontFace, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale,
-};
-use crate::css::FaceNames;
+use super::{Affine, AppearanceItem, BlendMode, CharStyle, FontDb, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale};
+use crate::css::{FaceNames, settings_suit};
 use crate::export::nodes::is_similarity;
-use vectorcraft_doc::{CharAlign, ParaStyle, StrokeLayer, TextRun};
+use vectorcraft_doc::{ParaStyle, StrokeLayer, TextRun};
 use vectorcraft_effects::{glyphs_overlap, stroke};
+use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{FontMatch, TextLayout};
 
 /// Type painted by its object's own fill and stroke, ready to be written as text.
@@ -34,8 +33,9 @@ pub(super) struct OwnPaint {
 /// effects, the characters have no paint, inline graphic or color glyph of their own, and a reader
 /// sets them as the layout does ([`reads_alike`], [`shaped_alike`]).
 ///
-/// Characters with solid fills and no stroke keep their fills over one opaque stroke of the object
-/// below its contents. The import reads that stroke back as the object's own.
+/// Characters with solid fills and no stroke keep their fills with one opaque stroke of the object,
+/// below or above its contents. The import reads a stroke below them back as the object's own, and
+/// one above them as the characters'.
 ///
 /// A fill or stroke alone can be see-through. Its opacity goes on the element
 /// (<https://www.w3.org/TR/SVG2/render.html#ObjectAndGroupOpacityProperties>), which composites
@@ -62,7 +62,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     let painted = t.runs.iter().any(|r| !r.style.fill.is_none());
     let (_, above) = n.appearance.split_contents();
     let (fill, st, stroke_first) = match (first, second) {
-        (AppearanceItem::Stroke(s), None) if painted && s.opacity >= 1.0 && !above.iter().any(shows) => (None, Some(s), true),
+        (AppearanceItem::Stroke(s), None) if painted && s.opacity >= 1.0 => (None, Some(s), !above.iter().any(shows)),
         _ if painted => return None,
         (AppearanceItem::Fill(f), None) => (Some(f), None, false),
         (AppearanceItem::Stroke(s), None) => (None, Some(s), false),
@@ -100,17 +100,11 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
 /// on a path and those within a line written with fewer `<tspan>`s (`fewer`), which are then set
 /// without justification, Mojikumi, Insert Aki or Tsume. Type on a path also fits on it without
 /// passing the start of a closed path, where some readers stop. Nothing is underlined or struck
-/// through: a reader may break an underline around the glyphs that cross it
-/// (<https://www.w3.org/TR/css-text-decor-4/#text-decoration-skip-ink-property>). Characters of
-/// several sizes stand on the Roman baseline: the file has no position for each of them in a line
-/// that is anchored or written with fewer `<tspan>`s.
+/// through: a reader chooses how thick those lines are and where they go
+/// (<https://www.w3.org/TR/css-text-decor-4/#text-decoration-thickness-property>).
 fn reads_alike(t: &TextObject, lay: &TextLayout, fewer: bool) -> bool {
     let own_set = |st: &CharStyle| st.optical_kerning || uneven_scale(st) || st.rotation != 0.0 || st.underline || st.strikethrough;
     if t.system_layout || !t.fractional_widths || t.runs.iter().any(|r| own_set(&r.style)) {
-        return false;
-    }
-    let sizes = t.runs.windows(2).any(|w| matches!(w, [a, b] if a.style.size != b.style.size || a.style.v_scale != b.style.v_scale));
-    if sizes && t.runs.iter().any(|r| r.style.char_align != CharAlign::RomanBaseline) {
         return false;
     }
     let on_path = match &t.kind {
@@ -136,21 +130,15 @@ fn reads_alike(t: &TextObject, lay: &TextLayout, fewer: bool) -> bool {
 }
 
 /// Whether a reader that has the fonts draws the characters of `t` with the glyphs of its layout
-/// `lay`. The capital forms of All Caps are the layout's own, and so are an optical size that the
-/// type doesn't set, which a reader takes from the font size
-/// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>), complex scripts in a Standard
-/// composer, which sets them unshaped, and the glyph of a character that no font has. A reader
-/// also sets a ligature of letter-spaced type as single letters
-/// (<https://www.w3.org/TR/css-text-3/#letter-spacing-property>), and some leave out the font's
-/// contextual alternates (`calt`) there.
+/// `lay`. Complex scripts in a Standard composer, which sets them unshaped, are the layout's own, and
+/// so is the glyph of a character that no font has. The file says which ligatures, contextual
+/// alternates, capital forms and optical size the font draws ([`crate::css::type_props`],
+/// [`crate::css::font_props`]). The layout adds tracking once after a character that All Caps shows
+/// as several (`ß`), and a reader adds it after each of them.
 fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
-    let db = FontDb::global();
-    let tracked = |st: &CharStyle| st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
-    let own_forms = |st: &CharStyle| {
-        let sized = |face: &FontFace| !st.font_axes.contains_key("opsz") && face.axes().iter().any(|axis| axis.tag == *b"opsz");
-        st.all_caps || db.style_face(st).is_some_and(|face| sized(&face) || (tracked(st) && face.has_substitution_feature(*b"calt")))
-    };
-    if t.runs.iter().any(|r| own_forms(&r.style)) {
+    let tracked_caps = |st: &CharStyle| st.all_caps && st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
+    let grows = |r: &TextRun| r.text.chars().any(|c| c.to_uppercase().nth(1).is_some());
+    if t.runs.iter().any(|r| tracked_caps(&r.style) && grows(r)) {
         return false;
     }
     let text = t.plain_text();
@@ -158,13 +146,7 @@ fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
     if standard && text.chars().any(is_complex) {
         return false;
     }
-    let at = |i: usize| lay.glyphs.get(i).map(|g| g.byte);
-    !lay.glyphs.iter().enumerate().any(|(i, g)| {
-        let tracked = t.runs.get(g.run).is_some_and(|r| tracked(&r.style));
-        let several = || text.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some());
-        let alone = || at(i + 1) != Some(g.byte) && i.checked_sub(1).and_then(at) != Some(g.byte);
-        (g.gid == 0 && !g.outline.elements().is_empty()) || (tracked && several() && alone())
-    })
+    !lay.glyphs.iter().any(|g| g.gid == 0 && !g.outline.elements().is_empty())
 }
 
 /// Whether `c` is of a script written from left to right that a Standard composer sets unshaped
@@ -194,6 +176,31 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
         .collect();
     let mut drawn = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty() || (g.gid != 0 && g.advance.abs() > PLACE_TOLERANCE));
     drawn.all(|g| faces.get(g.run).copied().flatten() == Some(g.font_id))
+}
+
+/// Whether the settings written for `t`, which are those of each run's own font, are also the ones that
+/// every other font drawing characters of the run in `lay` needs, where the file holds that font whole.
+/// A subset has no features and no axes.
+pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
+    let db = FontDb::global();
+    let carried = super::carried_faces(db, t);
+    // The run and font of the glyph before.
+    let mut last = None;
+    lay.glyphs.iter().all(|g| {
+        let at = Some((g.run, g.font_id));
+        if std::mem::replace(&mut last, at) == at {
+            return true;
+        }
+        let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return true };
+        let kept = carried.iter().find(|(family, style, _)| *family == st.font_family && *style == st.font_style).map(|(.., face)| face.clone());
+        let own = kept.or_else(|| db.style_face(st));
+        if own.as_ref().is_some_and(|face| face.id() == g.font_id) {
+            return true;
+        }
+        let Some(drawn) = db.face_by_id(g.font_id) else { return true };
+        let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
+        !whole || settings_suit(st, own.as_ref(), &drawn)
+    })
 }
 
 /// Whether `item` paints something: it is visible and has a paint, and a stroke has a weight.
