@@ -1693,8 +1693,10 @@ fn paint_on_type_in_a_symbol_instance_is_placed_in_the_symbol() {
                     }
                 }
                 Paint::Gradient(g) => {
-                    let geom = g.geom.expect("a vector");
-                    assert!(close(own * geom.start, start) && close(own * geom.end, end), "{key} of {path}, selected {selected}: {geom:?}");
+                    // The type is scaled unevenly, which keeps the lines of one color, not the end point.
+                    let mut geom = g.geom.expect("a vector");
+                    geom.transform(own, g.gradient.kind);
+                    assert!(close(geom.start, start) && close(geom.end, end), "{key} of {path}, selected {selected}: {geom:?}");
                 }
                 other => panic!("{other:?}"),
             }

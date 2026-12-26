@@ -735,12 +735,16 @@ fn a_step_in_a_batch_uses_the_paint_a_standalone_step_applied_before_it() {
     failing.push(json!({"command": "paint.setFill", "params": {"swatch": "No Such Swatch"}}));
     s.execute("command.batch", &json!({"commands": failing})).unwrap_err();
     assert_eq!(remembered(&s), before, "a failed batch remembers no paint");
+    // An Undo step takes back the step before the batch, which is not to be the one that drew the square.
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
     steps.push(json!({"command": "select.none", "params": {}}));
     s.execute("command.batch", &json!({"commands": steps})).unwrap();
     let hex: Vec<String> = s.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
     assert_eq!((s.last_solid.to_hex(), hex), ("#0000ff".into(), vec!["#0000ff".into(), "#ff0000".into()]));
     for (color, between) in [("#00ff00", "edit.undo"), ("#00ffff", "select.set")] {
         let select = json!({"ids": [target.0]});
+        s.execute("select.set", &select).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
         let steps = json!([
             {"command": "select.set", "params": select},
             {"command": "paint.setFill", "params": {"color": color}, "standalonePaints": true},

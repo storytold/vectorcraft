@@ -384,8 +384,9 @@ fn a_crop_keeps_the_order_of_its_links_to_a_file() {
     let (mut s, first, dir) = placed_nib_session("ordered-placed-nib");
     let (nib, copy) = (dir.join("nib.vectorcraft"), dir.join("copy.vectorcraft"));
     std::fs::copy(&nib, &copy).unwrap();
-    let [second, third, fourth] =
-        [&copy, &copy, &nib].map(|path| s.execute("file.place", &json!({"path": path.to_string_lossy()})).unwrap()["ids"][0].clone());
+    // Cropped as the first, so that all four show one read of the file.
+    let [second, third, fourth] = [&copy, &copy, &nib]
+        .map(|path| s.execute("file.place", &json!({"path": path.to_string_lossy(), "crop": "bounding"})).unwrap()["ids"][0].clone());
     let mut group = |ids: Value| NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
     let (one, other) = (group(json!([first, second])), group(json!([third, fourth])));
     let crops = export::OutputCrops::of(&s.doc().unwrap().doc, &[one, other]);
