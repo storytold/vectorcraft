@@ -2856,6 +2856,26 @@ fn items_do_not_move_between_two_names_of_one_file() {
     assert_eq!((std::fs::read(&file).unwrap(), get(&mut s, &from), get(&mut s, &to)), before);
 }
 
+/// Deleting a library leaves the link that another library's file has become since it was read: that
+/// library is still listed.
+#[cfg(unix)]
+#[test]
+fn deleting_a_library_leaves_the_link_of_another_listed_one() {
+    let dir = vectorcraft_testkit::TempDir::new("library-listed-link");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let gone = import(&mut s, "Gone", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let kept = import(&mut s, "Kept", json!({"charStyles": styles(&[("B", 2.0)])}));
+    let (file, link) = (dir.join(format!("{gone}.vclibrary")), dir.join(format!("{kept}.vclibrary")));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    run(&mut s, "library.delete", json!({"library": gone}));
+    let ids: Vec<&str> = s.libraries.all().iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, [kept.as_str()]);
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+    assert!(std::fs::symlink_metadata(&file).is_err(), "the deleted library's file is gone");
+}
+
 /// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
 /// to an item one after another, or out of the library, all or none.
 #[test]

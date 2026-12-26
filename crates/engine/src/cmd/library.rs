@@ -502,10 +502,10 @@ impl Libraries {
 
     /// Delete library `id` and its file, with the links to that file in the library folder: they
     /// would bring the library back, or lead nowhere. The links go first: after an error the library is
-    /// still there, to be deleted again.
+    /// still there, to be deleted again. The link that a file of another library here has become stays.
     fn delete(&mut self, id: &str) -> Result<()> {
         if let Some(path) = self.path(id) {
-            for link in links_to(&path) {
+            for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
                 remove_file(&link)?;
             }
             remove_file(&path)?;
