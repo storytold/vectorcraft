@@ -182,6 +182,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),
                 app.hover_doc,
+                // A placed file read in the background can bring an ink to the plate list.
+                session.active().filter(|st| !st.doc.images.is_empty()).map(|_| vectorcraft_doc::placed_document::reads_revision()),
             ),
         ),
         "stroke" => {
@@ -270,7 +272,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
 }
 
 /// Pending work must get another real body pass even if its inputs stay the same.
-pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
+pub(crate) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
     let ui = &app.ui;
     match id {
         "anchorInspector" => app.addon_panels.options_focus.is_some(),
@@ -282,7 +284,11 @@ pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
             .is_some_and(|doc| doc.saving.is_some() && (doc.reveal_save.0 || doc.reveal_save.1)),
         "character" => app.character_focus.is_some() || (ui.snap_to_glyph_options && ui.snap_to_glyph_reveal),
         "gradient" => panels::gradient::memo_pending(app),
-        "separations" => ui.color_settings_scroll || panels::separations::ink_readout_pending(app, ctx),
+        "separations" => {
+            ui.color_settings_scroll
+                || app.session.active().is_some_and(|st| app.plate_reads.reads(st.uid))
+                || panels::separations::ink_readout_pending(app, ctx)
+        }
         "transform" => panels::transform::memo_pending(app, ctx),
         "properties" => {
             ui.properties_panel.memo_pending()

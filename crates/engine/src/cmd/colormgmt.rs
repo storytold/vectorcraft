@@ -13,7 +13,7 @@
 //! ([`doc_cms`]).
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -187,7 +187,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Separations Preview",
             [],
             None,
-            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, soloToggle?: plate (only that plate, or every plate when it is the only one shown), colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale)} Separations Preview: show the chosen plates → {on, colorSinglePlate, plates: [{name, spot, visible, rgb}]}",
+            "{on?: bool (true shows every plate when the preview was off), \
+             allPlates?: true (show every plate, those of inks found later included), \
+             plates?: [names] (only these, whatever is found later), \
+             toggle?: plate (hides it, or shows it when it is hidden; showing the last hidden plate is the same as allPlates), only?: plate, \
+             soloToggle?: plate (only that plate, or every plate, as with allPlates, when it is the only one shown), \
+             colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale), \
+             readFiles?: bool (default true: the call reads every placed file and waits for it while the preview is on; \
+             false: it reads none and knows only the plates of the document and of the placed files read already; \
+             a plate name it does not know is an error)} \
+             Separations Preview: show the chosen plates → {on, allPlates, colorSinglePlate, plates: [{name, spot, visible, rgb}], \
+             incomplete?: true (when scanning every placed file, a file could not be read, exceeded nesting limits, \
+             or had only its preview available after the scan; with readFiles false, also when a placed file has not been read yet)}",
             always,
             separations
         ),
@@ -196,11 +207,26 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Ink Coverage",
             [],
             None,
-            "{x: document pt, y: document pt, plate: name from color.plates} read the composited coverage of a process or spot ink at this point → {plate, percent}",
+            "{x: document pt, y: document pt, plate: name from color.plates} read the composited coverage of a process or spot ink at this point \
+             → {plate, percent, incomplete?: true (a placed file could not be read, exceeded nesting limits, \
+             or had only its preview available after the scan)}",
             has_doc,
             sample_plate
         ),
-        cmd!(query "color.plates", "Plates", [], None, "{} → {on, plates: [{name, spot, visible, rgb}]}", always, |s, _| Ok(plates_json(s))),
+        cmd!(
+            query "color.plates",
+            "Plates",
+            [],
+            None,
+            "{} → {on, allPlates, colorSinglePlate, plates: [{name, spot, visible, rgb}], \
+             incomplete?: true (a placed file could not be read, exceeded nesting limits, \
+             or had only its preview available after the scan)}",
+            always,
+            |s, _| {
+                let (plates, complete, _) = separation_plates(s, proof::PlacedFiles::Every);
+                Ok(plates_json(&plates, !complete))
+            }
+        ),
         cmd!(
             "edit.colors.overprintBlack",
             "Overprint Black…",
@@ -1691,7 +1717,14 @@ fn gamut_check(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-fn view_json(v: &proof::ProofView) -> Value {
+/// The proof state in replies. While every plate shows, `separations` lists the active document's
+/// plates, those of the placed files read already included.
+fn view_json(s: &Session, v: &proof::ProofView) -> Value {
+    let separations = if v.every_plate && s.active().is_some() {
+        Some(separation_plates(s, proof::PlacedFiles::Held).0.into_iter().map(|plate| plate.name).collect())
+    } else {
+        v.separations.clone()
+    };
     json!({
         "target": v.setup.target.id(),
         "intent": v.setup.intent.id(),
@@ -1700,7 +1733,8 @@ fn view_json(v: &proof::ProofView) -> Value {
         "simulateBlack": v.setup.simulate_black,
         "proofColors": v.proof_colors,
         "overprintPreview": v.overprint,
-        "separations": v.separations,
+        "separations": separations,
+        "allPlates": v.every_plate,
     })
 }
 
@@ -1712,7 +1746,7 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
         v.proof_colors = on;
     }
     store_view(s, v.clone());
-    Ok(view_json(&v))
+    Ok(view_json(s, &v))
 }
 
 /// Take the proof setup settings `p` gives (`target`, `intent`, `simulatePaper`, `preserveNumbers`
@@ -1755,10 +1789,14 @@ fn carried_target(t: &ProofTarget) -> Option<&str> {
 }
 
 /// Make `v` the proof view and redraw every document. When `v` equals the current view, the view
-/// and the revisions stay as they are; Separations Preview's visible plates are compared as a set.
+/// and the revisions stay as they are; Separations Preview's visible plates are compared as a set, and
+/// not at all while both views show every plate.
 fn store_view(s: &mut Session, v: proof::ProofView) {
     let shown = |v: &proof::ProofView| proof::ProofView {
         separations: v.separations.as_ref().map(|vis| {
+            if v.every_plate {
+                return Vec::new();
+            }
             let mut vis = vis.clone();
             vis.sort();
             vis.dedup();
@@ -1784,22 +1822,42 @@ fn toggle_view(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut proof:
     let mut v = proof::view();
     f(&mut v, on);
     store_view(s, v.clone());
-    Ok(view_json(&v))
+    Ok(view_json(s, &v))
 }
 
-fn plates_json(s: &Session) -> Value {
+fn placed_plates_complete(found: &proof::PlacedPlates) -> bool {
+    found.complete && found.has_full_bytes()
+}
+
+/// The active document's plates, whether the scan completed with full bytes still available, and whether the scan itself completed.
+fn separation_plates(s: &Session, files: proof::PlacedFiles) -> (Vec<proof::Plate>, bool, bool) {
+    s.active().map_or_else(
+        || (Vec::new(), true, true),
+        |d| {
+            let found = proof::placed_plates(&d.doc, files);
+            let complete = placed_plates_complete(&found);
+            (found.plates, complete, found.complete)
+        },
+    )
+}
+
+fn plates_json(plates: &[proof::Plate], incomplete: bool) -> Value {
     let v = proof::view();
-    let plates = s.active().map(|d| proof::plates(&d.doc)).unwrap_or_default();
-    json!({
+    let mut reply = json!({
         "on": v.separations.is_some(),
+        "allPlates": v.every_plate,
         "colorSinglePlate": v.color_single_plate,
         "plates": plates.iter().map(|pl| json!({
             "name": pl.name,
             "spot": pl.spot,
-            "visible": v.separations.as_ref().is_none_or(|vis| vis.contains(&pl.name)),
+            "visible": v.shows_plate(&pl.name),
             "rgb": pl.rgb,
         })).collect::<Vec<_>>(),
-    })
+    });
+    if incomplete {
+        reply["incomplete"] = json!(true);
+    }
+    reply
 }
 
 fn sample_plate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1809,15 +1867,21 @@ fn sample_plate(s: &mut Session, p: &Value) -> Result<Value> {
     let plate = text_param(p, "plate", C)?.ok_or_else(|| bad(C, "missing plate name"))?;
     let state = s.doc()?;
     let doc = &state.doc;
-    if !proof::plates(doc).iter().any(|entry| entry.name == plate) {
-        return Err(bad(C, "unknown plate"));
+    let found = proof::placed_plates(doc, proof::PlacedFiles::Every);
+    if !found.plates.iter().any(|entry| entry.name == plate) {
+        let reason = if found.complete { "unknown plate" } else { "unknown plate (a placed file could not be read)" };
+        return Err(bad(C, reason));
     }
     let mut renderer = vectorcraft_render::Renderer::new();
     // The plate maps the effect inputs, so its draw cannot settle the preview's deferred stages.
     let percent = vectorcraft_plugins::deferred::Deferrals::new()
         .view(|| proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y)))
         .ok_or_else(|| bad(C, "point cannot be sampled"))?;
-    Ok(json!({ "plate": plate, "percent": percent }))
+    let mut reply = json!({ "plate": plate, "percent": percent });
+    if !placed_plates_complete(&found) {
+        reply["incomplete"] = json!(true);
+    }
+    Ok(reply)
 }
 
 fn separations(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1826,53 +1890,106 @@ fn separations(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(in_color) = on_param(p, "colorSinglePlate", C)? {
         v.color_single_plate = in_color;
     }
-    let all: Vec<String> = s
-        .active()
-        .map(|d| proof::plates(&d.doc).into_iter().map(|p| p.name).collect())
-        .unwrap_or_else(|| cms::PROCESS_PLATES.iter().map(|s| s.to_string()).collect());
-    let check = |n: &str| if all.iter().any(|a| a == n) { Ok(n.to_string()) } else { Err(bad(C, format!("unknown plate `{n}`"))) };
-    if let Some(on) = on_param(p, "on", C)? {
-        v.separations = if on { Some(v.separations.take().unwrap_or_else(|| all.clone())) } else { None };
+    let on = on_param(p, "on", C)?;
+    let every = match p.get("allPlates") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad(C, "`allPlates` must be true; `toggle`, `only` or `plates` hides plates")),
+    };
+    let read_files = on_param(p, "readFiles", C)?.unwrap_or(true);
+    // Showing plates needs the inks of every placed file, unless the caller takes those of the files
+    // read already; leaving the preview, or an option of it changed while it is off, reads no file.
+    let named = every || ["plates", "only", "soloToggle", "toggle"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let shows = named || on.unwrap_or(v.separations.is_some());
+    let files = match (shows, read_files) {
+        (true, true) => proof::PlacedFiles::Every,
+        (true, false) => proof::PlacedFiles::Held,
+        (false, _) => proof::PlacedFiles::Read,
+    };
+    let (plates, complete, scan_complete) = separation_plates(s, files);
+    let all: Vec<String> = match s.active() {
+        Some(_) => plates.iter().map(|p| p.name.clone()).collect(),
+        None => cms::PROCESS_PLATES.iter().map(|s| s.to_string()).collect(),
+    };
+    let check = |n: &str| -> Result<String> {
+        if all.iter().any(|a| a == n) {
+            return Ok(n.to_string());
+        }
+        let note = match (scan_complete, read_files) {
+            (true, _) => "",
+            (false, true) => " (a placed file could not be read)",
+            (false, false) => " (a placed file has not been read, and `readFiles` is false)",
+        };
+        Err(bad(C, format!("unknown plate `{n}`{note}")))
+    };
+    if v.every_plate {
+        v.show_every_plate(&all);
     }
-    match p.get("plates") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
-            let mut vis: Vec<String> = Vec::new();
-            for n in a.iter().filter_map(Value::as_str) {
-                let n = check(n)?;
-                // A plate named twice is shown once.
-                if !vis.contains(&n) {
-                    vis.push(n);
-                }
-            }
-            v.separations = Some(vis);
-        }
-        Some(_) => {
-            let key = "plates";
-            return Err(bad(C, format!("`{key}` must be an array of these names: {}", all.join(", "))));
-        }
+    match on {
+        Some(true) if v.separations.is_none() => v.show_every_plate(&all),
+        Some(false) => (v.separations, v.every_plate) = (None, false),
+        _ => {}
+    }
+    if every {
+        v.show_every_plate(&all);
+    }
+    if let Some(names) = p.get("plates").filter(|names| !names.is_null()) {
+        v.show_plates(listed_plates(names, &all, &check, C)?);
     }
     if let Some(n) = text_param(p, "only", C)? {
-        v.separations = Some(vec![check(n)?]);
+        v.show_plates(vec![check(n)?]);
     }
     // The panel's Alt-click on a plate's eye: that plate alone, or every plate when it already
     // shows alone among the active document's plates.
     if let Some(n) = text_param(p, "soloToggle", C)? {
         let n = check(n)?;
         let alone = v.separations.as_ref().is_some_and(|vis| all.iter().filter(|a| vis.contains(a)).eq([&n]));
-        v.separations = Some(if alone { all.clone() } else { vec![n] });
+        if alone { v.show_every_plate(&all) } else { v.show_plates(vec![n]) }
     }
     if let Some(n) = text_param(p, "toggle", C)? {
-        let n = check(n)?;
-        let vis = v.separations.get_or_insert_with(|| all.clone());
-        if let Some(i) = vis.iter().position(|x| *x == n) {
-            vis.remove(i);
-        } else {
-            vis.push(n);
-        }
+        toggle_plate(&mut v, check(n)?, &all);
     }
     store_view(s, v);
-    Ok(plates_json(s))
+    Ok(plates_json(&plates, shows && !complete))
+}
+
+/// The plates that the `plates` param `names` lists, each once and passed by `check`; `all` are the
+/// active document's plates.
+fn listed_plates(names: &Value, all: &[String], check: &dyn Fn(&str) -> Result<String>, cmd: &str) -> Result<Vec<String>> {
+    let Some(names) = names.as_array().filter(|names| names.iter().all(Value::is_string)) else {
+        let key = "plates";
+        return Err(bad(cmd, format!("`{key}` must be an array of these names: {}", all.join(", "))));
+    };
+    let mut listed: Vec<String> = Vec::new();
+    for name in names.iter().filter_map(Value::as_str) {
+        let name = check(name)?;
+        if !listed.contains(&name) {
+            listed.push(name);
+        }
+    }
+    Ok(listed)
+}
+
+/// Hide the plate `name`, or show it when it is hidden; `all` are the active document's plates.
+/// Hiding one leaves a list of the others, so a plate found later is hidden. Showing the last hidden
+/// one shows every plate, those found later included.
+fn toggle_plate(v: &mut proof::ProofView, name: String, all: &[String]) {
+    let mut shown = v.separations.take().unwrap_or_else(|| all.to_vec());
+    if let Some(i) = shown.iter().position(|x| *x == name) {
+        shown.remove(i);
+        v.show_plates(shown);
+        return;
+    }
+    shown.push(name);
+    let every = {
+        let shown: HashSet<&str> = shown.iter().map(String::as_str).collect();
+        all.iter().all(|name| shown.contains(name.as_str()))
+    };
+    if every {
+        v.show_every_plate(all);
+    } else {
+        v.show_plates(shown);
+    }
 }
 
 fn set_spot(s: &mut Session, p: &Value) -> Result<Value> {

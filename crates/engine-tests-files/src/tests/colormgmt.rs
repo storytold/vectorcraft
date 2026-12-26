@@ -963,12 +963,15 @@ fn separations_preview_compares_the_visible_plates_as_a_set() {
     let shown = sep(&mut s, json!({"plates": ["Magenta", "Black"]}));
     assert_eq!(sep(&mut s, json!({"plates": ["Black", "Magenta"]})), shown, "another order");
     assert_eq!(sep(&mut s, json!({"plates": ["Magenta", "Black", "Black"]})), shown, "a plate named twice");
-    // Cyan hidden and shown again goes to the end of the list; every plate is shown.
-    sep(&mut s, json!({"on": false}));
-    sep(&mut s, json!({"on": true}));
+    // Cyan hidden and shown again goes to the end of the list, which Black is not in.
+    sep(&mut s, json!({"plates": ["Cyan", "Magenta", "Yellow"]}));
     sep(&mut s, json!({"toggle": "Cyan"}));
-    let all = sep(&mut s, json!({"toggle": "Cyan"}));
-    assert_eq!(sep(&mut s, json!({"plates": ["Cyan", "Magenta", "Yellow", "Black"]})), all, "every plate in plate order");
+    let three = sep(&mut s, json!({"toggle": "Cyan"}));
+    assert_eq!(vectorcraft_render::proof::view().separations.unwrap(), ["Magenta", "Yellow", "Cyan"]);
+    assert_eq!(sep(&mut s, json!({"plates": ["Cyan", "Magenta", "Yellow"]})), three, "the plates in plate order");
+    // The preview is on with every plate shown: turning it on again changes nothing.
+    let all = sep(&mut s, json!({"allPlates": true}));
+    assert_eq!(sep(&mut s, json!({"on": true})), all, "every plate shows already");
     sep(&mut s, json!({"plates": ["Cyan", "Cyan"]}));
     let r = s.execute("view.separationsPreview", &json!({"toggle": "Cyan"})).unwrap();
     let plates = r["plates"].as_array().unwrap();
@@ -1031,6 +1034,58 @@ fn separations_preview_solo_toggle_shows_every_plate_the_second_time() {
     s.execute("view.separationsPreview", &json!({"only": "Cyan"})).unwrap();
     let r = s.execute("view.separationsPreview", &json!({"only": "Cyan"})).unwrap();
     assert_eq!(visible_plates(&r), [true, false, false, false, false]);
+}
+
+/// While every plate shows, the plate of an ink added later shows too, and the canvas draws it. A plate
+/// hidden, or a list of plates, leaves the plates of later inks hidden. `allPlates`, the last hidden
+/// plate shown again and `soloToggle` the second time show every plate again.
+#[test]
+fn separations_preview_shows_later_inks_only_while_every_plate_shows() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _v = DefaultView::new();
+    let mut s = session();
+    let view = vectorcraft_render::proof::view;
+    let ink = |s: &mut Session, name: &str| {
+        s.execute("swatch.new", &json!({"name": name, "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true})).unwrap();
+        visible_plates(&s.execute("color.plates", &json!({})).unwrap())
+    };
+    let sep = |s: &mut Session, p: Value| visible_plates(&s.execute("view.separationsPreview", &p).unwrap());
+    assert_eq!(sep(&mut s, json!({"on": true})), [true; 4]);
+    assert_eq!(ink(&mut s, "Second"), [true; 5], "an ink added while every plate shows");
+    let state = s.execute("view.proofSetup", &json!({})).unwrap();
+    assert_eq!(state["separations"], json!(["Cyan", "Magenta", "Yellow", "Black", "Second"]));
+    assert_eq!(state["allPlates"], true);
+    let a = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Second"})).unwrap();
+    let opts = RenderOptions { proof: vectorcraft_render::proof::active_proof(), overprint_preview: true, ..Default::default() };
+    let [r, _, b, _] = render(&s.doc().unwrap().doc, opts).pixel(50, 50);
+    assert!(r > 150 && b < 120, "its art draws in the ink: {r}, {b}");
+
+    assert_eq!(sep(&mut s, json!({"toggle": "Cyan"})), [false, true, true, true, true]);
+    assert!(!view().every_plate, "a list of plates");
+    assert_eq!(ink(&mut s, "Third"), [false, true, true, true, true, false], "an ink added after a plate was hidden");
+    assert_eq!(sep(&mut s, json!({"toggle": "Cyan"})), [true, true, true, true, true, false], "one plate is still hidden");
+    assert!(!view().every_plate);
+    assert_eq!(sep(&mut s, json!({"toggle": "Third"})), [true; 6]);
+    assert!(view().every_plate, "the last hidden plate shown again");
+    assert_eq!(ink(&mut s, "Fourth"), [true; 7]);
+
+    let names = ["Cyan", "Magenta", "Yellow", "Black", "Second", "Third", "Fourth"];
+    assert_eq!(sep(&mut s, json!({"plates": names})), [true; 7]);
+    assert!(!view().every_plate, "a scripted list stays a list");
+    assert_eq!(sep(&mut s, json!({"allPlates": true})), [true; 7]);
+    assert!(view().every_plate);
+    sep(&mut s, json!({"soloToggle": "Black"}));
+    assert!(!view().every_plate);
+    sep(&mut s, json!({"soloToggle": "Black"}));
+    assert!(view().every_plate);
+    for value in [json!(false), json!("yes")] {
+        refused(&mut s, "view.separationsPreview", json!({"allPlates": value}), "`allPlates` must be true;");
+    }
+    assert!(view().every_plate, "a refused call changes nothing");
+    refused(&mut s, "view.separationsPreview", json!({"readFiles": 1}), "`readFiles` must be true or false");
+    s.execute("view.separationsPreview", &json!({"on": false})).unwrap();
+    assert_eq!(view(), Default::default(), "off keeps no plates");
 }
 
 /// A plate counts as shown alone when no other plate of the active document shows: names left in

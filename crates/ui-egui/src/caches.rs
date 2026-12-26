@@ -617,6 +617,10 @@ pub struct CacheKey {
     /// other documents hold leave it as it is, unless more bitmaps were made since the last check
     /// than are recorded and the document shows a placed document.
     pub placed: u64,
+    /// Counts one redraw per background reading that brings at least one placed file between collections
+    /// ([`crate::panels::separations::reads`]). A file can add a plate or define an ink that other files use.
+    /// Zero unless Separations Preview is on and the document has images.
+    pub placed_inks: u64,
     /// The plug-in revision ([`vectorcraft_render::effects::plugin_revision`]) of the last plug-in
     /// install or removal, or of the last time deferred plug-in effect stages gave results, after
     /// which the document drew a plug-in effect ([`vectorcraft_render::draws_plugin_effects`]): a
