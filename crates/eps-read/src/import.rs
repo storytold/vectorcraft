@@ -106,6 +106,8 @@ use obj::PsError;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ART_STYLE_PARSES;
 #[cfg(any(test, feature = "work-count"))]
+pub use ai::DASH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_TYPE_DRAWN;
@@ -126,12 +128,13 @@ pub use ai::{
     symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
+pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{PAINTED_VISITS, use_test_look_comparisons};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
     MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
-    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
+    dictionary_language_code, justification_percent, length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub(crate) use native::scale_symbols;

@@ -85,7 +85,7 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECK
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
-pub(crate) const MAX_DASH_CHECKS: usize = 256;
+pub const MAX_DASH_CHECKS: usize = 256;
 /// The most objects with a Transform that makes copies that one reading of a file's editing data
 /// draws to check against their drawn looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]);
 /// more keep their drawn looks.
@@ -113,20 +113,20 @@ impl CopyChecks {
     /// Take what drawing `object` with `appearance` needs, its Transform's copies included. Returns
     /// whether that was left; when it wasn't, nothing is taken.
     pub(crate) fn take(&mut self, object: &Node, appearance: &Appearance) -> bool {
-        let Some(left) = self.after(object, appearance, |pattern| pattern) else { return false };
+        let Some(left) = self.after(object, appearance, |dash| &dash.pattern) else { return false };
         *self = left;
         true
     }
 
     /// What is left once an import has drawn `object` as a file written from it holds it: with its
-    /// dash patterns as they are written ([`crate::ai_ops::dash_pattern`]). `None` when it doesn't fit.
+    /// dash patterns as they are written ([`crate::ai_ops::written_dashes`]). `None` when it doesn't fit.
     pub fn after_written(self, object: &Node) -> Option<Self> {
-        self.after(object, &object.appearance, |pattern| crate::ai_ops::dash_pattern(pattern).unwrap_or(pattern))
+        self.after(object, &object.appearance, |dash| crate::ai_ops::written_dashes(dash).unwrap_or(&dash.pattern))
     }
 
     /// What is left after drawing `object` with `appearance`, its dash patterns as `list` gives them.
     /// With no object left, its parts aren't counted.
-    fn after(self, object: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> Option<Self> {
+    fn after(self, object: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> Option<Self> {
         let objects = self.objects.checked_sub(1)?;
         let parts = painted_parts(object, appearance, list).saturating_mul(copies(appearance).saturating_add(1));
         Some(Self { objects, parts: self.parts.checked_sub(parts)? })
@@ -160,13 +160,13 @@ pub fn copies(appearance: &Appearance) -> usize {
 /// for more than any import draws: [`Shared`] has no brushes to compare it with. A compound path's
 /// subpaths are painted by its own appearance, and a group's members by theirs. Every object counts
 /// for at least 1. A dash pattern is counted as `list` gives it.
-fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> usize {
+fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> usize {
     let parts = match &n.kind {
         NodeKind::Path { path, .. } => appearance.items.iter().filter(|i| !i.paint().is_none()).fold(0usize, |all, i| {
             let painted = match i {
                 AppearanceItem::Stroke(s) if s.brush.is_some() => usize::MAX,
                 AppearanceItem::Stroke(s) => {
-                    let dashes = s.dash.as_ref().filter(|d| d.is_dashed()).map_or(0, |d| dash_entries(path, list(&d.pattern), d.align_corners));
+                    let dashes = s.dash.as_ref().filter(|d| d.is_dashed()).map_or(0, |d| dash_entries(path, list(d), d.align_corners));
                     let heads = [&s.start_arrow, &s.end_arrow].into_iter().flatten().fold(0usize, |all, head| match head {
                         Arrowhead::Custom(head) => all.saturating_add(head.path.anchor_count()),
                         _ => all,
@@ -203,11 +203,11 @@ fn dash_entries(path: &PathData, pattern: &[f64], aligned: bool) -> usize {
     repeats.saturating_add(starts).saturating_mul(pattern.len().saturating_mul(times))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "work-count"))]
 thread_local! {
     /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
-    pub(crate) static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 /// The most rows or columns of a mesh read (Make with Mesh's own limit).
 const MAX_GRID: u32 = 50;
@@ -886,6 +886,70 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
+/// Does `appearance` have a stroke with a paint, shown or hidden, whose dashes are aligned to corners
+/// and path ends? A file holds no stroke without a paint, so one of those takes no check.
+pub fn aligns_dashes(appearance: &Appearance) -> bool {
+    let aligned = |s: &StrokeLayer| !s.paint.is_none() && s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if aligned(s)))
+}
+
+/// Would type `text` of `doc`, outside threads, with a stroke that has dashes aligned to corners and
+/// path ends, open with its appearance when a file has `look` as its drawn look: its outlines as its
+/// geometry effects leave them, with its strokes as the file has them? This is the comparison
+/// [`WarpedType::settle_dashed`] makes when that file is opened, without the effects that a drawn look
+/// is written without. `None`, comparing nothing, where the reader would compare nothing either
+/// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
+pub fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
+    // Weighed without the mask, as the reader weighs it.
+    let live = bare(text);
+    let stroke = dashed_stroke(&live, &live.appearance)?;
+    Some(opens_as_look(doc, &live, look()?, Some(&stroke)))
+}
+
+/// [`dashed_type_opens_live`] for a path or compound path `object`, which is compared with its look
+/// when the file's reader comes to it, however fine its dashes are and on however many strokes. One
+/// whose Transform makes copies is compared by [`copied_alike`].
+pub fn dashed_path_opens_live(doc: &Document, object: &Node, look: Node) -> bool {
+    opens_as_look(doc, &bare(object), look, None)
+}
+
+/// `n` shown, opaque, in the Normal mode and without its opacity mask, which a file has on the object
+/// and not on its look.
+fn bare(n: &Node) -> Node {
+    let mut out = n.clone();
+    (out.visible, out.opacity, out.blend) = (true, 1.0, BlendMode::Normal);
+    if out.extras().mask.is_some() {
+        out.extras_mut().mask = None;
+    }
+    out
+}
+
+/// Does `live`, an object of `doc` that is [`bare`], draw as `drawn`, the look a file has for it,
+/// without the effects of the look ([`warped_alike`] with `weighed`, or [`copied_alike`] for an object
+/// other than type whose Transform makes copies)?
+fn opens_as_look(doc: &Document, live: &Node, mut drawn: Node, weighed: Option<&WeighedStroke>) -> bool {
+    strip_effects(&mut drawn);
+    let drawn = bare(&drawn);
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    // No object has this id: it only holds the object on a layer.
+    let layer = NodeId(u64::MAX);
+    match copies(&live.appearance) {
+        made if made > 0 && !matches!(live.kind, NodeKind::Text(_)) => copied_alike(live, &drawn, made, weighed, layer, &shared),
+        _ => warped_alike(live, &drawn, weighed, layer, &shared, &[], &mut Spent::default()),
+    }
+}
+
+/// Take the effects off `n`, off its fills and strokes and off what is in it.
+fn strip_effects(n: &mut Node) {
+    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        n.appearance.effects.clear();
+        n.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip_effects(Arc::make_mut(c));
+    }
+}
+
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
 /// scale of each with Scale Strokes & Effects on and, once an Outline Stroke has made them a shape,
 /// the smaller scale of each with Transform Objects on. Of the copies one makes, the smallest counts.
@@ -1392,7 +1456,7 @@ impl WarpedType {
         }
         let Some(stroke) = dashed_stroke(&plain, &dashed.styled.appearance) else { return false };
         self.dash_checks = self.dash_checks.saturating_sub(1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "work-count"))]
         DASH_CHECKS_MADE.set(DASH_CHECKS_MADE.get() + 1);
         let mut live = plain.clone();
         live.appearance = dashed.styled.appearance.clone();
@@ -1918,12 +1982,12 @@ pub fn last_copy_shows(object: &Node, doc: &Document) -> bool {
 }
 
 /// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
-/// ([`crate::ai_ops::dash_pattern`]).
+/// ([`crate::ai_ops::written_dashes`]).
 fn write_dashes(n: &mut Node) {
     let shorter = |i: &AppearanceItem| {
         let AppearanceItem::Stroke(s) = i else { return None };
-        let list = &s.dash.as_ref()?.pattern;
-        crate::ai_ops::dash_pattern(list).filter(|short| short.len() < list.len()).map(<[f64]>::to_vec)
+        let dash = s.dash.as_ref()?;
+        crate::ai_ops::written_dashes(dash).filter(|short| short.len() < dash.pattern.len()).map(<[f64]>::to_vec)
     };
     let lists: Vec<Option<Vec<f64>>> = n.appearance.items.iter().map(shorter).collect();
     if lists.iter().any(Option::is_some) {
@@ -2249,6 +2313,22 @@ mod tests {
         let mut read = CopyChecks::ALL;
         assert!(read.take(member, &member.appearance));
         assert_eq!(CopyChecks::ALL.after_written(&long), Some(read));
+    }
+
+    /// Dashes aligned to corners are written with their whole list, so they count and are drawn with it.
+    #[test]
+    fn an_aligned_dash_list_counts_as_long_as_it_is() {
+        let dash = vectorcraft_doc::Dash { pattern: vec![6.0, 4.0, 6.0, 4.0], offset: 0.0, align_corners: true };
+        let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+        let mut n = square_node(1, None);
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 1}), visible: true }];
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() }.into();
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(&n, &n.appearance));
+        assert_eq!(CopyChecks::ALL.after_written(&n), Some(read));
+        let mut drawn = n.clone();
+        write_dashes(&mut drawn);
+        assert_eq!(drawn.appearance, n.appearance);
     }
 
     /// The number of copies is read from a whole or a decimal number, as the effect draws it. A
