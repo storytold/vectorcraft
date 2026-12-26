@@ -23,8 +23,8 @@ use crate::GeomContext;
 use crate::distort::TransformOptions;
 use crate::geometry::Budget;
 use crate::reshape::{
-    applied_own_effects, has_own_effects_art, has_transform_art, image_alone, keep_outlined_stroke, leaf_geometry, only_path, places_no_image,
-    places_own_image, reshape_path_alone,
+    applied_own_effects, art_cost, has_own_effects_art, has_transform_art, image_alone, keep_outlined_stroke, leaf_geometry, only_path,
+    places_no_image, places_own_image, reshape_path_alone,
 };
 
 /// The hidden effect that holds a path's image map and the index of its image in [`Placement`]. No pass
@@ -164,10 +164,17 @@ pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     try_placement(evaluate).unwrap_or_else(|()| without_places(|| crate::evaluate_container(doc, n)))
 }
 
-/// Keep the work and report incomplete effects only when the placement succeeds.
+/// Keep the work and image entries and report incomplete effects only when the placement succeeds.
 fn try_placement<T>(evaluate: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
+    let entries = PLACES.with_borrow(|places| places.as_ref().map_or(0, |places| places.list.len()));
     let (attempt, incomplete) = crate::trial_effects(|| undoing_failed_work(evaluate));
-    if attempt.is_ok() && incomplete {
+    if attempt.is_err() {
+        PLACES.with_borrow_mut(|places| {
+            if let Some(places) = places {
+                places.list.truncate(entries);
+            }
+        });
+    } else if incomplete {
         crate::note_incomplete_effect();
     }
     attempt
@@ -400,8 +407,14 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
         return None;
     }
 
-    let art = applied_own_effects(doc, &stage)?;
-    let effects = art.appearance.effects.clone();
+    let mut art = applied_own_effects(doc, &stage)?;
+    let budget = Budget::EFFECTS.shared_by(maps.len());
+    let one = maps.len() == 1;
+    // Reshaping raises the budget to fit the input path.
+    if !one && !budget.fits(art_cost(&art)) {
+        return None;
+    }
+    let effects = std::mem::take(&mut art.appearance.effects);
     let mut leaf = only_path(art)?;
     // Placement maps the current outline without rebuilding live shapes.
     match &mut leaf.kind {
@@ -417,8 +430,6 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
     }
     leaf.extras_mut().image_marks = None;
     let look = Rc::new(Look { effects, items: leaf.appearance.items.clone() });
-    let budget = Budget::EFFECTS.shared_by(maps.len());
-    let one = maps.len() == 1;
     let place = |map: Affine| {
         if !keeps_places() {
             return None;
@@ -876,6 +887,31 @@ mod tests {
                 assert_near(placed(top, (30.0, 18.0)), (30.0, 18.0), "the original");
             }
         }
+    }
+
+    #[test]
+    fn a_member_past_its_shared_geometry_budget_rasterizes_the_reshaped_path() {
+        use craft_geom::{PathData, Point, SubPath};
+
+        let anchors = Budget::EFFECTS.shared_by(MAX_IMAGES).anchors + 1;
+        let side = (0..(anchors - 2)).map(|i| Point::new(10.0, 10.0 + 16.0 * i as f64 / (anchors - 3) as f64));
+        let points: Vec<_> = side.chain([Point::new(30.0, 26.0), Point::new(30.0, 10.0)]).collect();
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 25, "copies": MAX_IMAGES - 1}))];
+        let mut g = group(json!({"moveH": 5}), list, fill(), vec![]);
+        let member = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+        *member.path_data_mut().unwrap() = PathData::single(SubPath::polyline(&points, true));
+
+        let art = drawn_container(None, &g).unwrap();
+        let path = reshaped_member(&art);
+        assert_eq!(leaf_geometry(path).unwrap().0.subpaths.len(), Budget::EFFECTS.anchors / anchors);
+        drop(art);
+
+        Arc::make_mut(&mut g.children_mut().unwrap()[0]).appearance.effects[1].params["copies"] = json!(0);
+        let art = drawn_container(None, &g).unwrap();
+        let made = paths(&art);
+        let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
+        assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
+        assert_eq!(image.path_data().unwrap().anchor_count(), anchors);
     }
 
     #[test]
