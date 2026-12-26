@@ -333,6 +333,10 @@ impl Tool for FreeTransformTool {
         self.drag.is_some_and(|d| d.began)
     }
 
+    fn draws_deferred_square_box(&self) -> bool {
+        self.busy()
+    }
+
     /// The press takes the box as `shown`; its drag works on the box there is `now`.
     fn press_shown(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let out = self.pointer(shown, ev);
@@ -421,12 +425,12 @@ impl Tool for FreeTransformTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        // A box kept square to the page is the previewed selection's own bounds. While the preview is not applied
-        // (Real-time Drawing off), it is the page bounds of the box of the press where the drag has taken it.
+        // Use the measured preview bounds when the box stays square to the page.
         let applied = cx.interaction_doc.is_some_and(|began| !std::ptr::eq(began, cx.doc));
         let previewed = cx.square_box && applied && !self.drag.is_some_and(|d| matches!(d.op, Op::Corners(..)));
-        let quad = match self.quad {
-            Some(q) if !previewed => q,
+        let quad = match (cx.deferred_box, self.quad) {
+            (Some(bx), _) => bx.corners(),
+            (None, Some(q)) if !previewed => q,
             _ => match selection_box(cx) {
                 Some(bx) => bx.corners(),
                 None => return o,
@@ -838,9 +842,9 @@ mod tests {
                     t.overlays(&now).iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
                 let square = on_page.iter().all(|c| anchors.iter().any(|a| a.distance(Point::from(*c)) < 1e-9));
                 assert_eq!(square, square_box, "{label}: {anchors:?}");
-                // With Real-time Drawing off the document is still the one of the press. The bounds of a turned or
-                // slanted rectangle are those of its corners, so the box is the same.
-                let deferred = ToolContext { interaction_doc: Some(&d), ..began };
+                // A deferred preview supplies its measured box while the document stays at the press.
+                let deferred_box = if square_box { selection_box(&now) } else { None };
+                let deferred = ToolContext { interaction_doc: Some(&d), deferred_box, ..began };
                 let held: Vec<Point> =
                     t.overlays(&deferred).iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
                 assert!(

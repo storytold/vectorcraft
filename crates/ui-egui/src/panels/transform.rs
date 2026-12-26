@@ -691,6 +691,12 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
     }
 }
 
+/// The plain field of [`rotate_field`] without its edits, for measuring a row.
+pub(crate) fn rotate_field_shape(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let angle = app.selection_angle();
+    angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), Some(angle), -360.0..=f64::INFINITY, &[], None);
+}
+
 /// Rotate: the angle the selected objects keep ([`VectorcraftApp::selection_angle`]), at which their bounding box
 /// stands unless Keep Bounding Box Square to the Page is on. A new value turns the selection to it about the
 /// reference point (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field

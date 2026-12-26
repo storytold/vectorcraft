@@ -16107,6 +16107,7 @@ center of the bounds square to the page, and the Rotate and Shear dialogs send i
 `view.boundingBoxStaysSquare` (desktop app, View › Keep Bounding Box Square to the Page) turns the preference on and off and
 returns the new state. It takes no parameters and has no default shortcut. Its button is beside the flips in the
 Properties and Transform panels, and in the Control bar with the Selection and Free Transform tools while there is room.
+A narrow Properties panel has it as a check box in More Options.
 
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and

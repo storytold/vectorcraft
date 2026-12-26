@@ -33,17 +33,23 @@ fn cut_off_in_a_narrow_panel(panel: &str, lang: &str, names: &[&str]) -> Vec<Str
 fn the_flip_and_square_box_buttons_stay_whole_in_a_narrow_panel() {
     let square = "Keep Bounding Box Square to the Page";
     let rows: [(&str, &[&str]); 2] = [
-        ("properties", &["Flip Along Horizontal Axis", "Flip Along Vertical Axis", square, "More Options"]),
+        ("properties", &["Flip Along Horizontal Axis", "Flip Along Vertical Axis", "More Options"]),
         ("transform", &["Flip Horizontal", "Flip Vertical", square]),
     ];
     for (panel, names) in rows {
-        let wide = floated(app_with_rect(), panel, "en", Place::Floating(600.0), names);
-        for name in names {
-            assert!(!wide.middles(&[name]).is_empty(), "{panel}: no {name}");
-        }
-        let cut = floated(app_with_rect(), panel, "en", Place::Floating(PANEL_MIN_WIDTH), names).cut_off(&wide, names);
+        let cut = cut_off_in_a_narrow_panel(panel, "en", names);
         assert!(cut.is_empty(), "{panel}, cut off: {cut:?}");
     }
+    // A wide Properties row has the button. A narrow one has no room for it, and More Options has a check box.
+    let mut panel = Panel::new(app_with_rect(), properties::show);
+    panel.room(egui::vec2(2.0 * PANEL_MIN_WIDTH, ROOM.y)).frame();
+    assert!(panel.shows(square));
+    panel.room(egui::vec2(0.8 * PANEL_MIN_WIDTH, ROOM.y)).frame();
+    assert!(!panel.shows(square));
+    panel.click("More Options");
+    panel.frame();
+    panel.click(square);
+    assert!(panel.app().session.prefs.bounding_box_stays_square);
 }
 
 #[test]

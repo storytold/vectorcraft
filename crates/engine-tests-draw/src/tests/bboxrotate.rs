@@ -2977,6 +2977,44 @@ fn the_transform_tools_follow_a_box_kept_square() {
     }
 }
 
+/// With the box kept square to the page and Real-time Drawing off, a Free Transform rotation draws the box
+/// that the selection has after the release.
+#[test]
+fn a_deferred_free_transform_rotation_draws_the_committed_page_bounds() {
+    use craft_geom::Shape;
+    use vectorcraft_tools::{Overlay, xform::BLUE};
+
+    let mut s = session();
+    let a = turned_rect(&mut s);
+    keep_square(&mut s, true);
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("freeTransform", v).unwrap();
+    let b = page_bounds(&s);
+    let from = Point::new(b.x1 + 8.0, b.y1 + 8.0);
+    let to = Point::new(b.center().x, from.y);
+    let ev = |kind, p: Point| PointerEvent::new(kind, p.x, p.y).with_mods(Mods { shift: true, ..Mods::default() });
+    s.pointer(&ev(PointerKind::Down, from), v).unwrap();
+    s.pointer(&ev(PointerKind::Drag, to), v).unwrap();
+    let boxes: Vec<_> = s
+        .overlays(v)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Path { path, color: BLUE, dashed: false, .. } => Some(path.bounding_box()),
+            _ => None,
+        })
+        .collect();
+    let [shown] = boxes.as_slice() else { panic!("expected one transform box, got {boxes:?}") };
+    assert!(near(angle(&s, a), 45.0));
+    s.pointer(&ev(PointerKind::Up, to), v).unwrap();
+    assert!(near(angle(&s, a), 0.0));
+    let committed = page_bounds(&s);
+    assert!(
+        near(shown.x0, committed.x0) && near(shown.y0, committed.y0) && near(shown.x1, committed.x1) && near(shown.y1, committed.y1),
+        "preview {shown:?}, committed {committed:?}"
+    );
+}
+
 /// `pivot: "page"` turns and shears about the center of the bounds square to the page, which is not
 /// that of the turned box of a triangle, and the journal keeps it for a replay. Another pivot is an
 /// error.

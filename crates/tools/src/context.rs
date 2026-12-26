@@ -336,6 +336,8 @@ pub struct ToolContext<'a> {
     /// of the tools that follow it are square to the page, also for objects that keep an angle
     /// after a rotation ([`vectorcraft_doc::Node::bbox_angle`]).
     pub square_box: bool,
+    /// The selection box measured from the pending preview for the tool's overlays.
+    pub deferred_box: Option<vectorcraft_doc::OrientedBox>,
     /// The session's memo of the selection tools' measurements for the document as it is
     /// ([`select::PreviewMemo`]); without one they measure on every call.
     pub preview_memo: Option<&'a select::PreviewMemo>,
