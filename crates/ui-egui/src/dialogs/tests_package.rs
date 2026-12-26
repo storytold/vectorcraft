@@ -1091,6 +1091,7 @@ fn a_request_that_approves_files_beside_the_document_is_asked_about_a_changed_fi
     app.saves.hold_answers = true;
     let asked = crate::file_asks::as_automated(&mut app, true, reply).unwrap();
     assert_eq!(asked["pending"], "checkingFile");
+    close_all(&app);
     reach_files_question(&mut app);
     assert!(confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
 
