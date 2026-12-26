@@ -671,6 +671,16 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   composed options again; explicit options win in both synchronous and background opens.
   `opening::tests::synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides`
   exercises both paths with a generated embedded font and checks rendered font ownership (#9286).
+- The library tests of `vectorcraft-engine` that use only its public API are in four crates:
+  `crates/engine-tests-draw` (paths, shapes, tools, transforms, snapping, blends, repeats and
+  perspective), `-paint` (color, strokes, brushes, symbols, styles, effects and Expand), `-files`
+  (opening, saving, placing, exporting, links, color management, print and type) and `-session`
+  (commands in general, selection, layers, history, preferences, libraries, plug-ins and scripts).
+  Add a new test to the crate of its area. A test that needs a private item of the engine, or a
+  counter that only the engine's test build has, goes in `crates/engine/src/tests`. Helpers that more
+  than one of the four crates uses are in `crates/engine-test-support`. After a change to the engine,
+  run its own tests and those of the four crates; `cargo nextest run -p vectorcraft-engine-tests-draw`
+  runs one of them.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
