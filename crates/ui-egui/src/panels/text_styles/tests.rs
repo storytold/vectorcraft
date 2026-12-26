@@ -862,6 +862,41 @@ fn selection_tool_styles_reach_every_frame_of_the_story() {
     }
 }
 
+/// After Select All in an empty threaded story, a click on a character style sets it on every frame. At a caret in the
+/// same empty frame a click sets nothing.
+#[test]
+fn clicking_a_character_style_after_select_all_sets_an_empty_story() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+    for name in ["Body", "Caption"] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"size": 26}})).unwrap();
+    }
+    let area = json!({"x": 10, "y": 10, "text": "Text", "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    super::super::character::text_key(&mut app, vectorcraft_tools::ToolKey::Delete, vectorcraft_tools::Mods::default());
+    end_typing(&mut app);
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, 0)), "the edited frame is empty");
+    let names = |app: &VectorcraftApp| [a, b].map(|id| frame_style_names(app, Kind::Char, id));
+
+    let mut panel = Panel::new(app, |app, ui| show(app, ui, Kind::Char));
+    panel.click("Body");
+    let body = [vec![Some("Body".to_string())], vec![Some("Body".to_string())]];
+    assert_eq!(names(&panel.app()), body, "every frame takes the style");
+
+    panel.app().session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    panel.frame();
+    panel.click("Caption");
+    assert_eq!(names(&panel.app()), body, "a click at a caret sets nothing");
+}
+
 /// The panel menus' Load Character Styles… (Load Paragraph Styles…) add that kind of style from
 /// the picked document, and Load All Styles… adds both kinds, each in one undo step. A cancelled pick
 /// loads nothing.

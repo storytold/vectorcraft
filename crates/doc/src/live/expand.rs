@@ -137,6 +137,10 @@ pub struct Hooks<'a> {
     /// that is disabled or masks such an object. What it
     /// returns is dropped once that art is evaluated.
     pub enter_hidden: Option<EnterHiddenHook<'a>>,
+    /// The anchors of art that a repeat or blend is about to copy, for a caller that evaluates more
+    /// than the live objects in the copies, such as the symbol instances. Without this hook, the live
+    /// objects alone are evaluated to count them ([`copy_anchors`]).
+    pub copy_anchors: Option<&'a dyn Fn(&Node) -> usize>,
 }
 
 impl Hooks<'_> {
@@ -1186,7 +1190,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 counted = Some(blend);
             }
             let placing = PlacementBudget::active().then_some(PlacementBudget::reserve as fn(usize) -> bool);
-            crate::blend::blend_expand_with(children, spec, counted, placing).unwrap_or_default()
+            // All steps together are counted within one budget.
+            let left = Cell::new(countable());
+            crate::blend::blend_expand_measured(children, spec, counted, placing, &|step| copy_anchors(step, hooks, &left)).unwrap_or_default()
         }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => {
@@ -1199,12 +1205,11 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             mesh_quad_nodes(m, SUBDIVISION)
         }
         NodeKind::Repeat(r) => {
-            let mut art = if hooks.reserve.is_none() && !PlacementBudget::active() {
-                r.expand(hooks.symbols)
-            } else {
-                // Both budgets are charged for every copy before any source art is cloned.
-                r.expand_bounded(hooks.symbols, false, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default()
-            };
+            // Both budgets are charged for every copy before any is made.
+            let charge = |cost| reserve(cost) && PlacementBudget::reserve(cost);
+            let bounded = hooks.reserve.is_some() || PlacementBudget::active();
+            let left = Cell::new(countable());
+            let mut art = r.expand_measured(hooks.symbols, &|n| copy_anchors(n, hooks, &left), if bounded { Some(&charge) } else { None });
             // The group carrying the boundary's distortion effects takes the Repeater's id, which
             // seeds Random in a Transform effect, as it does once Expand makes it the Repeater.
             if r.distorted()
@@ -1236,6 +1241,39 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         }
         _ => vec![n.clone()],
     }
+}
+
+/// The most objects that may be evaluated to count the anchors of the copies of one live object
+/// ([`copy_anchors`]): what the running budgets have left, as they would refuse copies of more.
+fn countable() -> usize {
+    let left = GENERATED_LEFT.get().unwrap_or(MAX_GENERATED);
+    if PlacementBudget::active() { left.min(PlacementBudget::left()) } else { left }
+}
+
+/// The anchors that a copy of `n` holds once the live objects in it are evaluated: type in an
+/// envelope, a placed document and a gradient mesh hold none before. The copies that the live objects
+/// in it make are left out, as they take room when they are made ([`super::with_copy_room`]).
+/// Evaluating `n` to count them spends none of the budgets of the art itself, but the objects that
+/// `left` still allows. Art that passes them has no room.
+fn copy_anchors(n: &Node, hooks: Hooks, left: &Cell<usize>) -> usize {
+    let none = std::collections::HashSet::new();
+    if hooks.copy_anchors.is_none() && !subtree_has_drawn_live(n) {
+        return super::drawn_anchors(n, &none);
+    }
+    let count = || match hooks.copy_anchors {
+        Some(count) => count(n),
+        None => super::drawn_anchors(&expand_deep_hooks(n, Hooks { reserve: None, live_member: None, ..hooks }), &none),
+    };
+    let refusals = generation_refusals();
+    let anchors = super::without_copies(|| {
+        without_second_charge(refusals, || {
+            let outer = GENERATED_LEFT.replace(Some(left.get()));
+            let anchors = count();
+            left.set(GENERATED_LEFT.replace(outer).unwrap_or(0));
+            anchors
+        })
+    });
+    if generation_refusals() == refusals { anchors } else { usize::MAX }
 }
 
 /// Reserve all key copies and bound the size of each interpolated step, `steps` of them between
@@ -1335,11 +1373,12 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 
 /// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
 /// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
-/// thread keeps its own budgets and its count of refusals.
+/// thread keeps its own budgets and its count of refusals, and its room for copies
+/// ([`super::with_copy_room`]) neither limits the measured art nor is taken by it.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
     let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
     let budget = PlacementBudget::enter(limit, true);
-    let art = expand_deep(n, outline);
+    let art = super::without_copy_room(|| expand_deep(n, outline));
     let over = PlacementBudget::refused();
     drop(budget);
     GENERATED_LEFT.set(left);
@@ -1457,6 +1496,27 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
         g.extras_mut().graph_design_art = true;
     }
     g
+}
+
+/// Blend `n` as a plain group of its keys and steps that draws as `n` does, with its id, look and
+/// extras. `charge` takes the objects it makes; `None` when it refuses them. The blend then stays
+/// live and is charged when it is drawn, so the limits running here get back what they took for it,
+/// unless the placement limit has refused art.
+pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+    let (repeaters, placement) = (RepeaterCharges::now(), PLACEMENT_BUDGET.get());
+    let art = expand_live_hooks(n, Hooks { reserve: Some(charge), ..Default::default() });
+    if art.is_empty() {
+        if !PlacementBudget::refused() {
+            repeaters.take_back();
+            PLACEMENT_BUDGET.set(placement);
+        }
+        return None;
+    }
+    let mut g = expanded_group_with_children(n, art);
+    g.extras = n.extras.clone();
+    g.bbox_angle = n.bbox_angle;
+    g.take_effects_as_group(n);
+    Some(g)
 }
 
 /// Recursively replace every live object in `n` by plain geometry (for exporters).
@@ -1946,6 +2006,24 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
+/// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
+/// the work of distorted Repeaters ([`with_distorted_repeater_work`]) and the room for copies
+/// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
+/// evaluation has what it had.
+pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get());
+    let copies = super::copies::CopyRoom::now();
+    let out = attempt();
+    if out.is_err() {
+        PLACEMENT_BUDGET.set(before.0);
+        GENERATED_LEFT.set(before.1);
+        GENERATION_REFUSALS.set(before.2);
+        REPEATER_WORK.set(before.3);
+        copies.put_back();
+    }
+    out
+}
+
 /// Can the placement running here still reserve `count` nodes ([`reserve_placement_work`])? Nothing is
 /// reserved while it can; asking for more than it has left refuses the placement.
 pub fn fits_placement_work(count: usize) -> bool {
@@ -1991,7 +2069,13 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
 /// that effects make on the way, those that a later effect takes away again included? The others
 /// take the objects of the result.
 pub fn counts_work() -> bool {
-    PLACEMENT_BUDGET.get().is_some_and(|limit| limit.work)
+    work_left().is_some()
+}
+
+/// How many objects the placement limit running here has left, when it limits the work
+/// ([`counts_work`]).
+pub fn work_left() -> Option<usize> {
+    PLACEMENT_BUDGET.get().filter(|limit| limit.work).map(|limit| limit.left)
 }
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
@@ -2004,6 +2088,14 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
 /// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
 pub fn has_work_room(count: usize) -> bool {
     !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
+}
+
+/// The objects that the placement limit running here still takes, `usize::MAX` when none runs.
+pub(crate) fn placement_left() -> usize {
+    if !PlacementBudget::active() {
+        return usize::MAX;
+    }
+    if PlacementBudget::refused() { 0 } else { PlacementBudget::left() }
 }
 
 /// While it lives, a live object is being made whose finished art is charged afterwards, so what is
@@ -2387,6 +2479,21 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// An attempt that ends in `Err` gives back the objects it charged and its refusals; one that ends in
+    /// `Ok` does not.
+    #[test]
+    fn failed_work_gives_back_what_it_charged() {
+        let refusals = generation_refusals();
+        with_generation_budget(10, || {
+            let failed = undoing_failed_work(|| if charge_generated(8) && !charge_generated(8) { Err(()) } else { Ok(()) });
+            assert_eq!(failed, Err(()));
+            assert_eq!(generation_refusals(), refusals);
+            assert_eq!(undoing_failed_work(|| if charge_generated(8) { Ok(()) } else { Err(()) }), Ok(()), "all ten were given back");
+            assert!(!charge_generated(8), "two are left");
+        });
+        assert_eq!(generation_refusals(), refusals.wrapping_add(1));
     }
 
     /// The live member hook gets the visible live objects below the evaluated object: not that
