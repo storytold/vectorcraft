@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
@@ -209,22 +210,14 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
         ..WebExport::default()
     };
-    let (name, artboards, slices) = {
+    let (name, artboards) = {
         let st = app.session.active().ok_or("no document")?;
-        let slices: Vec<WebSlice> = st
-            .doc
-            .slice_layout()
-            .iter()
-            .map(|a| {
-                let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
-                WebSlice::new(a.number as u32, rect)
-            })
-            .collect();
-        (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), slices)
+        (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     };
     // The dialog sizes the output against the image at 100%.
     let natural = WebSettings { width: None, height: None, percent: None, ..s.clone() };
-    let (size, original) = match render_for(app, &natural) {
+    let (render, slices) = opening(app, &natural);
+    let (size, original) = match render {
         Ok((key, r)) => {
             let texture = original_texture(&ctx, &key, &r);
             app.web_export.original = Some(texture);
@@ -259,6 +252,24 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     host.with(|h| h.open(dialog));
     Ok(Value::Null)
+}
+
+/// The image for `natural` and the document's slices, as the dialog opens with them. The slices are
+/// laid out after the image is drawn: drawing reads the placed files not read yet, whose brush art
+/// can move the slices that Save cuts. Like the image, they are those of the document laid out in the
+/// fonts now ([`vectorcraft_engine::Session::with_layout_now`]).
+fn opening(app: &mut VectorcraftApp, natural: &WebSettings) -> (Rendered, Vec<WebSlice>) {
+    let render = render_for(app, natural);
+    let areas =
+        app.session.with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::slice_layout(&st.doc)).unwrap_or_default());
+    let slices = areas
+        .iter()
+        .map(|a| {
+            let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
+            WebSlice::new(a.number as u32, rect)
+        })
+        .collect();
+    (render, slices)
 }
 
 /// The remembered settings (the defaults when none are remembered) on the document's active
@@ -393,12 +404,12 @@ fn temp_folder() -> Result<String, String> {
     preview_folders::temp_folder_under(preview_folders::ROOT)
 }
 
-/// What the rendering for `s` depends on: the active document, its revision, `look` and the settings
-/// that change the image's pixels.
+/// What the rendering for `s` depends on: the active document, its revision, `look`, the settings that
+/// change the image's pixels and the fonts now, while the document can't be laid out in them.
 fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{look:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}",
+        "{}:{}:{look:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -408,7 +419,8 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         s.clip_to_artboard,
         s.artboard,
         s.include_artboard_fill,
-        (!s.clip_to_artboard).then_some(s.slices)
+        (!s.clip_to_artboard).then_some(s.slices),
+        app.session.fonts_not_laid_out_in()
     ))
 }
 
@@ -418,24 +430,35 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision, selected objects, slices and [`Look`] for an Optimize to File
-/// Size result. The selection decides the slices Save writes with `slices: selected` and the slice
-/// Current Slice measures, and a selection made on the canvas or with the Slice Selection tool
-/// leaves the revision as it is.
+/// The active document, its revision, selected objects, slices, [`Look`] and the fonts now, while it
+/// can't be laid out in them, for an Optimize to File Size result. The selection decides the slices
+/// Save writes with `slices: selected` and the slice Current Slice measures, and a selection made on
+/// the canvas or with the Slice Selection tool leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
-    app.session
-        .active()
-        .map_or_else(String::new, |st| format!("{}:{}:{:?}:{:?}:{:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices))
+    let fonts = app.session.fonts_not_laid_out_in();
+    app.session.active().map_or_else(String::new, |st| {
+        format!("{}:{}:{:?}:{:?}:{:?}:{fonts:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices)
+    })
 }
+
+/// A rendering with its [`render_key`], or why there is none.
+type Rendered = Result<(String, Arc<WebRender>), String>;
 
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
-fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
+fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Rendered {
     let look = Look::of(app);
     let key = render_key(app, s, look).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
-        let st = app.session.active().ok_or("no document")?;
-        let render = with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
+        let render = app.session.with_layout_now(|session| {
+            let st = session.active().ok_or("no document")?;
+            let draw = || with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
+            let reads = reads_revision();
+            let render = draw();
+            // Drawing reads the placed files not read yet, and their brush art can widen an image of the
+            // art's size: it is drawn again at the size Save gives it.
+            if !s.clip_to_artboard && reads_revision() != reads { draw() } else { render }
+        });
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
     }

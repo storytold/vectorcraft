@@ -1,0 +1,316 @@
+//! The character styles of the text document (`/0 /5`), as the reader's `Texts::character_style` and
+//! `Texts::character_style_defs` read them: [`Sheets`] whose attributes are in key 6, as a
+//! character run's are.
+
+use craft_geom::Point;
+use serde_json::{Map, Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
+
+use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource};
+use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
+use crate::import::NORMAL_CHAR_STYLE;
+
+/// What the text document leaves out of the document's character styles.
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+
+/// The key of a character style's attributes in its sheet.
+const ATTRIBUTES: u32 = 6;
+
+/// The character styles of a document as the text document's sheets.
+pub(super) struct CharSheets {
+    pub(super) sheets: Sheets,
+    /// The document has a Normal style that isn't the app's.
+    own_normal: bool,
+}
+
+impl Default for CharSheets {
+    fn default() -> Self {
+        Self { sheets: normal(normal_attributes(), false), own_normal: false }
+    }
+}
+
+impl CharSheets {
+    /// Whether the document has character styles of its own: a named one, or a Normal that isn't
+    /// the app's.
+    pub(super) fn any(&self) -> bool {
+        self.sheets.any() || self.own_normal
+    }
+
+    /// The sheet a run in the style named `style` names, and those of its attributes `features` the
+    /// run keeps: the ones that differ from its style's, or all of them for a run in no style that
+    /// is written. An attribute that `features` leaves out as it is without a key ([`unset`]) is
+    /// written where the run's sheet, Normal's for a run in no style, sets another value.
+    pub(super) fn run(&self, style: Option<&str>, features: V) -> (V, usize) {
+        let place = self.sheets.place(style);
+        let at = place.unwrap_or(0);
+        let V::Dict(mut d) = features else { return (features, at) };
+        d.extend(unset(&d).into_iter().filter(|(k, v)| self.sheets.sets(at, *k) && !self.sheets.gives(at, *k, v)));
+        d.sort_by_key(|(k, _)| *k);
+        if place.is_some() {
+            d.retain(|(k, v)| !self.sheets.gives(at, *k, v));
+        }
+        (dict(d), at)
+    }
+
+    /// The sheets as the resources of the text document. A named one gives no sheet it is based on:
+    /// type in it takes Normal's attributes for those it doesn't set all the same.
+    pub(super) fn resources(&self) -> Vec<V> {
+        self.sheets.resources(ATTRIBUTES, None)
+    }
+}
+
+impl TextDoc {
+    /// Write type in the character styles of `doc`, their lengths in the units of the canvas
+    /// ([`StyleScales`]). Called before any type is written, once the swatch links of the styles'
+    /// colors are looked at ([`in_styles`]).
+    pub(in crate::ai_editing) fn set_char_styles(&mut self, doc: &Document) {
+        let defs = &doc.char_styles;
+        // The app's Normal size and stroke weight, in the units of the canvas.
+        let mut start = normal_attributes();
+        for (_, v) in start.iter_mut().filter(|(k, _)| matches!(k, 1 | 63)) {
+            if let V::Small(r) = v {
+                *r /= self.canvas_scale;
+            }
+        }
+        if defs.is_empty() {
+            self.char_sheets.sheets = normal(start, false);
+            return;
+        }
+        let scales = StyleScales::of(doc, self.canvas_scale, true);
+        let mut normals = defs.iter().filter(|d| d.name == NORMAL_CHAR_STYLE);
+        let given = normals.next();
+        let base = CharStyle::default();
+        let fonts = self.fonts.len();
+        let (mut style, mut own, mut held) =
+            given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
+        // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
+        held &= !style.standard_vertical_roman;
+        // The font new type starts in is the first, whichever Normal has.
+        self.font(&style);
+        if !self.style_room(&resource(NORMAL_CHAR_STYLE, &over(&start, &own), ATTRIBUTES, None), fonts) {
+            // Without room for Normal's font, Normal is the app's.
+            (style, own, held) = (base.clone(), vec![], false);
+            self.font(&style);
+            self.style_room(&resource(NORMAL_CHAR_STYLE, &start, ATTRIBUTES, None), fonts);
+        }
+        let mut sheets = normal(over(&start, &own), !held || normals.next().is_some());
+        sheets.add(defs.iter().filter(|d| d.name != NORMAL_CHAR_STYLE), |d| {
+            let fonts = self.fonts.len();
+            let (_, own, held) = self.char_defined(&style, &d.attrs, scales.scale(&d.name));
+            self.style_room(&resource(&d.name, &own, ATTRIBUTES, None), fonts).then_some((own, held))
+        });
+        self.char_sheets = CharSheets { sheets, own_normal: style != base };
+    }
+
+    /// Whether the document's character styles have something the text document leaves out
+    /// ([`CHARACTER_STYLES`]).
+    pub(in crate::ai_editing) fn loses_char_styles(&self) -> bool {
+        self.char_sheets.sheets.lost
+    }
+
+    /// The character attributes of a style that sets `attrs` over `base` as the text document holds
+    /// them, those it sets as its sheet writes them at `scale`, and whether it holds all of them. A
+    /// style with a size, scale or other number the reader doesn't read sets nothing. An attribute
+    /// whose value can't be read, and a gradient or pattern, isn't set.
+    fn char_defined(&mut self, base: &CharStyle, attrs: &Map<String, Value>, scale: f64) -> (CharStyle, Attributes, bool) {
+        let mut attrs = attrs.clone();
+        let (mut style, mut held) = read(base, &attrs);
+        if !held {
+            attrs.retain(|k, v| read(base, &Map::from_iter([(k.clone(), v.clone())])).1);
+        }
+        held = held && all_known(&attrs);
+        // Another font than `base`'s has none of its versions or Variable Font settings.
+        if (&style.font_family, &style.font_style) != (&base.font_family, &base.font_style) {
+            if !attrs.contains_key("font_version") {
+                style.font_version = None;
+            }
+            if !attrs.contains_key("font_postscript") {
+                style.font_postscript = None;
+            }
+            if !attrs.contains_key("fontAxes") {
+                style.font_axes.clear();
+            }
+        }
+        if !plain(&style.fill) {
+            attrs.remove("fill");
+            (style.fill, held) = (base.fill.clone(), false);
+        }
+        if !plain(&style.stroke) {
+            attrs.remove("stroke");
+            (style.stroke, held) = (base.stroke.clone(), false);
+        }
+        if !within_reader(&in_style(style.clone()), scale) {
+            return (base.clone(), vec![], false);
+        }
+        // A color linked to a swatch is held without its link unless an art style holds that, and a
+        // Lab color without one is written as RGB.
+        let mut color = |p: &Paint| match p {
+            Paint::Solid { color, .. } if link_key(p).is_none_or(|k| !matches!(self.links.get(&k), Some(Some(_)))) => {
+                held &= !matches!(color, Color::Lab { .. });
+                Paint::solid(*color)
+            }
+            other => other.clone(),
+        };
+        let paints = [color(&style.fill), color(&style.stroke)];
+        // The reader gives a stroke's attributes only with the stroke. Without one they draw
+        // nothing, but a style that sets them gives them to type it doesn't take the stroke from. A
+        // weight beside a stroke turned off says nothing: files give 0.
+        if style.stroke.is_none() {
+            let unstroked = CharStyle::default();
+            for name in STROKE {
+                let Some(v) = attrs.remove(name) else { continue };
+                let said = name != "stroke_width" || !attrs.contains_key("stroke");
+                held &= !said || read(&unstroked, &Map::from_iter([(name.to_string(), v)])).0 == unstroked;
+            }
+        }
+        let mut kept = held_char(&style, paints, None, self.scripts);
+        // Key 12 holds one of the two: All Caps is read back without the small capitals.
+        kept.small_caps = kept.small_caps.filter(|_| !kept.all_caps);
+        // One of these the text document has no value for is left out, and type in the style follows
+        // Normal's. One the style doesn't set gives way to the one it does that shares its key.
+        let differs = [
+            ("kerning", kept.kerning != style.kerning),
+            ("opticalKerning", kept.optical_kerning != style.optical_kerning || kept.kerning != style.kerning),
+            ("small_caps", kept.small_caps != style.small_caps),
+            ("position", kept.position != style.position),
+            ("standardVerticalRoman", kept.standard_vertical_roman != style.standard_vertical_roman),
+            ("akiLeft", kept.aki_left != style.aki_left),
+            ("akiRight", kept.aki_right != style.aki_right),
+            ("stroke_miter_limit", !style.stroke.is_none() && kept.stroke_miter_limit != style.stroke_miter_limit),
+        ];
+        let set = attrs.len();
+        attrs.retain(|k, _| !differs.contains(&(k.as_str(), true)));
+        let sets_font = attrs.keys().any(|k| FONT.contains(&k.as_str()));
+        let rest = CharStyle {
+            kerning: kept.kerning,
+            optical_kerning: kept.optical_kerning,
+            small_caps: kept.small_caps,
+            position: kept.position,
+            standard_vertical_roman: kept.standard_vertical_roman,
+            aki_left: kept.aki_left,
+            aki_right: kept.aki_right,
+            stroke_miter_limit: kept.stroke_miter_limit,
+            ..drawn(style.clone())
+        };
+        held &= attrs.len() == set && kept == rest && (!sets_font || self.resolved.kept(&style));
+        // The font record holds Variable Font settings, as a run's does. The reader takes none from
+        // it, so they count as lost above, but a style over this one writes its font with them.
+        kept.font_axes = style.font_axes.clone();
+        let V::Dict(mut own) = self.char_features(&kept, scale) else { return (kept, vec![], false) };
+        own.extend(unset(&own));
+        own.retain(|(k, _)| sets(&attrs, *k));
+        own.sort_by_key(|(k, _)| *k);
+        // A style that adds a stroke to Normal's type gives it the weight Normal has for one.
+        (CharStyle { stroke_width: style.stroke_width, ..kept }, own, held)
+    }
+}
+
+/// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
+/// leaves out of them, at the values type without their keys has: upright (10), the font's own
+/// kerning (11), no aki added (49, 50) and Overprint Stroke off (60). Overprint is one of them only
+/// with a stroke, as the reader takes none without.
+fn unset(features: &[(u32, V)]) -> Attributes {
+    let stroked = features.iter().any(|(k, v)| *k == 57 && matches!(v, V::Bool(true)));
+    [(10, V::Small(0.0)), (11, V::Int(1)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
+        .into_iter()
+        .filter(|(k, _)| (*k != 60 || stroked) && !features.iter().any(|(f, _)| f == k))
+        .collect()
+}
+
+/// Can a style's sheet hold paint `p`: a solid color or none? A pattern is placed in the document by
+/// the type it paints, and a style has no place of its own (the reader takes none from a sheet).
+fn plain(p: &Paint) -> bool {
+    matches!(p, Paint::Solid { .. } | Paint::None)
+}
+
+/// A type object with a run in each of the styles `defs`: the colors whose swatch links are looked
+/// at for them. Paint a sheet doesn't hold ([`plain`]) is left out, so that no pattern is defined for it.
+pub(in crate::ai_editing) fn in_styles(defs: &[TextStyleDef]) -> TextObject {
+    let run = |d: &TextStyleDef| {
+        let mut style = read(&CharStyle::default(), &d.attrs).0;
+        for p in [&mut style.fill, &mut style.stroke] {
+            if !plain(p) {
+                *p = Paint::None;
+            }
+        }
+        TextRun::new(" ", style)
+    };
+    let mut t = in_style(CharStyle::default());
+    t.runs = defs.iter().map(run).collect();
+    t
+}
+
+fn in_style(style: CharStyle) -> TextObject {
+    TextObject::point(Point::ZERO, " ", style)
+}
+
+/// The style `attrs` over `base`, and whether every attribute of it can be read.
+fn read(base: &CharStyle, attrs: &Map<String, Value>) -> (CharStyle, bool) {
+    match serde_json::to_value(base) {
+        Ok(Value::Object(all)) => overlaid(base, &all, attrs, |v| serde_json::from_value(v).ok()),
+        _ => (base.clone(), false),
+    }
+}
+
+/// Whether every one of `attrs` is an attribute characters have. Reading passes over a name it
+/// doesn't know whatever its value, and no attribute can be read from lists in lists.
+fn all_known(attrs: &Map<String, Value>) -> bool {
+    let Ok(Value::Object(all)) = serde_json::to_value(CharStyle::default()) else { return false };
+    attrs.keys().filter(|k| !all.contains_key(*k)).all(|k| {
+        let mut unreadable = all.clone();
+        unreadable.insert(k.clone(), json!([[[]]]));
+        serde_json::from_value::<CharStyle>(Value::Object(unreadable)).is_err()
+    })
+}
+
+/// The Normal style's sheet, whose type has the attributes it writes.
+fn normal(attributes: Attributes, lost: bool) -> Sheets {
+    Sheets::normal(NORMAL_CHAR_STYLE, attributes.iter().map(copy).collect(), attributes, lost)
+}
+
+/// The attributes stories start from, which the app's Normal style has.
+fn normal_attributes() -> Attributes {
+    match TextDoc::normal_char() {
+        V::Dict(d) => d,
+        _ => vec![],
+    }
+}
+
+/// The attributes that make up a style's font.
+const FONT: [&str; 5] = ["font_family", "font_style", "font_version", "font_postscript", "fontAxes"];
+
+/// The attributes of a stroke that type without one has none of.
+const STROKE: [&str; 5] = ["stroke_width", "stroke_cap", "stroke_join", "stroke_miter_limit", "overprint_stroke"];
+
+/// Does a style that sets the attributes `attrs` write the text document's attribute `key`? Only
+/// those the reader's catalog takes from a sheet are written: type in the style writes the others
+/// itself.
+fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
+    let names: &[&str] = match key {
+        0 => &FONT,
+        1 => &["size"],
+        4 | 5 => &["leading"],
+        6 => &["h_scale"],
+        7 => &["v_scale"],
+        8 => &["tracking"],
+        9 => &["baseline_shift"],
+        10 => &["rotation"],
+        11 => &["kerning", "opticalKerning"],
+        12 => &["all_caps", "small_caps"],
+        13 => &["position"],
+        35 => &["tateChuYoko", "standardVerticalRoman"],
+        49 => &["akiLeft"],
+        50 => &["akiRight"],
+        53 | 56 => &["fill"],
+        54 | 57 => &["stroke"],
+        60 => &["overprint_stroke"],
+        61 => &["stroke_cap"],
+        62 => &["stroke_join"],
+        63 => &["stroke", "stroke_width"],
+        64 => &["stroke_miter_limit"],
+        _ => return false,
+    };
+    names.iter().any(|n| attrs.contains_key(*n))
+}

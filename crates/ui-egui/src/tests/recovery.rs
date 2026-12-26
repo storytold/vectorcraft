@@ -711,6 +711,89 @@ fn a_resumed_tab_writes_again_the_copies_another_tab_discarded() {
     assert_eq!(a.ui.status, "Saved recovery data for Untitled-1");
 }
 
+/// A heartbeat that finds a copy gone while none can be made (a plug-in run holds the documents)
+/// has it written once one can.
+#[test]
+fn a_copy_found_gone_while_copies_wait_is_written_again_afterward() {
+    use vectorcraft_plugins::wat as tpl;
+    const FILTER: &str = "test.ui.recovery.filter";
+    let store = Arc::new(MemoryStore::without_locks());
+    let mut app = app_with(&store, Services::default());
+    app.session.allow_plugin_grants_from_requests();
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(r#"{{"id":"{FILTER}","name":"Test","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    app.session.prefs.autosave_recovery = false;
+    app.run("file.recovery.save", json!({})).unwrap();
+    recovery::frame(&mut app, 0.0);
+    store.set_now(1_000_000 + 400);
+    let mut other = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
+    other.run("file.recovery.discard", json!({})).unwrap();
+    store.set_now(1_000_000 + 410);
+    vectorcraft_engine::cmd::plugin::FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": FILTER})).unwrap();
+    recovery::frame(&mut app, 410.0);
+    assert_eq!(copies(&store), 0, "the run holds the documents");
+    app.session.end_plugin_calls();
+    recovery::frame(&mut app, 411.0);
+    assert_eq!(copies(&store), 1);
+    vectorcraft_plugins::registry::remove(FILTER);
+}
+
+/// A copy found gone while its document is still being written is written again once that ends, not
+/// left to the next round.
+#[test]
+fn a_copy_found_gone_while_its_document_is_written_is_written_again_afterward() {
+    let store = Arc::new(MemoryStore::without_locks());
+    let mut app = app_with(&store, on_the_worker());
+    app.session.prefs.autosave_recovery = false;
+    app.run("file.recovery.save", json!({})).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1);
+    recovery::frame(&mut app, 0.0);
+    store.set_now(1_000_000 + 400);
+    let mut other = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
+    other.run("file.recovery.discard", json!({})).unwrap();
+    store.set_now(1_000_000 + 410);
+    let uid = app.session.active().unwrap().uid;
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = move |_: background::Writer| wait.recv().map_err(|e| e.to_string());
+    background::run(&mut app, true, String::new(), Some(uid), work, |_, r| r).unwrap();
+    recovery::frame(&mut app, 410.0);
+    assert_eq!(app.background.jobs.len(), 1, "the document is still being written");
+    release.send(json!(null)).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 0);
+    recovery::frame(&mut app, 411.0);
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1, "the copy found gone is written once the document can be");
+}
+
+/// A document left out of a round for its fonts that is being written when the next round is due is
+/// copied once that ends, not left to the round after.
+#[test]
+fn a_document_left_out_of_a_round_and_written_during_the_next_is_copied_afterward() {
+    let store = Arc::new(MemoryStore::default());
+    let mut app = app_with(&store, on_the_worker());
+    app.session.prefs.autosave_interval = 2;
+    recovery::frame(&mut app, 0.0);
+    let uid = app.session.active().unwrap().uid;
+    app.recovery.left_out = vec![uid];
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = move |_: background::Writer| wait.recv().map_err(|e| e.to_string());
+    background::run(&mut app, true, String::new(), Some(uid), work, |_, r| r).unwrap();
+    recovery::frame(&mut app, 120.0);
+    assert_eq!(app.background.jobs.len(), 1, "the document is still being written");
+    assert_eq!(app.recovery.left_out, [uid]);
+    release.send(json!(null)).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 0);
+    recovery::frame(&mut app, 121.0);
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1, "copied before the next round");
+    assert!(app.recovery.left_out.is_empty());
+}
+
 /// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only
 /// draft is not a destructive choice, including for automation and in a mixed recovery queue.
 #[test]

@@ -274,6 +274,35 @@ fn a_freeform_gradient_in_a_stretched_tile_keeps_the_resolution_of_the_page() {
     assert!(page.contains("/Width 40 /Height 3 "), "{page}");
 }
 
+/// The same for type: its own scale counts too. A "W" of 1 pt drawn 100 times as large, in a tile
+/// drawn at a tenth of its size, is about 10 pt wide on the page.
+#[test]
+fn a_freeform_gradient_on_scaled_type_in_a_tile_keeps_the_resolution_of_the_page() {
+    let fill = freeform(&[(0.2, -0.3, Color::rgb8(255, 0, 0)), (0.8, -0.3, Color::rgb8(0, 0, 255))]);
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "W", vectorcraft_doc::CharStyle { size: 1.0, fill, ..Default::default() });
+    t.xf = Affine::translate((0.0, 100.0)) * Affine::scale(100.0);
+    let mut d = tiled(stroked, Affine::scale(0.1));
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 200.0, 200.0), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+    let page = page_of(&d, &opts(&d));
+    let width = page.split("/Width ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok()).unwrap();
+    assert!((5..=20).contains(&width), "{width} pixels across: {page}");
+}
+
+/// Type whose own scale is tiny is written, with the digits of that scale, in a tile that enlarges it
+/// to about 20 pt on the page.
+#[test]
+fn type_with_a_tiny_scale_in_an_enlarged_tile_is_written() {
+    let style = vectorcraft_doc::CharStyle { size: 1000.0, fill: red(), ..Default::default() };
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+    t.xf = Affine::translate((3e-4, 8e-4)) * Affine::scale(5.432e-7);
+    let mut d = tiled(stroked, Affine::scale(4e4));
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-3, 1e-3), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("[0.0000005432 0 0 0.0000005432 0.0003 0.0008] cm"), "{page}");
+}
+
 /// A linear gradient's bands lean with the tile that is stretched: its vector stays across them.
 #[test]
 fn a_legacy_file_keeps_the_bands_of_a_gradient_in_a_stretched_tile() {
@@ -393,6 +422,49 @@ fn dashes_too_short_to_draw_are_left_out_of_an_enlarged_tile() {
     }
 }
 
+/// The dashes of tiny type written as outlines are kept where a tile enlarges it, by their length in
+/// the type and not by the one they have before the tile is placed.
+#[test]
+fn a_legacy_file_keeps_the_dashes_of_tiny_type_in_an_enlarged_tile() {
+    let options = LegacyAiOptions { outline_text: true, ..Default::default() };
+    // The strokes, and the most contours in a red fill, of type with dashes of `lengths` that is drawn
+    // 1e-7 times as large in a tile that `xf` enlarges.
+    let written = |lengths: [f64; 2], xf: Affine| {
+        let mut style = vectorcraft_doc::CharStyle { size: 18.0, stroke: red(), stroke_width: 1.0, ..Default::default() };
+        style.stroke_dash = Some(Dash { pattern: lengths.to_vec(), offset: 0.0, align_corners: false });
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+        t.xf = Affine::translate((5e-7, 3e-6)) * Affine::scale(1e-7);
+        let mut d = tiled(stroked, xf);
+        let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+        (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 4e-6, 4e-6), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+        let back = crate::import(&export_legacy_ai(&d, &options).unwrap().bytes).unwrap().document;
+        let (mut strokes, mut contours) = (vec![], 0);
+        back.walk(|n| {
+            strokes.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| (s.width, s.dash.clone())));
+            if n.appearance.fill_paint().color().is_some_and(|c| c.to_rgba8(1.0) == [255, 0, 0, 255]) {
+                let shapes = match &n.kind {
+                    NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).map(|p| p.subpaths.len()).sum(),
+                    _ => n.path_data().map_or(0, |p| p.subpaths.len()),
+                };
+                contours = contours.max(shapes);
+            }
+        });
+        strokes.dedup();
+        (strokes, contours)
+    };
+    let dash = |lengths: [f64; 2]| Some(Dash { pattern: lengths.to_vec(), offset: 0.0, align_corners: false });
+    assert_eq!(written([3.0, 2.0], Affine::scale(2e7)).0, [(2.0, dash([6.0, 4.0]))]);
+    // Dashes too short to draw in the type leave the line solid, also at the size they are stored in.
+    for (scale, width) in [(1e7, 1.0), (2e7, 2.0)] {
+        assert_eq!(written([5e-7, 5e-7], Affine::scale(scale)).0, [(width, None)], "a tile drawn {scale} times as large");
+    }
+    // A stretched tile has the outlines of the dashes, more than there are around a solid line.
+    let stretched = Affine::scale_non_uniform(2e7, 1e7);
+    let ((strokes, dashes), (_, solid)) = (written([3.0, 2.0], stretched), written([5e-7, 5e-7], stretched));
+    assert!(strokes.is_empty(), "{strokes:?}");
+    assert!(solid > 0 && dashes > solid, "{dashes} contours of dashes and {solid} of a solid line");
+}
+
 /// A legacy file writes such type at its size on the page.
 #[test]
 fn a_legacy_file_keeps_type_at_a_very_small_scale_in_an_enlarged_tile() {
@@ -442,6 +514,22 @@ fn a_tiny_gradient_in_an_enlarged_tile_runs_along_its_art() {
     // The shading is written enlarged by 10^9, in a space as much smaller.
     assert!(page.contains("[0.000000001 0 0 0.000000001 0 0] cm\n"), "{page}");
     assert!(page.contains("/Coords [0 0 5 0 ]"), "{page}");
+}
+
+/// An image far narrower than it is high keeps its width: rounded to nothing, the matrix would have no
+/// inverse.
+#[test]
+fn an_image_scaled_to_almost_no_width_keeps_it() {
+    let mut png = vec![];
+    image::GrayImage::from_pixel(1, 1, image::Luma([0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    for (width, want) in [(1e-5, "[0.00001 0 0 50 10 10] cm\n"), (0.00015, "[0.00015 0 0 50 10 10] cm\n"), (0.5, "[0.5 0 0 50 10 10] cm\n")] {
+        let xf = Affine::new([width, 0.0, 0.0, 50.0, 10.0, 10.0]);
+        let im = ImageObject { key: "dot".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]);
+        d.images.insert("dot".into(), ImageBlob::png(png.clone()));
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(want), "{want}: {page}");
+    }
 }
 
 /// Images and type whose own transforms are nearly flat are drawn where the tile around them makes
@@ -523,6 +611,15 @@ fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
     d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art.push(Arc::new(hidden));
     assert_wide_lines(&d, "the canvas");
     assert_wide_lines(&eps(&d), "the EPS");
+}
+
+/// A circle that clips a gradient gets more arcs in an enlarged tile, and no more than its radius
+/// needs in an extremely enlarged one.
+#[test]
+fn a_gradients_circle_is_split_into_a_bounded_number_of_arcs() {
+    let arcs = |stretch: f64| crate::scene::circle(Point::new(5.0, 5.0), 10.0, stretch).segments().count();
+    let (plain, large, extreme) = (arcs(1.0), arcs(1e4), arcs(1e100));
+    assert!(plain < large && large <= extreme && extreme < 100, "{plain}, {large} and {extreme} arcs");
 }
 
 /// An object hidden in a tile goes to the file's hidden layer at the size and place the pattern

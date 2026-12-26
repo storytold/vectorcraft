@@ -5,7 +5,7 @@
 //! PostScript constructs only.
 
 use craft_geom::{FillRule, Point, Rect};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 use super::tests::{all, bounds, fill, near, objects, read, stroke};
@@ -641,6 +641,47 @@ fn gcheck_is_true_for_simple_objects() {
     );
 }
 
+/// A header that works around a fault of one printer asks statusdict for the product's name and
+/// compares its start, whatever `version` answers. It also keeps the packing mode, tries the transfer
+/// function, looks for a page device setting and a font, and counts the process colors where there
+/// are any. The file opens as its art, with a TIFF preview or without one.
+#[test]
+fn a_header_asking_for_the_product_name_reads_as_vectors() {
+    let program = r##"%%BeginProlog
+/ExampleHeader 40 dict def ExampleHeader begin
+/has { where { pop true } { false } ifelse } bind def
+/unless { 1 index where { pop pop pop } { def } ifelse } bind def
+/oldpacking currentpacking def true setpacking
+/inks 1 statusdict begin /processcolors has { pop processcolors } if end def
+/negative 0 currenttransfer exec 0.5 ge def
+/enhanced currentpagedevice /PreRenderingEnhance known def
+/hasfont { /Font resourcestatus { pop pop true } { false } ifelse } bind def
+/listed /ExampleMissingFont hasfont def
+/tint { 0 0 0 4 -1 roll setcmykcolor }
+version cvr 47.1 le
+statusdict /product get (Example) anchorsearch { pop pop true } { pop false } ifelse
+and { userdict begin def end } { unless } ifelse
+oldpacking setpacking
+end
+%%EndProlog
+ExampleHeader begin
+negative enhanced or listed or { 0.5 } { 1 } ifelse tint
+20 30 moveto 120 30 lineto 120 110 lineto 20 110 lineto closepath fill
+end
+showpage"##;
+    let ps = file("a drawing program", program);
+    let preview = crate::Raster { width: 4, height: 3, rgba: [0, 128, 0, 255].repeat(12) };
+    let tiff = crate::tiff::encode(&preview, false, false).unwrap();
+    for bytes in [ps.clone(), crate::dos_eps(&ps, &tiff).unwrap()] {
+        let r = import(&bytes).unwrap();
+        assert!(!r.preview && r.warnings.is_empty(), "{:?}", r.warnings);
+        let art = objects(&r.document);
+        assert_eq!(art.len(), 1);
+        assert_eq!(fill(&art[0]).and_then(Paint::color), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+        assert!(near(bounds(&art[0]), Rect::new(20.0, 40.0, 120.0, 120.0)), "{:?}", bounds(&art[0]));
+    }
+}
+
 /// A procset written as the PostScript Language Reference (3rd ed.) describes the Level 2 and 3
 /// facilities programs probe before drawing: a resource category made from `Generic` and
 /// resources defined and found in it (§3.9), local and global VM (`currentglobal`, `setglobal`,
@@ -882,18 +923,8 @@ fn probing_operators_answer() {
 /// binary header has one, else its EPSI bitmap preview.
 #[test]
 fn metafile_and_epsi_previews_stand_in() {
-    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
     // A placeable metafile of one red rectangle over its 1000-unit frame.
-    let wmf = wmf_rectangle();
-    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
-    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
-    for w in words {
-        bytes.extend(w.to_le_bytes());
-    }
-    bytes.extend(0xFFFFu16.to_le_bytes());
-    bytes.extend(&ps);
-    bytes.extend(&wmf);
-    let r = import(&bytes).unwrap();
+    let r = import(&with_wmf(&wmf_rectangle(None))).unwrap();
     assert!(r.preview);
     assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
     assert!(r.warnings[0].contains("frobnicate") && r.warnings[0].contains("metafile"), "{:?}", r.warnings);
@@ -909,34 +940,78 @@ fn metafile_and_epsi_previews_stand_in() {
     assert_eq!([pixel(&r.document, 0, 0), pixel(&r.document, 3, 1)], [[0, 0, 0, 255], [255, 255, 255, 255]]);
 }
 
-/// A placeable Windows metafile (1000 units an inch) of a red rectangle from (100, 100) to
-/// (900, 900) on a frame of 1000 × 1000 units.
-fn wmf_rectangle() -> Vec<u8> {
+/// A hatch in a metafile preview is stretched over the bounding box with the shape it fills.
+#[test]
+fn a_hatched_metafile_preview_keeps_its_hatch_on_the_art() {
+    let r = import(&with_wmf(&wmf_rectangle(Some(4)))).unwrap();
+    assert!(r.preview);
+    let tiles: Vec<_> = all(&r.document)
+        .into_iter()
+        .filter_map(|n| match n.appearance.fill_paint() {
+            Paint::Pattern { xf, .. } => Some((bounds(&n), xf.as_coeffs())),
+            _ => None,
+        })
+        .collect();
+    let [(shape, tile)] = &tiles[..] else { panic!("one hatched shape: {tiles:?}") };
+    assert!(near(*shape, Rect::new(10.0, 10.0, 90.0, 90.0)), "{shape:?}");
+    // The picture's inch, 72 points, goes to the 100 points of the box.
+    let k = 100.0 / 72.0;
+    for (a, b) in tile.iter().zip([k, 0.0, 0.0, k, 0.0, 0.0]) {
+        assert!((a - b).abs() < 1e-3, "{tile:?}");
+    }
+}
+
+/// An EPS file whose PostScript can't be read, over a box of 100 × 100 points, with `wmf` as its
+/// preview.
+fn with_wmf(wmf: &[u8]) -> Vec<u8> {
+    let ps = super::tests::eps("0 0 10 10 rectfill frobnicate");
+    let mut bytes = vec![0xC5, 0xD0, 0xD3, 0xC6];
+    let words = [30u32, ps.len() as u32, 30 + ps.len() as u32, wmf.len() as u32, 0, 0];
+    for w in words {
+        bytes.extend(w.to_le_bytes());
+    }
+    bytes.extend(0xFFFFu16.to_le_bytes());
+    bytes.extend(&ps);
+    bytes.extend(wmf);
+    bytes
+}
+
+/// A placeable Windows metafile (1000 units an inch) of a rectangle from (100, 100) to (900, 900)
+/// on a frame of 1000 × 1000 units, solid red or with a red hatch.
+fn wmf_rectangle(hatch: Option<u16>) -> Vec<u8> {
+    // CreateBrushIndirect: style, color and hatch.
+    wmf_rectangle_with(1000, vec![0x02FC, if hatch.is_some() { 2 } else { 0 }, 0x00FF, 0, hatch.unwrap_or(0)])
+}
+
+/// The metafile of [`wmf_rectangle`] at `inch` units an inch, its rectangle drawn with the brush or
+/// pen that the record `object` makes.
+pub(super) fn wmf_rectangle_with(inch: u16, object: Vec<u16>) -> Vec<u8> {
     let mut v = vec![];
     let w16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
     let w32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
     w32(&mut v, 0x9AC6_CDD7);
-    for x in [0u16, 0, 0, 1000, 1000, 1000] {
+    for x in [0u16, 0, 0, 1000, 1000, inch] {
         w16(&mut v, x);
     }
     w32(&mut v, 0);
     let sum = v.chunks(2).fold(0u16, |a, c| a ^ u16::from_le_bytes([c[0], c[1]]));
     w16(&mut v, sum);
     let records: Vec<Vec<u16>> = vec![
-        vec![0x020B, 0, 0],               // SetWindowOrg
-        vec![0x020C, 1000, 1000],         // SetWindowExt
-        vec![0x02FC, 0, 0x00FF, 0, 0],    // CreateBrushIndirect: solid red
+        vec![0x020B, 0, 0],       // SetWindowOrg
+        vec![0x020C, 1000, 1000], // SetWindowExt
+        object,
         vec![0x012D, 0],                  // SelectObject
         vec![0x041B, 900, 900, 100, 100], // Rectangle (bottom, right, top, left)
         vec![0x0000],                     // EOF
     ];
+    let longest = records.iter().map(|r| r.len() + 2).max().unwrap_or(0);
     let size: usize = 9 + records.iter().map(|r| r.len() + 2).sum::<usize>();
     for x in [1u16, 9, 0x0300] {
         w16(&mut v, x);
     }
     w32(&mut v, size as u32);
     w16(&mut v, 1);
-    w32(&mut v, 7);
+    w32(&mut v, longest as u32);
     w16(&mut v, 0);
     for r in records {
         w32(&mut v, r.len() as u32 + 2);
@@ -1190,6 +1265,17 @@ fn a_tint_transform_that_makes_too_much_keeps_the_stops_of_the_gradient() {
     }
 }
 
+/// Each copy of a string of 4 MiB counts once against that memory: two of them for each of the seven
+/// colors in the middle fit.
+#[test]
+fn a_string_copied_between_the_stops_of_a_gradient_counts_once() {
+    for middle in ["text 0 def", "<< text 0 >> pop", "text cvx stopped pop", "text { pop exit } forall"] {
+        let program = format!("/text 4194304 string def text 0 (stop ) putinterval {}", shfill_with(&format!("2 {{ {middle} }} repeat")));
+        let r = read(&program);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{middle}: {:?}", r.warnings);
+    }
+}
+
 /// A full dictionary moves all its entries to a larger table for one more, and back for the next
 /// color, so that counts too. The program stops filling it when its table has no room left.
 #[test]
@@ -1204,14 +1290,14 @@ fn a_tint_transform_that_grows_a_full_dictionary_for_each_color_runs_out_of_its_
 }
 
 /// Painting a gradient reads the arrays of the shading and of its function, so long ones count
-/// against the operations a program may run.
+/// against the operations a program may run: a Domain of 16,384 numbers as about 1,000 for each paint.
 #[test]
 fn the_long_arrays_of_a_gradient_count_against_the_operation_budget() {
     for (shading, function) in [("[0 1]", "wide"), ("wide", "[0 1]")] {
         let r = super::interp::with_ops_limit(20_000, || {
             read(&format!(
-                "/wide 1048576 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
-                 /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 20 {{ sh shfill }} repeat"
+                "/wide 16384 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                 /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 60 {{ sh shfill }} repeat"
             ))
         });
         assert!(r.warnings.iter().any(|w| w.contains("the program runs too long")), "{shading} {function}: {:?}", r.warnings);
@@ -1517,4 +1603,157 @@ fn sampled_functions_interpolate_linearly_or_by_cubics() {
     assert!(at(3.0 / 32.0).is_some_and(|v| (v - 0.237).abs() < 0.01), "{cubic:?}");
     assert!(cubic.iter().all(|s| (0.0..=1.0).contains(&s.1)), "{cubic:?}");
     assert!(cubic.iter().any(|s| s.1 == 1.0), "{cubic:?}");
+}
+
+/// A Type 3 radial shading whose start circle is larger than its end circle (`r0 > r1`) uses the
+/// outer circle for its gradient extent and `shading_extent`, places the focal point at the cone
+/// apex when off-center with a non-zero inner radius, and orders stops monotonically from inner
+/// (`t = 1`) to outer (`t = 0`), including stitched hard color transitions.
+#[test]
+fn decreasing_radial_shading_uses_outer_extent_cone_apex_and_monotonic_stops() {
+    // 1. Circle (50, 50, r=30) shrinking to point (50, 50, r=0), unextended.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 30 50 50 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let b = bounds(&n);
+    assert!((b.width() - 60.0).abs() < 0.5 && (b.height() - 60.0).abs() < 0.5 && (b.center().x - 50.0).abs() < 0.5, "extent {b:?}");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("expected gradient fill") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 30.0).abs() < 1e-4, "radius {:?}", geom.end);
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.0).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 2. Non-concentric decreasing shading: outer (50, 50, r=40), inner (60, 50, r=10).
+    // Cone apex = (60, 50) + (10, 0) * (10 / 30) = (63.3333..., 50); stops run from 0.25 to 1.0.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 60 50 10] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 40.0).abs() < 1e-4, "radius {:?}", geom.end);
+    let focal = geom.focal_point();
+    assert!((focal.x - (60.0 + 10.0 / 3.0)).abs() < 1e-3 && (focal.y - 50.0).abs() < 1e-3, "focal {focal:?}");
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.25).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 3. Stitched decreasing shading: red on t in [0, 0.5) (outer), blue on t in [0.5, 1] (inner).
+    // In monotonic outer-going order, stops at 0.5 must place blue (inner side) ahead of red (outer side).
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 50 50 0] \
+         /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+           /Functions [ \
+             << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+             << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
+           ] >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let stops: Vec<(f32, [f32; 3])> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated())).collect();
+    assert_eq!(stops.len(), 4, "{stops:?}");
+    assert!((stops[0].0 - 0.0).abs() < 1e-4 && stops[0].1[2] > 0.99, "{stops:?}");
+    assert!((stops[1].0 - 0.5).abs() < 1e-4 && stops[1].1[2] > 0.99, "{stops:?}");
+    assert!((stops[2].0 - 0.5).abs() < 1e-4 && stops[2].1[0] > 0.99, "{stops:?}");
+    assert!((stops[3].0 - 1.0).abs() < 1e-4 && stops[3].1[0] > 0.99, "{stops:?}");
+}
+
+/// The first gradient fill `program` paints, and the bounds of the art it fills.
+fn shaded(program: &str) -> (GradientPaint, Rect) {
+    let r = read(program);
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("{n:?}") };
+    ((**g).clone(), bounds(&n))
+}
+
+/// The coordinates of an axial shading are its two points (`[x0 y0 x1 y1]`), not a radial one's
+/// circles: the gradient runs from the first point to the second.
+#[test]
+fn an_axial_shading_runs_between_its_two_points() {
+    let (g, _) = shaded(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 20 90 70] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    // The document's y runs down from the top of the 100 pt page.
+    assert!(geom.start.distance(Point::new(10.0, 80.0)) < 1e-6, "{geom:?}");
+    assert!(geom.end.distance(Point::new(90.0, 30.0)) < 1e-6, "{geom:?}");
+}
+
+/// The circles of a radial shading come in either order: drawn from its outer circle inwards with
+/// its colors turned around, it gives the gradient and the painted area it gives from its inner
+/// circle outwards.
+#[test]
+fn a_radial_shading_reads_the_same_from_either_circle() {
+    // Red to blue over the first quarter from the inner circle, then green.
+    let outwards = "/Bounds [0.25] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> ]";
+    let inwards = "/Bounds [0.75] /Encode [0 1 0 1] /Functions [ \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> \
+        << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> ]";
+    let shade = |from: &str, to: &str, function: &str| {
+        shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{from} {to}] \
+             /Function << /FunctionType 3 /Domain [0 1] {function} >> >> shfill"
+        ))
+    };
+    // A point at the center, a point off it, a point outside the circle, and a ring off center.
+    for (inner, outer) in [("50 50 0", "50 50 40"), ("60 50 0", "50 50 40"), ("5 50 0", "60 50 30"), ("60 50 10", "50 50 40")] {
+        let ((a, a_area), (b, b_area)) = (shade(inner, outer, outwards), shade(outer, inner, inwards));
+        let (ga, gb) = (a.geom.expect("a placed gradient"), b.geom.expect("a placed gradient"));
+        assert!(ga.start.distance(gb.start) < 1e-6 && ga.end.distance(gb.end) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(ga.focal_point().distance(gb.focal_point()) < 1e-6, "{inner}: {ga:?} {gb:?}");
+        assert!(near(a_area, b_area), "{inner}: {a_area:?} {b_area:?}");
+        assert_eq!(a.gradient.stops.len(), 4, "{inner}: {:?}", a.gradient.stops);
+        assert_eq!(b.gradient.stops.len(), 4, "{inner}: {:?}", b.gradient.stops);
+        for (s, t) in a.gradient.stops.iter().zip(&b.gradient.stops) {
+            assert!((s.offset - t.offset).abs() < 1e-5, "{inner}: {s:?} {t:?}");
+            assert!(s.color.to_rgb().iter().zip(t.color.to_rgb()).all(|(x, y)| (x - y).abs() < 1e-3), "{inner}: {s:?} {t:?}");
+        }
+    }
+    // A growing ring off center has its focal point at the apex of its cone too, not at the
+    // center of its inner circle.
+    let (g, _) = shade("60 50 10", "50 50 40", outwards);
+    let focal = g.geom.expect("a placed gradient").focal_point();
+    assert!(focal.distance(Point::new(60.0 + 10.0 / 3.0, 50.0)) < 1e-6, "{focal:?}");
+}
+
+/// A radial shading that extends past the smaller of two circles that don't hold each other colors
+/// the tip of their cone like that circle: it runs along the cone, between the trailing edges of
+/// the start and the end circle. It stays radial when it doesn't extend past its end circle, or
+/// when the smaller circle is inside the larger one but for its rim.
+#[test]
+fn a_radial_shading_extended_to_the_tip_of_its_cone_runs_along_it() {
+    let shade = |coords: &str, extend: &str| {
+        let (g, _) = shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill"
+        ));
+        g
+    };
+    for (coords, extend, start, end) in [("30 50 20 60 50 10", "false true", 10.0, 50.0), ("60 50 10 30 50 20", "true true", 70.0, 50.0)] {
+        let g = shade(coords, extend);
+        assert_eq!(g.gradient.kind, GradientKind::Linear, "{coords}");
+        let geom = g.geom.expect("a placed gradient");
+        assert!(geom.start.distance(Point::new(start, 50.0)) < 1e-6 && geom.end.distance(Point::new(end, 50.0)) < 1e-6, "{coords}: {geom:?}");
+        let blue: Vec<(f32, bool)> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated()[2] > 0.99)).collect();
+        assert_eq!(blue, [(0.0, false), (1.0, true)], "{coords}");
+    }
+    for (coords, extend) in [("30 50 20 60 50 10", "true false"), ("60 50 10 30 50 20", "true false"), ("30 50 20 49.1 50 1", "false true")] {
+        assert_eq!(shade(coords, extend).gradient.kind, GradientKind::Radial, "{coords} {extend}");
+    }
+    // Its colors stay in the bands the matrix maps them to: here the cone runs up at 45 degrees
+    // and is flattened, and the gradient's vector is square to the flattened bands.
+    let (g, _) = shaded(
+        "[1 0 0 0.5 0 0] concat << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 30 20 60 60 10] /Extend [false true] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    let (along, band) = (geom.end - geom.start, craft_geom::Vec2::new(1.0, 0.5));
+    assert!(along.hypot() > 1.0 && along.dot(band).abs() < 1e-6, "{geom:?}");
 }

@@ -117,6 +117,46 @@ fn command(h: &mut Rig, id: &str, params: serde_json::Value) {
     h.run_steps(2);
 }
 
+/// Embed Image and Break Link say in the status bar why Color Settings' policy did not change an
+/// image, and so does `links.embed` from a menu, run as a command and as a step of a batch.
+#[test]
+fn embedding_shows_what_the_color_policy_could_not_change() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+    // An RGB display profile of a version no ICC specification has.
+    let mut icc = vec![0u8; 132];
+    icc[..4].copy_from_slice(&132u32.to_be_bytes());
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(b"RGB ");
+    icc[36..40].copy_from_slice(b"acsp");
+    let mut bytes = vec![];
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder.set_icc_profile(icc).unwrap();
+    image::RgbImage::from_pixel(4, 4, image::Rgb([200, 40, 40])).write_with_encoder(encoder).unwrap();
+    let dir = Folder::new("policy-warnings");
+    let path = dir.file("tagged.png", &bytes);
+    let (mut app, ..) = app(&dir);
+    let convert = cms::ColorSettings { rgb_policy: cms::Policy::Convert, ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&convert).unwrap()), || {
+        for (embed, line) in [(super::links::embed_images as fn(&mut _, _), "Embedded 1 image. "), (super::links::break_link, "Broke 1 link. ")] {
+            let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+            embed(&mut app, vec![id]);
+            assert!(app.ui.status.starts_with(line) && app.ui.status.contains("RGB profile"), "{}", app.ui.status);
+        }
+        for way in ["menu", "command", "batch"] {
+            let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+            app.status("");
+            let params = json!({"ids": [id]});
+            match way {
+                "menu" => crate::menus::invoke(&mut app, "links.embed", params),
+                "command" => drop(app.run("links.embed", params).unwrap()),
+                _ => drop(app.run("command.batch", json!({"commands": [{"command": "links.embed", "params": params}]})).unwrap()),
+            }
+            assert!(app.ui.status.contains("RGB profile"), "{way}: {}", app.ui.status);
+        }
+    });
+}
+
 /// The selected objects' ids, in ascending order.
 fn selected(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
@@ -256,6 +296,7 @@ fn frames_that_fetch_nothing_reuse_the_cached_rows() {
     assert!(std::sync::Arc::ptr_eq(&first, &cache(&h)), "a frame that fetches nothing stores no new cache");
     assert!(shown(&h, "linked.png") && shown(&h, "40 × 20 px"));
     let start = now(&h);
+    #[allow(clippy::while_float, reason = "each step moves the window's clock on")]
     while now(&h) - start <= 2.1 {
         h.step();
     }

@@ -104,6 +104,62 @@ fn a_pattern_in_tile_instances_is_drawn_in_its_tile() {
     }
 }
 
+/// A 40 × 40 document whose square is filled with the first of `levels` patterns, placed by `xf`.
+/// Each is painted with the next, and the last is red from x = 0 to 4 in every 10.
+fn nested(levels: u32, xf: Affine) -> Document {
+    let mut d = Document::new(40.0, 40.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for level in 1..=levels {
+        let (art, side) = if level == levels {
+            (filled(Rect::new(0.0, 0.0, 4.0, 10.0), Paint::solid(Color::rgb8(255, 0, 0))), 10.0)
+        } else {
+            (filled(page, pattern_paint(&format!("Level {}", level + 1))), 40.0)
+        };
+        let mut def = PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, side, side);
+        d.patterns.push(def);
+    }
+    add(&mut d, filled(page, Paint::Pattern { pattern: "Level 1".into(), xf }));
+    d
+}
+
+/// The fifth pattern is painted in the color of its art, on the canvas and in the PDF, also where
+/// the first is written as its tiles, and the export says so.
+#[test]
+fn a_pattern_nested_too_deep_is_one_color_on_the_canvas_and_in_the_pdf() {
+    for (levels, between) in [(4, false), (5, true)] {
+        for xf in [Affine::IDENTITY, Affine::translate((2e9, 0.0))] {
+            let d = nested(levels, xf);
+            let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+            for (name, image) in [("canvas", render_artboard(&d)), ("PDF", render_artboard(&crate::import(&report.bytes).unwrap()))] {
+                assert_eq!(
+                    [2, 7, 12, 17].map(|x| red(&image, x, 25)),
+                    [true, between, true, between],
+                    "{levels} levels in the {name}, placed by {xf:?}"
+                );
+            }
+            let warned = report.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+            assert_eq!(warned, levels == 5, "{levels} levels placed by {xf:?}: {:?}", report.warnings);
+        }
+    }
+}
+
+/// A pattern nested too deep that is itself painted with a pattern has no color to take. It is gray on
+/// the canvas and in the PDF, and is left out of a plate, where gray is ink.
+#[test]
+fn a_pattern_nested_too_deep_without_a_color_is_gray_and_left_out_of_plates() {
+    let mut d = nested(6, Affine::IDENTITY);
+    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+    for (name, image) in [("canvas", render_artboard(&d)), ("PDF", render_artboard(&crate::import(&report.bytes).unwrap()))] {
+        assert!(image.over_white(20, 20).iter().all(|v| (126..=130).contains(v)), "{name}: {:?}", image.over_white(20, 20));
+    }
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let plate = crate::print::plate_document(&d, &Default::default(), "Magenta");
+    let report = export_with_report(&plate, &PdfOptions::default()).unwrap();
+    assert!(report.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_OFF_PLATE_WARNING), "{:?}", report.warnings);
+    assert!(!red(&render_artboard(&crate::import(&report.bytes).unwrap()), 20, 20));
+}
+
 /// A hidden object of a tile's art is left out, as on the canvas, of a tiling and of tile instances.
 #[test]
 fn a_hidden_object_of_a_tile_is_not_drawn() {
@@ -276,19 +332,21 @@ fn widths_at_150_ppi(d: &Document) -> Vec<String> {
     text.split("/Width ").skip(1).map(|t| t.chars().take_while(char::is_ascii_digit).collect()).collect()
 }
 
-/// The Compression settings resample an image in a pattern written as tile instances for its size
-/// under the pattern's transform: half an inch here, at 150 ppi.
+/// The Compression settings resample an image in a pattern for its size under the pattern's transform,
+/// written as a tiling pattern or as tile instances: half an inch here, at 150 ppi.
 #[test]
-fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
-    let mut d = Document::new(36.0, 36.0);
-    let image = gray_inch(&mut d);
-    let mut pic = PatternDef::new("Pic", vec![Arc::new(image)]);
-    pic.tile = Rect::new(0.0, 0.0, 72.0, 72.0);
-    d.patterns.push(pic);
-    // A placement past the PDF number limits, a whole number of 36 pt tiles away.
-    let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(0.5);
-    add(&mut d, filled(Rect::new(0.0, 0.0, 36.0, 36.0), Paint::Pattern { pattern: "Pic".into(), xf }));
-    assert_eq!(widths_at_150_ppi(&d), ["75"]);
+fn an_image_in_a_tile_is_resampled_for_its_placed_size() {
+    // The second placement is past the PDF number limits, a whole number of 36 pt tiles away.
+    for x in [0.0, 3.6e9] {
+        let mut d = Document::new(36.0, 36.0);
+        let image = gray_inch(&mut d);
+        let mut pic = PatternDef::new("Pic", vec![Arc::new(image)]);
+        pic.tile = Rect::new(0.0, 0.0, 72.0, 72.0);
+        d.patterns.push(pic);
+        let xf = Affine::translate((x, 0.0)) * Affine::scale(0.5);
+        add(&mut d, filled(Rect::new(0.0, 0.0, 36.0, 36.0), Paint::Pattern { pattern: "Pic".into(), xf }));
+        assert_eq!(widths_at_150_ppi(&d), ["75"], "placed at x = {x}");
+    }
 }
 
 /// They resample an image in a linked file for its size in the frame the file is placed in: half an
@@ -297,7 +355,8 @@ fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
 fn an_image_in_a_linked_file_is_resampled_for_its_placed_size() {
     use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
     let page = Rect::new(0.0, 0.0, 36.0, 36.0);
-    for (key, side, scale) in [("scaled-file", 36.0, 1.0), ("scaled-file-in-a-tile", 18.0, 2.0)] {
+    let cases = [("scaled-file", 36.0, 1.0, 0.0), ("scaled-file-in-a-cell", 18.0, 2.0, 0.0), ("scaled-file-in-a-tile", 18.0, 2.0, 3.6e9)];
+    for (key, side, scale, x) in cases {
         let mut source = Document::new(72.0, 72.0);
         let art = Node::group(NodeId(0), vec![Arc::new(gray_inch(&mut source))]);
         let placed = PlacedDocument {
@@ -321,8 +380,8 @@ fn an_image_in_a_linked_file_is_resampled_for_its_placed_size() {
             let mut def = PatternDef::new("File", vec![Arc::new(file)]);
             def.tile = Rect::new(0.0, 0.0, side, side);
             d.patterns.push(def);
-            // A placement past the PDF number limits, a whole number of 36 pt tiles away.
-            let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(scale);
+            // A tiling pattern, or tile instances where the placement is past the PDF number limits.
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(scale);
             add(&mut d, filled(page, Paint::Pattern { pattern: "File".into(), xf }));
         }
         assert_eq!(widths_at_150_ppi(&d), ["75"], "{key}");

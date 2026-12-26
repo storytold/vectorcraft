@@ -27,6 +27,7 @@
 //! [`NineSliceMap`] places such an instance's art for the canvas, bounds, Break Link, Expand and
 //! the exporters ([`Document::place_symbol_art`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
@@ -197,9 +198,26 @@ pub const PAINTED_EFFECTS: [&str; 3] = ["stylize.dropShadow", "stylize.outerGlow
 /// How far an instance's scale on an axis may be from 1 and still leave its art unchanged.
 const SCALE_EPS: f64 = 1e-9;
 
+/// Whether the linear part of `m` is a rotation or reflection. Placing art by such an `m` before or
+/// after its symbol instances are cut at their 9-slice guides draws the same.
+pub fn keeps_slices(m: Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    (a.hypot(b) - 1.0).abs() < SCALE_EPS && (c.hypot(d) - 1.0).abs() < SCALE_EPS && (a * c + b * d).abs() < SCALE_EPS
+}
+
+/// Calls `f` with the name of each symbol that `n` shows, in its opacity masks and in the lines of
+/// its type too.
+pub(crate) fn shown_symbols<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+    crate::swatches::walk_with_masks(n, &mut |n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => f(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),
+        _ => {}
+    });
+}
+
 /// How deep [`NineSliceMap::place`] follows groups and opacity masks. Art deeper than this is
 /// placed as one piece ([`NineSliceMap::place`] says how).
-const MAX_SLICE_DEPTH: u32 = 64;
+pub(crate) const MAX_SLICE_DEPTH: u32 = 64;
 
 /// One axis of a 9-slice map: the three cells between the cuts and where each one goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -363,6 +381,18 @@ impl NineSliceMap {
         self.outer * Point::new(self.x.map(q.x), self.y.map(q.y))
     }
 
+    /// The axes of the instance: its transform without its scale along the symbol's axes. The cells
+    /// line up with these axes.
+    pub(crate) fn axes(&self) -> Affine {
+        self.outer
+    }
+
+    /// This map in the axes of the instance ([`Self::axes`]), without its rotation, shear, reflection
+    /// and position.
+    pub(crate) fn along_axes(&self) -> Self {
+        Self { outer: Affine::IDENTITY, ..*self }
+    }
+
     /// The affine map of the cell in column `i` and row `j`, from the art at its natural size to
     /// document space.
     fn cell_local(&self, i: usize, j: usize) -> Affine {
@@ -405,7 +435,7 @@ impl NineSliceMap {
     }
 
     /// How much the map stretches the most stretched direction of the art in any of the nine cells.
-    pub(crate) fn max_stretch(&self) -> f64 {
+    pub fn max_stretch(&self) -> f64 {
         let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
         cells.fold(0.0, f64::max)
     }
@@ -495,7 +525,7 @@ impl NineSliceMap {
     /// - Any other object that crosses a guide (type, images, live objects, paths painted with a
     ///   gradient or pattern) is drawn once in each cell it reaches, placed by that cell's map and
     ///   clipped to the cell, so its paint lines up across the guides.
-    /// - Such an object that draws symbol art ([`draws_symbol_art`]: a symbol instance, type with
+    /// - Such an object that draws symbol art ([`draws_symbol_art_with`]: a symbol instance, type with
     ///   an inline graphic, a placed document, a brushed stroke, or a pattern whose tile draws any
     ///   of these, in it or in its opacity masks) is placed by the map of the cell its center is
     ///   in, and is not copied into each cell. So is art nested more than 64 levels deep that
@@ -620,7 +650,7 @@ impl NineSliceMap {
     /// size is `b`.
     fn most_clipped(&self, n: &Node, boxes: &SymbolBoxes, b: Rect) -> u64 {
         let whole = n.count_with_masks() as u64;
-        if !self.clips || draws_symbol_art(n, boxes.document()) {
+        if !self.clips || boxes.draws_symbol_art(n) {
             return whole;
         }
         let (cols, rows) = self.clip_cells(n, boxes, b).0;
@@ -710,7 +740,7 @@ impl NineSliceMap {
 
     /// `n`, whose box at the natural size is `b`, drawn in each cell it reaches: a clip group of
     /// the cell around a copy placed by the cell's map, all in a group with `n`'s id. `n` placed
-    /// by `center` when it draws symbol art ([`draws_symbol_art`]), and in [`Self::place_unclipped`].
+    /// by `center` when it draws symbol art ([`SymbolBoxes::draws_symbol_art`]), and in [`Self::place_unclipped`].
     /// The clip groups and clip paths take the angle of the cell map that places them. The group
     /// and each copy keep `n`'s box angle, turned by the map that places them.
     ///
@@ -721,7 +751,7 @@ impl NineSliceMap {
     /// order before the moved ones, so effects that reshape it do not reshape the cells' clip
     /// paths, and effects that follow its outline follow the copy's.
     fn clipped(&self, n: &Node, outer: MaskScope, boxes: &SymbolBoxes, b: Rect, center: Affine, groups: Option<&mut ClipGroupPaths>) -> Node {
-        if !self.clips || draws_symbol_art(n, boxes.document()) {
+        if !self.clips || boxes.draws_symbol_art(n) {
             return transformed_in(outer, n, center, self.keep_box_angle);
         }
         let mut piece = n.clone();
@@ -796,18 +826,17 @@ fn finite(b: Rect) -> bool {
 }
 
 /// Whether `n`'s own fills and strokes are solid or empty (no gradient or pattern).
-fn plain_paint(n: &Node) -> bool {
+pub(crate) fn plain_paint(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| matches!(i.paint(), Paint::None | Paint::Solid { .. }))
 }
 
 /// Whether drawing `n` draws the art of a symbol: `n`, a member of it (the members and sources of
 /// live objects included) or the art of an opacity mask in it is a symbol instance, type with an
 /// inline graphic, a placed document (whose art may hold instances), an object with a visible
-/// brushed stroke (whose brush art may hold instances), or is painted with a pattern of `doc`
-/// whose tile draws symbol art (by a visible fill or stroke, or by its characters). Each
-/// pattern's tile is looked at once, without recursion.
-fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
-    let mut seen = std::collections::HashSet::new();
+/// brushed stroke (whose brush art may hold instances), or is painted (by a visible fill or stroke,
+/// or by its characters) with a pattern that `tile` says draws symbol art
+/// ([`SymbolBoxes::draws_symbol_art`]).
+pub(crate) fn draws_symbol_art_with(n: &Node, mut tile: impl FnMut(&str) -> bool) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         let draws = match &n.kind {
@@ -826,10 +855,9 @@ fn draws_symbol_art(n: &Node, doc: &Document) -> bool {
         let items = n.appearance.items.iter().filter(|i| i.visible()).map(|i| i.paint());
         for p in items.chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])) {
             if let Paint::Pattern { pattern, .. } = p
-                && seen.insert(pattern.as_str())
-                && let Some(def) = doc.pattern(pattern)
+                && tile(pattern)
             {
-                stack.extend(def.art.iter().map(|a| &**a));
+                return true;
             }
         }
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
@@ -875,6 +903,24 @@ fn split(c: CubicBez, xs: &[f64; 2], ys: &[f64; 2]) -> Vec<CubicBez> {
 }
 
 impl Document {
+    /// The names of the symbols with 9-slice guides, and of those whose art shows one of them at any
+    /// depth.
+    pub fn symbols_with_slices(&self) -> HashSet<&str> {
+        let mut left: Vec<&str> = self.symbols.iter().map(|s| s.name.as_str()).filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        let mut found: HashSet<&str> = left.iter().copied().collect();
+        if left.is_empty() {
+            return found;
+        }
+        let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &self.symbols {
+            shown_symbols(&s.art, &mut |inside| shown_by.entry(inside).or_default().push(&s.name));
+        }
+        while let Some(name) = left.pop() {
+            left.extend(shown_by.get(name).into_iter().flatten().copied().filter(|outer| found.insert(outer)));
+        }
+        found
+    }
+
     /// The 9-slice map for an instance of symbol `name` placed by `xf` (see [`NineSliceMap::new`]):
     /// `None` when the symbol has no guides or the instance is at its natural size. The guides cut
     /// the art's box with the instances in it measured by their own art.
