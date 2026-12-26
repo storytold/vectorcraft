@@ -694,6 +694,24 @@ fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     }
 }
 
+/// The shadow of a group's own fill in an envelope draws in a view that holds only the shadow, with
+/// Distort Appearance off and on. The group has no effect other than the one on its fill.
+#[test]
+fn an_envelope_draws_the_shadow_of_the_own_fill_of_a_group_in_it() {
+    let square = live_squares()[0].1.children().unwrap()[0].clone();
+    let mut group = Node::group(NodeId(500), vec![square]);
+    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    group.appearance.items[0].effects_mut().push(shadow);
+    for distort in [false, true] {
+        let d = envelope_doc(group.clone(), distort);
+        assert!(lum(render(&d).pixel(70, 30)) < 100, "distort {distort}: the shadow is drawn");
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "distort {distort}: the shadow is drawn in a view of it alone");
+    }
+}
+
 /// An envelope makes a 4 point square 80 points wide and high, from 20 to 100 points. A zoom Radial
 /// Blur on the square paints past the bent square, farther than it would past the 4 point one, and
 /// draws in a view that holds only that part.

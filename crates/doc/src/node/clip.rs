@@ -241,7 +241,7 @@ impl Node {
     /// ([`crate::live::generation_refusals`]).
     fn push_live_clip_shapes(&self, hooks: ClipHooks, out: &mut Vec<(BezPath, FillRule)>) {
         // The effects of type apply to its bent glyphs, as they do where it paints: they go on a
-        // group of them, which `bent_effects` leaves alone.
+        // group of them. With Distort Appearance, `bent_effects` applies its geometry effects first.
         let text = |n: &Node| {
             let glyphs = hooks.text.and_then(|f| f(n))?;
             Some(if n.appearance.effects.is_empty() { glyphs } else { Node::group(n.id, vec![Arc::new(glyphs)]) })

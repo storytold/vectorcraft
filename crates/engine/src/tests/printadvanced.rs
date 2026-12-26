@@ -1764,6 +1764,37 @@ fn simulated_character_outlines_distort_envelope_appearance() {
     assert!(fixture(false) > 0, "without Distort Appearance the stroke stays a stroke");
 }
 
+/// The geometry effect of a group in an envelope with Distort Appearance is in the art that the
+/// envelope bends, and is not left on the bent art.
+#[test]
+fn simulated_character_outlines_distort_the_effects_of_groups_in_envelopes() {
+    let live_effects = |distort| {
+        let mut doc = Document::new(300.0, 100.0);
+        let square = patch(&mut doc, "Square", Color::BLACK, Rect::new(10.0, 10.0, 190.0, 70.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.zigZag".into(),
+            params: json!({"size": 5, "ridges": 10}),
+            visible: true,
+        });
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(group)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.distort_appearance = distort;
+        }
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut live = 0;
+        doc.layers[0].walk(&mut |node| live += node.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count());
+        live
+    };
+    assert_eq!(live_effects(true), 0, "Distort Appearance bends the group's Zig Zag with the art");
+    assert!(live_effects(false) > 0, "without Distort Appearance the effect applies to the bent art");
+}
+
 #[test]
 fn simulated_character_outlines_bend_pattern_tiles_in_envelopes() {
     use vectorcraft_color::BlendMode;
