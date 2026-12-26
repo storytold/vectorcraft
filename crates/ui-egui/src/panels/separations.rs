@@ -795,6 +795,22 @@ mod tests {
         assert_eq!(after.plates, before.plates);
         assert_ne!(after, before, "the coverage sampled before the read is not shown after it");
         assert_eq!(ink_point(&app, &proof::view()).unwrap(), after);
+
+        // What the panel shows with a sample of `point` kept.
+        let shown = |point: &InkPoint| {
+            let sample: InkValues = Arc::new(vec![Some(12.0); point.plates.len()]);
+            let mut shown = None;
+            let ctx = crate::testing::ui_context();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let id = ink_readout_id(ui.ctx());
+                ui.ctx().data_mut(|data| data.insert_temp(id, InkReadout::Sampled(point.clone(), sample.clone())));
+                shown = coverage(&app, ui, &proof::view());
+            });
+            out.textures_delta.clear();
+            shown.is_some_and(|values| Arc::ptr_eq(&values, &sample))
+        };
+        assert!(shown(&after), "a sample taken after the read is shown");
+        assert!(!shown(&before), "the percentages of the saved preview are not");
     }
 
     #[test]
