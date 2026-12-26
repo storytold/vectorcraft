@@ -10,7 +10,7 @@ fn doc() -> Document {
 
 /// Extrude & Bevel, 60 pt deep and seen from above: the art is wider than the square it is made from.
 fn extrude() -> Effect {
-    effect(crate::solids::EXTRUDE, serde_json::json!({"depth": 60, "position": "isometricTop"}))
+    effect(crate::solids::EXTRUDE, serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30}))
 }
 
 /// [`square_at_100`] with id `id` and `effects`.
@@ -336,9 +336,11 @@ fn the_flat_outlines_in_the_art_for_clicks_keep_to_one_total() {
         ids
     };
     assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 0), Vec::<u64>::new());
-    assert_eq!(keep_theirs(1, 0), vec![3_u64], "the first outline takes the room");
+    // A member's outline is two objects: a group and the path in it.
+    assert_eq!(keep_theirs(2, 0), vec![3_u64], "the first outline takes the room");
+    assert_eq!(keep_theirs(1, 0), vec![2_u64, 3], "the first outline passes the room");
     assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 2), Vec::<u64>::new());
-    assert_eq!(keep_theirs(1, 2), vec![2_u64, 3], "the first member's outline and its copies pass the room");
+    assert_eq!(keep_theirs(2, 2), vec![2_u64, 3], "the first member's outline and its copies pass the room");
 }
 
 /// A 3D effect on a symbol instance builds from the outlines of the objects in the symbol, not from the
@@ -388,7 +390,8 @@ fn groups_that_take_their_members_geometry_keep_the_3d_effects_after_their_own()
 /// and the object then has the warning for them.
 #[test]
 fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_effect() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     // The layer of a new document has the id 1.
     let member = square_with(3, vec![effect(crate::solids::EXTRUDE, params)]);
     let mut d = doc();
@@ -494,7 +497,8 @@ fn dropped_3d_art_in_a_dropped_evaluation_counts_once() {
 /// around it has a warning for them.
 #[test]
 fn hidden_rendered_members_give_no_warning() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     for (what, outer_shown, shown, member_shown, warning) in [
         ("shown", true, true, true, Some(crate::rendered::PATHS_ONLY)),
         ("a hidden group with the effect", false, true, true, None),
@@ -520,7 +524,8 @@ fn hidden_rendered_members_give_no_warning() {
 /// linked keeps its image, and a disabled one, or that of a hidden member, shows nothing.
 #[test]
 fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     for (what, linked, disabled, shown, effects, warning) in [
         ("a Transform", true, false, true, vec![scaled(50.0)], Some(crate::rendered::PATHS_ONLY)),
         ("an Offset Path", true, false, true, vec![offset_10()], Some(crate::rendered::PATHS_ONLY)),
@@ -546,7 +551,8 @@ fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
 /// group around it has a geometry effect. Its own effects leave that mask as it is.
 #[test]
 fn a_rendered_object_in_an_objects_own_mask_gives_it_the_warning_of_the_group_around() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     let rendered = square_with(4, vec![effect(crate::solids::EXTRUDE, params)]);
     let path = || square_with(3, vec![]);
     let group = || Node::group(NodeId(3), vec![Arc::new(square_with(5, vec![]))]);
@@ -571,7 +577,8 @@ fn a_rendered_object_in_an_objects_own_mask_gives_it_the_warning_of_the_group_ar
 /// baked as shaded faces there.
 #[test]
 fn a_rendered_member_with_crop_marks_keeps_its_image() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     for marked in [false, true] {
         let mut member = square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]);
         member.appearance.effects.extend(marked.then(|| effect(crate::CROP_MARKS, serde_json::json!({}))));
@@ -595,7 +602,8 @@ fn a_rendered_member_with_crop_marks_keeps_its_image() {
 /// that makes no art shows none, and the mask of its object stays as it is.
 #[test]
 fn the_warning_for_masks_follows_what_the_group_draws() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     let rendered = || square_with(4, vec![effect(crate::solids::EXTRUDE, params.clone())]);
     let instance = |effects: Vec<Effect>| {
         let mut n = masked_by(instance_of(3, "s"), rendered(), true);
@@ -634,7 +642,8 @@ fn the_warning_for_masks_follows_what_the_group_draws() {
 /// warning for it.
 #[test]
 fn a_rendered_effect_on_a_hidden_fill_gives_no_warning() {
-    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     let doc_with = |shown: bool| {
         let mut member = square_with(3, vec![]);
         let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut member.appearance.items[0] else { panic!("the fill") };
@@ -703,6 +712,23 @@ fn an_effect_that_cannot_be_applied_in_full_leaves_the_3d_effects_after_the_grou
     let (count, art) = built(draw);
     assert_eq!((count, three_d_left(&art)), (2, 2));
     assert_eq!(format!("{art:?}"), format!("{:?}", keeping_three_d_members(draw)));
+}
+
+/// Copies that a writer has no room for are no failure of the group's effect: the members' 3D art is drawn
+/// once, before it, and the group has no copies.
+#[test]
+fn copies_without_room_leave_the_3d_art_of_members_before_the_groups_effects() {
+    let d = doc();
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 200, "copies": 2}));
+    let draw = || built(|| drawn_group(&d, vec![square_with(1, vec![extrude()])], copied.clone()));
+    let source = own_box(&d, &square_with(1, vec![extrude()]));
+    let (count, art) = vectorcraft_doc::live::without_copies(draw);
+    assert_eq!((count, three_d_left(&art)), (1, 0), "the attempt that draws the members first is kept");
+    let drawn = drawn_bounds(&art).unwrap();
+    assert!((drawn.width() - source.width()).abs() < 1e-6, "{drawn:?} from {source:?}");
+    let (count, whole) = draw();
+    assert_eq!((count, three_d_left(&whole)), (1, 0));
+    assert!((drawn_bounds(&whole).unwrap().width() - source.width() - 400.0).abs() < 1e-6, "two copies, 200 pt apart");
 }
 
 /// Export applies the effects as the canvas does, with an id of its own for each piece of the 3D art of each

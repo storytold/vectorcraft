@@ -6,8 +6,8 @@ use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, notes_of,
-    remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
+    Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, loss_allowed, made_file_path,
+    notes_of, remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file,
     with_path, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
@@ -455,7 +455,7 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+    save_command_output_named_for(app, WriteContext { owner: Owner::MadeFile, over: None }, id, name, params, then)
 }
 
 /// [`save_command_output_named`] with an explicit picker lifetime and error parent.
@@ -602,8 +602,8 @@ pub(crate) fn write_output(
     } else {
         params
     };
-    // The document the bytes are made from: the save panel can answer after another one is active.
-    let uid = app.session.active().map(|st| st.uid);
+    // Of the document the bytes are made from: the replace question can answer after that one has closed.
+    let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
     let mut v = match preview {
         Some(preview) => app.session.execute_print_preview(&params, preview),
@@ -645,9 +645,8 @@ pub(crate) fn write_output(
         Some(p) => write(app, p),
         // A picked file that is the one the document was read from, when reading it left things
         // out, is refused as a given path is: writing over it would lose them for good.
-        None => target_path(app, None, ext, move |app, picked| {
-            let source = app.session.documents().iter().find(|st| Some(st.uid) == uid);
-            if let Some(losses) = source.and_then(|st| fileio::overwrite_losses(st, &picked, &params)) {
+        None => made_file_path(app, ext, move |app, picked| {
+            if let Some(losses) = source.as_ref().and_then(|source| fileio::source_overwrite_losses(source, &picked)) {
                 let what = fileio::losses_summary(losses);
                 return Err(format!(
                     "{picked} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
