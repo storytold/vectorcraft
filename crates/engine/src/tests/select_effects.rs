@@ -990,6 +990,17 @@ fn the_space_between_the_copies_of_a_live_object_takes_no_click() {
     }
 }
 
+/// A Transform with Transform Objects off makes no copies, whatever number it holds: a blend still
+/// takes a click between its steps.
+#[test]
+fn a_transform_that_leaves_objects_alone_makes_no_copies_to_click_between() {
+    let mut s = session();
+    let id = live_object(&mut s, "blend");
+    give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100, "copies": 1, "objects": false}))], true);
+    assert_eq!(fresh_click(&mut s, 30.0, 50.0), [id], "between two steps");
+    assert!(fresh_click(&mut s, 130.0, 30.0).is_empty(), "no copy");
+}
+
 /// A marquee in the art of a clip group touches a turned placed document that a Transform effect of
 /// its own moves where the page is drawn, and not in a corner of the box round it.
 #[test]

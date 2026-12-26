@@ -1227,9 +1227,13 @@ fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Nod
 }
 
 /// Does a visible Transform effect of `n` make copies? The box round the art `n` then draws takes in the
-/// empty space between the copies, so clicks and marquees test the art itself.
+/// empty space between the copies, so clicks and marquees test the art itself. With Transform Objects off
+/// (`objects`) the effect makes none.
 fn draws_copies(n: &Node) -> bool {
-    let copies = |e: &crate::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0);
+    let copies = |e: &crate::Effect| {
+        let moves_objects = e.params.get("objects").and_then(serde_json::Value::as_bool).unwrap_or(true);
+        moves_objects && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
+    };
     n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && copies(e))
 }
 
