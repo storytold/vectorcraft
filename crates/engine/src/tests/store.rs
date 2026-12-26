@@ -278,7 +278,10 @@ fn preset_rollback_tells_equal_saves_apart() {
 /// gets takes it over the limit, it is refused, and nothing of the file is imported.
 #[test]
 fn an_import_checks_the_size_under_the_name_a_preset_gets() {
+    let root = fresh_dir("import-size");
+    let dir = root.join("PDF Presets");
     let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
     save_proof(&mut a, "original");
     let mut preset = a.prefs.pdf_presets[0].clone();
     let limit = usize::try_from(MAX_PRESET_FILE).unwrap();
@@ -291,6 +294,7 @@ fn an_import_checks_the_size_under_the_name_a_preset_gets() {
 
     a.execute("pdf.preset.import", &json!({ "data": data })).unwrap_err();
     assert_eq!(saved_names(&mut a), ["Proof"]);
+    assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("Proof"))]);
     let mut fresh = Session::new();
     fresh.execute("pdf.preset.import", &json!({ "data": data })).unwrap();
     assert_eq!(saved_names(&mut fresh), ["Other", "Proof"]);

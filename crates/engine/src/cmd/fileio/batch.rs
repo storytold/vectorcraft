@@ -942,7 +942,7 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// ones close, closed or replaced ones (`stash`) come back, and each has its art, selection,
 /// history, file, format and saved state again (#1697: undoing the batch's interaction alone left
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
-/// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them (a Lock Guides that
+/// written, but for the stored PDF presets' ([`SavedPrefs::restore`]). Lock Guides, Lock Slices and Hide Slices stay as the steps left them (a Lock Guides that
 /// Lock Guides by Default set is back already, [`SavedPrefs::restore`]), and the guides and slices
 /// they keep from being selected are deselected. `graphic_saves` is the count of saves to library
 /// graphics and text items before the batch.

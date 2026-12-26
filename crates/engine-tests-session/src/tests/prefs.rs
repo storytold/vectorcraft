@@ -1424,11 +1424,13 @@ fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
 #[test]
 fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
     let mut s = new_doc();
+    let before = s.prefs.keyboard_increment;
     let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
     let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
     let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
     s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
     assert!(s.guides_locked());
+    assert_eq!(s.prefs.keyboard_increment, before);
 }
 
 /// The lock a `view.guides.lock` step set stays when the batch fails, also when steps before and after it changed Lock

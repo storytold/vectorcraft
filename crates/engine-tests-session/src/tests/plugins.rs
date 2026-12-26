@@ -2615,6 +2615,7 @@ fn a_failed_batch_leaves_the_report_of_its_plugin_reload() {
     let mut s = session();
     run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": set_folder.0.display().to_string()}}));
     let steps = json!([
+        {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": ""}},
         {"command": "plugin.reload", "params": {"path": reloaded_folder.0.display().to_string()}},
         {"command": "select.set", "params": {"ids": [999_999]}},
     ]);
