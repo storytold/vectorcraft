@@ -3,12 +3,18 @@ use craft_geom::{Affine, BezPath, PathEl, Point, Rect, Shape, kurbo};
 pub(crate) const MAX_AUTO_ADVANCE: u16 = 16_000;
 
 pub(crate) fn spacing_from_visible(source: &BezPath, visible: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
+    let (bounds, advance) = fitted_advance(visible, margin)?;
+    Ok((translate_to_margin(source, bounds, margin)?, advance))
+}
+
+/// The bounds of `visible`, and its advance with `margin` units on each side.
+pub(crate) fn fitted_advance(visible: &BezPath, margin: u16) -> Result<(Rect, u16), String> {
     let bounds = spacing_bounds(visible)?;
     let advance = bounds.width().ceil() + 2. * f64::from(margin);
     if advance > f64::from(MAX_AUTO_ADVANCE) {
         return Err(SPACING_LIMIT.into());
     }
-    Ok((translate_to_margin(source, bounds, margin)?, advance as u16))
+    Ok((bounds, advance as u16))
 }
 
 pub(crate) fn fit_origin(source: &BezPath, visible: &BezPath, margin: u16) -> Result<BezPath, String> {
