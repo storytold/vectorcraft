@@ -173,8 +173,12 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         && command.id == "window.panel"
         && let Some(panel) = command.params.get("panel").and_then(serde_json::Value::as_str)
     {
-        match crate::panel_docking::reveal_panel(app, panel) {
-            Ok(_) => crate::palette::record_pick(app, command),
+        let shown = match crate::prefs_dialog::moved::of_command(command) {
+            Some(setting) => crate::prefs_dialog::moved::open(app, setting),
+            None => crate::panel_docking::reveal_panel(app, panel).map(drop),
+        };
+        match shown {
+            Ok(()) => crate::palette::record_pick(app, command),
             Err(e) => app.status(e),
         }
         return;

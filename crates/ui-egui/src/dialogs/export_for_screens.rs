@@ -4,16 +4,16 @@
 //! picker, Open Location after Export, Create Sub-folders by scale or by format; the web downloads
 //! instead), Export PDFs As (one file of every artboard or a file each), and the format rows
 //! ([`screen_formats::rows`]: scale, suffix, format, the iOS and Android rows, the format presets
-//! and Format Settings); below, how many items are selected and how many files the export writes.
+//! and Format Settings); below, More Options, how many items are selected and how many files the export writes.
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
 //! Export on, the files are encoded and written on the background thread ([`crate::background`])
-//! after the dialog closes. With the File Handling preference `exportForScreensExtended` on, the
-//! dialog also shows the extended options of [`screen_extended`].
+//! after the dialog closes. More Options opens and closes the extended options of [`screen_extended`]; the preference
+//! `exportForScreensExtended` keeps whether they are open.
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
-//! for (a preset pick, an artboard or asset rename, the export on OK).
+//! for (a preset pick, an artboard or asset rename, opening or closing the extended options, the export on OK).
 //!
 //! `document.exportForScreens` also supports layers, the selection and custom counter settings in scripts.
 //!
@@ -37,11 +37,11 @@ use std::sync::{Arc, OnceLock};
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
-    SweepApply, SweepStep, ToggleColumn,
+    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
+    SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -106,6 +106,10 @@ const SETTABLE: [&str; 23] = [
 
 /// Naming settings that may already be present in a document or export preset.
 pub(super) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer", "date"];
+
+/// Where a pass keeps whether More Options was turned on or off, for [`pump`] to set the preference. It is in the
+/// context's memory because the host drops a dialog that closes in the pass of the press before the pump runs.
+const EXTENDED_PICKED: &str = "vectorcraft.export-for-screens.extended-picked";
 
 /// The check column of the list view and its name column.
 const CHECK: ColumnKey = ColumnKey::new("check");
@@ -283,6 +287,7 @@ pub fn open(app: &mut VectorcraftApp) {
         example_time: None,
         example_computed_at: None,
         example_changed: false,
+        in_use: None,
         #[cfg(test)]
         example_computations: 0,
     };
@@ -494,6 +499,12 @@ pub(super) fn folders(fields: &Map<String, Value>) -> &'static str {
             _ => "rows",
         },
     }
+}
+
+/// Whether the Format Settings of a format show in place of the export options.
+fn settings_shown(fields: &Map<String, Value>) -> bool {
+    let wanted = text(fields, "__settings");
+    SETTINGS.iter().any(|(id, _)| *id == wanted)
 }
 
 /// Whether the export settings contain a PDF row.
@@ -735,7 +746,7 @@ pub(crate) struct ExportForScreensDialog {
     coloring: Option<&'static str>,
     /// The color each Format Settings swatch draws in place of its own, for a format that writes CMYK.
     drawn_colors: Option<DrawnColors>,
-    /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
+    /// The preference `exportForScreensExtended`, from the pump: the extended options show.
     extended: bool,
     /// The first file the export writes, for the extended options' example ("" while the settings
     /// choose nothing to export), from the pump; `None` before the pump first made it.
@@ -760,6 +771,8 @@ pub(crate) struct ExportForScreensDialog {
     example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
+    /// The line of the closed More Options' choices that the last pass showed, announced when it changes.
+    in_use: Option<String>,
     #[cfg(test)]
     pub(super) example_computations: usize,
 }
@@ -1064,8 +1077,7 @@ impl ExportForScreensDialog {
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
     /// the Format Settings while `__settings` names a format.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        let wanted = text(fields, "__settings");
-        if SETTINGS.iter().any(|(id, _)| *id == wanted) {
+        if settings_shown(fields) {
             let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
             // A second pass of the frame has no press: only a request replaces what the first pass asked for.
             if picking.is_some() {
@@ -1300,18 +1312,26 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
     check(ui, fields, "subfolders", tl!("Create Sub-folders"));
-    let mut by = if before.1 == "format" { "format" } else { "scale" }.to_string();
+    // The item folders of More Options are neither Scale nor Format: neither is selected, and a click on either one
+    // replaces them.
+    let shown = match folders(fields) {
+        "item" | "itemFormat" => "",
+        _ if before.1 == "format" => "format",
+        _ => "scale",
+    };
+    let mut by = shown.to_string();
     RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Radio::new("scale".to_string()).label(tl!("Scale")).show(ui);
             Radio::new("format".to_string()).label(tl!("Format")).show(ui);
         });
     });
-    if by != before.1 {
+    let picked = by != shown;
+    if by != before.1 && !by.is_empty() {
         fields.insert("subfolderBy".into(), json!(by));
     }
     // A change to the sub-folder controls replaces an applied preset's item folders.
-    if (flag(fields, "subfolders"), text(fields, "subfolderBy")) != (before.0, before.1.as_str()) {
+    if picked || flag(fields, "subfolders") != before.0 {
         fields.remove("__itemFolders");
     }
 }
@@ -1453,7 +1473,28 @@ impl StackDialog for ExportForScreensDialog {
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
             );
-            Text::new(status).shade(Shade::Muted).show(ui);
+            Row::new().wrap(true).show(ui, |ui, _| {
+                let more = ToggleButton::new(tl!("More Options"), Bind::given(self.extended))
+                    .icon(IconId::new("chevron_down"))
+                    .on_icon(IconId::new("chevron_up"))
+                    .tooltip(crate::prefs_dialog::moved::description("exportForScreensExtended"))
+                    // The options it opens are not on the page of Format Settings.
+                    .enabled(!settings_shown(fields))
+                    .show(ui);
+                // A second pass of the frame has no press: only a press replaces what the first pass asked for.
+                if let Some(&on) = more.value() {
+                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(EXTENDED_PICKED), on));
+                }
+                Text::new(status.clone()).shade(Shade::Muted).show(ui);
+            });
+            let in_use = if self.extended { None } else { screen_extended::choices_in_use(fields) };
+            if let Some(line) = &in_use {
+                if self.in_use != in_use {
+                    announce(ui.ctx(), line.clone(), Politeness::Polite);
+                }
+                Text::new(line.clone()).shade(Shade::Muted).show(ui);
+            }
+            self.in_use = in_use;
             selection_params(doc.as_deref(), fields).is_ok()
         });
         self.fields = fields;
@@ -1478,6 +1519,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let key = app.session.active().map(|st| (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()));
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
+    // Set before the dialog reads the preference below, so the options show in the next pass.
+    if let Some(on) = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(EXTENDED_PICKED))) {
+        if let Err(e) = crate::prefs_dialog::moved::set(app, "exportForScreensExtended", on) {
+            app.status(e);
+        }
+        ctx.request_repaint();
+    }
     let saved = &app.session.prefs.screen_export_presets;
     let extended = app.session.prefs.export_for_screens_extended;
     let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {

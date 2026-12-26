@@ -198,7 +198,7 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
-    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// 3D and Materials panel › Trace Strokes as Single Lines, beside Expand as Wireframes: on, a stroked shape gives its
     /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
     /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
     /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
@@ -485,7 +485,7 @@ pub struct Prefs {
     /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
     /// panel leaves out the Snap Options section it shows with nothing selected.
     pub hide_properties_snap_options: bool,
-    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// Swatches panel menu › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
     pub swatch_group_folders: bool,
@@ -562,7 +562,7 @@ pub struct Prefs {
     pub background_export: bool,
     /// File Handling › Show Raster Options in Export As. Off by default.
     pub export_as_raster_options: bool,
-    /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
+    /// Export for Screens › More Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows

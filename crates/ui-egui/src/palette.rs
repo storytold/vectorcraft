@@ -14,6 +14,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
+use crate::prefs_dialog::moved::{of_command, window_command};
 use crate::{VectorcraftApp, menus};
 
 mod settings;
@@ -1019,7 +1020,7 @@ pub(crate) fn toggle(app: &mut VectorcraftApp) {
 /// recent picks.
 // PLAN: counted by the command's key, not its id as the sheet says: panels, effects and filters share an id (`window.panel`, `effect.dialog`, `plugin.dialog`) and differ only in params
 pub(crate) fn record_pick(app: &mut VectorcraftApp, command: &CommandRef) {
-    app.ui.command_uses.count(&command.key_text());
+    app.ui.command_uses.count(&window_command(command).key_text());
 }
 
 /// Why a palette pick of `command` runs nothing now, as the status line says it, or `None` while it
@@ -1058,11 +1059,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let label = Env::of(ui).words::<PanelWords>().palette_search.clone();
     let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
     let uses: &CommandUses = command_uses;
-    let count = |command: &CommandRef| uses.count_of(&command.key_text());
+    let count = |command: &CommandRef| uses.count_of(&window_command(command).key_text());
+    let before = recent_commands.clone();
     let shown = CommandPalette::new(label, &built.entries, &built.index, Bind::bound(palette_open))
         .recents(Bind::bound(recent_commands))
         .uses(&count)
         .show(ui);
+    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
+    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
+        let panel = window_command(setting);
+        *recent_commands = before;
+        CommandPalette::remember(recent_commands, panel);
+    }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
         if let Some(why) = refusal(app, &command) {

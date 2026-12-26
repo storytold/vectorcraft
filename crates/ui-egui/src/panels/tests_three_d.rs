@@ -1479,8 +1479,7 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     assert_eq!(undo_len(&app), history);
 }
 
-/// With General › Expand as Wireframes Traces Strokes as Single Lines on, the panel's button gives a
-/// stroked plane as one path.
+/// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
 #[test]
 fn expand_as_wireframes_follows_the_single_lines_preference() {
     for on in [false, true] {
@@ -1492,6 +1491,63 @@ fn expand_as_wireframes_follows_the_single_lines_preference() {
         super::expand_as_wireframes(&mut app).unwrap();
         let paths = app.session.active().unwrap().doc.node(id).unwrap().children().unwrap().len();
         assert_eq!(paths == 1, on, "{on}: {paths} paths");
+    }
+}
+
+/// Trace Strokes as Single Lines beside Expand as Wireframes shows and sets the preference, with a click and with
+/// Space, and leaves the document alone.
+#[test]
+fn the_single_lines_box_sets_the_preference() {
+    use crate::tests::panel_harness::Panel;
+
+    const BOX: &str = "Trace Strokes as Single Lines";
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    let shown = |panel: &Panel| (panel.toggled(BOX), panel.app().session.prefs.wireframes_trace_strokes_as_lines);
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    panel.click(BOX);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(true)), true));
+    assert!(panel.app().take_prefs_changed(), "the host saves the preference now");
+    panel.focus(BOX);
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
+/// With no 3D object to show the settings of, the panel still sets Trace Strokes as Single Lines. Expand as Wireframes
+/// is dimmed until a 3D object is selected, also after another object.
+#[test]
+fn the_single_lines_box_shows_without_a_3d_object_first() {
+    use crate::tests::panel_harness::Panel;
+
+    const BOX: &str = "Trace Strokes as Single Lines";
+    let unselected = || {
+        let mut app = app();
+        app.run("select.none", json!({})).unwrap();
+        app
+    };
+    let plain_first = || {
+        let mut app = app();
+        let plain = app.session.active().unwrap().selection.objects[0].0;
+        let solid = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        set_type(&mut app, "extrude").unwrap();
+        app.run("select.set", json!({ "ids": [plain, solid] })).unwrap();
+        app
+    };
+    let no_document = VectorcraftApp::new(Session::new(), Services::default());
+    for (case, app, expands) in
+        [("no document", no_document, false), ("no selection", unselected(), false), ("no effect", app(), false), ("mixed", plain_first(), true)]
+    {
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.enabled("Expand as Wireframes"), expands, "{case}");
+        panel.click(BOX);
+        panel.frame();
+        assert_eq!(panel.toggled(BOX), Some(Mixed::Same(true)), "{case}");
+        assert!(panel.app().session.prefs.wireframes_trace_strokes_as_lines, "{case}");
     }
 }
 
