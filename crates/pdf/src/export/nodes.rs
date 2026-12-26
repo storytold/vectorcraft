@@ -3013,8 +3013,14 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             | NodeKind::Intertwine { .. } => {
                 // Each live object is reached once in the art searched (shared art is searched
                 // once); its evaluated art is counted before it is searched.
-                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                let painted = vectorcraft_doc::live::with_generation_budget(self.left, || vectorcraft_effects::paint_groups(Some(self.doc), &mut g));
+                use vectorcraft_doc::live;
+                // The search draws nothing, so it leaves the budget around it to the art and its masks.
+                let (budget, refusals) = (live::generation_left(), live::generation_refusals());
+                live::restore_generation(None);
+                let mut g = live::with_generation_budget(generation_limit(), || vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+                let painted = live::with_generation_budget(self.left, || vectorcraft_effects::paint_groups(Some(self.doc), &mut g));
+                live::restore_generation(budget);
+                live::forget_generation_refusals(refusals);
                 !painted || !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
             }
             _ => n.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth)),
