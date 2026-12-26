@@ -1035,6 +1035,30 @@ fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {
     }
 }
 
+/// The design that the clipboard has for the tile's graph shows a symbol that is painted with the tile.
+/// The document has another design of that name, which doesn't, so the two are no loop and the
+/// document's tile is used.
+#[test]
+fn a_design_the_document_does_not_take_leaves_its_tile_in_use() {
+    let mut source = chart_tile_document();
+    // The saved graph has no columns, so only its design names what they show.
+    Arc::make_mut(&mut source.patterns[0].art[0]).children_mut().unwrap().retain(|n| n.extras().series_index.is_none());
+    let mut s = session();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+    bring_chart_tile(&mut s, &source, "paste");
+    assert_eq!(chart_tiles(&s), [("Chart tile".to_string(), 2)]);
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Chart tile"));
+    let badge = Node::path(NodeId(9100), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+    source.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false });
+    let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    source.graph_designs = vec![GraphDesign { name: "Bar".into(), art: Arc::new(instance(3000)) }];
+    source.insert(Some(source.layers[0].id), 0, instance(9001)).unwrap();
+    bring_chart_tile(&mut s, &source, "paste");
+    assert_eq!(chart_tiles(&s), [("Chart tile".to_string(), 2)]);
+    assert_eq!(doc(&s).symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Badge"]);
+}
+
 /// A symbol whose type wraps around a graph comes into a document with another design of that name:
 /// the type wraps around the graph as the document's design draws it, and the symbol comes in once.
 #[test]
@@ -1066,6 +1090,44 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
         assert!(!text_of(&art[0]).wrap.is_empty(), "{route}");
         assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap, "{route}");
     }
+}
+
+/// A radar graph with no category names and no legend is made only of paths, whose outline the document's
+/// design changes.
+#[test]
+fn an_added_symbols_type_wraps_around_a_redrawn_graph_of_paths_only() {
+    let mut s = session();
+    let graph = json!({"type": "radar", "x": 20, "y": 20, "width": 100, "height": 80, "rows": [[4], [6], [8]]});
+    let id = run(&mut s, "graph.create", graph)["id"].as_u64().unwrap();
+    run(&mut s, "graph.setType", json!({"id": id, "legend": false, "connectPoints": false}));
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(1));
+    run(&mut s, "graph.marker", json!({"id": id, "design": "Bar"}));
+    let mut source = doc(&s).clone();
+    let mut graph = source.remove(NodeId(id)).unwrap();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| {}).unwrap();
+    let source_wrap = text_of(&art.children().unwrap()[0]).wrap.clone();
+    assert!(!source_wrap.is_empty());
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    source.insert(Some(source.layers[0].id), 0, (*node(9000, showing(type_object("Chart"), "Chart"))).clone()).unwrap();
+
+    let mut s = session();
+    // The first path fills the marker box, and the second extends the wrap outline to its right.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+    s.clipboard = Clipboard::from_document(&source);
+    run(&mut s, "edit.pasteInPlace", json!({}));
+    let art = doc(&s).symbols[0].art.children().unwrap();
+    art[1].walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(first_column(&art[1]).children().unwrap().len(), 2);
+
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    let wrap = &text_of(&art[0]).wrap;
+    assert_eq!(*wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+    assert!(!wrap.is_empty());
+    assert_ne!(*wrap, source_wrap);
 }
 
 /// A paste brings a tile past the wrap limit and a symbol whose graph is drawn again: the type in the

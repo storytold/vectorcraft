@@ -1313,7 +1313,8 @@ impl<'c> Def<'c> {
         }
     }
 
-    /// Call `f` with each named resource it uses, including those its graphs draw with.
+    /// Call `f` with each named resource it uses, including those a symbol's graphs draw with. What a
+    /// tile's graphs draw with is in its art, and the document can have another design of the name.
     fn each_use(&self, resources: &Defs<'_>, f: &mut dyn FnMut(Res, &str)) {
         let mut g = |r: Ref<'_>| match r {
             Ref::Name(res, n) => f(res, n),
@@ -2619,7 +2620,22 @@ impl Clipboard {
         self.pattern_matcher(d, theirs, same_doc, out)(ours)
     }
 
-    /// Compare candidates with one incoming tile, drawing each comparison form only once.
+    /// Whether the graphs of art `art` draw with the same designs in `d` once `out` has relinked them. False when a
+    /// design `d` has under one of their names is another one, or one the clipboard has no design for.
+    fn draws_alike(&self, d: &Document, art: &Node, same_doc: bool, out: &Imported) -> bool {
+        crate::cmd::graph::drawn_designs(art).iter().all(|name| {
+            let ours = d.graph_designs.iter().find(|g| g.name == *name);
+            ours.is_none_or(|ours| {
+                let theirs = || self.graph_designs.iter().find(|g| g.name == *name);
+                !self.design_differs(d, ours, same_doc, out, false)
+                    || theirs().is_some_and(|theirs| same_art(&out.relink, &[as_copied(d, &ours.art)], std::slice::from_ref(&theirs.art)))
+            })
+        })
+    }
+
+    /// Compare candidates with one incoming tile, drawing each comparison form only once. A tile with the incoming art
+    /// as it was copied is the same only when its graphs draw with the same designs here
+    /// ([`Self::draws_alike`]).
     fn pattern_matcher<'a>(
         &'a self,
         d: &'a Document,
@@ -2628,14 +2644,15 @@ impl Clipboard {
         out: &'a Imported,
     ) -> impl Fn(&PatternDef) -> bool + 'a {
         let incoming = Arc::new(Node::group(vectorcraft_doc::NodeId(0), theirs.art.clone()));
-        let redrawn = [std::cell::OnceCell::new(), std::cell::OnceCell::new()];
+        let alike = OnceCell::new();
+        let redrawn = [OnceCell::new(), OnceCell::new()];
         move |ours| {
             let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
             if bare(ours) != bare(theirs) {
                 return false;
             }
             let ours = all_as_copied(d, &ours.art);
-            if same_art(&out.relink, &ours, &theirs.art) {
+            if same_art(&out.relink, &ours, &theirs.art) && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out)) {
                 return true;
             }
             let ours = Arc::new(Node::group(vectorcraft_doc::NodeId(0), ours));
