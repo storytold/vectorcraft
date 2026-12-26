@@ -7814,6 +7814,7 @@ fn a_nested_groups_own_fill_is_below_or_above_all_its_members() {
 /// same key, a negative zero included.
 #[test]
 fn different_paths_with_the_same_ends_have_different_shape_keys() {
+    use craft_geom::{Anchor, SubPath};
     let path = |y: f64, handle: f64| {
         let mut anchors = [(0.0, 0.0), (5.0, y), (10.0, 0.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
         anchors[1].h_out = Point::new(5.0, handle);
