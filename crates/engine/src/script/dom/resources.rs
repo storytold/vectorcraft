@@ -86,8 +86,8 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMem
 
 use super::{
     Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, NOT_FOUND, arg, class, colors, command, command_value, current, data_size, doc_of,
-    doc_ref, editable, find_doc, float, given, gradients, handle_of, item_of, item_ref, named, num, on_doc, page_items, patterns, returns,
-    text, this_doc, typed, typename_of, whole, with_doc,
+    doc_ref, editable, find_doc, float, given, gradients, handle_of, item_of, item_ref, named, num, on_doc, page_items, patterns, returns, text,
+    this_doc, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
