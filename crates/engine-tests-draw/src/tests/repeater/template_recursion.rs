@@ -364,6 +364,7 @@ fn moving_a_templates_only_source_to_a_layer_is_refused() {
     refused_by_template(&mut s, "layer.move", &json!({"ids": [art.0], "target": layer.0}));
     refused_by_template(&mut s, "node.move", &json!({"id": art.0, "parent": layer.0}));
     refused_by_template(&mut s, "layer.merge", &json!({"ids": [art.0, layer.0]}));
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[art, layer]).merge, "the panel menu does not offer it");
     let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
     select(&mut s, &[art, outside]);
     refused_by_template(&mut s, "addon.arrange.match", &json!({"stacking": true}));

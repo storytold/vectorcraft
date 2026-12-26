@@ -14014,10 +14014,12 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
-  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
-  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
-  ordinary objects in their places),
+  stacking order; refused for the clipping path of another clip group or clipping layer, for a sublayer that
+  is a clipping path, for the sources group of a Live Paint group or a Shaper Group, or for a path that
+  `layer.collectInNew` refuses to take from such a group, and off in the menu then; a row that leaves a Live Paint
+  group's paths or an Intertwine group changes that group as `layer.move` does; the clipping masks of the emptied
+  layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in:
+  their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
   clipping masks are released as by `layer.merge`),
   `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the

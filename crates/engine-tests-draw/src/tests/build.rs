@@ -7624,15 +7624,40 @@ fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
 }
 
-/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
-/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
-/// offer it there.
+/// Merge Selected makes a Live Paint group's faces again when one of its paths goes into a layer, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn merging_a_live_paint_path_into_a_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[held.id, layer]).merge);
+    assert!(s.execute("layer.merge", &json!({"ids": [held.id.0, layer.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+    s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]), Some(layer));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+}
+
+/// Collect in New Layer and Merge Selected refuse a Live Paint path when the path left has no size or
+/// only lone anchors, as the group has nothing to make its faces and edges from. The Layers panel does
+/// not offer them there.
 #[test]
 fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
     use craft_geom::{Anchor, SubPath};
     use vectorcraft_tools::builder::sources;
     let mut s = session();
     let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
     let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
     let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
@@ -7643,6 +7668,8 @@ fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
         let before = s.doc().unwrap().doc.clone();
         assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
         assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+        assert!(s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
     }
 }

@@ -913,11 +913,15 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
         }
     }
     let Ok(live_paint) = collect_plan(d, &roots, top) else { return false };
-    // Layers and plain groups give up any other row. For a row inside another kind of object, such as
-    // a Repeater, the move is tried on a copy of the document. So it is for a row inside a Shaper
-    // Group or a Live Paint group that may have nothing left to be made again from
-    // ([`draws_without`]). A Shaper Group left with no original shape is removed there too, which
-    // can take a Template Repeater's last source.
+    can_leave(d, &roots, |copy| collect_rows(copy, &mut Selection::default(), &roots, top, live_paint))
+}
+
+/// Whether the rows `roots` ([`row_roots`]) can go where `leave` moves them in a document. Layers and
+/// plain groups give up any row. For a row inside another kind of object, such as a Repeater, `leave`
+/// is tried on a copy of the document. So it is for a row inside a Shaper Group or a Live Paint group
+/// that may have nothing left to be made again from ([`draws_without`]). A Shaper Group left with no
+/// original shape is removed there too, which can take a Template Repeater's last source.
+pub(super) fn can_leave<T>(d: &Document, roots: &[NodeId], leave: impl FnOnce(&mut Document) -> Result<T>) -> bool {
     let moved: HashSet<NodeId> = roots.iter().copied().collect();
     let gives_up =
         |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && draws_without(n, &moved));
@@ -926,11 +930,9 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
     if above.iter().all(gives_up) {
         return true;
     }
-    let mut copy = Document::clone(d);
+    let mut copy = d.clone();
     copy.clear_checked_templates();
-    collect_rows(&mut copy, &mut Selection::default(), &roots, top, live_paint).is_ok()
-        && super::shaper::refresh(d, &mut copy).is_ok()
-        && copy.recheck_template_sources().is_ok()
+    leave(&mut copy).is_ok() && super::shaper::refresh(d, &mut copy).is_ok() && copy.recheck_template_sources().is_ok()
 }
 
 /// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and

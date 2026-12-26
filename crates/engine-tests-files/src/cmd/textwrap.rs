@@ -630,6 +630,60 @@ mod tests {
         assert_eq!(ids[0], made);
     }
 
+    /// Merge Selected with the rows of a layer and of an object in a live object or compound path of
+    /// that layer moves the object into the layer with the text wrap options it gave that object. One
+    /// Undo brings back what was there. An Intertwine group left with one member gives them to that
+    /// member, with the lines of the type below as before the group was made.
+    #[test]
+    fn merge_selected_keeps_the_text_wrap_of_an_object_in_a_live_object() {
+        for command in ["object.compoundPath.make", "object.blend.make", "object.intertwine.make", "livePaint.make"] {
+            let (mut s, t, plain) = type_page();
+            let mut sources = vec![ellipse(&mut s), square(&mut s)];
+            if command == "object.blend.make" {
+                // Two objects are left to blend.
+                sources.push(ellipse(&mut s));
+            }
+            wrap_each(&mut s, &sources.iter().map(|id| (*id, Some(WRAP))).collect::<Vec<_>>());
+            let around = lines(&s, t);
+            apply(&mut s, &sources, command, &json!({}));
+            let made = above_type(&s).0[0];
+            let before = (above_type(&s), lines(&s, t));
+            assert_eq!(before.0, (vec![made], vec![(made, WRAP)]), "{command}");
+
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            let steps = s.doc().unwrap().history.undo.len();
+            run(&mut s, "layer.highlight", json!({"ids": [sources[1], layer]}));
+            run(&mut s, "layer.merge", json!({}));
+            let alone = command == "object.intertwine.make";
+            let rest = if alone { sources[0] } else { made };
+            assert_eq!(above_type(&s), (vec![rest, sources[1]], vec![(rest, WRAP), (sources[1], WRAP)]), "{command}");
+            assert_ne!(lines(&s, t), plain, "{command}");
+            if alone {
+                assert_eq!(lines(&s, t), around, "{command}");
+            }
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((above_type(&s), lines(&s, t)), before, "{command}: undone");
+        }
+    }
+
+    /// Merge Selected leaves an object of a compound path the text wrap options of its own, and gives
+    /// it none when neither has any.
+    #[test]
+    fn merge_selected_gives_no_text_wrap_over_the_objects_own_and_none_from_a_path_without() {
+        for (own, given) in [(Some(OTHER), Some(WRAP)), (Some(OTHER), None), (None, None)] {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &[(sources[1], own)]);
+            let made = apply(&mut s, &sources, "object.compoundPath.make", &json!({})).unwrap();
+            wrap_each(&mut s, &[(made, given)]);
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            run(&mut s, "layer.merge", json!({"ids": [sources[1], layer]}));
+            assert_eq!(above_type(&s).0, [made, sources[1]], "{own:?}, {given:?}");
+            assert_eq!((wrap_of(&s, made), wrap_of(&s, sources[1])), (given, own), "{own:?}, {given:?}");
+        }
+    }
+
     /// A path of a compound path in an Intertwine group takes the text wrap options that the Intertwine
     /// group has when it leaves both, in the Layers panel or in a new group. One that stays in the
     /// Intertwine group takes none, so Release Text Wrap on that group leaves none behind.
