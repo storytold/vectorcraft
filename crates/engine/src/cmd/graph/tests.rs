@@ -6,6 +6,28 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/graph/tests.rs");
 
+/// A sheared graph in art outside the layers stays sheared when it is drawn again, square to the page before the shear or
+/// rotated: its series' shapes keep their places.
+#[test]
+fn a_sheared_graph_outside_the_layers_keeps_its_shear_when_drawn_again() {
+    for turn in [0, 30] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if turn != 0 {
+            s.execute("object.rotate", &json!({"angle": turn})).unwrap();
+        }
+        // Along the graph's own x axis, a shear changes neither its width nor its height along its axes.
+        s.execute("object.shear", &json!({"angle": 20, "axis": turn})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut detached = d.node(id).unwrap().clone();
+        let sheared = series_shapes(&detached);
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        assert_same_shapes(&sheared, &series_shapes(&detached), &format!("at {turn}°"));
+    }
+}
+
 #[test]
 fn fmt_value_does_not_saturate_beyond_i64() {
     assert_eq!(super::fmt_value(1e19), "10000000000000000000");
@@ -113,6 +135,237 @@ fn a_column_design_keeps_its_own_opacity_under_a_series_opacity() {
     assert!(!fills.is_empty() && fills.iter().all(|o| *o == 0.5), "{fills:?}");
 }
 
+/// Writing the stroke weight of a mark of a sheared graph as it is leaves the kept gradient and the document as they are,
+/// also after the drawn graph was turned, and a stop's new color leaves the gradient where it is kept, whatever the kind of
+/// gradient; a longer vector is kept. The shear turns a radial gradient's vector within its ellipse, on the way to the page
+/// and back.
+#[test]
+fn an_edit_on_a_sheared_graphs_mark_keeps_the_kept_gradients_place() {
+    for kind in ["linear", "radial", "conic", "diamond"] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": kind}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [marks[1].0], "stroke": true, "start": [150, 200], "end": [170, 260]})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.shear", &json!({"angle": 20})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let kept = spec(&s, id).series_paints[0].clone();
+        assert!(kept.stroke_unit_box, "{kind}");
+        for turned in [false, true] {
+            if turned {
+                s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+                s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            }
+            let was = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let drawn: Vec<_> = series_parts(&s, id, 0).into_iter().filter(|m| matches!(m.appearance.stroke_paint(), Paint::Gradient(_))).collect();
+            assert!(drawn.len() >= 4, "{kind}: {}", drawn.len());
+            for mark in drawn {
+                let row = top_row(&s, mark.id, false);
+                s.execute("appearance.setItem", &json!({"ids": [mark.id.0], "index": row, "weight": mark.appearance.stroke_width()})).unwrap();
+                assert!(s.doc().unwrap().doc == was, "{kind}, turned {turned}: writing mark {:?} changed the document", mark.id);
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{kind}, turned {turned}");
+            }
+        }
+        let mark = series_parts(&s, id, 0)[0].id;
+        let geom = |p: &Option<Paint>| {
+            let Some(Paint::Gradient(g)) = p else { panic!("{kind}: not a gradient: {p:?}") };
+            (g.geom.unwrap(), g.gradient.stops[0].color)
+        };
+        s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let ((old, color), (new, recolored)) = (geom(&kept.stroke), geom(&spec(&s, id).series_paints[0].stroke));
+        assert_ne!(color, recolored, "{kind}");
+        assert!(old.start.distance(new.start) < 1e-9 && old.end.distance(new.end) < 1e-9, "{kind}: kept at {old:?}, now at {new:?}");
+        assert!((old.aspect - new.aspect).abs() < 1e-9, "{kind}: kept at {old:?}, now at {new:?}");
+        // A vector twice as long is another placement.
+        let Paint::Gradient(shown) = s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke_paint() else { panic!("{kind}") };
+        let at = shown.geom.unwrap();
+        let end = at.start + (at.end - at.start) * 2.0;
+        let longer = json!({"ids": [mark.0], "stroke": true, "start": [at.start.x, at.start.y], "end": [end.x, end.y]});
+        s.execute("paint.setGradientGeom", &longer).unwrap();
+        let (longer, _) = geom(&spec(&s, id).series_paints[0].stroke);
+        assert!(longer.start.distance(old.start) < 1e-6 && longer.end.distance(old.end) > 0.1, "{kind}: kept at {old:?}, now at {longer:?}");
+    }
+}
+
+/// A stop's new color on a mark leaves a radial gradient where the series keeps it, after the graph was sheared or scaled
+/// unevenly and back again, which leaves the drawn gradient the same circle with its vector turned. A vector turned by an
+/// edit is kept.
+#[test]
+fn a_recolored_radial_gradient_keeps_its_place_after_the_graph_is_sheared_or_scaled_and_back() {
+    for (command, there, back) in [
+        ("object.shear", json!({"angle": 20, "origin": [0, 0]}), json!({"angle": -20, "origin": [0, 0]})),
+        ("object.scale", json!({"sx": 200, "sy": 100, "origin": [0, 0]}), json!({"sx": 50, "sy": 100, "origin": [0, 0]})),
+    ] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": "radial"}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [marks[1].0], "stroke": true, "start": [150, 200], "end": [162, 272]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].id;
+        let gradient = |p: &Paint| {
+            let Paint::Gradient(g) = p else { panic!("{command}: not a gradient: {p:?}") };
+            (g.geom.unwrap(), g.gradient.stops[0].color)
+        };
+        let drawn = |s: &Session| gradient(&s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke_paint()).0;
+        let kept = |s: &Session| gradient(spec(s, id).series_paints[0].stroke.as_ref().unwrap());
+        let ((was, color), placed) = (kept(&s), drawn(&s));
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &there).unwrap();
+        s.execute(command, &back).unwrap();
+        let at = drawn(&s);
+        assert!(at.start.distance(placed.start) < 1e-6 && at.end.distance(placed.end) > 1.0, "{command}: drawn at {placed:?}, then at {at:?}");
+        s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let (now, recolored) = kept(&s);
+        assert_ne!(color, recolored, "{command}");
+        assert!(was.start.distance(now.start) < 1e-9 && was.end.distance(now.end) < 1e-9, "{command}: kept at {was:?}, now at {now:?}");
+        assert!((was.aspect - now.aspect).abs() < 1e-9, "{command}: kept at {was:?}, now at {now:?}");
+        let along = at.end - at.start;
+        let turned = json!({"ids": [mark.0], "stroke": true, "start": [at.start.x, at.start.y], "end": [at.start.x - along.y, at.start.y + along.x]});
+        s.execute("paint.setGradientGeom", &turned).unwrap();
+        let (turned, _) = kept(&s);
+        assert!(turned.start.distance(was.start) < 1e-6 && turned.end.distance(was.end) > 0.1, "{command}: kept at {was:?}, now at {turned:?}");
+    }
+}
+
+/// A gradient a series fits to each mark's box stays fitted to it when a mark of the rotated or sheared graph gets
+/// another stop color, and writing the mark's stroke weight as it is leaves the document as it is.
+#[test]
+fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph() {
+    for (kind, command, params) in [
+        ("radial", "object.shear", json!({"angle": 20})),
+        ("linear", "object.shear", json!({"angle": 20})),
+        ("radial", "object.rotate", json!({"angle": 30})),
+    ] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": kind}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        let kept = |s: &Session| {
+            let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].stroke.clone() else { panic!("{kind}, {command}: no gradient is kept") };
+            g
+        };
+        assert!(kept(&s).geom.is_none(), "{kind}, {command}");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].clone();
+        let was = s.doc().unwrap().doc.clone();
+        let row = top_row(&s, mark.id, false);
+        s.execute("appearance.setItem", &json!({"ids": [mark.id.0], "index": row, "weight": mark.appearance.stroke_width()})).unwrap();
+        assert!(s.doc().unwrap().doc == was, "{kind}, {command}: writing the mark as it is changed the document");
+        let color = kept(&s).gradient.stops[0].color;
+        s.execute("paint.editGradient", &json!({"ids": [mark.id.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let now = kept(&s);
+        assert_ne!(now.gradient.stops[0].color, color, "{kind}, {command}");
+        assert!(now.geom.is_none(), "{kind}, {command}: placed at {:?}", now.geom);
+    }
+}
+
+/// A gradient without a placement given to a mark of a rotated or sheared graph is kept without one, also after a stop
+/// gets another color: drawn again, each mark has it fitted to its own box along the graph's axes, and a linear one runs the
+/// same way on the page. A freeform one keeps no points until one of them is edited.
+#[test]
+fn an_unplaced_gradient_given_to_a_mark_of_a_turned_graph_is_fitted_to_each_mark() {
+    use vectorcraft_color::GradientGeom;
+    for (command, params) in [("object.rotate", json!({"angle": 30})), ("object.shear", json!({"angle": 40}))] {
+        for stroke in [false, true] {
+            let (mut s, id, _, _) = column_marks();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute(command, &params).unwrap();
+            let mark = series_parts(&s, id, 0)[0].id;
+            let kept = |s: &Session| {
+                let slot = spec(s, id).series_paints[0].clone();
+                let paint = if stroke { slot.stroke } else { slot.fill };
+                let Some(Paint::Gradient(g)) = paint else { panic!("{command}: no gradient is kept") };
+                g
+            };
+            let set = if stroke { "paint.setStroke" } else { "paint.setFill" };
+            s.execute(set, &json!({"ids": [mark.0], "gradient": {"kind": "linear", "angle": 70}})).unwrap();
+            let given = kept(&s);
+            assert!(given.geom.is_none(), "{command}, stroke {stroke}: placed at {:?}", given.geom);
+            s.execute("paint.editGradient", &json!({"ids": [mark.0], "stroke": stroke, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+            let recolored = kept(&s);
+            assert_ne!(recolored.gradient.stops[0].color, given.gradient.stops[0].color, "{command}, stroke {stroke}");
+            assert_eq!((recolored.geom, recolored.angle), (None, given.angle), "{command}, stroke {stroke}");
+
+            s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+            let to_axes = spec(&s, id).axes().inverse();
+            let mut heights = Vec::new();
+            for mut m in series_parts(&s, id, 0) {
+                let gradient = |m: &vectorcraft_doc::Node| {
+                    let paint = if stroke { m.appearance.stroke_paint() } else { m.appearance.fill_paint() };
+                    let Paint::Gradient(g) = paint else { panic!("{command}, stroke {stroke}: no gradient on {:?}", m.id) };
+                    g.geom.unwrap()
+                };
+                let angle = gradient(&m).angle_deg();
+                assert!((angle - 70.0).abs() < 1e-6, "{command}, stroke {stroke}: the gradient runs at {angle} degrees");
+                m.transform(to_axes, false);
+                let (at, on) = (gradient(&m), paint_box_of(&m, stroke));
+                let fitted = GradientGeom::fit(recolored.gradient.kind, on, recolored.angle);
+                assert!(
+                    at.start.distance(fitted.start) < 1e-6 && at.end.distance(fitted.end) < 1e-6,
+                    "{command}, stroke {stroke}: {at:?} is not the fit {fitted:?}"
+                );
+                heights.push(on.height());
+            }
+            assert!(heights.iter().any(|h| (h - heights[0]).abs() > 1.0), "the marks have one height: {heights:?}");
+        }
+        let (mut s, id, _, _) = column_marks();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mark = series_parts(&s, id, 0)[0].id;
+        s.execute("paint.setStroke", &json!({"ids": [mark.0], "gradient": {"kind": "freeform"}})).unwrap();
+        let keeps_no_points = |s: &Session, when: &str| {
+            let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].stroke.clone() else { panic!("{command}, {when}: no gradient is kept") };
+            assert!(g.geom.is_none() && !g.has_freeform_points(), "{command}, {when}: {g:?}");
+        };
+        keeps_no_points(&s, "given");
+        // The marks drawn again have points; another weight leaves the gradient the series keeps as it is.
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].clone();
+        assert!(matches!(mark.appearance.stroke_paint(), Paint::Gradient(g) if g.has_freeform_points()), "{command}");
+        s.execute("stroke.set", &json!({"ids": [mark.id.0], "weight": 6})).unwrap();
+        assert_eq!(spec(&s, id).series_paints[0].stroke_width, Some(6.0), "{command}");
+        keeps_no_points(&s, "weight changed");
+        s.execute("paint.freeform.setPoint", &json!({"ids": [mark.id.0], "stroke": true, "index": 1, "color": "#00ff00"})).unwrap();
+        let Some(Paint::Gradient(g)) = spec(&s, id).series_paints[0].stroke.clone() else { panic!("{command}: no gradient is kept") };
+        assert!(g.has_freeform_points(), "{command}: an edited point is kept: {g:?}");
+    }
+}
+
+/// New colors given to a mark of a rotated graph with the vector its fitted gradient shows on the page leave the gradient
+/// fitted at the angle it had along the graph's axes, so it runs the same way when the graph is drawn again.
+#[test]
+fn a_fitted_gradient_written_back_with_its_vector_keeps_its_angle_on_a_rotated_graph() {
+    let (mut s, id, _, marks) = column_marks();
+    s.execute("paint.setFill", &json!({"ids": [marks[1].0], "gradient": {"kind": "linear", "angle": 40}})).unwrap();
+    let kept = |s: &Session| {
+        let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].fill.clone() else { panic!("no gradient is kept") };
+        g
+    };
+    let fitted = kept(&s);
+    assert!(fitted.geom.is_none() && fitted.angle != 0.0, "{fitted:?}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let data = json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]});
+    s.execute("graph.setData", &data).unwrap();
+    let placed = |s: &Session| {
+        let mark = series_parts(s, id, 0)[0].clone();
+        let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("the mark shows no gradient") };
+        (mark.id, g.geom.unwrap())
+    };
+    let (mark, was) = placed(&s);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let gradient = json!({"kind": "linear", "stops": stops, "start": [was.start.x, was.start.y], "end": [was.end.x, was.end.y]});
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": gradient})).unwrap();
+    let recolored = kept(&s);
+    assert_ne!(recolored.gradient.stops, fitted.gradient.stops);
+    assert_eq!((recolored.geom, recolored.angle), (None, fitted.angle));
+    s.execute("graph.setData", &data).unwrap();
+    let (_, now) = placed(&s);
+    assert!(now.start.distance(was.start) < 1e-6 && now.end.distance(was.end) < 1e-6, "was {was:?}, now {now:?}");
+}
+
 /// Writing the fill of a series mark with no height (a column for a value of 0) as it is, after the graph drew the mark's
 /// fill from a gradient the series keeps relative to the unit box, leaves the kept gradient and its unit-box flag as they
 /// are.
@@ -129,7 +382,8 @@ fn rewriting_a_drawn_gradient_fill_on_a_series_mark_with_no_height_keeps_the_kep
         .find(|m| matches!(m.appearance.fill_paint(), Paint::Gradient(_)) && m.geometric_bounds().is_some_and(|b| b.height() < 1e-9))
         .unwrap()
         .id;
-    let changed = s.edit("Write the fill as it is", |d, _| Ok(super::capture_series_top_paints(d, &[(flat, true)]))).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let changed = s.edit("Write the fill as it is", |d, _| Ok(super::capture_series_top_paints(&before, d, &[(flat, true)]))).unwrap();
     assert!(!changed);
     assert_eq!(spec(&s, id).series_paints[0], kept);
 }
@@ -1375,9 +1629,10 @@ fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
     let label = text_id(&s, id, "Axes", "Q2");
     let expected = craft_geom::Affine::translate((150.0, 120.0));
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
+    let before = s.doc().unwrap().doc.clone();
     s.edit("Pattern series", |d, _| {
         d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
-        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        super::series::capture_series_top_paints(&before, d, &[(mark, true), (mark, false)]);
         d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
         super::series::capture_label_rows(d, &[label]);
         Ok(())

@@ -2607,8 +2607,14 @@ blend mode, of the frontmost path of a series whose opacity they change. A gradi
 to the box of the path it was stored from (a stroke's box is the path's bounds grown by half the weight), and every path
 of the series, the legend swatch included, takes it at the same place on its own box when the graph is drawn again, also
 after the data changes or the graph moves. The graph saves this as `fillUnitBox` and `strokeUnitBox` in its series
-paints. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
-stored. So is a gradient a graph stored without these flags. Every command here that stores a stroke's paint or weight
+paints. An edit that leaves the gradient where it is on the path, such as a new stop color, leaves the stored placement as
+it is when the path shows that placement. A path that still shows an earlier one, because an edit on another path of the
+series changed it and the graph has not been drawn again since, stores its own. A gradient without a placement of its own
+is stored without one, also on a rotated or sheared graph: every path of the series fits it to its own box along the
+graph's axes, and a linear one keeps its direction on the page. A gradient stored from a path
+with no width or no height is drawn at the place in the document where it was stored. So is a gradient a graph stored
+without these flags, until an edit changes it on a path whose box has a width and a height: the graph then stores it
+relative to that box. Every command here that stores a stroke's paint or weight
 stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
 The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
 series takes them when the graph is drawn again, except the outlines Draw Filled Lines draws around its bands. The graph
@@ -2658,11 +2664,16 @@ its own, can move or scale the plot at the next redraw. When all of a graph's ar
 the art measured has no width or no height, a redraw leaves the plot where it is and does not follow a move or scale of
 the graph. A rotated graph stays rotated when it is drawn again: the graph saves the angle of the axes its art is drawn
 along as `angle` (left out when it is 0), which turns when the graph is rotated, and not when only its bounding box is
-turned or reset. Its plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the
-plot along them. A graph opened from a `.ai` file, or saved without `angle`, is drawn square to the page. A graph opened
-from a `.ai` file
-saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
-measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
+turned or reset. A sheared graph stays sheared too, and so does a rotated graph that was scaled unevenly along the page:
+the graph saves the slant of its y axis along its x axis as `shear` (points per point down, left out when it is 0). Its
+plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the plot along them. The type
+sizes a sheared graph keeps in `labelStyles` are measured along them too, so its labels show the size a command gave
+them, up to 1296 pt. A graph read from the graph records of a `.ai` file, or saved without `angle` and `shear`, is drawn
+square to the page. A `.ai` file that opens from the native document it carries, unchanged since it was saved, keeps the
+saved `angle` and `shear`. A graph that an
+earlier version sheared and saved without `shear` is drawn again without its slant; shearing such a graph back to straight
+before it is drawn again gives it a slant at the next redraw. A graph opened from a `.ai` file saves `placedArt` too.
+A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
 scale the plot at the next redraw.
 
 The `appearance.*` commands, `graphicStyle.apply` and `graphicStyle.redefine`, and the paint, stroke, gradient and

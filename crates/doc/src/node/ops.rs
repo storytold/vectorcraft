@@ -1016,14 +1016,13 @@ impl Node {
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
-    /// graph's art is drawn square to, the boxes a path stands for between 9-slice guides and in a
-    /// repeat, and the box and the art that its gradients follow.
+    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
+    /// a path stands for between 9-slice guides and in a repeat, and the box and the art that its
+    /// gradients follow.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
-        if let Some(graph) = &mut e.graph
-            && !sc.keep_box_angle
-        {
-            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        if let Some(graph) = &mut e.graph {
+            graph.transform_axes(a);
         }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
