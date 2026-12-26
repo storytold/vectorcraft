@@ -2890,10 +2890,11 @@ fn set_strokes_on_lines(nodes: &mut [Arc<Node>], lines: &HashMap<NodeId, LineFac
 /// The fonts of `kept` that the type spaced from `s` is set in, each once.
 fn kept_fonts(s: &Spacing, kept: &HashMap<(String, String), String>) -> Vec<FileFont> {
     let mut fonts: Vec<FileFont> = vec![];
+    let mut listed = HashSet::new();
     for r in &s.runs {
         let (family, style) = (&r.style.font_family, &r.style.font_style);
-        if let Some(key) = kept.get(&(family.clone(), style.clone()))
-            && !fonts.iter().any(|f| f.family == *family && f.style == *style)
+        if listed.insert((family, style))
+            && let Some(key) = kept.get(&(family.clone(), style.clone()))
         {
             fonts.push(FileFont { family: family.clone(), style: style.clone(), key: key.clone() });
         }
