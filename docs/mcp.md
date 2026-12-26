@@ -4265,8 +4265,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
   converted to RGB when it was read is decoded again the same way, and the linked files of a document are read again
   when the settings their inks went through changed. When one of them is gone by then, the document keeps its images as
-  they were first read, with the same warning. That is VectorCraft's own rule. It does not cover a CMYK image with
-  transparency that a placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document links to go through that document's own settings also when
+  they were first read, with the same warning. That is VectorCraft's own rule. It does not cover a CMYK image
+  with one bit for each ink and up to 33,554,432 pixels in the editing data of a `.ai` file: such an image keeps the
+  colors it was first read in. A placed document is read again too when it shows such inks, so each open
+  document shows the same file in its own colors. While a file that the placed document links to can't be read,
+  it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
+  Changed settings don't make its stored preview again, also when its file can be read. So a document saved without
+  its linked files and opened again can show a placed document on the canvas in the colors its preview was made in.
+  The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
   in front. The inks of a file that a placed document links to, or that the defaults `file.newProfiles.applyDefaults`
   takes use, go through the settings of the document that takes them in. In each of these cases, inks of a linked file
