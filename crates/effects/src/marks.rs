@@ -327,6 +327,17 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
         || n.children().into_iter().flatten().any(|c| c.visible && (reaches(&c.appearance.effects) || paints_past_marks(symbols, c)))
 }
 
+/// Run `measure`, which makes art only to place marks and which is made again where it is drawn: the
+/// symbol art, images and Repeaters in it do not count toward the limits on them.
+fn uncounted<T>(measure: impl FnOnce() -> T) -> T {
+    let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
+    let out = measure();
+    PlacedTotal::restore(placed);
+    crate::bake::restore_nested(nested);
+    repeaters.take_back();
+    out
+}
+
 /// The marks that the copies of `n` carry in the art it draws, which `art` gives, when they can be
 /// drawn above all the copies: when no raster effect is listed among the effects before the one that
 /// makes the copies, whose index is `t`, nothing in `n` paints past what the marks go around
@@ -341,12 +352,7 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     if raster_before(n, t) || paints_past_marks(&d.symbol_boxes(), n) {
         return None;
     }
-    let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
-    let art = vectorcraft_doc::live::without_copy_room(art);
-    PlacedTotal::restore(placed);
-    crate::bake::restore_nested(nested);
-    repeaters.take_back();
-    let art = art?;
+    let art = uncounted(|| vectorcraft_doc::live::without_copy_room(art))?;
     let mut marks = vec![];
     art.walk(&mut |c| marks.extend(marked_copy(c).filter(|_| c.id == n.id).map(|(_, m)| m.clone())));
     let boxes: Vec<Rect> = marks.iter().filter_map(|m| m.visual_bounds()).collect();
@@ -383,7 +389,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let art = || crate::preview::drawn_art(&symbols, &object);
         // Outlines of type that is drawn as type take no room for copies.
         let outlines = crate::bake::holds_type(&object) && draws_copies();
-        let art = if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() };
+        let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
     let marks = marks_around(n, at, drawn.or_else(|| n.visual_bounds())?);

@@ -2116,8 +2116,8 @@ fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
 }
 
 /// The art of an instance in the Repeat of a group that keeps its type counts as much toward an
-/// export's limit on nested symbol art when the group's copies carry crop marks as when they do not:
-/// the group's art is made once more only to find the marks.
+/// export's limit on nested symbol art when the group's copies carry crop marks, or crop marks go
+/// around all of them, as without crop marks: the group's art is made once more only to find the marks.
 #[test]
 fn nested_symbol_art_beside_copies_with_crop_marks_counts_once() {
     if skip_without_craft_fonts() {
@@ -2132,12 +2132,16 @@ fn nested_symbol_art_beside_copies_with_crop_marks_counts_once() {
     }
     let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
     repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
-    let mut counted = |marked: bool| {
+    // Without crop marks, with them on each copy, and with them around both copies.
+    let mut counted = |around: usize| {
         let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), Arc::new(repeat.clone())]);
-        if marked {
-            group.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+        let crop_marks = || fx(crate::CROP_MARKS, json!({}));
+        group.appearance.effects = vec![fx("distort.transform", json!({"moveH": 400, "copies": 1}))];
+        match around {
+            2 => group.appearance.effects.insert(0, crop_marks()),
+            1 => group.appearance.effects.push(crop_marks()),
+            _ => {}
         }
-        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 400, "copies": 1})));
         let (out, counted) = counting_nested(|| {
             INSTANCE_DEPTH.set(1);
             let out = bake_node(&mut d, &group);
@@ -2149,12 +2153,13 @@ fn nested_symbol_art_beside_copies_with_crop_marks_counts_once() {
             text += usize::from(matches!(c.kind, NodeKind::Text(_)));
             marks += usize::from(c.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME));
         });
-        assert_eq!((text, marks), (2, if marked { 2 } else { 0 }), "both copies stay type");
+        assert_eq!((text, marks), (2, around), "both copies stay type");
         counted
     };
-    let plain = counted(false);
+    let plain = counted(0);
     assert!(plain.0 > 0 && plain.1 == 0, "{plain:?}");
-    assert_eq!(counted(true), plain);
+    assert_eq!(counted(2), plain, "marks on each copy");
+    assert_eq!(counted(1), plain, "marks around both copies");
 }
 
 /// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
