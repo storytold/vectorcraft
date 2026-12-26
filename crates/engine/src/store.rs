@@ -815,6 +815,20 @@ thread_local! {
     pub(crate) static AFTER_SETTINGS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The name and the bytes of the file the store holds `preset` in, without its passwords.
+fn preset_file(preset: &PdfPreset) -> Option<(String, Vec<u8>)> {
+    let mut clean = preset.clone();
+    clean.settings.clear_passwords();
+    let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
+    match serde_json::to_vec_pretty(&PresetFile::new(vec![clean])) {
+        Ok(bytes) => Some((file, bytes)),
+        Err(e) => {
+            log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
+            None
+        }
+    }
+}
+
 /// Remove `dir/file` → whether it is gone; a file that isn't there is what was wanted.
 fn take(dir: &Path, file: &str) -> bool {
     let path = dir.join(file);
@@ -861,16 +875,7 @@ impl Session {
     /// when that rename fails, the old file gets its content back. Without a store, nothing happens.
     pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
         let Some(dir) = &self.pdf_preset_dir else { return };
-        let mut clean = preset.clone();
-        clean.settings.clear_passwords();
-        let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
-        let bytes = match serde_json::to_vec_pretty(&PresetFile::new(vec![clean])) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
-                return;
-            }
-        };
+        let Some((file, bytes)) = preset_file(preset) else { return };
         match old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file) {
             // Names equal in any case get file names that differ only in case. A file system that
             // ignores case holds them as one file, which removing the old name would delete.
@@ -902,6 +907,49 @@ impl Session {
     pub(crate) fn unstore_pdf_preset(&self, name: &str) {
         if let Some(dir) = &self.pdf_preset_dir {
             take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name)));
+        }
+    }
+
+    /// The saved presets are back as they were before commands that left `was`: so are their files in
+    /// the store. A file that no longer holds what those commands left in it stays as it is: another
+    /// session or program saved or deleted it since.
+    pub(crate) fn put_back_pdf_presets(&self, was: &[PdfPreset]) {
+        let Some(dir) = &self.pdf_preset_dir else { return };
+        let kept = &self.prefs.pdf_presets;
+        // Every file is read before any is written.
+        let as_left = |preset: &PdfPreset| {
+            let Some((file, bytes)) = preset_file(preset) else { return false };
+            let path = dir.join(file);
+            match open_regular_for_read(&path) {
+                Ok(old) => holds(old, &bytes),
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        log::warn!("can't put back {}: {e}", path.display());
+                    }
+                    false
+                }
+            }
+        };
+        let changed: Vec<(&PdfPreset, bool)> = was.iter().filter(|q| !kept.contains(q)).map(|q| (q, as_left(q))).collect();
+        // The names that are gone are removed first: a name that only changed its case can share the
+        // file of the one that comes back.
+        for (preset, as_left) in &changed {
+            if *as_left && !kept.iter().any(|k| k.name == preset.name) {
+                self.unstore_pdf_preset(&preset.name);
+            }
+        }
+        for preset in kept.iter().filter(|q| !was.contains(q)) {
+            // Names equal in any case are one preset, also when the commands changed only the case.
+            let put_back = match changed.iter().find(|(q, _)| q.name.eq_ignore_ascii_case(&preset.name)) {
+                Some((_, as_left)) => *as_left,
+                None => {
+                    let file = format!("{}.{PRESET_FORMAT}", file_stem(&preset.name));
+                    std::fs::symlink_metadata(dir.join(file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }
+            };
+            if put_back {
+                self.store_pdf_preset(None, preset);
+            }
         }
     }
 

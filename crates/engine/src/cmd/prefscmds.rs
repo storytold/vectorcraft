@@ -1258,14 +1258,7 @@ impl SavedPrefs {
         if s.prefs.trace_presets != was.trace_presets {
             s.trace_preset_changes.replaced();
         }
-        // The names that are gone are removed first: a name that only changed its case can share the
-        // file of the one that comes back.
-        for preset in was.pdf_presets.iter().filter(|q| !s.prefs.pdf_presets.iter().any(|kept| kept.name == q.name)) {
-            s.unstore_pdf_preset(&preset.name);
-        }
-        for preset in s.prefs.pdf_presets.iter().filter(|q| !was.pdf_presets.contains(q)) {
-            s.store_pdf_preset(None, preset);
-        }
+        s.put_back_pdf_presets(&was.pdf_presets);
         s.follow_prefs(&was);
         self.type_settings.put_back(s);
         self.plugin_folder.put_back(s);

@@ -72,6 +72,40 @@ fn a_failed_batch_puts_the_preset_files_back() {
     assert_eq!(files(), before);
 }
 
+/// Presets put back leave the files that another session on the same folder saved or deleted after the commands that are
+/// taken back.
+#[test]
+fn preset_files_another_session_changed_since_are_not_put_back() {
+    let root = fresh_dir("put-back-others");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    for name in ["Press", "Web", "Proof", "Own", "Screen"] {
+        a.execute("pdf.preset.save", &json!({"name": name, "description": "before"})).unwrap();
+    }
+    let read = |name: &str| std::fs::read(dir.join(format!("{}.vcpdfpresets", file_stem(name)))).ok();
+    let (own, press) = (read("Own"), read("Press"));
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.delete", &json!({"name": "Press"})).unwrap();
+    for name in ["Web", "Proof", "Own", "Added"] {
+        a.execute("pdf.preset.save", &json!({"name": name, "description": "after"})).unwrap();
+    }
+    a.execute("pdf.preset.save", &json!({"name": "Screen", "newName": "SCREEN"})).unwrap();
+    let mut b = Session::new();
+    b.attach_pdf_preset_store(dir.clone());
+    for name in ["Press", "Web", "Added", "SCREEN"] {
+        b.execute("pdf.preset.save", &json!({"name": name, "description": "theirs"})).unwrap();
+    }
+    b.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+    let theirs = ["Press", "Web", "Added", "SCREEN", "Proof"].map(&read);
+    assert!(theirs[0] != press && theirs[0].is_some() && theirs[4].is_none());
+    let count = file_names(&dir).len();
+    saved.restore(&mut a);
+    assert_eq!(["Press", "Web", "Added", "SCREEN", "Proof"].map(&read), theirs);
+    assert_eq!(file_names(&dir).len(), count, "no second file for the preset whose name only changed its case");
+    assert_eq!(read("Own"), own, "no one else changed it, so it is as it was");
+}
+
 #[test]
 fn a_rename_that_cannot_be_written_keeps_the_preset_under_its_old_name() {
     let root = fresh_dir("rename-fails");
