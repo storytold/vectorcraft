@@ -306,6 +306,11 @@ pub(super) struct GlyphText {
     pub(super) stroke_alone: bool,
     /// It both fills and strokes its glyphs.
     pub(super) fill_stroke: bool,
+    /// The glyph is of a span with replacement text.
+    pub(super) spanned: bool,
+    /// The glyph is of a span with replacement text, which drew another one of the same text object at its
+    /// place before: this one replaces that one (ISO 32000-1, 9.3.8).
+    pub(super) replaces: bool,
 }
 
 impl GlyphText {
@@ -404,12 +409,22 @@ pub(super) struct TextElement {
     /// other text objects before it: nothing shows below any of them, so they are one path until a glyph
     /// of that text object needs another ([`KeptGlyphs::part`]).
     mixed: Option<usize>,
+    /// Its paths may have glyphs of several text objects.
+    multiple_objects: bool,
     /// The contours of the last glyph have a positive area.
     turns: bool,
     /// They are of a line of type: under a soft mask each path is masked on its own.
     pub(super) line: bool,
     /// What filled the outline of this one's first glyph before it.
     below: Option<Fill>,
+}
+
+impl TextElement {
+    /// The text object that all its glyphs are of, if they are of one with text knockout on.
+    pub(super) fn object(&self) -> Option<usize> {
+        let object = self.runs.first()?.text.object?;
+        (!self.multiple_objects && self.runs.iter().all(|r| r.text.object == Some(object))).then_some(object)
+    }
 }
 
 /// A glyph filled, kept as an outline.
@@ -463,7 +478,7 @@ impl KeptGlyphs {
 
     /// Glyph `g` starts an element, of a `line` of type or not.
     pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
-        self.elements.push(TextElement { id: self.started, runs: vec![], mixed: None, turns: false, line, below: None });
+        self.elements.push(TextElement { id: self.started, runs: vec![], mixed: None, multiple_objects: false, turns: false, line, below: None });
         self.started += 2;
         self.join(g, false);
     }
@@ -477,7 +492,15 @@ impl KeptGlyphs {
         run.path.truncate(from);
         let (paint, stroke) = (run.paint.clone(), run.stroke.clone());
         let own = GlyphRun { path, paint, opacity: run.opacity, stroke, ctm: run.ctm, overprint: run.overprint, text: run.text };
-        let part = TextElement { id: e.id + 1, runs: vec![own], mixed: None, turns: e.turns, line: e.line, below: None };
+        let part = TextElement {
+            id: e.id + 1,
+            runs: vec![own],
+            mixed: None,
+            multiple_objects: e.multiple_objects,
+            turns: e.turns,
+            line: e.line,
+            below: None,
+        };
         self.started = self.started.max(part.id + 2);
         self.paths += 1;
         self.elements.insert(at + 1, part);
@@ -510,8 +533,9 @@ impl KeptGlyphs {
             Some(r) if shares => {
                 if r.text.object != g.text.object {
                     e.mixed = Some(r.path.elements().len());
+                    e.multiple_objects = true;
                 }
-                r.text = g.text;
+                r.text = GlyphText { spanned: r.text.spanned || g.text.spanned, replaces: r.text.replaces || g.text.replaces, ..g.text };
                 r.path.extend(g.path.iter());
             }
             _ => {
@@ -591,6 +615,7 @@ impl KeptGlyphs {
             for l in &mut later {
                 e.runs.append(&mut l.runs);
                 (e.turns, e.mixed) = (l.turns, l.mixed);
+                e.multiple_objects |= l.multiple_objects;
             }
         }
     }
@@ -900,6 +925,11 @@ pub(super) struct Builder<'p> {
     pub(super) overlap_work_left: usize,
     /// How many more pairs of lines of glyphs may be compared ([`Builder::under_strokes`]).
     pub(super) line_pairs_left: usize,
+    /// Remaining work for measuring earlier art and comparing runs when a redraw replaces a glyph.
+    pub(super) replaced_looks_left: usize,
+    /// The text object of each outline or knockout group from a span with replacement text, and
+    /// whether it contains type or a glyph drawn for the first time at its position in that object.
+    pub(super) span_art: HashMap<NodeId, (usize, bool)>,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object

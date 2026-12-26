@@ -569,6 +569,19 @@ fn a_type3_letter_drawn_again_in_an_actual_text_span_comes_in_as_art() {
     }
 }
 
+/// A blended glyph of a Type 3 font drawn over itself in one text object of a span replaces it in the file,
+/// which a warning tells that its art doesn't. There is none for an opaque one, or in two text objects.
+#[test]
+fn a_blended_type3_letter_over_itself_in_an_actual_text_span_is_told_with_a_warning() {
+    let show = "/T3U 20 Tf 1 0 0 1 20 50 Tm";
+    for (between, told) in [("/M gs", true), ("0 0 1 rg", false), ("/M gs ET BT", false)] {
+        let content = format!("1 0 0 rg /Span << /ActualText (XY) >> BDC BT {show} (a) Tj {between} {show} (a) Tj ET EMC");
+        let report = import_with_report(&page(&content, ""), &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+        let warnings = report.warnings.iter().filter(|w| w.contains("which they replace")).count();
+        assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
+    }
+}
+
 /// Invisible Type 3 glyphs in a span whose ActualText is empty are no text: they are left out
 /// with the invisible-text note, as invisible outline glyphs are, not typed with no characters.
 #[test]

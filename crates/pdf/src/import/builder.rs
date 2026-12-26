@@ -2,9 +2,9 @@ use super::actual_text::{ActualGlyph, ActualLetter};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
-    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_OUTLINES_OVER_LETTERS,
-    SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
+    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
 use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
 use super::reshaped;
@@ -75,6 +75,11 @@ const MAX_COVER_CORNERS: usize = 1 << 24;
 /// The most open frames looked through in one import for the art below a group
 /// ([`Builder::art_below`]): without enough left for all that are open, there may be some everywhere.
 const MAX_BELOW_FRAMES: usize = 1 << 20;
+
+/// The most glyphs, and other objects, measured or compared in one import to find what a glyph drawn over
+/// others replaces ([`Builder::replaced_from`]), for bounded work on hostile input: past it a warning tells
+/// that the glyph may show them.
+const MAX_REPLACED_LOOKS: usize = 1 << 20;
 
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
@@ -169,6 +174,8 @@ impl<'p> Builder<'p> {
             below_frames_left: MAX_BELOW_FRAMES,
             overlap_work_left: MAX_OVERLAP_WORK,
             line_pairs_left: crate::import_reach::MAX_LINE_PAIRS,
+            replaced_looks_left: MAX_REPLACED_LOOKS,
+            span_art: HashMap::new(),
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
@@ -1017,28 +1024,204 @@ impl<'p> Builder<'p> {
     /// composite. One path of all the glyphs next to each other that are drawn alike paints so.
     /// Several such paths that show what is below them and may overlap go in a knockout group.
     fn write_glyphs(&mut self) {
-        for TextElement { runs, line, .. } in std::mem::take(&mut self.glyphs).elements {
+        for e in std::mem::take(&mut self.glyphs).elements {
+            let object = e.object();
+            let TextElement { runs, line, .. } = e;
             let masked_apart = line && self.mask.is_some();
             if masked_apart {
                 self.flush_masked();
             }
+            let Some(runs) = self.replace_below(runs, object) else { continue };
+            let object = object.filter(|_| runs.iter().any(|r| r.text.spanned));
             // The group counts as an object too. Without room for it all, the paths are cut off at
             // the most objects as any others are.
             if runs.iter().any(|r| self.composites(r.opacity)) && may_overlap(&runs) && self.objects_left > runs.len() {
-                self.push_knockout(runs);
+                self.push_knockout(runs, object);
                 if masked_apart {
                     self.flush_masked();
                 }
                 continue;
             }
             for r in runs {
+                let first = !r.text.replaces;
                 let Some(n) = self.outline_node(r) else { continue };
+                self.span_art.extend(object.map(|object| (n.id, (object, first))));
                 self.push_node(n);
                 if masked_apart {
                     self.flush_masked();
                 }
             }
         }
+    }
+
+    /// Groups see-through redraws with earlier glyphs from the same text object so only the last
+    /// drawing shows at each point (ISO 32000-1, 9.3.8). Warns when a replaced glyph may show through
+    /// and returns the runs when it cannot form a group with earlier art.
+    fn replace_below(&mut self, runs: Vec<GlyphRun>, object: Option<usize>) -> Option<Vec<GlyphRun>> {
+        // In a knockout group of the file each object replaces what is below it.
+        if !runs.iter().any(|r| r.text.replaces && self.shows_through(r.opacity)) || self.open_groups.draws_elements() {
+            return Some(runs);
+        }
+        let Some(reach) = runs.iter().map(GlyphRun::reach).reduce(|a, b| a.union(b)) else { return Some(runs) };
+        let (from, complete) = object.map_or((None, false), |object| self.replaced_from(object, reach));
+        let Some((object, from)) = object.zip(from) else {
+            if !complete || !self.batch_has_replaced(&runs) {
+                self.warn(SPAN_LETTERS_SHOW_BELOW);
+            }
+            return Some(runs);
+        };
+        if self.objects_left <= runs.len() {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+            return Some(runs);
+        }
+        if !complete {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+        }
+        let mut first = false;
+        let mut nodes: Vec<Node> = runs
+            .into_iter()
+            .filter_map(|r| {
+                let replaces = r.text.replaces;
+                let n = self.outline_node(r)?;
+                first |= !replaces;
+                Some(n)
+            })
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        self.objects_left = self.objects_left.saturating_sub(nodes.len());
+        let (mut elements, first_below) = self.take_replaced(from, object);
+        for n in &mut nodes {
+            lift_opacity(n);
+            if self.blend != BlendMode::Normal {
+                n.blend = self.blend;
+            }
+        }
+        elements.extend(nodes.into_iter().map(Arc::new));
+        let mut g = Node::group(self.id(), elements);
+        g.knockout = Knockout::On;
+        self.objects_left = self.objects_left.saturating_sub(1);
+        self.span_art.insert(g.id, (object, first || first_below));
+        // Each member keeps its blend mode. The search only joins unmasked art.
+        self.emit(Arc::new(g), None);
+        None
+    }
+
+    /// Does each redraw among `runs` touch an earlier run that the span drew first at its place, which may be
+    /// the one it replaces? `false` too when that takes more looks than are left.
+    fn batch_has_replaced(&mut self, runs: &[GlyphRun]) -> bool {
+        let mut first = Vec::with_capacity(runs.len());
+        for run in runs {
+            let reach = run.reach();
+            if !run.text.replaces {
+                first.push(reach);
+                continue;
+            }
+            let Some(left) = self.replaced_looks_left.checked_sub(first.len()) else { return false };
+            self.replaced_looks_left = left;
+            if !first.iter().any(|&before| touches(before, reach)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Takes the knockout group members and records whether they include type or a first drawing.
+    fn take_replaced(&mut self, from: usize, object: usize) -> (Vec<Arc<Node>>, bool) {
+        let mut elements: Vec<Arc<Node>> = vec![];
+        let mut first = false;
+        for mut n in self.take_children(from) {
+            let art = self.span_art.remove(&n.id);
+            first |= art.is_some_and(|(_, first)| first) || self.lines.get(&n.id).and_then(|line| line.knockout_object) == Some(object);
+            let node = Arc::make_mut(&mut n);
+            let (opacity, blend) = (node.opacity, node.blend);
+            match node.children_mut().filter(|_| art.is_some()) {
+                // Move the members into the new group and apply their old group's opacity and blend mode.
+                Some(art) => {
+                    self.objects_left = self.objects_left.saturating_add(1);
+                    if opacity < 1.0 || blend != BlendMode::Normal {
+                        for e in art.iter_mut().map(Arc::make_mut) {
+                            e.opacity *= opacity;
+                            if blend != BlendMode::Normal {
+                                e.blend = blend;
+                            }
+                        }
+                    }
+                    if elements.is_empty() {
+                        elements = std::mem::take(art);
+                    } else {
+                        elements.append(art);
+                    }
+                }
+                None => {
+                    lift_opacity(node);
+                    elements.push(n);
+                }
+            }
+        }
+        (elements, first)
+    }
+
+    /// Returns the lowest index from which all objects can join the knockout group, and whether the
+    /// search was complete. A match must include type or a first drawing of a glyph. The search is
+    /// incomplete if it hits its limit or stops at overlapping art that may contain a replaced glyph.
+    fn replaced_from(&mut self, object: usize, reach: Rect) -> (Option<usize>, bool) {
+        let Some(frame) = self.stack.last().filter(|_| self.mask.is_none()) else { return (None, false) };
+        let groups = if self.stack.len() == 1 { &self.root_groups } else { &frame.child_groups };
+        let group = self.current_group();
+        let mut looks_left = self.replaced_looks_left;
+        let mut from = None;
+        let mut complete = true;
+        let mut first = false;
+        for (i, n) in frame.children.iter().enumerate().rev() {
+            let own = self.span_art.get(&n.id).copied();
+            let line = self.lines.get(&n.id);
+            let known_object = own.map(|(object, _)| object).or_else(|| line?.knockout_object);
+            let of_object = known_object == Some(object);
+            let unknown_line = line.is_some() && known_object.is_none();
+            let masked = n.extras().mask.is_some();
+            if !of_object && !unknown_line && !masked {
+                break;
+            }
+            let joins = of_object && !masked && groups.get(i) == Some(&group);
+            let first_art = own.is_some_and(|(_, first)| first);
+            // Join the existing knockout group without measuring its members again.
+            if joins && own.is_some() && n.knockout == Knockout::On {
+                from = Some(i);
+                first |= first_art;
+                continue;
+            }
+            let Some(left) = looks_left.checked_sub(line.map_or(1, |line| line.ink.len().max(1))) else {
+                complete = false;
+                break;
+            };
+            looks_left = left;
+            let below = self.reach(n).is_some_and(|r| touches(r, reach));
+            if !joins {
+                complete = !below;
+                break;
+            }
+            if below {
+                from = Some(i);
+                first |= first_art || line.is_some();
+            }
+        }
+        self.replaced_looks_left = looks_left;
+        (from, complete && (from.is_none() || first))
+    }
+
+    /// Takes the objects from the one at `from` on out of the open frame.
+    fn take_children(&mut self, from: usize) -> Vec<Arc<Node>> {
+        let root = self.stack.len() == 1;
+        let Some(f) = self.stack.last_mut() else { return vec![] };
+        f.measured = f.measured.min(from);
+        if root {
+            self.root_groups.truncate(from);
+        } else {
+            f.child_groups.truncate(from);
+        }
+        f.children.split_off(from.min(f.children.len()))
     }
 
     /// The elements of a knockout group whose art is `children`: the contents of a knockout group
@@ -1415,6 +1598,21 @@ impl<'p> Builder<'p> {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
+    /// Does art drawn now at `opacity` show what is below it? A soft mask that is only black and white, or
+    /// opaque, does not make it do so.
+    pub(super) fn shows_through(&self, opacity: f32) -> bool {
+        opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below()
+    }
+
+    /// Warn when a see-through Type 3 glyph shown by `text` at `opacity`, in a span with replacement
+    /// text, is over one that it [replaces](GlyphText::replaces): the type of that one doesn't tell its text
+    /// object, so the two go in no knockout group. `see_through`: its art shows what is below it.
+    pub(super) fn note_type3_over(&mut self, text: GlyphText, opacity: f32, see_through: bool) {
+        if text.replaces && (see_through || self.shows_through(opacity)) && !self.open_groups.draws_elements() {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+        }
+    }
+
     /// Can the soft mask show art at part of its strength? This includes partial constant opacity and
     /// spatial masks identified by [`Self::gray_mask`].
     fn mask_shows_below(&self) -> bool {
@@ -1441,6 +1639,8 @@ impl<'p> Builder<'p> {
             see_through,
             stroke_alone: see_through && !blended && show.fill.is_none_or(|opacity| opacity >= 0.999),
             fill_stroke: show.fill.is_some() && show.stroke.is_some(),
+            spanned: false,
+            replaces: false,
         }
     }
 
@@ -2052,16 +2252,28 @@ impl<'p> Builder<'p> {
     /// they share: in a knockout group of the file, that makes it one element ([`lift_opacity`]).
     /// Opacities that differ (those of fills and strokes set apart, or changed within a text object)
     /// stay with the paths. A path left alone, the others' lines painting nothing, needs no group.
-    fn push_knockout(&mut self, runs: Vec<GlyphRun>) {
+    /// `object`: the text object they are of, in a span with replacement text ([`Self::span_art`]).
+    fn push_knockout(&mut self, runs: Vec<GlyphRun>, object: Option<usize>) {
         let shared = shared_opacity(&runs);
-        let nodes: Vec<Node> = runs.into_iter().filter_map(|r| self.outline_node(r)).collect();
+        let nodes: Vec<(Node, bool)> = runs
+            .into_iter()
+            .filter_map(|r| {
+                let first = !r.text.replaces;
+                self.outline_node(r).map(|n| (n, first))
+            })
+            .collect();
         if nodes.len() < 2 {
-            nodes.into_iter().for_each(|n| self.push_node(n));
+            for (n, first) in nodes {
+                self.span_art.extend(object.map(|object| (n.id, (object, first))));
+                self.push_node(n);
+            }
             return;
         }
         self.objects_left = self.objects_left.saturating_sub(nodes.len());
         let mut paths = Vec::with_capacity(nodes.len());
-        for mut n in nodes {
+        let mut first = false;
+        for (mut n, first_run) in nodes {
+            first |= first_run;
             lift_opacity(&mut n);
             if shared.is_some() {
                 n.opacity = 1.0;
@@ -2070,6 +2282,7 @@ impl<'p> Builder<'p> {
         }
         let mut g = Node::group(self.id(), paths);
         (g.knockout, g.blend, g.opacity) = (Knockout::On, self.blend, shared.unwrap_or(1.0));
+        self.span_art.extend(object.map(|object| (g.id, (object, first))));
         self.push_node(g);
     }
 
