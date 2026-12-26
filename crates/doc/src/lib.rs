@@ -83,6 +83,7 @@ pub mod ppi;
 pub mod profiles;
 mod pucker_bloat;
 pub mod puppet;
+pub mod random_transform;
 pub mod range;
 pub mod rastersettings;
 mod reach;
@@ -136,8 +137,8 @@ pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
-    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint,
-    SeriesStrokeStyle, TickLength, ValueAxisSide,
+    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SERIES_GRAYS,
+    SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
@@ -152,8 +153,8 @@ pub use node::Scaling;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    BentType, ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind,
-    OpacityMask, ShapeSource,
+    BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId,
+    NodeKind, OpacityMask, ShapeSource,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -520,6 +521,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The font names, each with the style asked for, that the document's type still has as its file
+    /// gave them because the installed fonts were not cataloged yet: they become a family and a
+    /// style once they are. Copies of the document carry them, the undo history's included. Never
+    /// saved.
+    #[serde(skip)]
+    pub unresolved_fonts: BTreeSet<(String, String)>,
     /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
     /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
     /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo

@@ -42,14 +42,14 @@
 //! one, leaves that object out of the edit (`select.globalEditExclude`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
     Hit, HitKind, HitOptions, compound_part_hit, drawn_document, drawn_object, drawn_transform, hit_test, hit_test_in_unfilled_interiors,
-    hit_test_noting_unfilled_interiors, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit, placed_within,
-    selected_hidden_at,
+    hit_test_noting_unfilled_interiors, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, outermost, painted_stroke_hit,
+    placed_within, selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
@@ -469,7 +469,7 @@ impl MoveSnap {
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
-        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, by)).flatten();
+        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), by)).flatten();
         let edges = measured(Measure::default());
         Self {
             bounds: selection_bounds(cx),
@@ -1260,17 +1260,9 @@ pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
     remembered(cx, |m| &mut m.oriented, || oriented_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
 }
 
-fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
-    let mut ids = cx.selection.objects.clone();
-    if ids.len() > 1 {
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let paths = cx.doc.index_paths(ids.iter().copied());
-        ids.retain(|id| {
-            let ancestors = paths.get(id).and_then(|path| cx.doc.ancestry_at(path)).unwrap_or_default();
-            !ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| selected.contains(ancestor))
-        });
-    }
-    ids
+/// The selected objects that are not inside another one, which measures them ([`outermost`]).
+pub(crate) fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
+    outermost(cx.doc, &cx.selection.objects)
 }
 
 /// The width and height of [`selection_box`], in its frame `angle`, after `object.transform` scales
@@ -1620,6 +1612,36 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
         Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => (d.dot(s.right) / s.right.hypot2(), d.dot(s.down) / s.down.hypot2()),
         _ => (d.x * cx.zoom, d.y * cx.zoom),
     }
+}
+
+/// How far a drag's label moves right and down on screen to clear the mark beside the crosshair.
+const PAST_MARK_PX: f64 = 12.0;
+
+/// Where the label beside `p` goes: [`PAST_MARK_PX`] right and down on screen, also in a turned view.
+/// For a label that belongs to the pointer, `p` is where the pointer is, not the point that snapping
+/// or Shift moved it to, so that the pointer and the mark beside its crosshair do not cover the label.
+pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
+    match cx.screen {
+        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
+        _ => p + Vec2::new(cx.tol(PAST_MARK_PX), cx.tol(PAST_MARK_PX)),
+    }
+}
+
+/// Where the label of box `r` goes: [`past_mark`] of the corner that shows farthest right and down on
+/// screen, so the label stays outside the box in a turned view too. In a view that is not turned
+/// that is the box's bottom-right corner. The view alone picks the corner, so the label keeps to it
+/// while the box changes size, also where two corners show equally far, in a view turned 135°.
+pub(crate) fn past_box(cx: &ToolContext, r: Rect) -> Point {
+    /// How far right and down a side must lead, as a part of its screen length, to count: more than
+    /// the rounding of a side that leads neither way.
+    const LEADS: f64 = 1e-9;
+    let leads = |side: Vec2| {
+        let (x, y) = screen_offset(cx, side);
+        (x + y) / x.hypot(y)
+    };
+    let x = if leads(Vec2::new(1.0, 0.0)) > LEADS { r.max_x() } else { r.min_x() };
+    let y = if leads(Vec2::new(0.0, 1.0)) < -LEADS { r.min_y() } else { r.max_y() };
+    past_mark(cx, Point::new(x, y))
 }
 
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen

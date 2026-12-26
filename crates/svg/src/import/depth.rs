@@ -169,6 +169,14 @@ fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
     end
 }
 
+/// The text of `b` from `from` up to the next `<`, and where that is; all that is left of `b` when
+/// there is none.
+fn up_to_tag(b: &[u8], from: usize) -> (&[u8], Option<usize>) {
+    let left = b.get(from..).unwrap_or_default();
+    let tag = left.iter().position(|c| *c == b'<');
+    (left.get(..tag.unwrap_or(left.len())).unwrap_or_default(), tag.map(|at| from + at))
+}
+
 /// Past the comment, character data or instruction that starts at `at`, whose text holds no markup;
 /// `None` when none does.
 fn past_unread(b: &[u8], at: usize) -> Option<usize> {
@@ -190,6 +198,109 @@ fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
         };
     }
     (b.len(), false)
+}
+
+/// What the entities of a document type hold.
+#[derive(Default)]
+struct Entities<'s> {
+    /// The names declared or referred to.
+    names: scan::Names<'s>,
+    /// The entity of each name, by the name's number.
+    named: HashMap<usize, Entity>,
+}
+
+/// An entity of a document type, by its name.
+#[derive(Default)]
+struct Entity {
+    declared: bool,
+    /// How deep the elements of its value nest, and once [`Entities::follow_references`] has run the
+    /// deepest of the values it leads to. [`Entity::OPEN`] when one of them leaves an element open.
+    deepest: usize,
+    /// The entities whose values refer to it, each once.
+    referrers: Vec<usize>,
+}
+
+impl Entity {
+    /// Past any depth: the XML reader nests what follows a reference to an entity that leaves an
+    /// element open in that element, so each reference nests the rest one deeper.
+    const OPEN: usize = usize::MAX;
+}
+
+impl<'s> Entities<'s> {
+    /// Adds a quoted value of the document type. `before` is the text before its opening quote, back
+    /// to the start of its declaration or the quoted value before it.
+    fn add(&mut self, before: &'s [u8], value: &'s [u8]) {
+        let mut refers_to = vec![];
+        let nested = measure_entity(value, |text| refers_to.extend(references(text)));
+        // XML reads the first of the declarations of a name.
+        let Some(name) = entity_name(before) else { return };
+        let number = self.names.number(name);
+        let entity = self.entity(number);
+        if std::mem::replace(&mut entity.declared, true) {
+            return;
+        }
+        entity.deepest = if nested.now > 0 { Entity::OPEN } else { nested.deepest };
+        for to in refers_to {
+            let to = self.names.number(to);
+            let referrers = &mut self.entity(to).referrers;
+            // A value's references are added together, so an entity added before is the last.
+            if referrers.last() != Some(&number) {
+                referrers.push(number);
+            }
+        }
+    }
+
+    /// The entity whose name has number `number`.
+    fn entity(&mut self, number: usize) -> &mut Entity {
+        self.named.entry(number).or_default()
+    }
+
+    /// Gives each entity the depth of the deepest value it leads to, by way of others too. For when
+    /// every value is added.
+    fn follow_references(&mut self) {
+        let mut holding: Vec<(usize, usize)> =
+            self.named.iter().filter(|(_, entity)| entity.deepest > 0).map(|(number, entity)| (entity.deepest, *number)).collect();
+        // The deepest first: what leads to one has its depth then, and is not gone through again.
+        holding.sort_unstable();
+        while let Some((deepest, number)) = holding.pop() {
+            let mut todo = vec![number];
+            while let Some(number) = todo.pop() {
+                for by in std::mem::take(&mut self.entity(number).referrers) {
+                    let entity = self.entity(by);
+                    entity.deepest = entity.deepest.max(deepest);
+                    todo.push(by);
+                }
+            }
+        }
+    }
+
+    /// The deepest value that `text`, between two tags, leads to.
+    fn deepest_in(&self, text: &[u8]) -> usize {
+        if self.named.is_empty() {
+            return 0;
+        }
+        let named = |name| self.names.known(name).and_then(|number| self.named.get(&number));
+        references(text).filter_map(named).map(|entity| entity.deepest).max().unwrap_or(0)
+    }
+}
+
+/// The name of the entity declared with a value whose opening quote comes right after `before`;
+/// `None` when the value is no entity's text but where to find it (`SYSTEM`, `PUBLIC`), which the
+/// XML reader doesn't follow.
+fn entity_name(before: &[u8]) -> Option<&[u8]> {
+    scan::count(before.len());
+    let mut words = before.rsplit(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+    let name = words.next()?;
+    let start = words.next().filter(|word| *word != b"%").or_else(|| words.next())?;
+    start.ends_with(b"<!ENTITY").then_some(name)
+}
+
+/// The names of the entities `text` refers to, without the five XML has itself: the XML reader
+/// reads those as characters, whatever a file declares.
+fn references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    // Each part after a `&`: a name, a `;` and what follows.
+    let names = text.split(|c| *c == b'&').skip(1).filter_map(|part| part.get(..part.iter().position(|c| *c == b';')?));
+    names.filter(|name| ![b"amp".as_slice(), b"lt", b"gt", b"quot", b"apos"].contains(name))
 }
 
 /// Past the document type that starts at `at`, read as roxmltree reads it. Each quoted value its
@@ -271,10 +382,15 @@ pub fn tag_len(text: &str) -> (usize, bool) {
     past_tag(text.as_bytes(), 0)
 }
 
-/// Adds the markup in the entity value `value` to `entities`.
-fn measure_entity(value: &[u8], entities: &mut Nested) {
+/// How deep the markup in the entity value `value` nests, and the elements it leaves open. `text` is
+/// given each text outside the markup.
+fn measure_entity<'s>(value: &'s [u8], mut text: impl FnMut(&'s [u8])) -> Nested {
+    let mut nested = Nested::default();
     let mut i = 0;
-    while let Some(at) = value.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
+    loop {
+        let (before, tag) = up_to_tag(value, i);
+        text(before);
+        let Some(at) = tag else { break };
         let rest = value.get(at..).unwrap_or_default();
         i = if let Some(end) = past_unread(value, at) {
             end
@@ -282,20 +398,23 @@ fn measure_entity(value: &[u8], entities: &mut Nested) {
             // Nothing XML has here.
             at + 2
         } else if rest.starts_with(b"</") {
-            entities.close();
+            nested.close();
             past_tag(value, at).0
         } else {
             let (end, empty) = past_tag(value, at);
-            entities.open(empty);
+            nested.open(empty);
             end
         };
     }
+    nested
 }
 
 /// The one pass, with elements allowed to nest `most` deep: tags are counted as the text has
-/// them; markup in the values of a document type's entities counts ten times (how deep entities
-/// may refer to one another), on top of the deepest element. Past the cap the pass stops, and
-/// the markers are the whole text.
+/// them; markup in the values of the entities the text leads to counts ten times (how deep entities
+/// may refer to one another), on top of the deepest element. That holds while each value ends the
+/// elements it starts, as XML asks of it (<https://www.w3.org/TR/xml/#wf-entities>), so a file that
+/// uses an entity that doesn't is too deep at any depth. Past the cap the pass stops, and the
+/// markers are the whole text.
 fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     let b = svg.as_bytes();
     // The `data:` attribute values seen: each from past its opening quote to its closing quote.
@@ -347,10 +466,19 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
         }
         (b.len(), false)
     };
-    let (mut elements, mut entities) = (Nested::default(), Nested::default());
+    let (mut elements, mut entities) = (Nested::default(), Entities::default());
     let mut doctype_read = false;
+    // The deepest value of the entities the text so far leads to.
+    let mut in_entities = 0;
     let mut i = 0;
-    while let Some(at) = b.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
+    loop {
+        // The text after the last tag counts too: the root's end tag may be in an entity.
+        let (text, tag) = up_to_tag(b, i);
+        in_entities = in_entities.max(entities.deepest_in(text));
+        if elements.deepest.saturating_add(in_entities.saturating_mul(10)) > most {
+            return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
+        }
+        let Some(at) = tag else { break };
         let rest = b.get(at..).unwrap_or_default();
         i = if let Some(end) = past_unread(b, at) {
             end
@@ -358,7 +486,11 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
             // XML has one document type at most, so another is not measured: the XML reader refuses
             // the file.
             doctype_read = true;
-            past_doctype(b, at, |_, value| measure_entity(b.get(value).unwrap_or_default(), &mut entities))
+            let end = past_doctype(b, at, |before, value| {
+                entities.add(b.get(before).unwrap_or_default(), b.get(value).unwrap_or_default());
+            });
+            entities.follow_references();
+            end
         } else if rest.starts_with(b"<!") {
             // Nothing XML has here.
             at + 2
@@ -370,9 +502,6 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
             elements.open(empty);
             end
         };
-        if elements.deepest + 10 * entities.deepest > most {
-            return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
-        }
     }
     let markers = if data_values.is_empty() {
         Cow::Borrowed(svg)
@@ -460,10 +589,135 @@ mod tests {
         assert!(!xml_too_deep(&file("<g></g>")));
     }
 
-    /// How many `<g>` the XML reader finds in `svg`, its entities put in.
-    fn groups_read(svg: &str) -> usize {
+    /// `svg` as the XML reader reads it, its entities put in.
+    fn read(svg: &str) -> roxmltree::Document<'_> {
         let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-        roxmltree::Document::parse_with_options(svg, options).unwrap().descendants().filter(|n| n.has_tag_name("g")).count()
+        roxmltree::Document::parse_with_options(svg, options).unwrap()
+    }
+
+    /// How many `<g>` the XML reader finds in `svg`.
+    fn groups_read(svg: &str) -> usize {
+        read(svg).descendants().filter(|n| n.has_tag_name("g")).count()
+    }
+
+    /// How deep the elements the XML reader finds in `svg` nest.
+    fn depth_read(svg: &str) -> usize {
+        read(svg).descendants().map(|n| n.ancestors().filter(roxmltree::Node::is_element).count()).max().unwrap()
+    }
+
+    /// `start` starts a group and leaves it open, and `end` ends one. Each reference to `start`
+    /// nests what follows one deeper, however little the entity holds.
+    #[test]
+    fn a_reference_that_leaves_an_element_open_is_too_deep() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (starts, ends) = ("&start;".repeat(n), "&end;".repeat(n));
+        let in_root = format!("{starts}{ends}</svg>");
+        for (declared, body) in [
+            ("<!ENTITY start '<g>'>", in_root.clone()),
+            // After another element, and with the name on a line of its own.
+            ("<!ENTITY\nstart\n\"<g></g><g>\" >", in_root.clone()),
+            ("<!ENTITY start '<g>'>", format!("<a>{starts}{ends}</a></svg>")),
+            // The root's end tag is in an entity too, so no tag comes after the references.
+            ("<!ENTITY start '<g>'><!ENTITY root '<rect/></svg>'>", format!("{starts}{ends}&root;")),
+            // By way of another entity, declared before the one it refers to.
+            ("<!ENTITY other '&start;'><!ENTITY start '<g>'>", format!("{}{ends}</svg>", "&other;".repeat(n))),
+            // The first declaration of a name is the one that counts, and one that only says where
+            // to find an entity declares no value.
+            ("<!ENTITY start '<g>'><!ENTITY start ''>", in_root.clone()),
+            ("<!ENTITY start SYSTEM 'a.xml'><!ENTITY % start '<g>'>", in_root),
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared}<!ENTITY end '<rect/></g>'> ]><svg>{body}");
+            assert!(depth_read(&file) > MAX_ELEMENT_DEPTH, "{declared}");
+            assert!(xml_too_deep(&file), "{declared}");
+        }
+        // One reference is refused too: the references aren't counted, and XML has no such entity.
+        let once = "<!DOCTYPE svg [ <!ENTITY start '<g>'><!ENTITY end '<rect/></g>'> ]><svg>&start;&end;</svg>";
+        assert_eq!(depth_read(once), 3);
+        assert!(xml_too_deep(once));
+    }
+
+    /// Entities that leave an element open count for nothing where no text refers to them: neither
+    /// their number, nor a mention in a comment or character data, nor a name that starts alike.
+    #[test]
+    fn an_unused_entity_that_leaves_an_element_open_is_not_deep() {
+        let unused: String = (0..MAX_ELEMENT_DEPTH).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        let file = format!("<!DOCTYPE svg [ {unused}<!ENTITY e '<g></g>'> ]><svg><!-- &e0; --><![CDATA[&e0;]]>&e;&amp;e0;</svg>");
+        assert_eq!((groups_read(&file), depth_read(&file)), (1, 2));
+        assert!(!xml_too_deep(&file));
+        for declared in [
+            // Only an unused entity refers to the open one.
+            "<!ENTITY start '<g>'><!ENTITY other '&start;'><!ENTITY used '<g></g>'>",
+            // The mention is in a comment.
+            "<!ENTITY start '<g>'><!ENTITY used '<g><!-- &start; --></g>'>",
+            // The later declaration of a name counts for nothing.
+            "<!ENTITY used '<g></g>'><!ENTITY used '<g>'>",
+            // XML has its own `lt`, whatever a file declares.
+            "<!ENTITY lt '<'><!ENTITY used '<g></g>'>",
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared} ]><svg>&lt;&used;</svg>");
+            assert_eq!((groups_read(&file), depth_read(&file)), (1, 2), "{declared}");
+            assert!(!xml_too_deep(&file), "{declared}");
+        }
+    }
+
+    /// An entity's markup counts where the text leads to it, by way of other entities too, and not
+    /// where nothing uses it.
+    #[test]
+    fn an_entity_is_as_deep_as_what_it_leads_to_once_it_is_used() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        for start in ["<g>", "<g a='/>'>"] {
+            let deep = format!("{}{}", start.repeat(tenth), "</g>".repeat(tenth));
+            let declared =
+                format!("<!ENTITY far \"<g></g>&near;\"><!ENTITY near \"<g><g></g></g>&deep;\"><!ENTITY deep \"{deep}\"><!ENTITY flat \"<g></g>\">");
+            let file = |used: &str| format!("<!DOCTYPE svg [ {declared} ]><svg>{used}</svg>");
+            for (used, groups) in [("&flat;", 1), ("<rect/>", 0), ("<!-- &deep; -->", 0)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(!xml_too_deep(&file(used)), "{start} {used}");
+            }
+            for (used, groups) in [("&deep;", tenth), ("&near;", tenth + 2), ("&flat;<rect/>&far;", tenth + 4)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(xml_too_deep(&file(used)), "{start} {used}");
+            }
+        }
+    }
+
+    /// The name of an entity is looked for back to the value before it, not to the start of the
+    /// document type.
+    #[test]
+    fn the_names_of_a_damaged_document_type_are_read_once() {
+        let text = format!("<!DOCTYPE svg [{}", "'<g>'".repeat(1000));
+        let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
+        assert!(read >= text.len(), "the document type is counted: {read}");
+        assert!(read <= 3 * text.len(), "{read} bytes read of {}", text.len());
+    }
+
+    /// The name of an entity is read for its declaration and for each reference to it, not again for
+    /// each reference its own value holds: to one entity many times, or to many.
+    #[test]
+    fn an_entity_that_refers_to_others_many_times_is_named_once() {
+        let name = "n".repeat(1000);
+        let (one, each): (String, String) = ("&a;".repeat(200), (0..200).map(|i| format!("&e{i};")).collect());
+        let open: String = (0..200).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        for value in [one, each] {
+            let text = format!("<!DOCTYPE svg [ <!ENTITY a '<g>'>{open}<!ENTITY {name} '{value}'> ]><svg>&{name};</svg>");
+            let read = scan::bytes_read(|| assert!(xml_too_deep(&text)));
+            assert!(read >= text.len(), "the names are counted: {read}");
+            assert!(read <= 4 * text.len(), "{read} bytes read of {}", text.len());
+        }
+    }
+
+    /// An entity that refers to another more than once is among those that lead to it once.
+    #[test]
+    fn a_referrer_is_kept_once() {
+        let mut entities = Entities::default();
+        entities.add(b"<!ENTITY a ", b"<g>'");
+        entities.add(b"<!ENTITY b ", b"&a;&c;&a;<g/>&a;'");
+        entities.add(b"<!ENTITY c ", b"&a;'");
+        let mut referrers = |name: &'static [u8]| {
+            let number = entities.names.number(name);
+            entities.entity(number).referrers.len()
+        };
+        assert_eq!((referrers(b"a"), referrers(b"b"), referrers(b"c")), (2, 0, 1));
     }
 
     /// What looks like a mark in a quoted value, a declaration or a comment of the document type

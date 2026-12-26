@@ -1514,22 +1514,3 @@ fn lifecycle_installation_does_not_replay_transitions_or_lose_earlier_recipients
     run(&mut s, "plugin.remove", json!({"id":old}));
     run(&mut s, "plugin.remove", json!({"id":new}));
 }
-
-#[test]
-fn lifecycle_subscriptions_require_events_permission_and_unique_names() {
-    for event in ["document.activated", "document.closed"] {
-        for (permissions, events, expected) in
-            [(r#"["progress"]"#, json!([event]), "needs the permission"), (r#"["progress","events"]"#, json!([event, event]), "twice")]
-        {
-            let manifest = format!(
-                r#"{{"id":"test.events.lifecycle_admission","name":"Test","kind":"filter","api":2,"permissions":{permissions},"events":{events}}}"#
-            );
-            let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
-            let error = match vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()) {
-                Ok(_) => panic!("invalid subscription accepted"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-}

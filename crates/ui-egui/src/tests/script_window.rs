@@ -472,8 +472,14 @@ fn a_field_keeps_the_focus_and_its_typing_while_another_field_s_handler_takes_fr
     step(&mut app, Vec::new());
     access_nodes(&mut app);
     let nodes = access_nodes(&mut app);
-    let fields: Vec<egui::Pos2> =
-        nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput).map(|(_, n)| center(Some(n), "edit field")).collect();
+    // Each field is a text input named for screen readers with its editor, an unnamed one, inside it,
+    // and the update lists them in no fixed order.
+    let mut fields: Vec<egui::Pos2> = nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some("Text"))
+        .map(|(_, n)| center(Some(n), "edit field"))
+        .collect();
+    fields.sort_by(|a, b| a.y.total_cmp(&b.y));
     assert_eq!(fields.len(), 2);
     click(&mut app, fields[0]);
     step(&mut app, vec![egui::Event::Text("x".into())]);
@@ -1291,6 +1297,10 @@ fn a_typed_text_stays_with_its_field_after_a_handler_adds_a_control_before_it_an
     assert!(until_window(&mut app), "the script waits at its dialog again");
     let w = app.session.script_window().unwrap();
     assert_eq!(w.nodes[2].text, "Added", "the handler added a control before the edit field");
+    // The question opened inside Grow's handler, so the typed text waited for the handler's end.
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app), "the script takes the typed text and waits again");
+    let w = app.session.script_window().unwrap();
     assert_eq!((w.nodes[3].kind, w.nodes[3].text.as_str()), (UiKind::EditText, "typed"), "the typed text reached its field, now one place later");
     run_to_end(&mut app);
     assert_eq!(log(&app), json!([[1, "typed"]]));

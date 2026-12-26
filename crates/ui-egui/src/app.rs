@@ -14,7 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
-use craft::ui::runtime::cursor::ToolCursorSize;
+use craft::ui::runtime::cursor::{BrushTipMarks, ToolCursorSize};
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
@@ -43,7 +43,7 @@ use super::{
 mod commands;
 mod control;
 mod files;
-mod fonts;
+pub(crate) mod fonts;
 mod frame;
 mod input;
 mod links;
@@ -132,7 +132,7 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
-            canvas: CanvasCache {
+            canvas: Box::new(CanvasCache {
                 contour_fallback: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
@@ -209,6 +209,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
+                typed_first_text: false,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -255,7 +256,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
-            },
+            }),
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),
@@ -301,6 +302,8 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_retry: Default::default(),
             font_preview_owner: None,
             background: Default::default(),
             opening: Default::default(),
@@ -382,6 +385,7 @@ impl VectorcraftApp {
             pending_plugin_install: None,
             pending_profile_open: None,
             queued_profile_opens: Default::default(),
+            import_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -645,6 +649,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
+            self.canvas.typed_first_text = false;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
@@ -770,6 +775,7 @@ impl VectorcraftApp {
         if self.font_watch.is_none() {
             self.watch_fonts(ctx);
         }
+        self.retry_font_scan(ctx, now);
         self.follow_fonts();
         #[cfg(not(target_arch = "wasm32"))]
         crate::font_library::poll(self, ctx, now);
@@ -852,6 +858,8 @@ impl VectorcraftApp {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // The copies written below hold type laid out in the fonts now.
+        self.session.poll_fonts();
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -1033,6 +1041,7 @@ impl VectorcraftApp {
         // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
         // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
         self.run_key_fired_in_pass(&ctx);
+        dialogs::script_run::ask_print_over_text(self, &ctx);
         self.flush_clipboard_out();
         self.note_presented(&ctx, pass);
         self.note_paste_origin(&ctx);
@@ -1262,6 +1271,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
+    root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });

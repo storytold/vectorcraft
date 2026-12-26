@@ -260,6 +260,8 @@ struct CachedPreviewArt {
     links_from: Option<String>,
     layers: PrintLayers,
     changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
+    /// The fonts the document was laid out in ([`Document::type_measured`]).
+    type_measured: u64,
     art: Arc<Document>,
     files: Arc<super::links::OutputFiles>,
 }
@@ -403,6 +405,7 @@ impl PreviewArtCache {
             && cached.matches_document(state)
             && cached.layers == layers
             && &cached.changed_plates == changed_plates
+            && cached.type_measured == state.doc.type_measured.get()
         {
             return cached.art.clone();
         }
@@ -415,6 +418,7 @@ impl PreviewArtCache {
             links_from: state.links_from.clone(),
             layers,
             changed_plates: changed_plates.clone(),
+            type_measured: state.doc.type_measured.get(),
             art: art.clone(),
             files: Arc::new(files),
         });
@@ -703,7 +707,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
                     && n.extras().colorize.as_deref().is_some_and(|p| w.paper_white(p))
             })
     };
-    let printed = super::fonts::printed_art(&doc, &layers, areas, bitmap, live.then_some(&omits), plates);
+    let printed = super::fonts::printed_art(&doc, &layers, areas, live.then_some(&omits), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
     fallbacks.extend(incomplete.map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
