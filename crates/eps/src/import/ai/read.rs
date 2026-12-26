@@ -1173,7 +1173,8 @@ struct Reader<'a> {
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
-    /// are one clipping path ([`Self::group_linked_type`]).
+    /// are one clipping path ([`Self::group_linked_type`]), or one member of a compound clipping path
+    /// ([`Self::type_shape`]).
     linked_clips: HashMap<NodeId, NodeId>,
     /// The type used as a mask that went out of wraparound text ([`Self::end_wraparound`]), each with the group of the
     /// other objects of that text, until the container around them ends.

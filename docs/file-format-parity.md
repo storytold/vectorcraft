@@ -585,7 +585,8 @@ private editing data. VectorCraft:
   Legacy `.ai` type set in rendering modes 4 to 7 (`Tr`, text used as a mask) is a clipping path of its
   clipping group, as a `W` path is, and the mode lasts into later text objects. The frames of type in linked
   areas are one clipping path, a group that clips to the letters in all of them. Type in a compound path clips with
-  the compound path's paths by its fill rule, as a group or a compound shape whose type stays editable. Type in
+  the compound path's paths by its fill rule, as a group or a compound shape whose type stays editable. The frames of
+  type in linked areas are one part there, a group in that group or shape. Type in
   wraparound text clips what is around that text too, and still flows around the text's objects. Area type in
   wraparound text that follows an object with text wrap in the same group clips only its own text's objects (or
   the group in between, with the other type in it), with a warning. So does type in wraparound text directly in the
@@ -594,7 +595,7 @@ private editing data. VectorCraft:
   limits, directly in the art of a symbol, a pattern or a brush, in a clipping group in another compound path, with a
   clipping group of several paths, parts or a group of painted paths under one opacity mask, or other art, such as type
   that isn't used as a mask, in it, or in a symbol where several paths cut the letters, and type in linked areas that is painted (modes 4 to 6,
-  or a painted frame), past VectorCraft's limits, or in a compound path or the art of an opacity mask, a symbol or a
+  or a painted frame), past VectorCraft's limits, or in the art of an opacity mask, a symbol or a
   pattern. Type in a compound path that doesn't clip with it is beside it, with its paint and the opacity
   masks of the groups it was in. Grouped paths there lose such a mask, with a warning. A `Tr` operand that is not a whole number from 0 to 9 leaves the mode as it was.
   Legacy `.ai` placed EPS files in the version 7 form (`` ` `` … `~` with no `%AI5_BeginPlace`) are read like

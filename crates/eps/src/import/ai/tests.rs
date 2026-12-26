@@ -9751,8 +9751,8 @@ fn legacy_wraparound_type_used_as_a_mask_merges_tags_from_its_stand_in() {
 }
 
 /// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: area type in wraparound text
-/// after another one, and area type with linked areas that are in a compound path, some of which are past the reader's limits, or in an
-/// opacity mask's art, through whose frames the story isn't laid out.
+/// after another one, and area type with linked areas that are painted in a compound path, some of which are past the reader's
+/// limits, or in an opacity mask's art, through whose frames the story isn't laid out.
 #[test]
 fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     const WARNING: &str = MASK_NOT_CLIPPED;
@@ -9907,11 +9907,15 @@ fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
     let (clip, clipped) = clip_and_art(&a[0]);
     assert!(matches!(clip.kind, NodeKind::Text(_)) && clipped.len() == 3, "{:?}", a[0]);
     assert!(!r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Linked areas in a compound path, or in a group in one: the compound path doesn't clip the group.
+    // Painted linked areas in a compound path, or in a group in one: the compound path doesn't clip the group. A long
+    // story there loses a frame, as outside one.
     for (open, close) in [("*u", "*U"), ("*u\nu", "U\n*U")] {
-        let r = legacy_read(&format!("q\n{open}\n{}f\n{linked}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
-        assert_eq!(unclipped_texts(&art(&r.doc)), 2, "{open}");
-        assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+        let painted = |mode| (format!("0 g\n1 0 0 XA\n1 w\n{}", linked_type(mode)), 2);
+        for (story, texts) in [painted("4"), painted("5"), painted("6"), (long.clone(), 1)] {
+            let r = legacy_read(&format!("q\n{open}\n{}f\n{story}{close}\n{square}Q\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+            assert_eq!(unclipped_texts(&art(&r.doc)), texts, "{open}");
+            assert!(r.warnings.iter().any(|w| w == WARNING), "{open}: {:?}", r.warnings);
+        }
     }
     // An opacity mask's art clips on its own, also on an object in wraparound text.
     let mask_art: String =
@@ -10389,6 +10393,124 @@ fn the_frame_of_type_used_as_a_mask_in_a_compound_path_is_not_clipped() {
     }
 }
 
+/// Unpainted area type in two linked areas, used as a mask, with large letters of `size` points in the first one.
+fn large_linked_type(size: u32) -> String {
+    linked_type("7").replace("(Linked )", "(HO )").replace("/_Helvetica 12 Tf", &format!("/_Helvetica {size} Tf"))
+}
+
+/// The groups of linked frames in `clip`, a clipping path made of type and paths: each has the ids of its frames in story
+/// order.
+#[track_caller]
+fn linked_stories_in(clip: &Node) -> Vec<Vec<vectorcraft_doc::NodeId>> {
+    let holds_type = |n: &Node| n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Text(_))));
+    let members = clip.children().into_iter().flatten().filter(|n| holds_type(n));
+    members.map(|n| linked_clip_frames(n).into_iter().rev().collect()).collect()
+}
+
+/// Area type in linked areas that is alone in a compound path is the clipping path itself, one group of its frames, which
+/// stay threaded. So it is in a group, a clipping group or a compound path there. An opacity mask of that group goes to
+/// every frame, and the type still clips.
+#[test]
+fn legacy_linked_area_type_alone_in_a_compound_path_clips_as_one_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    let mask = wraparound_opacity_mask(true, false);
+    let alone = [
+        (linked.clone(), 0),
+        (format!("u\n{linked}U\n"), 0),
+        (format!("q\n{linked}Q\n"), 0),
+        (format!("u\nq\n{linked}Q\nU\n"), 0),
+        (format!("*u\n{linked}*U\n"), 0),
+        (format!("u\n{linked}U\n{mask}"), 2),
+    ];
+    for (parts, masked) in alone {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        let frames: Vec<_> = linked_clip_frames(clip).into_iter().rev().collect();
+        assert_eq!((frames.len(), rest.len()), (2, 1), "{parts}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads, [frames], "{parts}");
+        assert_eq!(texts_in(clip).iter().filter(|n| n.extras().mask.is_some()).count(), masked, "{parts}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0, "{parts}");
+    }
+}
+
+/// Beside a path in a compound path, area type in linked areas is one part of the clipping path, as the letters of one text
+/// object are: the clip is what one compound path of those letters and the path gives. A path that winds against the letters
+/// cuts them, as any does under the even-odd rule.
+#[test]
+fn legacy_linked_area_type_in_a_compound_path_clips_with_its_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20);
+    let rect = [5.0, 10.0, 25.0, 45.0];
+    let in_rect = |p: Point| (5.0..25.0).contains(&p.x) && (55.0..90.0).contains(&p.y);
+    for (even_odd, with, type_first) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+        let path = clip_rect(rect, with);
+        let parts = if type_first { format!("{linked}{path}") } else { format!("{path}{linked}") };
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{parts}*U\n{square}Q\n", u8::from(even_odd)));
+        let label = format!("even-odd {even_odd}, with the letters {with}, type first {type_first}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{label}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (2, 1), "{label}: {:?}", a[0]);
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "{label}");
+        let cuts = even_odd || !with;
+        let counts = check_clip_area(clip, |lettered, p| if cuts { lettered != in_rect(p) } else { lettered || in_rect(p) });
+        assert_eq!(counts.map(|n| n > 0), [true, cuts, true, true], "{label}: {counts:?}");
+    }
+}
+
+/// Two linked stories in a compound path are two parts: where their letters lie over each other they clip under the nonzero
+/// winding number rule, and cut each other under the even-odd rule.
+#[test]
+fn legacy_linked_stories_in_a_compound_path_are_parts_of_their_own() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (linked, larger) = (large_linked_type(20), large_linked_type(24));
+    for even_odd in [false, true] {
+        let r = legacy_read(&format!("{} XR\nq\n*u\n{linked}{larger}*U\n{square}Q\n", u8::from(even_odd)));
+        assert_eq!(r.warnings, Vec::<String>::new(), "even-odd {even_odd}");
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (4, 1), "even-odd {even_odd}: {:?}", a[0]);
+        assert_eq!(r.doc.text_threads.len(), 2, "even-odd {even_odd}");
+        assert_eq!(linked_stories_in(clip), r.doc.text_threads, "even-odd {even_odd}");
+        let letters: Vec<_> = texts_in(clip).into_iter().map(vectorcraft_effects::clip_outline).collect();
+        let counts = check_clip_area(clip, |_, p| {
+            let over = letters.iter().filter(|l| covers(l, p)).count();
+            if even_odd { over % 2 != 0 } else { over > 0 }
+        });
+        assert_eq!(counts.map(|n| n > 0), [true, even_odd, false, true], "even-odd {even_odd}: {counts:?}");
+    }
+}
+
+/// Each layer's copy of a multi-layer mask that is a compound path with linked type has the frames of every story threaded on
+/// their own.
+#[test]
+fn a_multi_layer_mask_can_be_a_compound_path_with_linked_type() {
+    let linked = linked_type("7");
+    let path = clip_rect([5.0, 10.0, 25.0, 45.0], false);
+    for (parts, stories) in [(linked.clone(), 1), (format!("{linked}{path}"), 1), (format!("{path}{linked}{linked}"), 2)] {
+        let body = format!("{}Mb\n*u\n{parts}*U\nMd\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0));
+        let r = read7(&body);
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{parts}: {:?}", r.warnings);
+        assert_eq!(r.doc.layers.len(), 2, "{parts}");
+        let mut threads = vec![];
+        for l in &r.doc.layers {
+            let [group] = l.children().unwrap().as_slice() else { panic!("{parts}: {l:?}") };
+            let (clip, art) = clip_and_art(group);
+            assert_eq!(art.len(), 1, "{parts}: {art:?}");
+            let alone = clip.children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_)));
+            let found = if alone { vec![linked_clip_frames(clip).into_iter().rev().collect()] } else { linked_stories_in(clip) };
+            assert_eq!(found.iter().map(Vec::len).collect::<Vec<_>>(), vec![2; stories], "{parts}");
+            threads.extend(found);
+        }
+        assert_eq!(r.doc.text_threads, threads, "{parts}");
+        let ids: std::collections::HashSet<_> = threads.iter().flatten().collect();
+        assert_eq!(ids.len(), 4 * stories, "each layer has frames of its own: {parts}");
+    }
+}
+
 /// A multi-layer mask can be a compound path with type. Each layer has a copy of it, with its strokes over the layer's
 /// masked objects. Its fills are painted once. So it is with type alone, in a compound path or not.
 #[test]
@@ -10480,8 +10602,10 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
     // The layer, the groups, the clipping group, the group over it that strokes need, the clipping path, a compound path and
     // a path.
     let most = vectorcraft_doc::MAX_DEPTH - 6;
-    for (groups, clips) in [(most, true), (most + 1, false)] {
-        let parts = format!("{}{}", point_type("7 Tr", "Hi"), rect(false).replace("W\n", ""));
+    // The group of a linked story's frames and a frame are as deep as a compound path and a path.
+    let (point, linked) = (point_type("7 Tr", "Hi"), linked_type("7"));
+    for (text, groups, clips) in [(&point, most, true), (&point, most + 1, false), (&linked, most, true), (&linked, most + 1, false)] {
+        let parts = format!("{text}{}", rect(false).replace("W\n", ""));
         let r = legacy_read(&format!("{}q\n*u\n{parts}*U\n{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)));
         let mut node = art(&r.doc)[0].clone();
         for _ in 0..groups {
@@ -23172,7 +23296,8 @@ fn copies_of_a_multi_layer_mask_of_type_count_its_characters_and_the_points_of_i
         format!("{}Mb\n{mask}Md\n{}{END7}{more}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("Z", 1))
     };
     let story = "a".repeat(20_000);
-    for mask in [linked, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
+    let compound = format!("*u\n{linked}{}*U\n", clip_rect([5.0, 10.0, 25.0, 45.0], true));
+    for mask in [linked, compound, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
         assert_eq!(read7(&body(&mask, 1)).doc.layers.len(), 3);
         let refused = read(mask_stream7(&body(&mask, 220)).as_bytes()).err();
         assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));

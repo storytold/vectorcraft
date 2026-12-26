@@ -8,6 +8,7 @@ use super::document::is_wrap_object;
 use super::types::{Frame, GState, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
+use std::collections::HashSet;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::Appearance;
 
@@ -19,7 +20,7 @@ pub(crate) const PER_LAYER: &str = "a mask that covers several layers comes in a
 pub(super) struct MultiMask {
     /// The mask's clipping path, once `Md` has defined it.
     mask: Option<Node>,
-    /// Is the mask the group of the frames of one linked text object, its first frame last?
+    /// Does the mask hold linked type ([`Reader::linked_stories`]), each copy of which has a thread of its own?
     linked: bool,
     /// What each copy of the mask adds to the objects read ([`copy_weight`]).
     weight: usize,
@@ -184,12 +185,18 @@ impl Reader<'_> {
             }
             (None, _) => return Err("a multi-layer mask needs one clipping path".into()),
         };
-        // The document holds only copies of the mask, each with a thread of its own.
-        let thread = self.linked_type_in(&mask);
-        if let Some(k) = thread.and_then(|first| self.doc.text_threads.iter().rposition(|t| t.first() == Some(&first))) {
-            self.doc.text_threads.remove(k);
+        // The document holds only copies of the mask, each with threads of its own. The mask's are among the last ones read.
+        let stories = self.linked_stories(&mask, None);
+        let mut firsts: HashSet<NodeId> = stories.iter().filter_map(|story| story.first().copied()).collect();
+        let mut later = vec![];
+        while !firsts.is_empty()
+            && let Some(thread) = self.doc.text_threads.pop()
+        {
+            if !thread.first().is_some_and(|first| firsts.remove(first)) {
+                later.push(thread);
+            }
         }
-        let linked = thread.is_some();
+        self.doc.text_threads.extend(later.into_iter().rev());
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill. So do the fills of a mask that is
         // type, alone or with paths, which paints nothing itself. The frames of its area type are under all the masked
@@ -205,10 +212,9 @@ impl Reader<'_> {
         f.children.splice(at..at, fills);
         f.children.splice(start..start, paint.behind);
         f.clips.append(&mut clips);
-        let areas = if linked { mask.children().map_or(1, Vec::len) } else { 1 };
-        let weight = paint.over.iter().fold(self.copy_weight(&mask, areas), |sum, n| sum.saturating_add(self.copy_weight(n, 1)));
+        let weight = paint.over.iter().fold(self.mask_weight(&mask), |sum, n| sum.saturating_add(self.copy_weight(n, 1)));
         if let Some(m) = self.multi_mask.as_mut() {
-            m.linked = linked;
+            m.linked = !stories.is_empty();
             m.start = start + behind;
             m.weight = weight;
             m.strokes = paint.over;
@@ -216,6 +222,42 @@ impl Reader<'_> {
         }
         self.after_object = false;
         Ok(())
+    }
+
+    /// The frames of each linked text object in `mask`, a clipping path, in the order its story flows through them, by the
+    /// place of its group ([`Self::linked_type_group`]). For a `copy` of `mask`, that copy's frames.
+    fn linked_stories(&self, mask: &Node, copy: Option<&Node>) -> Vec<Vec<NodeId>> {
+        if self.linked_clips.is_empty() {
+            return vec![];
+        }
+        let mut read = vec![];
+        mask.walk(&mut |n| read.push(self.linked_clips.get(&n.id).copied()));
+        let mut firsts = read.into_iter();
+        let mut stories: Vec<(NodeId, Vec<NodeId>)> = vec![];
+        copy.unwrap_or(mask).walk(&mut |n| {
+            let Some(first) = firsts.next().flatten() else { return };
+            match stories.last_mut() {
+                Some((of, frames)) if *of == first => frames.push(n.id),
+                _ => stories.push((first, vec![n.id])),
+            }
+        });
+        // A group holds its first frame last.
+        stories.iter_mut().for_each(|(_, frames)| frames.reverse());
+        stories.into_iter().map(|(_, frames)| frames).collect()
+    }
+
+    /// What a copy of the multi-layer mask `mask` holds ([`copy_weight`]), the characters of each linked story in it once for
+    /// each of the story's own frames.
+    fn mask_weight(&self, mask: &Node) -> usize {
+        let mut weight = self.copy_weight(mask, 1);
+        mask.walk(&mut |n| {
+            if self.linked_type_in(n).is_some() {
+                let areas = n.children().map_or(1, Vec::len);
+                let more = self.copy_weight(n, areas).saturating_sub(self.copy_weight(n, 1));
+                weight = weight.saturating_add(more);
+            }
+        });
+        weight
     }
 
     /// What the multi-layer mask `mask` paints where it is type, alone or with paths, as objects apart from it. Nothing for
@@ -343,13 +385,14 @@ impl Reader<'_> {
                 return Err("a multi-layer mask's operators are out of order".into());
             };
             let mask = self.mask_copy(read.clone());
+            // While the copy has the objects of `read`, one for one.
+            let stories = if linked { self.linked_stories(&read, Some(&mask)) } else { vec![] };
             self.copy_slots(&read, &mask);
-            if linked && let Some(frames) = mask.children() {
-                let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
-                if let [first, ..] = thread.as_slice() {
-                    self.linked_clips.extend(thread.iter().map(|id| (*id, *first)));
+            for story in stories {
+                if let [first, ..] = story.as_slice() {
+                    self.linked_clips.extend(story.iter().map(|id| (*id, *first)));
                 }
-                self.doc.text_threads.push(thread);
+                self.doc.text_threads.push(story);
             }
             // Area type below the mask's copy flows around it.
             let wraps = is_wrap_object(&mask);

@@ -343,6 +343,8 @@ pub(super) struct AddedParts {
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
     pub(super) own_mask: bool,
+    /// Are they the frames of one linked text object used as a mask?
+    pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
 }

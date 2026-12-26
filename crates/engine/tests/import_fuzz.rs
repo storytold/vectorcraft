@@ -7336,14 +7336,65 @@ fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
     assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
 }
 
+/// The linked areas as a mask in a compound path (§5.3.5), with a rectangle over a part of both areas.
+fn linked_compound_mask() -> String {
+    let rect = "140 20 m\n140 80 L\n160 80 L\n160 20 L\n140 20 L\nh\nW\nn\n";
+    linked_mask().replacen("q\n", "q\n*u\n", 1).replacen("TO\n", &format!("TO\n{rect}*U\n"), 1)
+}
+
+/// The linked areas used as a mask in a compound path open as one clipping path with its rectangle: the letters that the
+/// story puts in each frame clip outside the rectangle and are cut out of it, as in one compound path of their outlines.
+#[test]
+fn linked_areas_used_as_a_mask_in_a_compound_path_clip_in_every_frame() {
+    use craft_geom::FillRule;
+    use kurbo::Shape;
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_render::effects::clip_outline;
+
+    let l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&linked_compound_mask()).as_bytes()).unwrap();
+    let [thread] = &l.doc.text_threads[..] else { panic!("one thread: {:?} {:?}", l.doc.text_threads, l.warnings) };
+    let kids = l.doc.layers[0].children().unwrap();
+    let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("a clipping group: {kids:?}") };
+    let [clip, _square] = group.children().unwrap().as_slice() else { panic!("the clipping path and the square: {group:?}") };
+    let [frames, rect] = clip.children().unwrap().as_slice() else { panic!("the type and the rectangle: {clip:?}") };
+    let ids: Vec<_> = frames.children().unwrap().iter().rev().map(|n| n.id).collect();
+    assert_eq!(ids, *thread);
+    let covers = |outline: &Option<(kurbo::BezPath, FillRule)>, p: kurbo::Point| {
+        outline.as_ref().is_some_and(|(path, rule)| {
+            let winding = path.winding(p);
+            if matches!(rule, FillRule::EvenOdd) { winding % 2 != 0 } else { winding != 0 }
+        })
+    };
+    let (area, rect) = (clip_outline(clip), clip_outline(rect));
+    for (i, frame) in frames.children().unwrap().iter().enumerate() {
+        let letters = clip_outline(frame);
+        let Some(bounds) = letters.as_ref().map(|(path, _)| path.bounding_box()) else { panic!("frame {i} has no letters: {frame:?}") };
+        // How many points of the letters clip, outside the rectangle, and how many are cut, in it.
+        let mut counts = [0; 2];
+        let steps = |from: f64, to: f64| (0..200).map(move |i| from + (to - from) * (f64::from(i) + 0.5) / 200.0);
+        for p in steps(bounds.x0, bounds.x1).flat_map(|x| steps(bounds.y0, bounds.y1).map(move |y| kurbo::Point::new(x, y))) {
+            let inside = |outline| [(0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)].map(|d| covers(outline, p + d));
+            let (lettered, over) = (inside(&letters), inside(&rect));
+            // Points beside an edge of a letter or of the rectangle are left out.
+            if lettered != [true; 4] || over != [over[0]; 4] {
+                continue;
+            }
+            assert_eq!(covers(&area, p), !over[0], "frame {i}, {p:?}");
+            counts[usize::from(over[0])] += 1;
+        }
+        assert!(counts[0] > 0 && counts[1] > 0, "frame {i}: {counts:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(config())]
 
-    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
-    /// the frames of every thread in the document, or refused.
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters), alone or in
+    /// a compound path: read, with the frames of every thread in the document, or refused.
     #[test]
-    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
-        let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
+    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(compound in any::<bool>(), cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
+        let mask = if compound { linked_compound_mask() } else { linked_mask() };
+        let text = linked_areas_ai(&mutate_text(&mask, cut, &edits));
         let mut threads = vec![];
         survive("PostScript-form .ai with a damaged mask of linked areas", || {
             let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
