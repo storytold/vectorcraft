@@ -315,13 +315,15 @@ impl Warper<'_> {
     /// Object `art` of a pattern's tile evaluated where the pattern stores it, for tiles placed by
     /// `placed` ([`TileArt`]). Its opacity masks are evaluated with it, unlinked ones included, as
     /// the tile's placement moves them all. Type keeps its strokes as strokes, whose weight the
-    /// placement scales, unless it stretches or slants them.
+    /// placement scales, unless it stretches or slants them. In a bounded expansion a hidden `art`
+    /// isn't evaluated, as the hidden members of a group aren't.
     fn tile_art(&self, art: &Node, placed: Affine) -> Option<Node> {
         let appearance = self.hooks.painted_hooks.map_or(self.hooks.appearance, |(appearance, _, _)| appearance);
         let options = EnvelopeOptions { distort_linear_gradients: false, distort_pattern_fills: false, ..self.options };
         let hooks = Hooks { appearance, ..self.hooks };
         let (scope, tiles) = (MaskScope::TILE, Tiles::Evaluate(placed));
-        map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, scope, tiles, ..*self })
+        let hidden = self.hidden || (hooks.reserve.is_some() && !art.visible);
+        map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, hidden, scope, tiles, ..*self })
     }
 
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
@@ -2133,11 +2135,12 @@ impl TileWork {
 
     /// Reserve `copies` (at least one) of the evaluated art, `size` objects each, before cloning
     /// them. Evaluating the art paid for the first. The live art in the others is charged as if each
-    /// were evaluated.
-    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, copies: usize) -> bool {
+    /// were evaluated. The `objects` of each copy ([`Node::count`]) are not charged here, as the
+    /// finished art is, but more of them than are left are refused.
+    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: impl FnOnce() -> usize, copies: usize) -> bool {
         if let (Some(before), Some(left)) = (self.generated, generation_left()) {
             let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1));
-            if more > left {
+            if more.max(objects().saturating_mul(copies)) > left {
                 PlacementBudget::refuse();
                 GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
                 return false;
@@ -3249,6 +3252,35 @@ mod tests {
             assert_eq!(group.appearance.effects, [shadow], "the fill's shadow falls from its tiles together");
             assert_eq!((group.extras().pattern_tiles, group.extras().outlined_text_stroke), (mark, stroke));
         }
+    }
+
+    /// A bounded expansion evaluates the shown art of a pattern's tile and not the hidden art, which
+    /// spends nothing.
+    #[test]
+    fn a_bounded_envelope_does_not_evaluate_the_hidden_art_of_a_tile() {
+        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let square = |id, fill| Node::path(NodeId(id), rect.clone(), Appearance::basic(fill, Paint::None, 0.0));
+        let copied = Arc::new(square(1, Paint::solid(Color::BLACK)));
+        let repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![copied], 2.0, 2.0)));
+        let hidden = Node { visible: false, ..repeat.clone() };
+        let live = std::cell::RefCell::new(vec![]);
+        let tiles = |_: &str, _: Affine, _: Rect, art: TileArt| {
+            let art = [art(&repeat)?, art(&hidden)?];
+            live.borrow_mut().extend(art.iter().map(is_live));
+            Some(vec![])
+        };
+        let envelope = |content| {
+            let NodeKind::Envelope { kind, frame, .. } = image_envelope().kind else { panic!("expected an envelope") };
+            let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..EnvelopeOptions::NEW };
+            let content = vec![Arc::new(content)];
+            Node::new(NodeId(4), NodeKind::Envelope { content, kind, fidelity: 100.0, options, frame, editing: false })
+        };
+        let patterned = envelope(square(3, crate::pattern::pattern_paint("Tiles")));
+        let hooks = Hooks { pattern: Some(&tiles), ..Default::default() };
+        expand_live_hooks(&patterned, Hooks { reserve: Some(&|_| true), ..hooks });
+        assert_eq!(live.take(), [false, true], "bounded");
+        expand_live_hooks(&patterned, hooks);
+        assert_eq!(live.take(), [false, false], "unbounded");
     }
 
     #[test]

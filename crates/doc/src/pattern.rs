@@ -559,7 +559,8 @@ impl PatternDef {
         }
         let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
         let added = size(&art, Node::count_with_masks).saturating_sub(stored);
-        let fits = work.reserve_copies(|| size(&art, crate::live::placement_size), offsets.len()) && reserve(added.saturating_mul(offsets.len()));
+        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), || size(&art, Node::count), offsets.len());
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
         fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
 
@@ -6756,6 +6757,12 @@ mod tests {
             with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
         };
         assert_eq!((generated(40), generated(39)), ((Some(4), Some(0)), (None, Some(29))));
+        // Evaluating the art gives 3 objects that nothing is charged for.
+        let uncharged = |budget: usize| {
+            let evaluate = |a: &Node| Some(Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]));
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((uncharged(12), uncharged(11)), ((Some(4), Some(12)), (None, Some(11))));
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints
