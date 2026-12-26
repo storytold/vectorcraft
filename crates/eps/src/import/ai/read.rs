@@ -570,15 +570,16 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding, limit: NameLimit)
 }
 
 /// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
-/// that tint another swatch too, whose palette swatches are plain colors. Empty for another
-/// program's data.
+/// that tint another swatch too, whose palette swatches are plain colors. With them, whether that is
+/// all of them: not when we leave out custom colors because the list fills up or we cannot read a
+/// name. Empty and complete for another program's data.
 #[inline(never)]
-pub(crate) fn listed_inks(data: &[u8], names: NameEncoding) -> HashSet<String> {
+pub(crate) fn listed_inks(data: &[u8], names: NameEncoding) -> (HashSet<String>, bool) {
     let header = Reader::header_of(data, names);
     if !header.symbols_own_size {
-        return HashSet::new();
+        return (HashSet::new(), true);
     }
-    header.custom_colors.into_iter().map(|n| n.name).collect()
+    (header.custom_colors.into_iter().map(|n| n.name).collect(), !header.custom_colors_left_out)
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private

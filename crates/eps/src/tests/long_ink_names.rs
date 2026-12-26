@@ -135,16 +135,38 @@ fn a_tint_swatch_and_a_long_named_ink_keep_their_names_and_plates() {
 
 /// `tint` is the name of the spot swatch that tints another one.
 fn a_tint_swatch_and_a_long_named_ink_come_back(tint: &str, long: &str) {
+    let read = page_with_a_tint_swatch(tint, long, 0);
+    assert_eq!(linked_fills(&read.document), [(tint.to_string(), 1.0), (long.to_string(), 1.0)], "{:?}", read.warnings);
+    let mut inks = ["Gold Ink", long, tint];
+    inks.sort_unstable();
+    assert_eq!(spot_inks(&read.document), inks, "{:?}", read.warnings);
+}
+
+/// The header of the editing data lists more inks than we read, so it doesn't tell that a swatch the
+/// palette has as a plain color is an ink. The page's ink of its name keeps its plate, and the plain
+/// color, which may be another color, comes in beside it under a free name.
+#[test]
+fn a_tint_swatch_keeps_its_plate_when_not_all_custom_colors_are_read() {
+    let read = page_with_a_tint_swatch("Soft Gold", "Leaf Ink", 1000);
+    assert_eq!(linked_fills(&read.document), [("Soft Gold".to_string(), 1.0), ("Leaf Ink".to_string(), 1.0)], "{:?}", read.warnings);
+    let spot = |name| read.document.swatch(name).map(|s| s.spot);
+    assert_eq!((spot("Soft Gold"), spot("Soft Gold 2")), (Some(true), Some(false)), "{:?}", read.warnings);
+}
+
+/// An EPS read as its page, with a rectangle in each of two inks: the spot swatch `tint` that tints
+/// another one, and `other`. Its document has `more` unused spot swatches ahead of them.
+fn page_with_a_tint_swatch(tint: &str, other: &str, more: usize) -> Imported {
     let mut d = doc_with(|d| {
         let mut rect = |y: f64, name: &str, color: Color| {
             let ink = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
             path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), ink, Paint::None, 0.0)
         };
-        vec![rect(20.0, tint, GOLD.tinted(0.5)), rect(100.0, long, LEAF)]
+        vec![rect(20.0, tint, GOLD.tinted(0.5)), rect(100.0, other, LEAF)]
     });
     let base = Paint::Solid { color: GOLD.tinted(0.5), swatch: Some("Gold Ink".into()), tint: 0.5 };
     let tint_swatch = Swatch { name: tint.into(), paint: base, global: true, spot: true };
-    d.swatches.extend([spot_swatch("Gold Ink", GOLD), tint_swatch, spot_swatch(long, LEAF)]);
+    d.swatches.extend((0..more).map(|i| spot_swatch(&format!("Unused {i}"), LEAF)));
+    d.swatches.extend([spot_swatch("Gold Ink", GOLD), tint_swatch, spot_swatch(other, LEAF)]);
     let options = opts(&d);
     let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
     let out = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
@@ -152,10 +174,7 @@ fn a_tint_swatch_and_a_long_named_ink_come_back(tint: &str, long: &str) {
     let resized = text(&out).replacen("BoundingBox: 0 0 200 200\n", "BoundingBox: 0 0 300 250\n", 2);
     let read = import_trusting(resized.as_bytes(), true, true).unwrap();
     assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{:?}", read.warnings);
-    assert_eq!(linked_fills(&read.document), [(tint.to_string(), 1.0), (long.to_string(), 1.0)], "{:?}", read.warnings);
-    let mut inks = ["Gold Ink", long, tint];
-    inks.sort_unstable();
-    assert_eq!(spot_inks(&read.document), inks, "{:?}", read.warnings);
+    read
 }
 
 /// The page's art that replaces an object drawn differently in the layers links to the ink the
