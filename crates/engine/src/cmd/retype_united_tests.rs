@@ -4,8 +4,8 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, Circle, Point, Rect, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_text::retype::GlyphMatch;
 use vectorcraft_text::FontFace;
+use vectorcraft_text::retype::GlyphMatch;
 
 use super::super::touching::tests::{bundled, glyph, piece, sans, touching};
 use super::super::touching::{Cut, Fitted, Room, Search};

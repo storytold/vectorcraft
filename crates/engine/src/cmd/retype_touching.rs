@@ -240,9 +240,7 @@ impl Cut {
 
     /// The faces with complete readings of this part.
     pub(super) fn faces(&self) -> impl Iterator<Item = u32> + '_ {
-        self.best.iter().flat_map(|r| {
-            r.whole.iter().chain(r.lines.iter().filter_map(|line| line.first().map(|f| &f.glyph))).map(|m| m.face.id())
-        })
+        self.best.iter().flat_map(|r| r.whole.iter().chain(r.lines.iter().filter_map(|line| line.first().map(|f| &f.glyph))).map(|m| m.face.id()))
     }
 
     /// The part's closest reading, or its closest reading in one face.
