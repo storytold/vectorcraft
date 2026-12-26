@@ -376,7 +376,8 @@ private editing data. VectorCraft:
   warning, and the stories before it lose theirs too when it still doesn't fit. Type written with an art style doesn't
   lose them: when there is no room for them in its story, or stories before it have lost theirs, it is
   written as its outlines. A pattern fill or stroke of type is written as black in the text document and names an art
-  style of one paint, which holds the pattern and its place on the page, in the form the reader above reads; in a symbol's definition, the place is about the symbol's own axes, as those of the definition's
+  style of one paint, which holds the pattern and its place on the page, in the form the reader above reads; in a
+  symbol's definition, the place is about the symbol's own axes, as those of the definition's
   gradients and instances are. The document's named character and paragraph
   styles are written as the text document's style sheets after `[Normal Character Style]` and
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph

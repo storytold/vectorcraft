@@ -2416,7 +2416,12 @@ impl TextDoc {
     /// the document on comment lines, `%AI11_EndTextDocument`. `doc` gives the text settings.
     pub(in crate::ai_editing) fn section(&self, doc: &Document) -> String {
         let mut bytes = vec![];
-        let root: Vec<(u32, V)> = vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources()), (1, self.objects(doc))];
+        let stories: Vec<V> = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
+        let root: Vec<(u32, V)> = vec![
+            (98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])),
+            (0, self.resources(&stories)),
+            (1, self.objects(doc, stories)),
+        ];
         for (i, (k, v)) in root.iter().enumerate() {
             if i > 0 {
                 bytes.push(b' ');
@@ -2437,17 +2442,17 @@ impl TextDoc {
         if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
     }
 
-    /// Does a paragraph or a paragraph style name one of the document's Mojikumi sets
-    /// ([`MOJIKUMI_SETS`])?
-    fn names_mojikumi_set(&self) -> bool {
+    /// Whether a paragraph in the finalized stories or a paragraph style names one of the
+    /// document's Mojikumi sets ([`MOJIKUMI_SETS`]).
+    fn names_mojikumi_set(&self, stories: &[V]) -> bool {
         let runs = |story: &V| match story.get(&[0, 5, 0]) {
             Some(V::List(runs)) => runs.iter().any(|run| matches!(run.get(&[0, 0, 5, MOJIKUMI]), Some(V::Int(_)))),
             _ => false,
         };
-        self.para_sheets.0.written(MOJIKUMI).any(|v| matches!(v, V::Int(_))) || self.stories.iter().any(runs)
+        self.para_sheets.0.written(MOJIKUMI).any(|v| matches!(v, V::Int(_))) || stories.iter().any(runs)
     }
 
-    fn resources(&self) -> V {
+    fn resources(&self, stories: &[V]) -> V {
         let mut fonts: Vec<V> = self
             .font_set()
             .iter()
@@ -2468,7 +2473,7 @@ impl TextDoc {
         let empty = || set(vec![], false);
         let named = |name: &str| dict(vec![(0, V::Str(name.into()))]);
         // The Mojikumi sets, all of them once one is named: an index doesn't depend on which others are.
-        let mojikumi = if self.names_mojikumi_set() { MOJIKUMI_SETS.iter().map(|(_, name)| named(name)).collect() } else { vec![] };
+        let mojikumi = if self.names_mojikumi_set(stories) { MOJIKUMI_SETS.iter().map(|(_, name)| named(name)).collect() } else { vec![] };
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
@@ -2507,7 +2512,7 @@ impl TextDoc {
         Self::para_features(&ParaStyle::default(), &[], 1.0)
     }
 
-    fn objects(&self, doc: &Document) -> V {
+    fn objects(&self, doc: &Document, stories: Vec<V>) -> V {
         let s = &doc.setup;
         let hidden = self.font_set().len() as i64;
         let mapping = V::List(HIDDEN_GLYPHS.iter().map(|(c, g)| dict(vec![(0, V::Str((*c).into())), (1, V::Str((*g).into()))])).collect());
@@ -2535,7 +2540,6 @@ impl TextDoc {
             (16, V::Bool(true)),
             (17, V::Int(0)),
         ]);
-        let stories = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
         dict(vec![(0, settings), (1, V::List(stories)), (2, Self::normal_char()), (3, Self::normal_para())])
     }
 }
@@ -2863,6 +2867,27 @@ mod tests {
             assert!(!write(&mut w, &frames), "{label}: no room");
             assert_eq!((w.take_lost(), w.stories.len(), w.frames.len(), w.tab_stops, w.text_bytes), (false, 0, 0, 0, 0), "{label}: no room");
         }
+    }
+
+    /// The document lists the Mojikumi sets when a story it holds names one, not when the only story
+    /// with a set has lost it to make room for another.
+    #[test]
+    fn mojikumi_sets_are_listed_only_where_a_written_story_names_one() {
+        let set = ParaStyle { mojikumi: Mojikumi::BetaGumi, ..ParaStyle::default() };
+        let mut w = TextDoc::default();
+        assert_eq!(w.add(&area(0.0, vec![TextRun::new("a", CharStyle::default())], set), Affine::IDENTITY), Some(0));
+        let listed = |w: &TextDoc| {
+            let stories: Vec<V> = w.stories.iter().enumerate().map(|(i, story)| w.written_story(i, story)).collect();
+            match w.resources(&stories).get(&[3, 0]) {
+                Some(V::List(sets)) => sets.len(),
+                _ => panic!("the resources have a list of Mojikumi sets"),
+            }
+        };
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
+        w.options_dropped = true;
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 ")), (0, false));
+        w.kept.insert(0);
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
     }
 
     /// The frames of a thread with Dynamic Text (Block) on are written with their word gaps as the
