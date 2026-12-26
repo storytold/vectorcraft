@@ -2389,6 +2389,413 @@ pub(crate) fn with_reach_around(symbols: &SymbolBoxes, around: &[Effect], id: ve
     b.inflate(o, o)
 }
 
+/// Does raster effect `id` paint only within its reach of each object it is drawn around
+/// ([`reach_on_sides`]): a shadow, a glow, a feather or a Gaussian blur?
+pub(crate) fn paints_near_each_object(id: &str) -> bool {
+    matches!(id, "stylize.dropShadow" | "stylize.outerGlow" | "stylize.innerGlow" | "stylize.feather" | "blur.gaussian")
+}
+
+/// The visible raster stack, keeping only the last Rasterize effects that the renderer draws.
+pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects::RasterFx> {
+    let mut stack = effects::raster_effects_of(effects, seed);
+    let rasterize = |fx: &effects::RasterFx| matches!(fx, effects::RasterFx::Rasterize(_));
+    let mut skipped = stack.iter().filter(|fx| rasterize(fx)).count().saturating_sub(super::raster::MAX_RASTERIZE);
+    stack.retain(|fx| {
+        let skip = skipped > 0 && rasterize(fx);
+        skipped -= usize::from(skip);
+        !skip
+    });
+    stack
+}
+
+/// Measures how far the raster effects of `art` paint around one object's bounds, as separate boxes.
+/// Each stage spreads its content and casts its shadows and glows from the same input. Blurs and
+/// pixel filters spread only the content. Smart Blur in Edge Only mode preserves coverage.
+/// Clear shadows and glows add no paint. A box inside another is left out.
+/// Each clip, each shadow stack and each stage unites neighbors from left to right when it has more
+/// than 16 boxes. A [`SideBudget`] limits the boxes and the work of all pieces together.
+/// Feather blurs and clips the content to the outline. A zero-radius Feather runs only in a stage
+/// with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding Rasterize
+/// and no shadows or glows in the stage.
+/// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
+/// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
+/// hard edges keeps the pixels whose centers the object covers.
+/// Create Clipping Mask clips that image before the next stage. Each clip keeps the intersections
+/// of the paint boxes and the outline contour boxes. It unites more than 16 of them within each
+/// contour first, and across neighboring contours when more than 16 are left. A hole's box repeats
+/// part of its outer contour's box. Without an outline, neither effect clips.
+/// A piece with no paint left returns no boxes.
+///
+/// Effects measured around the whole art include Rasterize on white, SVG filters and Radial Blur.
+/// [`SideReach::filled`] gives, apart from the objects, what Inner Glow and a white image with Create
+/// Clipping Mask fill.
+pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
+    use effects::RasterFx;
+
+    let line = 72.0 / doc_raster_ppi(symbols.document());
+    let stack = drawn_raster_effects(&art.appearance.effects, art.id.0);
+    let outline = stack
+        .iter()
+        .any(|fx| matches!(fx, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
+        .then(|| effects::clip_outline(art))
+        .flatten()
+        .map(|(outline, _)| {
+            let subpaths = craft_geom::PathData::from_bezpath(&outline).subpaths;
+            SideOutline::new(subpaths.into_iter().filter_map(|sp| craft_geom::PathData::single(sp).bounds()).collect())
+        });
+    // Each Rasterize makes its image over the whole art as spread by the preceding effects.
+    let mut area = stack
+        .iter()
+        .any(|fx| matches!(fx, RasterFx::Rasterize(_)))
+        .then(|| {
+            let brushed = brush_art_bounds_before_raster_without(symbols, art, ViewItems::EXPORT);
+            craft_geom::union_opt(drawn_bounds_without(symbols, art, ViewItems::EXPORT), brushed)
+        })
+        .flatten();
+    let mut stages = Vec::new();
+    let mut filled = Vec::new();
+    // Inner Glow fills the outline, so a later one adds nothing to the first.
+    let mut glows = outline.as_ref();
+    let mut start = 0;
+    for (i, fx) in stack.iter().enumerate() {
+        let around = area;
+        area = around.map(|b| fx.spread(b, line));
+        if let RasterFx::Rasterize(r) = fx {
+            let mut stage = SideStage::new(&stack[start..i], start > 0, outline.is_some());
+            // What earlier effects paint can cover a pixel in part, also with hard edges.
+            let smooth = r.anti_alias || i > 0;
+            stage.grid = around.map(|b| SideGrid { image: r.image(b, line), cell: r.cell(line), smooth });
+            stage.masked = r.clipping_mask;
+            if let Some(outline) = glows.take_if(|_| inner_glow(&stack[start..i])) {
+                filled.push((stages.len() + 1, stage.fill(outline)));
+            }
+            if let Some(b) = around.filter(|_| r.white) {
+                let image = r.image(b, line);
+                let parts = match &outline {
+                    Some(outline) => outline.boxes().map(|b| b.intersect(image)).filter(|&b| has_area(b)).collect(),
+                    None => vec![image],
+                };
+                filled.push((stages.len() + 1, parts));
+            }
+            stages.push(stage);
+            start = i + 1;
+        }
+    }
+    if start < stack.len() {
+        stages.push(SideStage::new(&stack[start..], start > 0, outline.is_some()));
+        if let Some(outline) = glows.filter(|_| inner_glow(&stack[start..])) {
+            filled.push((stages.len(), outline.boxes().collect()));
+        }
+    }
+    SideReach { stages, outline, filled, line }
+}
+
+fn inner_glow(stack: &[effects::RasterFx]) -> bool {
+    stack.iter().any(|fx| matches!(fx, effects::RasterFx::InnerGlow { opacity, .. } if *opacity > 0.0))
+}
+
+/// The outline that Feather and Create Clipping Mask clip to.
+struct SideOutline {
+    /// The contour boxes by their left edges, each with the rightmost edge up to it.
+    contours: Vec<(Rect, f64)>,
+    /// The box around all of them.
+    bounds: Rect,
+}
+
+impl SideOutline {
+    fn new(mut contours: Vec<Rect>) -> Self {
+        contours.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let bounds = contours.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
+        let mut right = f64::NEG_INFINITY;
+        let contours = contours
+            .into_iter()
+            .map(|b| {
+                right = right.max(b.x1);
+                (b, right)
+            })
+            .collect();
+        Self { contours, bounds }
+    }
+
+    fn boxes(&self) -> impl Iterator<Item = Rect> {
+        self.contours.iter().map(|&(b, _)| b)
+    }
+}
+
+/// What the measures of one art, with the copies in it, may still do. Past it, boxes are united or
+/// left larger, never left out.
+pub(crate) struct SideBudget {
+    /// The contour boxes that paint boxes may be compared with.
+    compares: std::cell::Cell<usize>,
+    /// The boxes that pieces may keep in addition to one for each piece.
+    extra: std::cell::Cell<usize>,
+}
+
+impl Default for SideBudget {
+    fn default() -> Self {
+        Self::new(1 << 22, 1 << 18)
+    }
+}
+
+impl SideBudget {
+    fn new(compares: usize, extra: usize) -> Self {
+        Self { compares: compares.into(), extra: extra.into() }
+    }
+
+    /// Whether `n` more contour boxes may be compared, which are counted then.
+    fn compare(&self, n: usize) -> bool {
+        Self::take(&self.compares, n)
+    }
+
+    /// `boxes`, the painted boxes of one piece, or the box around them past the budget.
+    pub(crate) fn keep(&self, boxes: Vec<Rect>) -> Vec<Rect> {
+        if Self::take(&self.extra, boxes.len().saturating_sub(1)) { boxes } else { boxes.into_iter().reduce(|a, b| a.union(b)).into_iter().collect() }
+    }
+
+    fn take(left: &std::cell::Cell<usize>, n: usize) -> bool {
+        let rest = left.get().checked_sub(n);
+        left.set(rest.unwrap_or(left.get()));
+        rest.is_some()
+    }
+}
+
+/// The measure that [`reach_on_sides`] makes for one art.
+pub(crate) struct SideReach {
+    stages: Vec<SideStage>,
+    outline: Option<SideOutline>,
+    /// What an effect paints in the outline whether an object paints there or not, and the first
+    /// stage after it.
+    filled: Vec<(usize, Vec<Rect>)>,
+    line: f64,
+}
+
+impl SideReach {
+    /// The painted boxes of the object that covers `boxes`, at most `MAX_SIDE_BOXES`: a copy in a
+    /// copy passes its boxes on to the measure of the outer one.
+    pub(crate) fn of(&self, boxes: &[Rect], budget: &SideBudget) -> Vec<Rect> {
+        let mut painted: Vec<_> = boxes.iter().flat_map(|&b| self.painted(b, 0, budget)).collect();
+        limit_side_boxes(&mut painted);
+        painted
+    }
+
+    /// The painted boxes of each part that Inner Glow and the images of Rasterize on white fill,
+    /// also where no object paints: each contour of the outline, or a whole image without an outline.
+    pub(crate) fn filled(&self, budget: &SideBudget) -> impl Iterator<Item = Vec<Rect>> {
+        let parts = self.filled.iter().flat_map(|&(after, ref parts)| parts.iter().map(move |&b| (b, after)));
+        parts.map(move |(b, after)| self.painted(b, after, budget)).filter(|boxes| !boxes.is_empty())
+    }
+
+    /// What the stages from `first` on paint around `b`.
+    fn painted(&self, b: Rect, first: usize, budget: &SideBudget) -> Vec<Rect> {
+        self.stages[first..].iter().fold(vec![b], |input, stage| stage.paint(input, self.outline.as_ref(), self.line, budget))
+    }
+}
+
+/// The most separate boxes that a stage of [`reach_on_sides`] keeps for one object.
+const MAX_SIDE_BOXES: usize = 16;
+
+/// The raster effects up to a Rasterize or the end of the stack, as [`reach_on_sides`] measures them.
+#[derive(Default)]
+struct SideStage {
+    below: Vec<effects::RasterFx>,
+    // Each entry spreads the content up to its next Feather clip.
+    feather_spreads: Vec<f64>,
+    spread: f64,
+    grid: Option<SideGrid>,
+    masked: bool,
+}
+
+impl SideStage {
+    fn new(stack: &[effects::RasterFx], follows_rasterize: bool, has_outline: bool) -> Self {
+        use effects::RasterFx;
+
+        let pixel_path = (follows_rasterize && stack.iter().all(|fx| super::raster::content_changing(&fx)))
+            || stack.iter().any(|fx| {
+                matches!(fx, RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+                    || matches!(fx, RasterFx::Pixel(_))
+            });
+        let mut stage = Self::default();
+        for fx in stack {
+            match fx {
+                RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0 => stage.below.push(fx.clone()),
+                RasterFx::Feather { radius } if pixel_path => {
+                    stage.spread += 1.5 * radius;
+                    if has_outline {
+                        stage.feather_spreads.push(std::mem::take(&mut stage.spread));
+                    }
+                }
+                RasterFx::GaussianBlur { radius, .. } => stage.spread += 1.5 * radius,
+                RasterFx::Pixel(filter) => stage.spread += side_filter_spread(filter),
+                _ => {}
+            }
+        }
+        stage
+    }
+
+    /// What the stage paints around `input`, in at most `MAX_SIDE_BOXES` boxes.
+    fn paint(&self, input: Vec<Rect>, outline: Option<&SideOutline>, line: f64, budget: &SideBudget) -> Vec<Rect> {
+        let mut content: Vec<_> = match outline.filter(|_| !self.feather_spreads.is_empty()) {
+            Some(outline) => self.paint_feathered(input, outline, line, budget),
+            None => input.into_iter().flat_map(|b| self.paint_box(b, line)).collect(),
+        };
+        if let Some(grid) = &self.grid {
+            content.retain_mut(|b| {
+                *b = grid.cover(*b);
+                has_area(*b)
+            });
+        }
+        if let Some(outline) = outline.filter(|_| self.masked) {
+            content = clip_side_boxes(&content, outline, budget);
+        }
+        limit_side_boxes(&mut content);
+        content
+    }
+
+    /// What the Rasterize that ends the stage makes of paint that fills each contour of `outline`.
+    fn fill(&self, outline: &SideOutline) -> Vec<Rect> {
+        let part = |b: Rect| match &self.grid {
+            Some(grid) if self.masked => grid.cover(b).intersect(b),
+            Some(grid) => grid.cover(b),
+            None => b,
+        };
+        outline.boxes().map(part).filter(|&b| has_area(b)).collect()
+    }
+
+    /// The stage's content clipped by its Feathers, then the shadows of each `input` box.
+    fn paint_feathered(&self, input: Vec<Rect>, outline: &SideOutline, line: f64, budget: &SideBudget) -> Vec<Rect> {
+        let shadows: Vec<_> = input.iter().flat_map(|&b| self.shadow(b, line)).collect();
+        let mut content = input;
+        for &spread in &self.feather_spreads {
+            content.iter_mut().for_each(|b| *b = b.inflate(spread, spread));
+            content = clip_side_boxes(&content, outline, budget);
+        }
+        content.iter_mut().for_each(|b| *b = b.inflate(self.spread, self.spread));
+        content.extend(shadows);
+        content
+    }
+
+    fn paint_box(&self, input: Rect, line: f64) -> Vec<Rect> {
+        let mut content = vec![input.inflate(self.spread, self.spread)];
+        for shadow in self.shadow(input, line) {
+            add_side_box(&mut content, shadow);
+        }
+        content
+    }
+
+    fn shadow(&self, input: Rect, line: f64) -> Vec<Rect> {
+        let mut painted = Vec::new();
+        for fx in &self.below {
+            let cast = |silhouette: Rect| match fx {
+                effects::RasterFx::DropShadow { dx, dy, blur, .. } => {
+                    let o = 1.5 * blur;
+                    (silhouette + craft_geom::Vec2::new(*dx, *dy)).inflate(o, o)
+                }
+                _ => fx.spread(silhouette, line),
+            };
+            let shadows: Vec<_> = std::iter::once(input).chain(painted.iter().copied()).map(cast).collect();
+            for shadow in shadows {
+                add_side_box(&mut painted, shadow);
+            }
+            limit_side_boxes(&mut painted);
+        }
+        painted
+    }
+}
+
+fn side_filter_spread(filter: &effects::PixelFx) -> f64 {
+    use effects::{PixelFx, pixel::SmartBlurMode};
+
+    match filter {
+        PixelFx::Svg(_) | PixelFx::RadialBlur { .. } | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => 0.0,
+        _ => filter.outset(Rect::ZERO),
+    }
+}
+
+fn has_area(b: Rect) -> bool {
+    b.x0 < b.x1 && b.y0 < b.y1
+}
+
+/// Add `painted` to `boxes`, leaving out boxes that lie inside another.
+fn add_side_box(boxes: &mut Vec<Rect>, painted: Rect) {
+    if !boxes.iter().any(|b| b.union(painted) == *b) {
+        boxes.retain(|b| b.union(painted) != painted);
+        boxes.push(painted);
+    }
+}
+
+/// Unite neighbors from left to right when there are more than `MAX_SIDE_BOXES` boxes.
+fn limit_side_boxes(boxes: &mut Vec<Rect>) {
+    if boxes.len() > MAX_SIDE_BOXES {
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let near = boxes.len().div_ceil(MAX_SIDE_BOXES);
+        *boxes = boxes.chunks(near).filter_map(|near| near.iter().copied().reduce(|a, b| a.union(b))).collect();
+    }
+}
+
+/// The parts of `boxes` inside each contour of `outline`: at most `MAX_SIDE_BOXES` boxes, united
+/// within each contour first. A box near more contours than `budget` has left is not compared with
+/// them and keeps one part, inside the box around those contours.
+fn clip_side_boxes(boxes: &[Rect], outline: &SideOutline, budget: &SideBudget) -> Vec<Rect> {
+    fn unite_by_contour(clipped: &mut Vec<(usize, Rect)>) {
+        clipped.sort_by_key(|&(i, _)| i);
+        clipped.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 = kept.1.union(next.1);
+            }
+            same
+        });
+    }
+    let contours = &outline.contours;
+    let mut clipped: Vec<(usize, Rect)> = Vec::new();
+    for b in boxes {
+        // Uniting them here keeps the list no longer than a few entries for each contour.
+        if clipped.len() > MAX_SIDE_BOXES + 2 * contours.len() {
+            unite_by_contour(&mut clipped);
+        }
+        let end = contours.partition_point(|(contour, _)| contour.x0 < b.x1);
+        let start = contours[..end].partition_point(|&(_, right)| right <= b.x0);
+        if !budget.compare(end - start) {
+            let around = Rect::new(contours[start].0.x0, outline.bounds.y0, contours[end - 1].1, outline.bounds.y1);
+            clipped.extend(Some((start, b.intersect(around))).filter(|&(_, b)| has_area(b)));
+            continue;
+        }
+        let near = contours[start..end].iter().enumerate();
+        clipped.extend(near.map(|(i, (contour, _))| (start + i, b.intersect(*contour))).filter(|&(_, b)| has_area(b)));
+    }
+    if clipped.len() > MAX_SIDE_BOXES {
+        unite_by_contour(&mut clipped);
+    }
+    let mut clipped: Vec<_> = clipped.into_iter().map(|(_, b)| b).collect();
+    limit_side_boxes(&mut clipped);
+    clipped
+}
+
+/// The pixels of a Rasterize image, `cell` wide from the top-left corner of `image`.
+struct SideGrid {
+    image: Rect,
+    cell: f64,
+    smooth: bool,
+}
+
+impl SideGrid {
+    fn cover(&self, b: Rect) -> Rect {
+        let axis = |origin: f64, lo: f64, hi: f64| {
+            let (lo, hi) = ((lo - origin) / self.cell, (hi - origin) / self.cell);
+            let (first, last) = if self.smooth {
+                ((lo + 1e-6).floor(), (hi - 1e-6).ceil())
+            } else {
+                // Include centers within a millionth of a pixel of either edge.
+                ((lo - 0.5 - 1e-6).ceil(), (hi - 0.5 + 1e-6).floor() + 1.0)
+            };
+            (origin + first * self.cell, origin + last * self.cell)
+        };
+        let (x0, x1) = axis(self.image.x0, b.x0, b.x1);
+        let (y0, y1) = axis(self.image.y0, b.y0, b.y1);
+        Rect::new(x0.max(self.image.x0), y0.max(self.image.y0), x1.min(self.image.x1), y1.min(self.image.y1))
+    }
+}
+
 /// `b`, the [`cull_bounds`] of `art`, grown to hold the art that the brushed strokes in it draw
 /// ([`drawn_bounds`]), which can reach past the strokes' own weight: the region that raster effects
 /// around `art` are made from. The members of a plain group that hold no brushed stroke are in `b`
@@ -3921,6 +4328,107 @@ mod tests {
     /// A hard drop shadow `x` pt to the right.
     fn shadow(x: f64) -> Effect {
         Effect { id: "stylize.dropShadow".into(), params: json!({"x": x, "y": 0, "blur": 0}), visible: true }
+    }
+
+    /// Each shadow falls from the art and from the shadows before it, so `n` shadows make 2^n boxes
+    /// with the art's own. More than `MAX_SIDE_BOXES` are united into boxes that hold all of them.
+    #[test]
+    fn an_objects_shadow_boxes_stay_apart_up_to_the_limit() {
+        let piece = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let doc = Document::new(100.0, 100.0);
+        let painted = |shadows: u32, boxes: &[Rect]| {
+            let mut art = Node::path(NodeId(1), shapes::rectangle(piece), Appearance::default_art());
+            art.appearance.effects.extend((0..shadows).map(|i| shadow(100.0 * f64::from(1_u32 << i))));
+            reach_on_sides(&doc.symbol_boxes(), &art).of(boxes, &SideBudget::default())
+        };
+        let most = MAX_SIDE_BOXES.ilog2();
+        // The boxes of a copy, measured again with the same shadows of the copy around it.
+        let nested = painted(most, &painted(most, &[piece]));
+        assert!(nested.len() <= MAX_SIDE_BOXES, "too many boxes for a copy in a copy: {}", nested.len());
+        let right = 200.0 * f64::from((1_u32 << most) - 1) + 10.0;
+        assert_eq!(nested.into_iter().reduce(|a, b| a.union(b)), Some(Rect::new(0.0, 0.0, right, 10.0)), "the boxes hold all shadows");
+        for (shadows, apart) in [(most, true), (most + 1, false)] {
+            let boxes = painted(shadows, &[piece]);
+            assert!(boxes.len() <= MAX_SIDE_BOXES, "{shadows} shadows: too many boxes: {boxes:?}");
+            assert_eq!(boxes.len() == 1 << shadows, apart, "{shadows} shadows: whether each box stays apart: {boxes:?}");
+            let right = 100.0 * f64::from((1_u32 << shadows) - 1) + 10.0;
+            let whole = boxes.into_iter().reduce(|a, b| a.union(b));
+            assert_eq!(whole, Some(Rect::new(0.0, 0.0, right, 10.0)), "{shadows} shadows: the boxes hold all of them");
+        }
+    }
+
+    /// Up to `MAX_SIDE_BOXES` clipped boxes stay apart. More are united within each contour first, so
+    /// the boxes in two contours stay apart.
+    #[test]
+    fn clipped_boxes_past_the_limit_are_united_within_each_contour() {
+        let far = Rect::new(-20.0, 0.0, -10.0, 10.0);
+        let near = Rect::new(0.0, 0.0, 5.0 * MAX_SIDE_BOXES as f64, 10.0);
+        let outline = SideOutline::new(vec![far, near]);
+        let budget = SideBudget::default();
+        let mut boxes = vec![far];
+        boxes.extend((1..MAX_SIDE_BOXES).map(|i| Rect::new(5.0 * i as f64, 0.0, 5.0 * i as f64 + 2.0, 10.0)));
+        assert_eq!(clip_side_boxes(&boxes, &outline, &budget).len(), MAX_SIDE_BOXES);
+        boxes.push(Rect::new(0.0, 0.0, 2.0, 10.0));
+        assert_eq!(clip_side_boxes(&boxes, &outline, &budget), vec![far, Rect::new(0.0, 0.0, near.x1 - 3.0, 10.0)]);
+    }
+
+    /// A box over more than `MAX_SIDE_BOXES` contours keeps one box for each few neighbors, which
+    /// hold every contour.
+    #[test]
+    fn a_box_over_more_contours_than_the_limit_keeps_a_box_for_each_few_neighbors() {
+        let contour = |i: usize| Rect::new(20.0 * i as f64, 0.0, 20.0 * i as f64 + 10.0, 10.0);
+        let most = MAX_SIDE_BOXES;
+        for (contours, kept) in [(most, most), (most + 2, most / 2 + 1), (10 * most, most)] {
+            let outline = SideOutline::new((0..contours).map(contour).collect());
+            let boxes = clip_side_boxes(&[outline.bounds], &outline, &SideBudget::default());
+            assert_eq!(boxes.len(), kept, "{contours} contours: {boxes:?}");
+            for i in 0..contours {
+                assert!(boxes.iter().any(|b| b.contains_rect(contour(i))), "{contours} contours: contour {i} is held: {boxes:?}");
+            }
+        }
+    }
+
+    /// Many pieces under as many nested contours, with two Feathers and a masked Rasterize: the
+    /// boxes that are kept and the contours that are compared stay within the budget, and the boxes
+    /// of each piece hold what an unlimited measure gives. The parts that fill the outline draw on
+    /// the same budget.
+    #[test]
+    fn the_boxes_of_many_pieces_under_many_contours_stay_within_the_budget() {
+        const PIECES: usize = 100;
+        let nested = |i: usize| Rect::new(0.0, 0.0, 400.0, 400.0).inflate(-(i as f64) / 2.0, -(i as f64) / 2.0);
+        let contours: Vec<_> = (0..PIECES).map(nested).collect();
+        let feather = effects::RasterFx::Feather { radius: 4.0 };
+        let stage = |follows: bool| SideStage { masked: !follows, ..SideStage::new(&[feather.clone(), feather.clone()], follows, true) };
+        let reach = SideReach {
+            stages: vec![stage(false), stage(true)],
+            outline: Some(SideOutline::new(contours.clone())),
+            filled: vec![(1, contours.clone())],
+            line: 1.0,
+        };
+        let measure = |budget: &SideBudget| -> Vec<Vec<Rect>> {
+            let pieces = contours.iter().map(|&piece| reach.of(&[piece], budget)).chain(reach.filled(budget));
+            pieces.map(|boxes| budget.keep(boxes)).collect()
+        };
+        let unlimited = SideBudget::new(usize::MAX, usize::MAX);
+        let exact = measure(&unlimited);
+        let compared = usize::MAX - unlimited.compares.get();
+        let count = |pieces: &[Vec<Rect>]| pieces.iter().map(Vec::len).sum::<usize>();
+        // Every contour is near each piece, so the first Feather of each compares all of them.
+        assert!(compared >= PIECES * PIECES, "compared contours: {compared}");
+        assert_eq!(exact.len(), 2 * PIECES);
+        assert!(count(&exact) <= 2 * PIECES * MAX_SIDE_BOXES, "boxes: {}", count(&exact));
+        assert!(count(&exact) > 2 * PIECES + 100, "boxes: {}", count(&exact));
+
+        let budget = SideBudget::new(compared / 2, 100);
+        let limited = measure(&budget);
+        assert!(budget.compares.get() < PIECES, "the compared contours stop at the budget: {} are left", budget.compares.get());
+        assert_eq!(limited.len(), 2 * PIECES);
+        assert!(count(&limited) <= 2 * PIECES + 100, "boxes: {}", count(&limited));
+        for (i, (exact, limited)) in exact.iter().zip(&limited).enumerate() {
+            for b in exact {
+                assert!(limited.iter().any(|l| l.contains_rect(*b)), "piece {i}: {b:?} is held by {limited:?}");
+            }
+        }
     }
 
     /// `text` at 40 pt with an 8 pt character stroke, for whose miter spikes culling leaves 40 pt.

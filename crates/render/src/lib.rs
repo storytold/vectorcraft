@@ -391,9 +391,9 @@ pub struct Renderer {
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
-    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
-    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// The painted boxes in a layer's evaluated Pathfinder and geometry art, grouped by piece.
+    /// The cache holds the source layer and its pieces for a pass over artboards until the frame ends.
+    pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
