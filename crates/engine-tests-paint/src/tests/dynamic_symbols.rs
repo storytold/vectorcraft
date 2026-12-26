@@ -2344,3 +2344,114 @@ fn break_link_keeps_a_replaced_nested_symbol() {
     assert_eq!(pixel(&s, 30, 30), RED);
     assert_eq!(page(&s), before);
 }
+
+/// Delete Symbol of the symbol nested in a dynamic symbol's art keeps each instance's appearance
+/// change on the object it was made to when the nested instance goes or expands: on the layers and
+/// in the art of another symbol.
+#[test]
+fn deleting_a_nested_symbol_keeps_appearance_changes_on_their_objects() {
+    for expand in [false, true] {
+        let mut s = session();
+        let (inst, other) = card(&mut s);
+        for id in [inst, other] {
+            s.execute("symbol.instance.setAppearance", &json!({"id": id.0, "path": [1], "fill": "#ff0000"})).unwrap();
+        }
+        let art = |s: &Session, name: &str| s.doc().unwrap().doc.symbol(name).unwrap().art.clone();
+        let square = vectorcraft_doc::symbol_overrides::part(&art(&s, "Card"), &[1]).unwrap().id;
+        s.execute("symbol.new", &json!({"name": "Big", "ids": [other.0]})).unwrap();
+        s.execute("symbol.delete", &json!({"name": "Dot", "expandInstances": expand})).unwrap();
+        assert_eq!(pixel(&s, 80, 30), RED, "the changed square keeps its fill (expand {expand})");
+        assert_ne!(pixel(&s, 30, 30), RED, "no other object takes the change (expand {expand})");
+        let mut paths: Vec<Vec<u32>> = node(&s, inst).extras().symbol_overrides.iter().map(|o| o.path.clone()).collect();
+        art(&s, "Big").walk(&mut |m| {
+            if matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card") {
+                paths.extend(m.extras().symbol_overrides.iter().map(|o| o.path.clone()));
+            }
+        });
+        assert_eq!(paths.len(), 2, "both changes stay (expand {expand})");
+        let card = art(&s, "Card");
+        for path in paths {
+            let named = vectorcraft_doc::symbol_overrides::part(&card, &path).map(|n| n.id);
+            assert_eq!(named, Some(square), "a change at {path:?} names the changed square (expand {expand})");
+        }
+    }
+}
+
+/// Delete Symbol of the symbol nested in a dynamic symbol's art leaves an instance that shows
+/// another symbol in its place showing that symbol, whether the nested instances expand or go.
+#[test]
+fn deleting_a_nested_symbol_keeps_a_replacement_of_it() {
+    for expand in [false, true] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+        s.execute("symbol.delete", &json!({"name": "Dot", "expandInstances": expand})).unwrap();
+        assert_eq!(pixel(&s, 30, 30), RED, "Star stays in Dot's place (expand {expand})");
+        assert_eq!(pixel(&s, 30, 80) == BLUE, expand, "the other instance shows Dot's art only when it expands");
+    }
+}
+
+/// An instance that changes the nested symbol itself draws the same once Delete Symbol expands that
+/// symbol: the change goes to the expanded art, on top of the opacity that art has of its own.
+#[test]
+fn deleting_a_nested_symbol_keeps_the_changes_made_to_its_instance() {
+    for own in [100, 40] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        let art = s.doc().unwrap().doc.symbol("Dot").unwrap().art.id;
+        s.edit("Opacity", |d, _| {
+            if let Some(sym) = d.symbols.iter_mut().find(|sym| sym.name == "Dot") {
+                assert_eq!(sym.art.id, art);
+                std::sync::Arc::make_mut(&mut sym.art).opacity = own as f32 / 100.0;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "opacity": 50})).unwrap();
+        let before = page(&s);
+        s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+        assert_eq!(overrides(&s, inst), 1, "the change stays (own opacity {own}%)");
+        assert_eq!(page(&s), before, "the page looks the same (own opacity {own}%)");
+    }
+}
+
+/// The same when the nested instance is the whole art of the symbol that holds it.
+#[test]
+fn deleting_a_nested_symbol_keeps_the_changes_to_an_instance_that_is_the_whole_art() {
+    for own in [100, 40] {
+        let mut s = session();
+        let a = square(&mut s, 10.0);
+        let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [a.0]})).unwrap());
+        let inst = id(&s.execute("symbol.new", &json!({"name": "Outer", "ids": [dot.0], "type": "dynamic"})).unwrap());
+        assert!(matches!(s.doc().unwrap().doc.symbol("Outer").unwrap().art.kind, NodeKind::SymbolInstance { .. }));
+        s.edit("Opacity", |d, _| {
+            if let Some(sym) = d.symbols.iter_mut().find(|sym| sym.name == "Dot") {
+                std::sync::Arc::make_mut(&mut sym.art).opacity = own as f32 / 100.0;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [], "opacity": 50})).unwrap();
+        let before = page(&s);
+        s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+        assert_eq!(overrides(&s, inst), 1, "the change stays (own opacity {own}%)");
+        assert_eq!(page(&s), before, "the page looks the same (own opacity {own}%)");
+    }
+}
+
+/// Delete Symbol of a nested symbol while the symbol that holds it is edited keeps an instance's
+/// appearance change on its object.
+#[test]
+fn deleting_a_nested_symbol_while_its_holder_is_edited_keeps_appearance_changes() {
+    for expand in [false, true] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+        s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+        s.execute("symbol.delete", &json!({"name": "Dot", "expandInstances": expand})).unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        assert_eq!(overrides(&s, inst), 1, "the change stays (expand {expand})");
+        assert_eq!(pixel(&s, 80, 30), RED, "the changed square keeps its fill (expand {expand})");
+        assert_ne!(pixel(&s, 30, 30), RED, "no other object takes the change (expand {expand})");
+    }
+}

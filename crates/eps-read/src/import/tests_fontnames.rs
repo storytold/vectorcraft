@@ -57,6 +57,65 @@ fn abbreviated_styles_in_postscript_names_are_spelled_out() {
     assert_eq!(crate::family_style("Helvetica-BoldOblique").1, "Bold Oblique");
 }
 
+/// Symbol and ITC Zapf Dingbats have encodings of their own: a code of theirs isn't a Latin letter
+/// (#14499). Copies keep the encoding but for the codes they give other names.
+#[test]
+fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
+    let shown = |program: &str| {
+        let r = super::tests::read(program);
+        let mut shown = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(t.plain_text());
+            }
+        });
+        shown
+    };
+    let set = "findfont 12 scalefont setfont 10 60 moveto";
+    for font in ["Symbol", "SymbolMT", "ABCDEF+Symbol", "Symbol,Bold", "SymbolMT,Italic"] {
+        assert_eq!(shown(&format!("/{font} {set} (abgS\\245 1\\360\\346) show")), ["αβγΣ∞ 1⎛"], "{font}");
+    }
+    // Fonts whose names only start or end alike are Latin.
+    assert_eq!(shown(&format!("/Symbolia {set} (ab) show /MySymbol {set} (ab) show")), ["ab", "ab"]);
+
+    let copy = |change: &str| {
+        format!(
+            "/Symbol findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall \
+             {change} currentdict end /Copy exch definefont pop /Copy {set}"
+        )
+    };
+    assert_eq!(shown(&format!("{} (ab\\001) show", copy("/Encoding Encoding 256 array copy dup 1 /gamma put dup 98 /b put def"))), ["αbγ"]);
+
+    // The codes Symbol leaves out show nothing in a copy, also with a Latin name at 97. The letters
+    // of a copy with a standard encoding are Latin.
+    assert_eq!(shown(&format!("{} (ab\\360) show", copy("/Encoding Encoding 256 array copy dup 97 /a put def"))), ["aβ"]);
+    assert_eq!(shown(&format!("{} (ab) show", copy("/Encoding StandardEncoding 256 array copy def"))), ["ab"]);
+    // Symbol's names in a copy of another font leave its other codes as they are.
+    let latin = copy("/Encoding Encoding 256 array copy dup 97 /alpha put def").replacen("/Symbol", "/SourceSans3-Regular", 1);
+    assert_eq!(shown(&format!("{latin} (Hia) show")), ["Hiα"]);
+    assert_eq!(shown(&format!("{} (abgp\\360S) show", copy("/FontName /Renamed def"))), ["αβγπΣ"]);
+
+    // As a descendant of a composite font.
+    let composite = format!(
+        "/C 5 dict dup begin /FontType 0 def /FMapType 2 def /FontMatrix [1 0 0 1 0 0] def /Encoding [0] def \
+         /FDepVector [/Symbol findfont] def end definefont pop /C {set} (\\000a\\000\\360\\000b) show"
+    );
+    assert_eq!(shown(&composite), ["α", "β"]);
+    // Its characters are one group named by them.
+    let r = super::tests::read(&composite);
+    let mut groups = vec![];
+    r.document.walk(|n| groups.extend(n.name.clone().filter(|_| matches!(n.kind, NodeKind::Group { .. }))));
+    assert!(groups.iter().any(|name| name == "αβ"), "{groups:?}");
+
+    for font in ["ZapfDingbatsNowhere", "ZapfDingbatsNowhere,Bold"] {
+        assert_eq!(shown(&format!("/{font} {set} (a4\\254\\240) show")), ["❁✔①"], "{font}");
+    }
+    // An installed dingbats font that has its ornaments at the codes of letters keeps the codes.
+    let by_code = vectorcraft_text::test_fonts::limited_font("Zapf Dingbats Coded", "ZapfDingbatsCoded", "4").unwrap();
+    assert_eq!(FontDb::global().add_font(by_code), 1);
+    assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (4\\360) show")), ["4ð"]);
+}
+
 /// A family can hold hyphens: the name splits before the part that names the style, not at its
 /// first hyphen, and a name with several hyphens and no such part is all family (#13177).
 #[test]
@@ -264,6 +323,10 @@ fn fonts_only_named_list_the_glyphs_they_have() {
     for (font, glyph) in [("ListedFew-Regular", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
         has(font, glyph);
     }
+    // Symbol lists its own names, where the installed font has their characters.
+    let greek = vectorcraft_text::test_fonts::limited_font("Symbol Listed", "Symbol,Listed", "αA").unwrap();
+    assert_eq!(FontDb::global().add_font(greek), 1);
+    check("/Symbol,Listed findfont /CharStrings get dup /alpha known exch dup /A known not exch /beta known not and and");
     // No glyph a name can't set type in.
     check("/SourceSans3-Regular findfont /CharStrings get /nosuchglyph known not");
     check(&format!(
@@ -292,6 +355,7 @@ fn glyphshow_sets_the_character_its_name_says() {
     };
     let set = "findfont 12 scalefont setfont 10 60 moveto";
     assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    assert_eq!(shown(&format!("/Symbol {set} /alpha glyphshow /perpendicular glyphshow")), ["α", "⊥"]);
     let (h, _) = super::tests_composite::glyph('H');
     let carried = super::tests_type42::font(&[h]);
     assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);

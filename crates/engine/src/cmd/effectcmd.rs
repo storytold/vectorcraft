@@ -565,6 +565,20 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
 }
 
+/// Validate an effect's `params` object using the same checks `effect.apply` enforces.
+/// Exposed for Action Studio's in-place **Effect Settings…** dialog confirmation.
+pub fn validate_effect_params(cmd: &str, id: &str, params: &Value) -> Result<()> {
+    super::params::check_effect_color(cmd, id, params)?;
+    super::params::check_effect_channel(cmd, id, params)?;
+    super::params::check_effect_center(cmd, id, params)?;
+    super::params::check_effect_halftone_style(cmd, id, params)?;
+    super::params::check_effect_halftone_screening(cmd, id, params)?;
+    super::params::check_effect_halftone_inks(cmd, id, params)?;
+    super::params::check_effect_vector_bevel(cmd, id, params)?;
+    super::params::check_effect_pathfinder(cmd, id, params)?;
+    Ok(())
+}
+
 /// `effect.apply`: adds effect `effect` (or `id`) with `params`, its defaults filled in, to the
 /// targets' active item as one undo step; the legacy `id` form defaults to the object itself.
 /// A 3D effect must fit each target, which takes only one.
@@ -592,13 +606,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !params.is_null() && !params.is_object() {
         return Err(bad(C, "`params` must be an object"));
     }
-    super::params::check_effect_color(C, id, &params)?;
-    super::params::check_effect_channel(C, id, &params)?;
-    super::params::check_effect_center(C, id, &params)?;
-    super::params::check_effect_halftone_style(C, id, &params)?;
-    super::params::check_effect_halftone_screening(C, id, &params)?;
-    super::params::check_effect_halftone_inks(C, id, &params)?;
-    super::params::check_effect_pathfinder(C, id, &params)?;
+    validate_effect_params(C, id, &params)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
         params["style"] = json!(s.crop_mark_style().id());
@@ -1010,6 +1018,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         super::params::check_effect_halftone_style(C, effect, &params)?;
         super::params::check_effect_halftone_screening(C, effect, &params)?;
         super::params::check_effect_halftone_inks(C, effect, &params)?;
+        super::params::check_effect_vector_bevel(C, effect, &params)?;
         super::params::check_effect_pathfinder(C, effect, &params)?;
     }
     if edited.iter().any(|e| texture_load_effect(e)) {
@@ -2417,6 +2426,38 @@ fn expanded_art(
             leave(d, out, raster);
             return None;
         };
+        return Some(m);
+    }
+    // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
+    // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
+    let Some(bevel) = raster.try_complete(|_| effects::vector_bevel_art(d, &n)) else {
+        leave(d, out, raster);
+        return None;
+    };
+    if let Some(mut m) = bevel {
+        let mut seen = std::collections::HashSet::from([id, NodeId(0)]);
+        for c in m.children_mut().into_iter().flatten() {
+            let c = Arc::make_mut(c);
+            if has_seeded(c) && repeats_an_id(c, &seen) {
+                let left = raster.left_counts();
+                let _ = expand_in_place(d, c, brushes, skip, raster);
+                if raster.left_counts() != left && has_seeded(c) {
+                    leave(d, out, raster);
+                    return None;
+                }
+            }
+            effects::fresh_ids(d, c, &mut seen);
+        }
+        if !m.appearance.effects.is_empty() {
+            let expanded = expanded_art(d, m, brushes, skip, out, raster);
+            if expanded.is_none() {
+                leave(d, out, raster);
+            }
+            return expanded;
+        }
+        if !listed_n {
+            out.push((id, 0));
+        }
         return Some(m);
     }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.

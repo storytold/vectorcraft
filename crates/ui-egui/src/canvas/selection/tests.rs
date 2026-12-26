@@ -1303,11 +1303,24 @@ fn curvature_marks_existing_paths_as_circles_and_leaves_a_drafts_points_to_the_t
 fn anchor_size_scales_anchors_and_handles() {
     let options =
         |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() }, "directSelection");
+    assert_eq!(options(1, "solid").anchor_size, Some(2.0), "Size 1 reaches 2.0 pt (60% below default)");
+    assert_eq!(options(0, "solid").anchor_size, Some(2.0), "Size stays within 1–7");
+    assert_eq!(options(2, "solid").anchor_size, Some(3.5), "Size 2 sits halfway between 2.0 and 5.0 pt");
     assert_eq!(options(3, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE));
     let large = options(7, "large");
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
     assert_eq!(options(99, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), "Size stays within 1–7");
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
+    let look = mark_look(20.0);
+    // Size 1 anchors (2.0 pt) narrow their inside border so the fill remains visible between selected and unselected states.
+    assert!(2.0 * mark_edge_width(2.0, &look) < 2.0, "Size 1 inside stroke must leave an open interior fill");
+    assert_eq!(mark_edge_width(3.5, &look), look.thin, "Size 2 keeps the full theme border");
+    // Bounding-box handles follow the same step rule (1.5 pt below Size 3, 1.0 pt above).
+    let handle = |size: u32| box_handle_side(&Prefs { anchor_size: size, ..Default::default() }, 8.0);
+    assert_eq!(handle(1), 5.0, "Size 1 box handle steps down by 3.0 pt");
+    assert_eq!(handle(2), 6.5, "Size 2 box handle steps down by 1.5 pt");
+    assert_eq!(handle(3), 8.0, "Size 3 box handle matches theme side");
+    assert_eq!(handle(7), 12.0, "Size 7 box handle steps up by 4.0 pt");
 }
 
 #[test]
@@ -1370,7 +1383,7 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
     for (center, radius) in &dot_edges {
         assert!(
             shapes.iter().any(
-                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && (c.radius - radius - look.thin - look.halo_width).abs() < 1e-5)
+                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && (c.radius - radius - mark_edge_width(2.0 * radius, look) - look.halo_width).abs() < 1e-5)
             )
         );
     }
@@ -1396,51 +1409,54 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
 fn anchor_and_handle_halos_have_the_requested_width_outside_the_stroke() {
     let (mut app, _) = scene();
     app.select_tool("directSelection");
-    let anchors = marks(&app);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
     let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
-    for thin in [0.0, 2.0] {
-        for width in [0.0, 1.5] {
-            let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
-            for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
-                let mut shapes = Vec::new();
-                for set in mark_sets(&anchors) {
-                    mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
-                }
-                let (mut squares, mut circles) = (0, 0);
-                // Disable feathering and pixel snapping to measure the geometric painted boundary.
-                let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
-                let bounds = |shapes: &[Shape]| {
-                    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
-                    let mut mesh = egui::Mesh::default();
-                    for shape in shapes {
-                        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+    for anchor_size in [1, 3] {
+        app.session.prefs.anchor_size = anchor_size;
+        let anchors = marks(&app);
+        for thin in [0.0, 1.0, 2.0] {
+            for width in [0.0, 1.5] {
+                let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
+                for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
+                    let mut shapes = Vec::new();
+                    for set in mark_sets(&anchors) {
+                        mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
                     }
-                    assert!(!mesh.is_empty(), "the measured shape paints geometry");
-                    mesh.calc_bounds()
-                };
-                for (i, pair) in shapes.windows(2).enumerate() {
-                    let (kind, stroke) = match (&pair[0], &pair[1]) {
-                        (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
-                            squares += 1;
-                            ("square", mark.stroke)
+                    let (mut squares, mut circles) = (0, 0);
+                    // Disable feathering and pixel snapping to measure the geometric painted boundary.
+                    let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
+                    let bounds = |shapes: &[Shape]| {
+                        let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+                        let mut mesh = egui::Mesh::default();
+                        for shape in shapes {
+                            tessellator.tessellate_shape(shape.clone(), &mut mesh);
                         }
-                        (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
-                            circles += 1;
-                            ("circle", mark.stroke)
-                        }
-                        _ => continue,
+                        assert!(!mesh.is_empty(), "the measured shape paints geometry");
+                        mesh.calc_bounds()
                     };
-                    // Without joined painting the next shape supplies the mark's separate stroke.
-                    let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
-                    let expected = bounds(&shapes[i + 1..end]).expand(width);
-                    let halo = bounds(&shapes[i..i + 1]);
-                    assert!(
-                        (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
-                        "the {kind} halo extends beyond the tessellated stroke: {thin}, {width}: {halo:?} vs {expected:?}"
-                    );
+                    for (i, pair) in shapes.windows(2).enumerate() {
+                        let (kind, stroke) = match (&pair[0], &pair[1]) {
+                            (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
+                                squares += 1;
+                                ("square", mark.stroke)
+                            }
+                            (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
+                                circles += 1;
+                                ("circle", mark.stroke)
+                            }
+                            _ => continue,
+                        };
+                        // Without joined painting the next shape supplies the mark's separate stroke.
+                        let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
+                        let expected = bounds(&shapes[i + 1..end]).expand(width);
+                        let halo = bounds(&shapes[i..i + 1]);
+                        assert!(
+                            (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
+                            "the {kind} halo extends beyond the tessellated stroke: size {anchor_size}, {thin}, {width}: {halo:?} vs {expected:?}"
+                        );
+                    }
+                    assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
                 }
-                assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
             }
         }
     }

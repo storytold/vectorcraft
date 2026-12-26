@@ -311,6 +311,7 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
 /// more, the graphs drawn with designs are written as their art, so that the definitions take no room from
 /// the art. Reading the file back tells, for files long enough to hold that many.
 fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Result<LegacyAiOutput, String> {
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (out, fallback) = stroke::with_lobe_fallback(|| {
         let (out, most) = export_legacy_ai_inner(doc, o, true)?;
         let fits = || stroke::without_lobe_fallback(|| crate::import::designs_read_within(&out.bytes, max_objects));

@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -561,8 +561,9 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
         xf: rect_transform(r, p, "shape.rectangle")?,
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
+    let align = switch_or(p, "align", true, "shape.rectangle")?;
     let select = switch_or(p, "select", true, "shape.rectangle")?;
-    let placing = Placing::given(p, true, "shape.rectangle")?;
+    let placing = Placing::given(p, align, "shape.rectangle")?;
     add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), placing, select)
 }
 
