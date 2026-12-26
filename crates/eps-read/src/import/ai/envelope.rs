@@ -1019,12 +1019,17 @@ impl Spent {
             *any = any.min(MAX_DIFFERENCE / 2.0 - (PATH_SHARES.0 - own_any).max(0.0));
             *solid = solid.min(MAX_SOLID_DIFFERENCE / 2.0 - (PATH_SHARES.1 - own_solid).max(0.0));
         }
-        let before = beside.clone();
+        // `compare` changes the shares of the pages it compares, or adds pages after the others.
+        let before = beside.pages.clone();
         let alike = compare(&mut beside);
         self.compared = beside.compared;
         if alike {
-            for &(page, any, solid) in &beside.pages {
-                let (was, own_was, all_was) = (before.on(page), own.on(page), self.on(page));
+            for (i, &(page, any, solid)) in beside.pages.iter().enumerate() {
+                let was = before.get(i).map_or((0.0, 0.0), |&(_, any, solid)| (any, solid));
+                if (any, solid) == was {
+                    continue;
+                }
+                let (own_was, all_was) = (own.on(page), self.on(page));
                 let (any, solid) = (any - was.0, solid - was.1);
                 own.set(page, own_was.0 + any, own_was.1 + solid);
                 self.set(page, all_was.0 + any, all_was.1 + solid);
