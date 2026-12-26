@@ -1,6 +1,7 @@
 use super::actual_text::SpanGlyph;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
+use super::layer_clips::SharedClip;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
@@ -18,8 +19,9 @@ pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
 
 pub(super) enum FrameKind {
     Root,
-    /// A clip group whose clip path node is stored here.
-    Clip(Box<Node>),
+    /// A clip group whose clip path node is stored here, with the innermost optional content group open
+    /// where the clip starts.
+    Clip(Box<Node>, Option<usize>),
     /// A clip that was redundant (covers the page); children go straight to the parent.
     Skip,
     /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
@@ -616,6 +618,9 @@ pub(super) struct Builder<'p> {
     pub(super) stack: Vec<Frame>,
     /// The optional content group of each child of the root frame.
     pub(super) root_groups: Vec<Option<usize>>,
+    /// The clips of the pages read round art of another optional content group than the one they start
+    /// in, in the order they end.
+    pub(super) shared_clips: Vec<SharedClip>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
     /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.

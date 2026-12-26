@@ -414,7 +414,7 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         self.flush();
         let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, rule)))
+            FrameKind::Clip(Box::new(self.clip_node(path, rule)), self.current_group())
         } else if self.page_boxes.is_empty() {
             FrameKind::Skip
         } else {

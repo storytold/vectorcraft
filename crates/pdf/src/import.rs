@@ -40,6 +40,7 @@ mod builder;
 mod cid;
 mod device;
 mod entry;
+mod layer_clips;
 mod reshaped;
 mod state;
 mod stretched;
