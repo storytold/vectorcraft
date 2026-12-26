@@ -1289,6 +1289,29 @@ fn spot_inks_with_long_names_have_one_shortened_name_each_on_an_in_rip_page() {
     assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{numbered}`")), "{shortened:?}");
 }
 
+/// The warnings list 20 inks of a whole print job and count the others, not those of each page.
+#[test]
+fn shortened_inks_of_all_pages_are_counted_together() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let names: Vec<String> = (10..32).map(|i| format!("{i}{}", "v".repeat(126))).collect();
+    let fill = |name: &String| {
+        let ink = Paint::Solid { color: gold, swatch: Some(name.clone()), tint: 1.0 };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), Appearance::basic(ink, Paint::None, 0.0))
+    };
+    // Each page has the first 20 inks and one of the last two.
+    let docs = [&names[20], &names[21]].map(|last| {
+        let art: Vec<Node> = names[..20].iter().chain([last]).map(fill).collect();
+        let mut d = over(None, &art);
+        d.swatches.extend(names.iter().map(|n| Swatch { name: n.clone(), paint: Paint::solid(gold), global: true, spot: true }));
+        d
+    });
+    let sheets = docs.each_ref().map(|d| page(d, None));
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    assert_eq!(out.warnings.iter().filter(|w| w.contains("PostScript's 127 bytes")).count(), 20, "{:?}", out.warnings);
+    let more: Vec<&String> = out.warnings.iter().filter(|w| w.contains("more spot inks")).collect();
+    assert_eq!(more, ["2 more spot inks have names too long for PostScript, which are shortened"]);
+}
+
 /// A plate's comment names its ink as it is while that is a 7-bit line of up to 255 characters, and
 /// as a string cut to such a line otherwise.
 #[test]

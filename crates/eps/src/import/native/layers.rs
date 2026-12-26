@@ -118,10 +118,10 @@ fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut ro
     if inks.is_empty() {
         return;
     }
-    let taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
+    let mut taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
     let mut names: HashMap<String, &str> = HashMap::new();
     for s in page.document.swatches_iter_mut().filter(|s| s.spot) {
-        if let Some(full) = inks.get(&s.name).filter(|full| !taken.contains(*full)) {
+        if let Some(full) = inks.get(&s.name).filter(|full| taken.insert((*full).clone())) {
             names.insert(std::mem::replace(&mut s.name, full.clone()), full);
         }
     }
@@ -1497,6 +1497,41 @@ mod ink_name_tests {
         restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
         assert_eq!(swatches(&page), ["Cut", "Plain"]);
         assert!(page.warnings.is_empty());
+    }
+
+    /// The numbers of the shortened names count the inks whose names the document leaves out (one of
+    /// spaces) or has as another's (one past the length of a swatch's name).
+    #[test]
+    fn shortened_names_are_numbered_as_the_header_lists_them() {
+        let creator = crate::ai_editing::CREATOR_TEXT;
+        let inks = |listed: &[&str]| {
+            let colors = listed.iter().map(|n| format!("1 0 0 0 ({n})")).collect::<Vec<_>>().join("\n%%+ ");
+            let data = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: {colors}\n%%EndComments\n");
+            ai::shortened_inks(data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT).unwrap()
+        };
+        let cut = |c: &str, number: &str| format!("{}{number}", c.repeat(if number.is_empty() { 127 } else { 115 }));
+
+        let spaces = " ".repeat(127);
+        let [blank, a, b] = [" ", "A", "B"].map(|end| format!("{spaces}{end}"));
+        let expected = [(cut(" ", ""), blank.clone()), (cut(" ", " 2"), a.clone()), (cut(" ", " 3"), b.clone())];
+        assert_eq!(inks(&[&blank, &a, &b]), HashMap::from(expected));
+
+        let whole = "v".repeat(1025);
+        let short = ai::short_swatch_name(&whole).unwrap();
+        let other = format!("{}C", "v".repeat(127));
+        let expected = [(cut("v", ""), short.clone()), (cut("v", " 2"), short.clone()), (cut("v", " 3"), other.clone())];
+        assert_eq!(inks(&[&whole, &short, &other]), HashMap::from(expected));
+    }
+
+    /// Two shortened inks with one full name don't both take it.
+    #[test]
+    fn one_shortened_ink_takes_a_full_name() {
+        let (mut page, mut inks) = page();
+        page.document.swatches.push(Swatch { name: "Cut 2".into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot: true });
+        inks.insert("Cut 2".into(), FULL.into());
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), [FULL, "Plain", "Cut 2"]);
+        assert_eq!(links(&page), [FULL, FULL, "Plain", FULL, FULL]);
     }
 
     /// Past the limit a color loses its link, so none links to a swatch that isn't there.

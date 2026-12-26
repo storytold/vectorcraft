@@ -195,6 +195,9 @@ pub(crate) struct Page {
     pub body: String,
     pub custom: Vec<(String, [f32; 4])>,
     pub warnings: Vec<String>,
+    /// The spot inks written under a shortened name, each with it. The file warns of those of all its
+    /// pages together ([`crate::colorants::shortened_warnings`]).
+    pub shortened: Vec<(String, String)>,
     /// The setup contains Level 2 ASCII85 arrays for reused images.
     pub has_image_arrays: bool,
     /// The glyphs shown through the print job's fonts ([`Scene::with_fonts`]).
@@ -719,14 +722,10 @@ impl<'a> Scene<'a> {
                 has_image_arrays |= level == Level::Two;
             }
         }
-        // A page that the output device separates names every ink in its request, which warns of them.
-        if !self.in_rip {
-            for w in self.colorants.shortened_warnings(self.spots.iter().map(|s| s.name.as_str())) {
-                self.warn(&w);
-            }
-        }
+        // A page that the output device separates names every ink in its request, which lists them.
+        let shortened = if self.in_rip { vec![] } else { self.colorants.shortened_names(self.spots.iter().map(|s| s.name.as_str())) };
         let custom = self.spots.iter().filter(|s| s.name != vectorcraft_color::swatch::REGISTRATION).map(|s| (s.colorant.clone(), s.cmyk)).collect();
-        Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, has_image_arrays, fonts: self.used }
+        Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, shortened, has_image_arrays, fonts: self.used }
     }
 
     fn warn(&mut self, w: &str) {

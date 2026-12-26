@@ -321,7 +321,9 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
             dos_eps(ps.as_bytes(), &tiff)?
         }
     };
-    Ok(EpsOutput { bytes, warnings: page.warnings, setting_notes })
+    let mut warnings = page.warnings;
+    warnings.extend(colorants::shortened_warnings(&page.shortened));
+    Ok(EpsOutput { bytes, warnings, setting_notes })
 }
 
 /// Comment lines that start a data section the file carries (`%VectorCraft_BeginData: <name>`)
