@@ -736,12 +736,23 @@ impl ImageRead {
     pub fn imported(&self) -> Option<&Arc<ImportedImage>> {
         self.1.as_ref()
     }
+
+    /// Has `bytes` in place of those kept to decode the bitmap again.
+    #[cfg(test)]
+    pub(crate) fn keep_bytes(&mut self, bytes: Option<Vec<u8>>) {
+        if let Some(imported) = self.1.as_mut().and_then(Arc::get_mut) {
+            imported.bytes = bytes;
+        }
+    }
 }
 
 /// A bitmap another app copied, as its file has it, and the images made of it: a paste into a
 /// document with other color settings makes the image again ([`Clipboard::with_policies_of`]).
 pub struct ImportedImage {
     image: fileio::RasterImage,
+    /// The bitmap's bytes, when inks became RGB as `image` was decoded, to decode it again in other
+    /// color settings. `None` for other bitmaps, and when there wasn't the memory to keep them.
+    bytes: Option<Vec<u8>>,
     /// The image `clipboard.importImage` put on the clipboard.
     read: Arc<TakenImage>,
     /// The image made last for a paste into a document with other color settings.
@@ -755,6 +766,15 @@ struct TakenImage {
     blob: ImageBlob,
     /// What the image leaves out or the policies warn of.
     warnings: Vec<String>,
+    /// The colors inks of the image have. `None` when none became RGB.
+    inks: Option<fileio::InkColors>,
+}
+
+impl TakenImage {
+    /// Whether the image comes into a document as `policies` take it.
+    fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        !self.policies.differ_from(policies) && self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+    }
 }
 
 /// What makes the image of a paste ahead of it ([`ImportedImage::work`]).
@@ -765,7 +785,7 @@ impl ImportedImage {
     /// then finds it made. `None` when it is made already, and when it is the file's own.
     pub fn work(self: &Arc<Self>, d: &Document) -> Option<ImageWork> {
         let policies = fileio::ImagePolicies::of(d);
-        if self.made(&policies).is_some() || !policies.rewrites(&self.image.blob) {
+        if self.made(&policies).is_some() || !(self.inks_changed(&policies) || policies.rewrites(&self.image.blob)) {
             return None;
         }
         let imported = self.clone();
@@ -775,7 +795,31 @@ impl ImportedImage {
     /// The image as `policies` take it, when it is made already.
     fn made(&self, policies: &fileio::ImagePolicies) -> Option<Arc<TakenImage>> {
         let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
+        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| t.follows(policies)).cloned()
+    }
+
+    /// Whether inks that became RGB as the bitmap was first decoded would become other colors in the
+    /// color settings of `policies`.
+    fn inks_changed(&self, policies: &fileio::ImagePolicies) -> bool {
+        self.read.inks.as_ref().is_some_and(|inks| inks.changed(policies.color_settings()))
+    }
+
+    /// The bitmap as its file has it, decoded again when its inks become other colors in the color
+    /// settings of `policies`, with the colors of its inks. When it can't be decoded again, such as for
+    /// lack of memory, it keeps the colors it was read with ([`fileio::InkColors::kept`]). An error when
+    /// the work is canceled.
+    fn decoded(&self, policies: &fileio::ImagePolicies) -> Result<(fileio::RasterImage, Option<fileio::InkColors>)> {
+        let now = policies.color_settings();
+        if self.inks_changed(policies)
+            && let Some(bytes) = &self.bytes
+        {
+            let (again, inks) = fileio::with_ink_colors(now, || fileio::raster_image(bytes));
+            crate::cancel::check()?;
+            if let Ok(image) = again {
+                return Ok((image, inks));
+            }
+        }
+        Ok((self.image.clone(), self.read.inks.clone().map(|inks| inks.kept(now))))
     }
 
     /// The image as `policies` take it. The pixels of one made here are kept for the first frame that
@@ -784,12 +828,14 @@ impl ImportedImage {
         if let Some(made) = self.made(&policies) {
             return Ok(made);
         }
-        let (img, note) = policies.embedded(self.image.clone())?;
+        let (image, inks) = self.decoded(&policies)?;
+        let old_colors = inks.as_ref().and_then(fileio::InkColors::note);
+        let (img, note) = policies.embedded(image)?;
         if img.key != self.image.key {
             links::keep_pixels(&img.blob);
         }
-        let warnings = img.note.into_iter().chain(note).collect();
-        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
+        let warnings = img.note.into_iter().chain(old_colors).chain(note).collect();
+        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings, inks });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
         Ok(taken)
     }
@@ -812,16 +858,18 @@ impl std::fmt::Debug for ImportedImage {
 /// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
 /// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let image = fileio::raster_image(bytes).map_err(|e| match e {
+    let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
+    let (image, inks) = fileio::with_ink_colors(policies.color_settings(), || fileio::raster_image(bytes));
+    let image = image.map_err(|e| match e {
         EngineError::Cancelled => e,
         e => bad("clipboard.importImage", e.to_string()),
     })?;
-    let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
+    let kept = inks.as_ref().and_then(|_| fileio::kept_bytes(bytes));
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     let warnings = image.note.clone().into_iter().chain(note).collect();
-    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings });
-    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, read, latest: Mutex::default() }))))
+    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings, inks });
+    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, bytes: kept, read, latest: Mutex::default() }))))
 }
 
 impl Clipboard {
