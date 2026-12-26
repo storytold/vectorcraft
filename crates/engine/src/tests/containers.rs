@@ -198,7 +198,7 @@ fn transparency_of_contents_refuses_an_unknown_id() {
     let before = s.doc().unwrap().doc.clone();
     for ids in [json!([g.0, 9999]), json!([9999])] {
         let e = s.execute("transparency.set", &json!({"ids": ids, "target": "contents", "opacity": 40})).unwrap_err();
-        assert!(matches!(e, EngineError::NoNode(NodeId(9999))), "{ids}: {e}");
+        assert_eq!(e.to_string(), "invalid parameters for `transparency.set`: no such object id 9999", "{ids}");
         assert!(s.doc().unwrap().doc == before, "{ids}");
     }
 }
