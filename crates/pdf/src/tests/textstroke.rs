@@ -758,6 +758,7 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     let (touching, apart) = ([20, 35, 50], [20, 90, 160]);
     let span = |state: &str, x: usize, text: &str| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText ({text}) >> BDC ({text}) Tj EMC ");
     let wider = |state: &str, x: usize| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText (A) >> BDC (i) Tj EMC ");
+    let blank = |state: &str, x: usize| format!("/{state} gs 1 0 0 1 {x} 80 Tm /Span << /ActualText ( ) >> BDC (A) Tj EMC ");
     let spans = |states: [&str; 3], places: [usize; 3]| -> String { states.iter().zip(places).map(|(state, x)| span(state, x, "A")).collect() };
     let spaced = [("Q", 20, "A"), ("Q", 60, " "), ("H", 90, "A"), ("H", 130, " "), ("Q", 160, "A")];
     let in_turn: String = (0..8).map(|i| span(["H", "Q"][i % 2], 20 + 15 * i, "A")).collect();
@@ -770,6 +771,8 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
         (spans(["Q", "H", "Q"], touching), vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"], apart), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
         (spaced.map(|(state, x, text)| span(state, x, text)).concat(), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        // A space in place of an `A` shows nothing: its stroke is over no other.
+        (format!("{}{}{}", span("Q", 20, "A"), blank("H", 35), span("Q", 50, "A")), vec![(1.0, vec![]), (QUARTER, vec![0, 1]), (HALF, vec![])]),
         // Over the first stroke, the opaque one would cover the fill of the glyph after it too.
         (spans(["H", "O", "H"], touching), vec![(1.0, vec![1]), (HALF, vec![0, 2])]),
         (spans(["H", "O", "O"], touching), vec![(1.0, vec![1]), (HALF, vec![0]), (1.0, vec![2])]),

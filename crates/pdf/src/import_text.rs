@@ -1144,15 +1144,15 @@ impl TextLine {
     }
 
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
-    /// [`NOWHERE`] for one of spaces. Replacement text has the ink of the file's glyphs only where they
-    /// draw its characters: others, such as a `W` for an `i`, may be wider, and have the ink they are
-    /// [laid out with](Self::laid_inks).
+    /// [`NOWHERE`] for one of spaces, unless its font [draws them](Self::draws_spaces). Replacement text
+    /// has the ink of the file's glyphs only where they draw its characters: others, such as a `W` for
+    /// an `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks).
     fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut replaced = self.replaced.iter().peekable();
         let mut end = 0usize;
         let mut laid: Option<Vec<Rect>> = None;
-        let run_ink = |(i, (_, _, text)): (usize, &(Look, f64, String))| {
+        let run_ink = |(i, (look, _, text)): (usize, &(Look, f64, String))| {
             let replaces = !text.is_empty() && self.authored.get(end).copied().unwrap_or(false);
             end = end.saturating_add(text.chars().count());
             let mut ink: Option<Rect> = None;
@@ -1160,16 +1160,27 @@ impl TextLine {
                 ink = Some(ink.map_or(*glyph, |all| all.union(*glyph)));
             }
             let own = replaced.next_if(|run| run.start < end);
-            if text.chars().all(is_space) {
-                return NOWHERE;
-            }
             let drawn = own.is_some_and(|run| run.alike && shown(text.get(run.drawn..).unwrap_or_default()).next().is_none());
+            if text.chars().all(is_space) {
+                return ink.filter(|_| (!replaces || drawn) && self.draws_spaces(look, text)).unwrap_or(NOWHERE);
+            }
             if replaces && !drawn {
                 return laid.get_or_insert_with(|| self.laid_inks()).get(i).copied().unwrap_or(EVERYWHERE);
             }
             ink.unwrap_or(EVERYWHERE)
         };
         self.runs.iter().enumerate().map(run_ink).collect()
+    }
+
+    /// Whether the spaces of `text`, whose glyphs have ink in the file, have it in the font `look` is
+    /// set in too: one kept with the document has the file's glyphs, an installed one its own.
+    fn draws_spaces(&self, look: &Look, text: &str) -> bool {
+        let db = vectorcraft_text::FontDb::global();
+        (self.file_font && !db.overrides_file_font(&look.family, &look.style))
+            || db.face_version(&look.family, &look.style, look.version.as_deref()).is_some_and(|face| {
+                let mut glyphs = text.chars().map(|c| face.glyph_for(c)).filter(|glyph| *glyph != 0);
+                glyphs.any(|glyph| !db.outline(&face, glyph).elements().is_empty())
+            })
     }
 
     /// The ink of each run (document space) as the line's type is laid out, spacing included:
