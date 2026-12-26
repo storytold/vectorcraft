@@ -2075,6 +2075,46 @@ fn uneven_stretch(a: Affine) -> f64 {
     if uneven.is_finite() { uneven.max(1.0) } else { 1.0 }
 }
 
+/// How far past its size [`RepeatSpec::reach_of_copies`] enlarges a source with 9-slice guides when no
+/// copy is larger. An instance at its natural size, which a shear along one axis can have too, is placed
+/// without the guides, and a copy of any other size with them.
+const SLICED_AT: f64 = 1.0 + 1e-6;
+
+/// How the copies that draw a source of a Repeater stretch it.
+struct CopyStretches {
+    /// The most that one stretches its most stretched direction, at least 1.
+    most: f64,
+    /// The greatest [`uneven_stretch`].
+    uneven: f64,
+    /// Whether one is not the size of the source.
+    resized: bool,
+    /// The different linear parts, when they were asked for, up to one past [`MAX_SHEARED_MEASURED`].
+    ways: Vec<Affine>,
+    seen: HashSet<[u64; 6]>,
+}
+
+impl Default for CopyStretches {
+    fn default() -> Self {
+        Self { most: 1.0, uneven: 1.0, resized: false, ways: vec![], seen: HashSet::new() }
+    }
+}
+
+impl CopyStretches {
+    /// Counts a copy placed by `transform`, and with `ways` the way it stretches the source.
+    fn add(&mut self, transform: Affine, ways: bool) {
+        let (stretch, uneven) = (crate::image_quad::max_stretch(transform), uneven_stretch(transform));
+        self.most = self.most.max(stretch);
+        self.uneven = self.uneven.max(uneven);
+        self.resized |= (stretch - 1.0).abs() > 1e-9 || uneven > 1.0 + 1e-9;
+        if ways && self.ways.len() <= MAX_SHEARED_MEASURED {
+            let linear = transform.with_translation(Vec2::ZERO);
+            if self.seen.insert(linear.as_coeffs().map(f64::to_bits)) {
+                self.ways.push(linear);
+            }
+        }
+    }
+}
+
 /// Reflection across the line through `c` with direction angle `deg`. At a multiple of 45° its linear part
 /// is exact.
 pub fn reflect_about(c: Point, deg: f64) -> Affine {
@@ -2824,12 +2864,13 @@ impl RepeatSpec {
     /// the copies that draw that source, stretched as [`Self::transforms`] places them. A source that
     /// shows a symbol with 9-slice guides can stretch more than its copies do. When the copies scale
     /// evenly, `reach` measures such a source once more, as large as the largest copy: a cell between
-    /// the guides stretches the more, the larger the copy is. When they can be sheared, it measures the
-    /// source as each copy stretches it, once for the copies that stretch it alike. When they stretch it
-    /// in more than [`MAX_SHEARED_MEASURED`] ways, or it holds a Repeat itself, it is measured only as
-    /// large as the largest copy, and the most uneven copy estimates how much farther the shear takes
-    /// it ([`uneven_stretch`]). The named symbols of Templates are measured by `symbols`, so nested
-    /// symbols keep the boxes it has made.
+    /// the guides stretches the more, the larger the copy is. When some copies are smaller and none is
+    /// larger, it measures the source at its own size, placed through the guides ([`SLICED_AT`]). When
+    /// the copies can be sheared, it measures the source as each copy stretches it, once for the copies
+    /// that stretch it alike. When they stretch it in more than [`MAX_SHEARED_MEASURED`] ways, or it
+    /// holds a Repeat itself, it is measured only as large as the largest copy, and the most uneven copy
+    /// estimates how much farther the shear takes it ([`uneven_stretch`]). The named symbols of
+    /// Templates are measured by `symbols`, so nested symbols keep the boxes it has made.
     pub fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: impl Fn(&Node) -> f64) -> f64 {
         // Only a Repeater scales its copies. A clipped Repeater measures as its boundary, which its
         // copies do not paint past.
@@ -2872,34 +2913,41 @@ impl RepeatSpec {
             let copy = RepeatInstance { transform, center: None, color: None, ordinal: 0, source: Some(index) };
             reach(&self.copy(copy, false))
         };
-        let farthest = |(index, (source, guided, own)): (usize, &(&Node, bool, Option<f64>))| {
+        // The copies that draw every source, and those of each source, in one pass over them all.
+        let mut drawing_all = CopyStretches::default();
+        let mut drawing: Vec<CopyStretches> = sources.iter().map(|_| CopyStretches::default()).collect();
+        let ways = |guided: bool, own: Option<f64>| shears && guided && own.is_some_and(|own| own > 0.0);
+        let any_ways = sources.iter().any(|(_, guided, own)| ways(*guided, *own));
+        for copy in &placed.kept {
+            match copy.source {
+                None => drawing_all.add(copy.transform, any_ways),
+                Some(index) => {
+                    if let (Some(stretches), Some((_, guided, own))) = (drawing.get_mut(index), sources.get(index)) {
+                        stretches.add(copy.transform, ways(*guided, *own));
+                    }
+                }
+            }
+        }
+        let farthest = |(index, ((source, guided, own), stretches)): (usize, (&(&Node, bool, Option<f64>), &CopyStretches))| {
             if own.is_some_and(|own| own <= 0.0) {
                 return 0.0;
             }
-            let copies = || placed.kept.iter().filter(|copy| copy.source.is_none_or(|i| i == index)).map(|copy| copy.transform);
-            let most = |of: fn(Affine) -> f64| copies().map(of).fold(1.0, f64::max);
-            // The different ways in which sheared copies stretch a source with guides, when they are few.
-            let sheared = || {
-                let mut seen = HashSet::new();
-                let linear = copies().map(|t| t.with_translation(Vec2::ZERO)).filter(|t| seen.insert(t.as_coeffs().map(f64::to_bits)));
-                let sheared: Vec<Affine> = linear.take(MAX_SHEARED_MEASURED + 1).collect();
-                (sheared.len() <= MAX_SHEARED_MEASURED).then_some(sheared)
-            };
-            match (*own, own.filter(|_| *guided && shears).and_then(|_| sheared())) {
-                (Some(own), _) if !guided => own * most(crate::image_quad::max_stretch),
-                (Some(own), Some(sheared)) => sheared.into_iter().map(|t| placed_reach(index, t)).fold(own, f64::max),
-                (own, _) => {
-                    let stretch = most(crate::image_quad::max_stretch);
-                    let enlarged = if stretch > 1.0 && stretch.is_finite() {
-                        placed_reach(index, Affine::scale(stretch))
-                    } else {
-                        own.unwrap_or_else(|| reach(source)) * stretch
-                    };
-                    enlarged * if shears { most(uneven_stretch) } else { 1.0 }
-                }
+            let stretch = drawing_all.most.max(stretches.most);
+            if let (Some(own), false) = (own, guided) {
+                return own * stretch;
             }
+            // The different ways in which sheared copies stretch the source, when they are few.
+            if let Some(own) = own.filter(|own| ways(*guided, Some(*own)) && drawing_all.ways.len() + stretches.ways.len() <= MAX_SHEARED_MEASURED) {
+                return drawing_all.ways.iter().chain(&stretches.ways).map(|t| placed_reach(index, *t)).fold(own, f64::max);
+            }
+            let enlarged = if (drawing_all.resized || stretches.resized) && stretch.is_finite() {
+                placed_reach(index, Affine::scale(stretch.max(SLICED_AT))).max(own.unwrap_or(0.0))
+            } else {
+                own.unwrap_or_else(|| reach(source)) * stretch
+            };
+            enlarged * if shears { drawing_all.uneven.max(stretches.uneven) } else { 1.0 }
         };
-        sources.iter().enumerate().map(farthest).fold(0.0, f64::max)
+        sources.iter().zip(&drawing).enumerate().map(farthest).fold(0.0, f64::max)
     }
 
     fn transforms_in(&self, count: &NestedCount) -> Vec<Affine> {
@@ -7762,6 +7810,36 @@ mod tests {
         doc.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
         assert_eq!(measured(&repeat, &doc, 1.0), (3.0, vec![0.0, 1.0, 3.0]), "with guides");
         assert_eq!(measured(&repeat, &doc, 0.0), (0.0, vec![0.0, 1.0]), "nothing that reaches");
+    }
+
+    /// An instance sheared along one axis is at its natural size, which shows its art without the 9-slice
+    /// guides. Its smaller copies are placed through them, and a cell stretches farther there than the
+    /// source does.
+    #[test]
+    fn the_reach_of_smaller_copies_holds_the_cells_that_guides_stretch_in_them() {
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(crate::Symbol { dynamic: false, name: "Panel".into(), art: sq(0.0, 0.0, 10.0) });
+        doc.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
+        let xf = Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance)], sq(0.0, 0.0, 200.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        (grid.clipped, grid.content) = (false, 95.0);
+        let symbols = doc.symbol_boxes();
+        let stretch = |n: &Node| {
+            let mut most = 0.0_f64;
+            n.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+                    most = most.max(symbols.placed_stretch(symbol, *xf));
+                }
+            });
+            most
+        };
+        let drawn = repeat.expand(Some(&doc)).iter().map(stretch).fold(0.0, f64::max);
+        let own = symbols.placed_stretch("Panel", xf);
+        assert!(drawn > 1.1 * own, "setup: {drawn} {own}");
+        let reach = repeat.reach_of_copies(&symbols, stretch);
+        assert!((drawn..1.2 * drawn).contains(&reach), "{reach} {drawn}");
     }
 
     /// An unclipped Repeater of `source` that shears its copies.
