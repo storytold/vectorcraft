@@ -1066,7 +1066,8 @@ impl Interp<'_> {
             codes.push(u32::from(code), c.filter(|c| !c.is_control()));
         }
         let widths: Option<Vec<Option<f64>>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| Some(g.width)).collect());
-        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, Draw::Fill).map(drop)
+        let made = Made { draw: Draw::Fill, shown: &mut vec![] };
+        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, made).map(drop)
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
@@ -1147,11 +1148,11 @@ impl Interp<'_> {
     /// font as [`Self::show_plain`] shows a string's, spaced as `spacing` says, each code `widths`
     /// wide when given (in glyph space, one unit an em), else as wide as its characters' advances;
     /// as vertical type when `vertical`, the codes moving the point down the column. `kern` holds
-    /// the codes `kshow` gives its procedure, one for each code. With `draw` [`Draw::Path`] the
+    /// the codes `kshow` gives its procedure, one for each code. When `made` draws [`Draw::Path`] the
     /// type's glyph outlines are added to the current path, placed as the type would be
     /// (`charpath`). Moves along the baseline are kept as tracking, in one text object, but for
-    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts. → the codes of
-    /// each text object or outline made, or none when nothing shows: a mesh pattern doesn't paint type.
+    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts. → whether type
+    /// shows: a mesh pattern doesn't paint type.
     fn show_codes<C: Copy + Into<i64>>(
         &mut self,
         codes: &Decoded,
@@ -1159,8 +1160,9 @@ impl Interp<'_> {
         spacing: &Spacing,
         vertical: bool,
         kern: &[C],
-        draw: Draw,
-    ) -> Res<Option<Vec<Range<usize>>>> {
+        made: Made,
+    ) -> Res<bool> {
+        let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept);
         let widths = widths.map(|w| w.of);
         let at = self.user_point()?;
@@ -1206,7 +1208,6 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
-        let mut shown = Vec::new();
         // What the copy of its paint that each run of a type object has takes.
         let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         if across {
@@ -1216,7 +1217,6 @@ impl Interp<'_> {
             for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
                 let c: String = chars.by_ref().take(n).collect();
                 if painted && !c.trim().is_empty() {
-                    shown.push(i..i + 1);
                     let (mut t, ..) = self.set_text_in(&c, pen, vertical)?;
                     if draw == Draw::Path {
                         self.type_path(&t)?;
@@ -1231,6 +1231,7 @@ impl Interp<'_> {
                             self.unalloc(bytes);
                         }
                     }
+                    shown.push(i..i + 1);
                 }
                 pen += *d;
             }
@@ -1256,7 +1257,6 @@ impl Interp<'_> {
                 if part.trim().is_empty() {
                     continue;
                 }
-                shown.push(stretch.codes.clone());
                 let own = codes.codes.get(stretch.codes.clone()).unwrap_or_default();
                 self.keep(copied)?;
                 let (mut t, natural) = match (whole.take(), &blank) {
@@ -1277,7 +1277,7 @@ impl Interp<'_> {
                     (None, None) => break,
                 };
                 let mut kept_bytes = copied;
-                let own_moves = moves.get(stretch.codes).unwrap_or_default();
+                let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
                 let lead = stretch.lead + track(self, &mut t, own, own_moves, &natural, size, &mut kept_bytes)?;
                 if lead != Vec2::ZERO {
                     t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
@@ -1296,13 +1296,14 @@ impl Interp<'_> {
                         self.unalloc(kept_bytes);
                     }
                 }
+                shown.push(stretch.codes);
             }
             if let Some(after) = self.out.drawn.get_mut(start..) {
                 after.rotate_right(pushed);
             }
         }
         self.g.cur = Some(self.xf() * (at + total));
-        Ok(painted.then_some(shown))
+        Ok(painted)
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
@@ -2164,13 +2165,16 @@ impl Interp<'_> {
         };
         let saved = self.g.font.replace(named.font.clone());
         let before = std::mem::replace(&mut self.kshow_font, saved.clone());
-        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, draw);
+        let mut shown = vec![];
+        let made = Made { draw, shown: &mut shown };
+        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, made);
         self.kshow_font = before;
         self.g.font = saved;
-        if let Some(shown) = r? {
+        // What was made before an error stays in the document.
+        if r == Ok(true) || !shown.is_empty() {
             self.note_drawn(named.drawn_unsure(&shown), draw);
         }
-        Ok(())
+        r.map(drop)
     }
 
     /// `cshow`'s procedure `proc` run for each code of type `named` in composite font `root`, with
@@ -2597,6 +2601,13 @@ impl Interp<'_> {
 struct Widths<'a> {
     of: &'a [Option<f64>],
     kept: bool,
+}
+
+/// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
+/// codes of each text object or outline once it is made, so they are known also when it fails later.
+struct Made<'a> {
+    draw: Draw,
+    shown: &'a mut Vec<Range<usize>>,
 }
 
 /// How far a code [`Interp::show_codes`] shows moves the point: in user space, and in text space
