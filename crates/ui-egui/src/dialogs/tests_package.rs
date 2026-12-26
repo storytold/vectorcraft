@@ -1099,7 +1099,7 @@ fn a_request_that_approves_files_beside_the_document_is_asked_about_a_changed_fi
     reach_files_question(&mut app);
     let id = question_id(&app).expect("the save asks about the changed file");
     assert!(app.dialogs().unwrap().with(|host| {
-        matches!(host.get_by_id::<StandardPrompt>(id).map(StandardPrompt::kind), Some(PromptKind::ChangedOnDisk { name }) if name == "card.eps")
+        matches!(host.get_by_id::<StandardPrompt>(id).map(StandardPrompt::kind), Some(PromptKind::ChangedOnDisk { name, .. }) if name == "card.eps")
     }));
     assert_eq!(std::fs::read(&doc).unwrap(), OTHER);
     assert!(beside_untouched(&dir) && !packaged.exists(), "nothing is written before the second answer");
