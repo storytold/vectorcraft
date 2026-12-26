@@ -336,7 +336,7 @@ fn effect_menu_keeps_glowing_edges_out_of_the_vector_stylize() {
         .collect();
     assert_eq!(stylize.len(), 2);
     assert!(stylize[0].0 < raster && raster < stylize[1].0);
-    assert_eq!(stylize[0].1, ["Round Corners…", "Scribble…", "Drop Shadow…", "Inner Glow…", "Outer Glow…", "Feather…"]);
+    assert_eq!(stylize[0].1, ["Round Corners…", "Vector Bevel…", "Scribble…", "Drop Shadow…", "Inner Glow…", "Outer Glow…", "Feather…"]);
     assert_eq!(stylize[1].1, ["Glowing Edges…"]);
 }
 
