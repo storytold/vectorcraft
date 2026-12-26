@@ -452,7 +452,8 @@ fn a_case_rename_taken_back_does_not_bring_a_canceled_file_back() {
 }
 
 /// Where file names keep case apart, a preset another session saved under the old name meanwhile stays
-/// when the rename is taken back, and the renamed file goes.
+/// when the rename is taken back, and the renamed file goes. Taking back that save too brings back the
+/// preset from before both.
 #[cfg(not(any(windows, target_vendor = "apple")))]
 #[test]
 fn a_case_rename_taken_back_leaves_a_file_saved_under_the_old_name() {
@@ -462,15 +463,166 @@ fn a_case_rename_taken_back_leaves_a_file_saved_under_the_old_name() {
     a.attach_pdf_preset_store(dir.clone());
     a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
     b.attach_pdf_preset_store(dir.clone());
-    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let old = format!("{}.vcpdfpresets", file_stem("Web"));
+    let before = std::fs::read(dir.join(&old)).unwrap();
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
     a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
     b.execute("pdf.preset.save", &json!({"name": "Web", "description": "theirs"})).unwrap();
-    let old = format!("{}.vcpdfpresets", file_stem("Web"));
     let theirs = std::fs::read(dir.join(&old)).unwrap();
 
-    saved.restore(&mut a);
+    saved_a.restore(&mut a);
     assert_eq!(file_names(&dir), [old.clone()]);
-    assert_eq!(std::fs::read(dir.join(old)).unwrap(), theirs);
+    assert_eq!(std::fs::read(dir.join(&old)).unwrap(), theirs);
+    saved_b.restore(&mut b);
+    assert_eq!(file_names(&dir), [old.clone()]);
+    assert_eq!(std::fs::read(dir.join(old)).unwrap(), before);
+}
+
+/// A preset deleted for good after a case rename stays deleted when a later save and the rename are
+/// both taken back.
+#[test]
+fn preset_rollbacks_keep_a_delete_made_after_a_case_rename() {
+    let root = fresh_dir("rollback-case-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    c.attach_pdf_preset_store(dir.clone());
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_c = crate::cmd::prefscmds::SavedPrefs::of(&c);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    b.execute("pdf.preset.delete", &json!({"name": "WEB"})).unwrap();
+    c.execute("pdf.preset.save", &json!({"name": "Web", "description": "theirs"})).unwrap();
+
+    saved_a.restore(&mut a);
+    saved_c.restore(&mut c);
+    assert!(file_names(&dir).is_empty());
+}
+
+/// Where file names keep case apart, the delete can also come after the save that is taken back.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn preset_rollbacks_keep_a_delete_of_the_renamed_file_beside_a_later_save() {
+    let root = fresh_dir("rollback-case-late-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    c.attach_pdf_preset_store(dir.clone());
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_c = crate::cmd::prefscmds::SavedPrefs::of(&c);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    c.execute("pdf.preset.save", &json!({"name": "Web", "description": "theirs"})).unwrap();
+    b.execute("pdf.preset.delete", &json!({"name": "WEB"})).unwrap();
+
+    saved_a.restore(&mut a);
+    saved_c.restore(&mut c);
+    assert!(file_names(&dir).is_empty());
+}
+
+/// The same when another program deletes the renamed file: the rename has nothing to take back then.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn preset_rollbacks_keep_the_renamed_file_deleted_by_another_program() {
+    let root = fresh_dir("rollback-case-outside-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.execute("pdf.preset.save", &json!({"name": "Web", "description": "theirs"})).unwrap();
+    std::fs::remove_file(dir.join(format!("{}.vcpdfpresets", file_stem("WEB")))).unwrap();
+
+    saved_a.restore(&mut a);
+    saved_b.restore(&mut b);
+    assert!(file_names(&dir).is_empty());
+}
+
+/// A folder that another program removed after a batch deleted a preset from it is not made again.
+#[test]
+fn preset_rollback_does_not_make_a_removed_folder_again() {
+    let root = fresh_dir("rollback-removed-folder");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    saved.restore(&mut a);
+    assert!(!dir.exists());
+}
+
+/// Deleting a preset of a store whose folder is gone does not keep another store's batch from taking
+/// its save back.
+#[cfg(unix)]
+#[test]
+fn a_delete_in_a_missing_preset_folder_leaves_other_stores_to_their_rollback() {
+    let root = fresh_dir("rollback-missing-folder");
+    std::fs::create_dir_all(root.join("real/child")).unwrap();
+    std::os::unix::fs::symlink(root.join("real/child"), root.join("link")).unwrap();
+    let (mut a, mut b) = (Session::new(), Session::new());
+    b.attach_pdf_preset_store(root.join("link/../PDF Presets"));
+    save_proof(&mut b, "gone");
+    std::fs::remove_dir_all(root.join("real/PDF Presets")).unwrap();
+    let dir = root.join("PDF Presets");
+    std::fs::create_dir(&dir).unwrap();
+    a.attach_pdf_preset_store(dir.clone());
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "first");
+    b.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+
+    saved.restore(&mut a);
+    assert!(file_names(&dir).is_empty());
+}
+
+/// The first save of a batch makes the store's folder. Taking it back finds that folder also through a
+/// link followed by `..`.
+#[cfg(unix)]
+#[test]
+fn preset_rollback_finds_the_folder_its_first_save_made() {
+    let root = fresh_dir("rollback-new-folder");
+    std::fs::create_dir_all(root.join("real/child")).unwrap();
+    std::os::unix::fs::symlink(root.join("real/child"), root.join("link")).unwrap();
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(root.join("link/../PDF Presets"));
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    save_proof(&mut a, "first");
+    let made = root.join("real/PDF Presets");
+    assert_eq!(file_names(&made), [format!("{}.vcpdfpresets", file_stem("Proof"))]);
+
+    saved.restore(&mut a);
+    assert!(file_names(&made).is_empty());
+}
+
+/// Two sessions that reach the store's folder by different paths change the same files.
+#[cfg(unix)]
+#[test]
+fn preset_rollbacks_through_a_link_to_the_folder_restore_the_original_file() {
+    let root = fresh_dir("rollback-linked-folder");
+    let (dir, link) = (root.join("PDF Presets"), root.join("linked"));
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    b.attach_pdf_preset_store(link);
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let original = std::fs::read(&path).unwrap();
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    save_proof(&mut a, "first");
+    save_proof(&mut b, "second");
+
+    saved_a.restore(&mut a);
+    saved_b.restore(&mut b);
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }
 
 fn file_names(dir: &std::path::Path) -> Vec<String> {

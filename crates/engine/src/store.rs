@@ -876,6 +876,7 @@ pub(crate) struct SavedPdfPresets {
 
 /// One change of a file in the PDF preset store.
 struct PdfPresetChange {
+    /// The store's folder, spelled one way for every path to it ([`plugin_store_key`]).
     dir: PathBuf,
     file: String,
     /// The file's bytes before the change; `None`: there was no file.
@@ -891,11 +892,6 @@ impl PdfPresetJournal {
     /// Whether it holds a change of `dir/file`, in any case.
     fn changed(&self, dir: &Path, file: &str) -> bool {
         self.changes.iter().any(|(_, _, change)| change.is_of(dir, file))
-    }
-
-    /// Whether it needs `setter`'s next change of `dir/file`.
-    fn needs(&self, setter: Setter, dir: &Path, file: &str) -> bool {
-        self.open.contains(&setter) || self.changed(dir, file)
     }
 
     /// Adds the change `setter` made. One that left the file as it was counts only after another one: it
@@ -941,7 +937,8 @@ impl SavedPdfPresets {
 
     /// Takes back this session's changes since the snapshot, the last one first. The file of one that
     /// another change followed stays as it is, and the change that followed now starts from what came
-    /// before the one taken back.
+    /// before the one taken back. A file that another program or process changed since stays too; one
+    /// that it changes while this runs can be replaced, as by any save.
     pub(crate) fn restore(self) {
         let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let first = journal.changes.partition_point(|(number, _, _)| *number <= self.last);
@@ -950,9 +947,20 @@ impl SavedPdfPresets {
                 continue;
             }
             let (_, _, change) = journal.changes.remove(i);
-            match journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(&change)) {
-                Some((_, _, next)) => next.start_before(change),
-                None => change.restore(),
+            if let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(&change)) {
+                next.start_before(change);
+                continue;
+            }
+            // A file made since under the name a rename freed starts from the file that had it.
+            let freed = change.moved_from.as_ref().map(|(old, _)| (change.dir.clone(), old.clone(), change.before.clone()));
+            if change.restore()
+                && let Some((dir, old, before)) = freed
+                && let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.dir == dir && next.file == old)
+            {
+                let start = next.moved_from.as_mut().map_or(&mut next.before, |(_, replaced)| replaced);
+                if start.is_none() {
+                    *start = before;
+                }
             }
         }
     }
@@ -1020,20 +1028,20 @@ impl PdfPresetChange {
     }
 
     /// The name the file had before the change.
-    fn from(&self) -> &str {
+    fn old_name(&self) -> &str {
         self.moved_from.as_ref().map_or(&self.file, |(from, _)| from)
     }
 
     /// Whether this change was made to the file that `earlier` left. Names that differ only in case can
     /// be one file. Where they are two, each holds its own name, so their bytes differ.
     fn follows(&self, earlier: &Self) -> bool {
-        self.is_of(&earlier.dir, &earlier.file) && (self.from() == earlier.file || self.file == earlier.file || self.before == earlier.after)
+        self.is_of(&earlier.dir, &earlier.file) && (self.old_name() == earlier.file || self.file == earlier.file || self.before == earlier.after)
     }
 
     /// `earlier`, the change this one follows, is taken back: this one starts from what came before
     /// `earlier`, unless another program changed the file in between.
     fn start_before(&mut self, earlier: Self) {
-        if self.from() != earlier.file && self.file == earlier.file {
+        if self.old_name() != earlier.file && self.file == earlier.file {
             // This one moved another file over the one `earlier` left.
             if let Some((_, replaced)) = &mut self.moved_from
                 && *replaced == earlier.after
@@ -1049,8 +1057,9 @@ impl PdfPresetChange {
         }
     }
 
-    /// Takes the change back when the file still holds what it left.
-    fn restore(self) {
+    /// Takes the change back when the file still holds what it left → whether it did and every
+    /// step worked.
+    fn restore(self) -> bool {
         let Self { dir, file, before, after, moved_from } = self;
         let path = dir.join(&file);
         let current = match &after {
@@ -1068,10 +1077,11 @@ impl PdfPresetChange {
                     false
                 }
             },
-            None => std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            // A folder that was removed since stays removed.
+            None => dir.is_dir() && std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         };
         if !current {
-            return;
+            return false;
         }
         #[cfg(test)]
         if let Some(check) = BEFORE_PRESET_RESTORE.take() {
@@ -1082,46 +1092,46 @@ impl PdfPresetChange {
             // A single name is the file itself, however the volume spells it. Another file that has the
             // old name was saved since and stays.
             let old_free = !names.contains(&old) || (after.is_some() && names.len() == 1);
-            match before {
+            let freed = match before {
                 Some(bytes) if old_free && after.is_some() => {
                     if !rename_preset(&dir, &file, &old) {
-                        return;
+                        return false;
                     }
                     if !put(&dir, &old, &bytes) {
                         rename_preset(&dir, &old, &file);
-                        return;
+                        return false;
                     }
+                    true
                 }
-                Some(bytes) if old_free => {
-                    put(&dir, &old, &bytes);
-                }
-                _ if after.is_some() && replaced.is_none() => {
-                    take(&dir, &file);
-                }
-                _ => {}
-            }
-            if let Some(bytes) = replaced {
-                put(&dir, &file, &bytes);
-            }
+                Some(bytes) if old_free => put(&dir, &old, &bytes),
+                _ if after.is_some() && replaced.is_none() => take(&dir, &file),
+                _ => true,
+            };
+            replaced.is_none_or(|bytes| put(&dir, &file, &bytes)) && freed
         } else if let Some(bytes) = before {
-            put(&dir, &file, &bytes);
+            put(&dir, &file, &bytes)
         } else {
-            take(&dir, &file);
+            take(&dir, &file)
         }
     }
 }
 
 /// Writes `after` to `dir/file`, or removes the file when `after` is `None` → whether it did. The
-/// change goes to the journal when that needs it. A file that can't be read counts as none there: the
-/// store holds no preset in it.
+/// change goes to the journal while any session keeps a [`SavedPdfPresets`]. A file that can't be read
+/// counts as none there: the store holds no preset in it.
 fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
-    let before = journal.needs(setter, dir, &file).then(|| preset_before(dir, &file).unwrap_or_default());
+    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
     let saved = match &after {
         Some(bytes) => put(dir, &file, bytes),
         None => take(dir, &file),
     };
-    if saved && let Some(before) = before {
-        journal.record(setter, PdfPresetChange { dir: dir.to_path_buf(), file, before, after, moved_from: None });
+    // A missing folder has no file to delete, and none of its paths can be told to be the same.
+    if saved
+        && let Some(before) = before
+        && dir.is_dir()
+    {
+        // The first save made the folder, so its one spelling is known only now.
+        journal.record(setter, PdfPresetChange { dir: plugin_store_key(dir), file, before, after, moved_from: None });
     }
     saved
 }
@@ -1136,7 +1146,8 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         change_preset_file(dir, file, Some(bytes), journal, setter);
         return;
     };
-    let recorded = journal.needs(setter, dir, &file);
+    let store = plugin_store_key(dir);
+    let recorded = !journal.open.is_empty();
     let mut moved_from = None;
     if recorded {
         let names = preset_spellings(dir, &file);
@@ -1156,7 +1167,7 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         return;
     }
     if recorded {
-        journal.record(setter, PdfPresetChange { dir: dir.to_path_buf(), file, before: Some(before), after: Some(bytes), moved_from });
+        journal.record(setter, PdfPresetChange { dir: store, file, before: Some(before), after: Some(bytes), moved_from });
     }
 }
 
