@@ -25992,14 +25992,15 @@ object's brackets.
 
 ## Fit Text to Path
 
-`type.fitTextToPath {path, id?|ids?, at?, distance?, start?, contour?}` (Type › Fit Text to Path) runs one text object
+`type.fitTextToPath {path?, id?|ids?, at?, distance?, start?, contour?}` (Type › Fit Text to Path) runs one text object
 along the path or compound path `path`, at a distance from it. This is VectorCraft's own behavior. The text becomes
 type on a path in a group with `path`, above it. `path` stays an object of its own and keeps its fill and stroke. The
 text keeps its font, its drawn size, its paragraphs and its thread, and several paragraphs run together along the path.
 Its rotation and the frame of area type go. `distance` is in points from the path to the baseline: above 0 the text
-stands off the path on the side its letters rise to, below 0 on the other side. `start` is where the text goes along
-the path, 0 to 1: where left-aligned text starts, the middle of centered text or the end of right-aligned text. `at`
-gives a point of the document instead, and sets the distance, the subpath and the place along it that are not given.
+stands off the path on the side its letters rise to, below 0 on the other side. `start` is a fraction from 0 to 1 of
+the baseline path's length in text space. It sets where left-aligned text starts, the middle of centered text or
+the end of right-aligned text. `at` gives a point in document space and supplies any omitted distance, subpath
+or placement along it. Placement uses the nearest point on the baseline path in document space.
 `contour` picks a subpath. On an open path, text that would run past the end moves back to fit; text longer than the
 path starts at its start and overflows. Placing the text along another path moves it there, and text placed along a path
 that already has some joins that group. Guides, clipping paths, locked or hidden objects, objects in perspective and
@@ -26007,8 +26008,11 @@ parts of live objects are refused. A distance is refused if the path has no room
 The command is one undo step and replies `{id, text, path, distance}` with the group's `id`, and `overflow` when
 text does not fit.
 
-Without `path` it chooses the tool of the menu item and replies `{tool}`. The path under the pointer shows the text
-along it with the distance next to the pointer, a click places it, and Escape goes back to the tool before.
+To fit text without a pointer, select exactly one text object directly and one eligible path or compound path,
+then choose Type › Fit Text to Path or call the command with empty parameters. It fits the text at distance 0
+and start 0 and returns the same placement result as a call with `path`. With any other selection containing one
+text object, the menu item loads the preview tool and replies `{tool}`. The path under the pointer shows the text
+and the distance. Click to place the text or press Escape to return to the previous tool.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.fitTextToPath","params":{"id":12,"path":7,"distance":6,"start":0.25}}}

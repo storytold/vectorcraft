@@ -3,13 +3,13 @@
 //!
 //! `type.fitTextToPath` turns a text object into type on a path along a path or compound path, and
 //! puts the two in a group with the path at the bottom. The path stays an object of its own with its
-//! fill and stroke. Called without a path (Type › Fit Text to Path) it loads the tool that previews
-//! the text along the path under the pointer. `type.pathTextDistance` sets how far the text runs from
+//! fill and stroke. Without a path argument, the command fits a selected text and path or loads
+//! the preview tool. `type.pathTextDistance` sets how far the text runs from
 //! its path, and `type.breakPathText` makes the text point type again and takes the group apart.
 //!
 //! After every edit, [`refresh`] puts the text of each path that changed back along it.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use craft_geom::Point;
 use serde_json::{Value, json};
@@ -35,8 +35,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit Text to Path",
             ["Type"],
             None,
-            "{id?|ids?: the one text object (default: the selection), path?: id of the path or compound path to run the text along (without it: choose the tool that previews the text along the path under the pointer, whose click places it; the other params are then not taken), at?: [x, y] (the point the text is placed from: it gives the distance, the contour and where the text goes along it), distance?: points from the path to the text's baseline (above 0: the text stands off the path on the side its letters rise to; below 0: on the other side; default: the distance of `at`, else 0), start?: 0-1 (where the text goes along its path, as a fraction of its length: the start of left-aligned text, the middle of centered text, the end of right-aligned text; default: the point nearest `at`, else 0), contour?: index of the subpath (from 0, counting through the parts of a compound path; default: the one nearest `at`, else 0)} put the text along the path as type on a path, in a group with the path, which keeps its fill and stroke. The text keeps its font, its size as drawn, its paragraphs and its thread. Editing, moving or transforming the path moves the text with it, and the brackets keep their places along it → {id: the group, text, path, distance, overflow?}",
-            one_text,
+            "{id?|ids?: the one text object (default: the selection), path?: id of the path or compound path (omit all params to fit a selected text and path at distance 0 and start 0, or load the preview tool if there is no such pair), at?: [x, y] (the point the text is placed from: it gives the distance, the contour and where the text goes along it), distance?: points from the path to the text's baseline (above 0 on the side the letters rise to, below 0 on the other side; default: the distance of `at`, else 0), start?: 0-1 (fraction of the text path's length in text space: the start of left-aligned text, the middle of centered text, the end of right-aligned text; default: the point nearest `at`, else 0), contour?: index of the subpath (from 0, counting through the parts of a compound path; default: the one nearest `at`, else 0)} put the text along the path as type on a path, in a group with the path, which keeps its fill and stroke. The text keeps its font, its size as drawn, its paragraphs and its thread. Editing, moving or transforming the path moves the text with it, and the brackets keep their places along it → {id: the group, text, path, distance, overflow?} or {tool}",
+            fit_enabled,
             fit
         ),
         cmd!(
@@ -62,10 +62,19 @@ pub fn specs() -> Vec<CommandSpec> {
 
 // ---------- predicates ----------
 
-fn one_text(s: &Session) -> std::result::Result<(), String> {
+fn fit_enabled(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    if text_ids(&st.doc, &st.selection.objects).len() == 1 { Ok(()) } else { Err(SELECT_TEXT.into()) }
+    if selected_pair(s).is_some() || text_ids(&st.doc, &st.selection.objects).len() == 1 { Ok(()) } else { Err(SELECT_TEXT.into()) }
+}
+
+/// A directly selected text object and a path it can follow.
+fn selected_pair(s: &Session) -> Option<(NodeId, NodeId)> {
+    let st = s.active()?;
+    let &[a, b] = st.selection.objects.as_slice() else { return None };
+    let (a, b) = (st.doc.node(a)?, st.doc.node(b)?);
+    let (text, path) = if matches!(a.kind, NodeKind::Text(_)) { (a, b) } else { (b, a) };
+    (matches!(text.kind, NodeKind::Text(_)) && path_refused(&st.doc, path).is_none()).then_some((text.id, path.id))
 }
 
 fn has_fitted(s: &Session) -> std::result::Result<(), String> {
@@ -90,7 +99,11 @@ fn source_of(d: &Document, id: NodeId) -> Option<&Node> {
 /// The child `path` of `group`, when text in the group can follow it.
 fn source_in(group: &Node, path: NodeId) -> Option<&Arc<Node>> {
     let NodeKind::Group { children, .. } = &group.kind else { return None };
-    children.iter().find(|n| n.id == path && matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))
+    children.iter().find(|n| n.id == path && is_path_source(n))
+}
+
+fn is_path_source(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
 }
 
 /// The texts that follow a path among the objects a command acts on.
@@ -130,24 +143,30 @@ fn why(refused: Refused) -> &'static str {
 
 fn fit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.fitTextToPath";
-    let Some(path) = p.get("path").filter(|v| !v.is_null()) else {
+    let (path, ids) = if let Some(path) = p.get("path").filter(|v| !v.is_null()) {
+        let path = checked_id(s, path, C)?;
+        let ids = match given_objects(s, p, C)? {
+            Some(ids) => ids,
+            None => targets(s, p)?,
+        };
+        (path, ids)
+    } else {
         if let Some(key) = ["id", "ids", "at", "start", "distance", "contour"].into_iter().find(|k| given(p, k).is_some()) {
             return Err(bad(C, format!("`{key}` needs `path`")));
         }
-        one_text(s).map_err(|e| bad(C, e))?;
-        // Choosing the tool again keeps the tool to return to.
-        let prev = Some(s.tool_id()).filter(|t| *t != TOOL);
-        let view = s.last_view;
-        s.select_tool(TOOL, view)?;
-        if let Some(prev) = prev {
-            s.set_tool_option(FitTextTool::PREVIOUS, &json!(prev));
+        if let Some((text, path)) = selected_pair(s) {
+            (path, vec![text])
+        } else {
+            fit_enabled(s).map_err(|e| bad(C, e))?;
+            // Choosing the tool again keeps the tool to return to.
+            let prev = Some(s.tool_id()).filter(|t| *t != TOOL);
+            let view = s.last_view;
+            s.select_tool(TOOL, view)?;
+            if let Some(prev) = prev {
+                s.set_tool_option(FitTextTool::PREVIOUS, &json!(prev));
+            }
+            return Ok(json!({ "tool": TOOL }));
         }
-        return Ok(json!({ "tool": TOOL }));
-    };
-    let path = checked_id(s, path, C)?;
-    let ids = match given_objects(s, p, C)? {
-        Some(ids) => ids,
-        None => targets(s, p)?,
     };
     let at = match given(p, "at").filter(|v| !v.is_null()) {
         None => None,
@@ -377,16 +396,48 @@ fn changed_texts(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<(NodeI
     for (_, a, b) in changed_nodes(before, after) {
         let Some(children) = a.children() else { continue };
         let old = b.and_then(|b| b.children()).map_or(&[][..], Vec::as_slice);
-        let same = |n: &Arc<Node>| old.iter().any(|o| Arc::ptr_eq(o, n));
+        let mut indexed = None;
+        let group = matches!(a.kind, NodeKind::Group { .. });
         for c in children {
             let NodeKind::Text(t) = &c.kind else { continue };
             let Some(record) = t.fitted.as_deref() else { continue };
-            match source_in(a, record.path).filter(|_| matches!(t.kind, TextKind::OnPath { .. })) {
+            let (old_by_id, sources) = indexed.get_or_insert_with(|| {
+                let old_by_id: HashMap<_, _> = old.iter().map(|n| (n.id, n)).collect();
+                let sources: HashMap<_, _> = children.iter().filter(|n| is_path_source(n)).map(|n| (n.id, n)).collect();
+                (old_by_id, sources)
+            });
+            let same = |n: &Arc<Node>| old_by_id.get(&n.id).is_some_and(|o| Arc::ptr_eq(o, n));
+            match sources.get(&record.path).copied().filter(|_| group && matches!(t.kind, TextKind::OnPath { .. })) {
                 None => out.push((c.id, None)),
                 Some(source) if !(same(c) && same(source)) => out.push((c.id, Some(Arc::clone(source)))),
                 Some(_) => {}
             }
         }
         changed_texts(old, children, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_followers_of_changed_or_removed_paths_are_refreshed_after_reordering() {
+        let path = |id| Arc::new(Node::path(NodeId(id), Default::default(), Default::default()));
+        let follower = |id, path: &Node| {
+            let mut text = TextObject::point(Point::ZERO, "Along", Default::default());
+            text.kind = TextKind::OnPath { path: Default::default(), start: 0.0, end: None };
+            text.fitted = Some(Box::new(FittedPath { path: path.id, contour: 0, distance: 0.0, reversed: false }));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(text))))
+        };
+        let (unchanged, replaced, removed) = (path(1), path(2), path(3));
+        let (first, second, third) = (follower(4, &unchanged), follower(5, &replaced), follower(6, &removed));
+        let group = |children| Arc::new(Node::group(NodeId(7), children));
+        let before = group(vec![Arc::clone(&unchanged), replaced, removed, first.clone(), second.clone(), third.clone()]);
+        let changed = path(2);
+        let after = group(vec![third, changed.clone(), second, first, unchanged]);
+        let mut out = vec![];
+        changed_texts(&[before], &[after], &mut out);
+        assert_eq!(out, [(NodeId(6), None), (NodeId(5), Some(changed))]);
     }
 }

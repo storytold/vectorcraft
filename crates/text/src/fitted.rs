@@ -44,10 +44,14 @@ pub fn fit_to_path(db: &FontDb, t: &TextObject, source: &Node, contour: usize, d
         return Err(Refused::NoRoom);
     }
     let record = FittedPath { path: source.id, contour, distance, reversed: false };
-    let path = record.type_path(source, out.xf)?;
-    let arc = ArcPath::new(&path);
+    let drawn = record.type_path(source, out.xf)?;
+    let to_text = out.xf.inverse();
+    let path = drawn.transformed(to_text);
     let from = match at {
-        FitAt::Point(p) => arc.fraction_at(p),
+        FitAt::Point(p) => {
+            let arc = ArcPath::new(&drawn);
+            arc.nearest(p).and_then(|s| ArcPath::new(&path).fraction_at(to_text * arc.at(s).0))
+        }
         FitAt::Fraction(f) => Some(f.clamp(0.0, 1.0)).filter(|f| f.is_finite()),
     }
     .ok_or(Refused::NoRoom)?;
@@ -61,9 +65,8 @@ pub fn fit_to_path(db: &FontDb, t: &TextObject, source: &Node, contour: usize, d
     out.cached_baselines.clear();
     out.cached_ink = None;
     out.cached_fit = None;
-    let to_text = out.xf.inverse();
     let place = side_of(&out);
-    let span = |out: &mut TextObject, start: f64, end: Option<f64>| out.kind = TextKind::OnPath { path: path.transformed(to_text), start, end };
+    let span = |out: &mut TextObject, start: f64, end: Option<f64>| out.kind = TextKind::OnPath { path: path.clone(), start, end };
     if path.is_closed() {
         let start = if place == Side::Center { (from + 0.5).rem_euclid(1.0) } else { from.rem_euclid(1.0) };
         span(&mut out, start, None);
@@ -152,6 +155,31 @@ mod tests {
         assert!((along - Vec2::new(1.0, 0.0)).hypot() < 1e-6, "{along:?}");
         assert_eq!(out.fitted.as_deref(), Some(&FittedPath { path: NodeId(7), contour: 0, distance: 6.0, reversed: false }));
         assert_eq!(out.plain_text(), "Ab");
+    }
+
+    #[test]
+    fn brackets_on_sheared_text_use_text_space_lengths() {
+        let mut t = text("Ab");
+        t.xf = Affine::new([1.0, 0.0, 0.6, 0.8, 0.0, 0.0]);
+        let bend = SubPath::polyline(&[Point::ZERO, Point::new(300.0, 0.0), Point::new(300.0, 200.0)], false);
+        let source = Node::path(NodeId(7), PathData::single(bend), Appearance::default());
+        let bracket = |t: &TextObject, f: f64| {
+            let TextKind::OnPath { path, .. } = &t.kind else { panic!("expected text on a path") };
+            let arc = ArcPath::new(path);
+            t.xf * arc.at(f * arc.len()).0
+        };
+        let explicit = fit(&t, &source, 0.0, FitAt::Fraction(0.5));
+        assert!((span(&explicit).0 - 0.5).abs() < 1e-9);
+
+        let mut out = fit(&t, &source, 0.0, FitAt::Point(Point::new(260.0, 80.0)));
+        assert!(bracket(&out, span(&out).0).distance(Point::new(300.0, 80.0)) < 0.01);
+        if let TextKind::OnPath { end, .. } = &mut out.kind {
+            *end = Some(450.0 / 550.0);
+        }
+        let before = bracket(&out, span(&out).1);
+        out.set_fitted_distance(&source, 10.0).unwrap();
+        assert!(bracket(&out, span(&out).0).distance(Point::new(310.0, 80.0)) < 0.01);
+        assert!(bracket(&out, span(&out).1).distance(before + Vec2::new(10.0, 0.0)) < 0.01);
     }
 
     /// Dynamic Text already on a path goes along another at the size it is drawn at.

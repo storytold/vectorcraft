@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::kurbo::{ParamCurveDeriv, ParamCurveNearest};
+use craft_geom::kurbo::{ParamCurveDeriv, ParamCurveExtrema, ParamCurveNearest};
 use craft_geom::{Affine, Anchor, ArcPath, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,7 @@ const PIECE_TURN: f64 = std::f64::consts::FRAC_PI_8;
 const SAMPLES: usize = 8;
 /// The most points of one line that [`parallel`] measures against the contour.
 const LINE_SAMPLES: usize = 64;
-/// The most work of [`parallel`]: 1 for each box compared with a point, [`NEAREST_WORK`] for each
-/// curve measured from one.
+/// The work limit for box checks, curve measurements, and extra sample placement.
 const MAX_WORK: usize = 50_000_000;
 const NEAREST_WORK: usize = 50;
 /// How many neighboring segments share a box that [`parallel`] looks at first.
@@ -123,16 +122,21 @@ impl TextObject {
     pub fn set_fitted_distance(&mut self, source: &Node, distance: f64) -> Result<(), Refused> {
         let record = FittedPath { distance, ..self.fitted.as_deref().copied().ok_or(Refused::NoRoom)? };
         let path = record.type_path(source, self.xf)?;
-        let before = self.type_path().ok_or(Refused::NoRoom)?;
-        let (old, new) = (ArcPath::new(&before), ArcPath::new(&path));
-        let moved = |f: f64| {
-            // Past the ends of the path, and at them, a bracket keeps its fraction.
-            if f <= 0.0 || f >= 1.0 { f } else { new.fraction_at(old.at(f * old.len()).0).unwrap_or(f) }
-        };
+        let TextKind::OnPath { path: before, .. } = &self.kind else { return Err(Refused::NoRoom) };
+        let old = ArcPath::new(before);
         if !self.set_type_path(&path) {
             return Err(Refused::NoRoom);
         }
-        if let TextKind::OnPath { start, end, .. } = &mut self.kind {
+        if let TextKind::OnPath { path: local, start, end } = &mut self.kind {
+            let (drawn, new) = (ArcPath::new(&path), ArcPath::new(local));
+            let (xf, to_text) = (self.xf, self.xf.inverse());
+            let moved = |f: f64| {
+                // Brackets at or past the ends keep their fractions.
+                if f <= 0.0 || f >= 1.0 {
+                    return f;
+                }
+                drawn.nearest(xf * old.at(f * old.len()).0).and_then(|s| new.fraction_at(to_text * drawn.at(s).0)).unwrap_or(f)
+            };
             *start = moved(*start);
             *end = end.map(moved);
         }
@@ -459,7 +463,29 @@ fn trimmed(segments: &[(CubicBez, bool)], closed: bool, left: f64, max_work: usi
                     }
                 })
         };
-        let is_clear: Vec<bool> = (0..=steps).map(|k| clear(k as f64 / steps as f64)).collect();
+        let mut samples: Vec<f64> = (0..=steps).map(|k| k as f64 / steps as f64).collect();
+        if limit > 0.0
+            && stretch.is_line()
+            && let Some((&start, &end)) = points.first().zip(points.last())
+        {
+            let bounds = Rect::from_points(start, end).inflate(limit, limit);
+            for (_, run) in &near {
+                work.set(work.get() + run.len());
+                for (c, b) in *run {
+                    if b.overlaps(bounds) {
+                        sample_near_line(*c, start, end, limit, &work, &mut samples);
+                    }
+                }
+                if work.get() > max_work {
+                    return Err(Refused::TooComplex);
+                }
+            }
+            if samples.len() > steps + 1 {
+                samples.sort_by(f64::total_cmp);
+                samples.dedup();
+            }
+        }
+        let is_clear: Vec<bool> = samples.iter().map(|&t| clear(t)).collect();
         // Where the curve comes clear of the contour or meets it, between a clear step and one that is not.
         let edge = |mut good: f64, mut bad: f64| {
             for _ in 0..30 {
@@ -472,13 +498,12 @@ fn trimmed(segments: &[(CubicBez, bool)], closed: bool, left: f64, max_work: usi
             }
             good
         };
-        let at = |k: usize| k as f64 / steps as f64;
         let mut from = None;
         for (k, is_clear) in is_clear.into_iter().enumerate() {
             match (from, is_clear) {
-                (None, true) => from = Some(if k == 0 { 0.0 } else { edge(at(k), at(k - 1)) }),
+                (None, true) => from = Some(if k == 0 { 0.0 } else { edge(samples[k], samples[k - 1]) }),
                 (Some(start), false) => {
-                    add_pieces(&stretch, start, edge(at(k - 1), at(k)), &mut out);
+                    add_pieces(&stretch, start, edge(samples[k - 1], samples[k]), &mut out);
                     from = None;
                 }
                 _ => {}
@@ -492,6 +517,50 @@ fn trimmed(segments: &[(CubicBez, bool)], closed: bool, left: f64, max_work: usi
         }
     }
     Ok(out)
+}
+
+/// Adds projections of the source points closest to a straight stretch.
+fn sample_near_line(c: CubicBez, start: Point, end: Point, limit: f64, work: &Cell<usize>, samples: &mut Vec<f64>) {
+    let along = end - start;
+    let length = along.hypot();
+    let unit = along / length;
+    let normal = |p: Point| Point::new(0.0, (p - start).cross(unit));
+    let across = CubicBez::new(normal(c.p0), normal(c.p1), normal(c.p2), normal(c.p3));
+    let heights = [across.p0.y, across.p1.y, across.p2.y, across.p3.y];
+    if heights.iter().all(|&y| y >= limit) || heights.iter().all(|&y| y <= -limit) {
+        return;
+    }
+    work.set(work.get() + NEAREST_WORK);
+    let mut add = |t: f64| {
+        let at = (c.eval(t) - start).dot(unit) / length;
+        if at > 0.0 && at < 1.0 && across.eval(t).y.abs() < limit {
+            samples.push(at);
+        }
+    };
+    // The distance to the line can have a minimum at an end, a turn, or a crossing.
+    let mut lo = 0.0;
+    add(lo);
+    for hi in across.extrema().into_iter().chain([1.0]) {
+        add(hi);
+        let y = across.eval(lo).y;
+        let next = across.eval(hi).y;
+        if (y < 0.0 && next > 0.0) || (y > 0.0 && next < 0.0) {
+            // The height is monotone between turns.
+            const CROSSING_STEPS: usize = 52;
+            let (mut a, mut b) = (lo, hi);
+            for _ in 0..CROSSING_STEPS {
+                let mid = 0.5 * (a + b);
+                if across.eval(mid).y.is_sign_negative() == y.is_sign_negative() {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            work.set(work.get() + CROSSING_STEPS);
+            add(0.5 * (a + b));
+        }
+        lo = hi;
+    }
 }
 
 /// How much nearer than `distance` a point of the parallel curve may measure.
@@ -691,6 +760,31 @@ mod tests {
                 let p = arc.at(arc.len() * f64::from(i) / 100.0).0;
                 assert!(source.nearest(p).unwrap().4 > 19.8, "{first}: {p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_long_straight_offset_stops_at_thin_obstructions() {
+        let start = [Point::ZERO, Point::new(6400.0, 0.0), Point::new(6400.0, -40.0)];
+        let line = SubPath::polyline(&start, false);
+        assert!(parallel(&line, 10.0).is_ok());
+        let line = SubPath::polyline(&[start[0], start[1], start[2], Point::new(150.0, -40.0), Point::new(150.0, -10.0)], false);
+        let curve = SubPath::new(
+            start
+                .into_iter()
+                .map(Anchor::corner)
+                .chain([
+                    Anchor::with_handles(Point::new(160.0, -40.0), Point::new(160.0, -40.0), Point::new(155.0, 0.0)),
+                    Anchor::with_handles(Point::new(140.0, -40.0), Point::new(145.0, 0.0), Point::new(140.0, -40.0)),
+                ])
+                .collect(),
+            false,
+        );
+        for contour in [line, curve] {
+            let obstruction = Point::new(150.0, -10.0);
+            let path = parallel(&contour, 10.0).unwrap();
+            let (.., distance) = path.nearest(obstruction).unwrap();
+            assert!(distance > 9.9, "offset passes within {distance} points of the obstruction");
         }
     }
 
