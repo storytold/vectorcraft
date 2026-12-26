@@ -474,6 +474,7 @@ impl<'a> Reader<'a> {
         (self.envelope_checks, self.dash_checks, self.move_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.member_looks.paint_left, self.type_cut_work) = (0, 0, 0, 0);
         self.brush_checks = super::brush::ChecksLeft::NONE;
+        self.outlines = ops::OutlineChecks::default();
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -981,6 +982,9 @@ struct Reader<'a> {
     warnings: Vec<String>,
     /// Objects read as their drawn look (several fills or strokes, effects, brushes).
     drawn_looks: usize,
+    /// The objects on `%_` lines read as their drawn look: counted in [`Reader::drawn_looks`] once an
+    /// object around them comes in as itself with them in it.
+    inner_looks: HashSet<NodeId>,
     /// The objects read as their drawn look in the art of [`Reader::brush_art`], by name: counted in
     /// [`Reader::drawn_looks`] once a brush that is kept uses the art.
     brush_art_looks: HashMap<String, usize>,
@@ -1027,6 +1031,9 @@ struct Reader<'a> {
     dash_checks: usize,
     /// What this import may still spend checking paths drawn with their brushes.
     brush_checks: super::brush::ChecksLeft,
+    /// What this import may still spend on comparing the outlines that Zig Zag and Pucker & Bloat
+    /// draw with the drawn looks', and what the compared objects draw.
+    outlines: ops::OutlineChecks,
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
@@ -1279,6 +1286,9 @@ struct Reader<'a> {
     page_art: bool,
     /// The declared `%AI24_LargeCanvasScale` (1 without one), applied or not.
     canvas_scale: f64,
+    /// The scale the file declares, looked for once when its first definition is read
+    /// ([`Reader::scale_for_definitions`]).
+    definitions_scale: Option<f64>,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
     /// [`Structure::symbol_guides`].
@@ -1523,6 +1533,7 @@ impl<'a> Reader<'a> {
             cmyk_header: false,
             warnings: Vec::new(),
             drawn_looks: 0,
+            inner_looks: HashSet::new(),
             brush_art_looks: HashMap::new(),
             pattern_looks: HashMap::new(),
             hidden_ids: HashSet::new(),
@@ -1541,6 +1552,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             brush_checks: super::brush::ChecksLeft::all(),
+            outlines: ops::OutlineChecks::new(),
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
@@ -1635,6 +1647,7 @@ impl<'a> Reader<'a> {
             large_canvas: None,
             page_art: false,
             canvas_scale: 1.0,
+            definitions_scale: None,
             symbols_own_size: false,
             symbol_guides: vec![],
             illustrator_creator: false,

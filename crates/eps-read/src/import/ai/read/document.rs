@@ -1051,10 +1051,11 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no moved object, no Transform's copies, no path drawn with its brush, no colors, no group
-/// with drawn looks put back in it and no group with its own paint over live art against a drawn look,
-/// and it finds no area that a compound path with type clips to, so it spends none of the import's
-/// checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::MAX_MOVE_CHECKS`],
+/// array, no moved object, no outline that Zig Zag or Pucker & Bloat draws, no Transform's copies, no
+/// path drawn with its brush, no colors, no group with drawn looks put back in it and no group with
+/// its own paint over live art against a drawn look, and it finds no area that a compound path with
+/// type clips to, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::MAX_MOVE_CHECKS`], [`super::ops::OutlineChecks`],
 /// [`super::CopyChecks`], [`super::super::brush::ChecksLeft`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
 /// [`super::member_looks::MAX_PAINT_WORK`],
