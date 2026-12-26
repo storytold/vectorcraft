@@ -611,12 +611,12 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
 }
 
 #[test]
-fn a_blended_row_splits_only_if_its_inner_glow_can_share_the_image_blend() {
+fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
     use vectorcraft_color::BlendMode;
 
     for on_fill in [true, false] {
-        for (mode, opacity, splits) in [("screen", 75, false), ("multiply", 75, true), ("screen", 0, true)] {
+        for (mode, opacity, splits) in [("screen", 75, false), ("multiply", 75, false), ("screen", 0, true)] {
             let (mut d, mut n) = over_blue_square(false);
             let white = Paint::solid(Color::WHITE);
             let (fill, stroke) = if on_fill { (white, Paint::None) } else { (Paint::None, white) };

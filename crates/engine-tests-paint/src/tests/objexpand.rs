@@ -918,6 +918,32 @@ fn a_path_with_a_blurred_multiply_fill_expands_as_one_knockout_element() {
     assert!(diff < 150, "{diff} pixels differ");
 }
 
+/// A fill with a Multiply shadow and a blur stays in one image with the fill under it, which the
+/// shadow blends with.
+#[test]
+fn a_blurred_fills_multiply_shadow_expands_blended_with_the_fill_under_it() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let shadow = json!({"x": 0, "y": 0, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let lower = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+    // The shadow shows through the translucent fill that casts it.
+    let mut upper = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    upper.opacity = 0.5;
+    upper.effects = vec![shadow, blur];
+    s.edit("Appearance", |d, _| {
+        d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(lower), AppearanceItem::Fill(upper)];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(matches!(selected(&s).kind, NodeKind::Image(_)), "the fills expand into one image");
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
 /// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
 /// shadow and a blur, on however many objects.
 #[test]

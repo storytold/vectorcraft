@@ -1023,10 +1023,13 @@ fn loses_row_or_shadow_blend(n: &Node) -> bool {
 }
 
 fn loses_inner_glow(n: &Node) -> bool {
-    if n.isolate {
-        return false;
-    }
-    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    !n.isolate && inner_glow_blends(n)
+}
+
+/// Does an Inner Glow with a blend mode, of `n` or of a fill or stroke of it, blend with the art under
+/// what it paints on, through translucent paint?
+fn inner_glow_blends(n: &Node) -> bool {
+    let blends =|fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
     let translucent =
         |i: &AppearanceItem| i.opacity() < 1.0 || matches!(i.paint(), Paint::Pattern { .. }) || effects::opaque_paint(i.paint()).1.is_some();
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
@@ -1036,7 +1039,7 @@ fn loses_inner_glow(n: &Node) -> bool {
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         return rows.peek().is_some() && rows.all(|i| !i.is_fill() || translucent(i));
     }
-    row_blends_reach_backdrop(n)
+    draws_rows_directly(n)
         && n.appearance
             .items
             .iter()
@@ -1046,20 +1049,19 @@ fn loses_inner_glow(n: &Node) -> bool {
 /// Do the fills and strokes of `n` blend with the art behind it on the canvas? Its own shadows and
 /// glows leave them as they are, and its other raster effects draw them as pixels first.
 fn row_blends_reach_backdrop(n: &Node) -> bool {
+    !n.isolate && draws_rows_directly(n)
+}
+
+/// Do the fills and strokes of `n` blend with the art under them, at least that in the object?
+fn draws_rows_directly(n: &Node) -> bool {
     let direct = |fx: &RasterFx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. });
-    !n.isolate && effects::raster_effects(&n.appearance.effects).iter().all(direct) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
+    effects::raster_effects(&n.appearance.effects).iter().all(direct) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
 }
 
 /// Do the fills and strokes of type `n` become one image with its painted frame or path? The image of
 /// one with a shadow or glow in a blend mode and a blur too can't blend with a frame under it.
 pub(crate) fn image_needs_frame(n: &Node) -> bool {
-    let held = |i: &AppearanceItem| {
-        let fx = effects::raster_effects(i.effects());
-        effects::paints(i) && !fx.iter().all(RasterFx::is_below) && fx.iter().any(blends_below)
-    };
-    effects::has_type_row_raster(n)
-        && effects::has_painted_type_frame(n)
-        && (n.appearance.items.iter().any(held) || mixes_blends(n) || loses_inner_glow(n))
+    effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && (mixes_blends(n) || inner_glow_blends(n))
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -1092,16 +1094,19 @@ pub(crate) fn splits_for_blends(n: &Node) -> bool {
         }
 }
 
-/// Does one image hold a fill or stroke with a non-Normal blend mode and a visible shadow or glow
-/// with a different mode? Effects that paint only below can use a separate image.
+/// Does one image hold a fill or stroke of `n` with a shadow or glow of its own, where the canvas
+/// blends one of the two with the art under them: the fill or stroke by its blend mode, or its shadow
+/// or outer glow? The image has one blend mode for both. Effects that paint only below have an image
+/// of their own.
 fn mixes_blends(n: &Node) -> bool {
-    n.appearance.items.iter().filter(|i| effects::paints(i) && i.blend() != BlendMode::Normal).any(|i| {
-        let fx = effects::raster_effects(i.effects());
-        let paints = |fx: &&RasterFx| match fx {
+    n.appearance.items.iter().filter(|i| effects::paints(i)).any(|i| {
+        let mut fx = effects::raster_effects(i.effects());
+        fx.retain(|fx| match fx {
             RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0,
             _ => true,
-        };
-        fx.iter().filter(paints).any(|fx| !fx.is_below()) && fx.iter().filter(paints).filter_map(RasterFx::mode).any(|mode| mode != i.blend())
+        });
+        let blended = i.blend() != BlendMode::Normal;
+        !fx.iter().all(RasterFx::is_below) && fx.iter().any(|fx| blends_below(fx) || (blended && fx.mode().is_some()))
     })
 }
 
