@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
+use super::command_params::Known;
 use super::command_specs::{self, Code, Spec, text_of};
 use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
 use super::reach::param_spans;
@@ -182,10 +183,15 @@ pub fn run(root: &Path) -> Result<(), String> {
     if commands == 0 || only_theirs == 0 {
         return Err(format!("command-params: {commands} commands found under {ENGINE}, with {only_theirs} reads to check"));
     }
-    let given = unlisted_in_tests(&sources);
+    let known = Known::of(&sources, &sources, &|path| source_of(&sources, path));
+    let effects = known.effects();
+    if effects == 0 {
+        return Err("command-params: no effects found under crates/effects/src/".to_owned());
+    }
+    let given = unlisted_in_tests(&sources, &known);
     if unlisted.is_empty() && given.is_empty() {
         println!(
-            "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked)"
+            "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked), and the tests give {effects} effects parameters that they take"
         );
         return Ok(());
     }
@@ -197,15 +203,19 @@ pub fn run(root: &Path) -> Result<(), String> {
     ))
 }
 
+/// The text of the file `path` of `sources`.
+pub(super) fn source_of(sources: &[(String, String)], path: &str) -> Option<String> {
+    sources.iter().find(|(own, _)| own == path).map(|(_, src)| src.clone())
+}
+
 /// The hits of `unlisted-param` in all of `sources`.
-fn unlisted_in_tests(sources: &[(String, String)]) -> Vec<String> {
-    let params = command_params::listed(sources);
+fn unlisted_in_tests(sources: &[(String, String)], known: &Known) -> Vec<String> {
     let hits = parallel::map(sources, |(path, src)| {
-        if !command_params::runs_commands(src.as_bytes()) {
+        if !known.concerns(path, src) {
             return vec![];
         }
         let file = File::new(path, src);
-        let mut hits = command_params::hits(&file, &params);
+        let mut hits = command_params::hits(&file, known);
         if !hits.is_empty() {
             let allows = allows(src, &file.m);
             hits.retain(|h| !allows.iter().any(|&(line, rule)| rule == Rule::UnlistedParam && line + 1 >= h.first && line <= h.line));
@@ -941,7 +951,7 @@ fn names_in(m: &[u8]) -> Vec<(usize, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Unlisted, unlisted_in_tests, unlisted_reads};
+    use super::{Known, Unlisted, source_of, unlisted_reads};
 
     fn found(files: &[(&str, &str)]) -> Vec<Unlisted> {
         let files: Vec<(String, String)> = files.iter().map(|(path, src)| ((*path).to_owned(), (*src).to_owned())).collect();
@@ -1283,6 +1293,10 @@ mod tests {
         };
         let files =
             |src: String| [("crates/engine/src/cmd/textstyles.rs".to_owned(), made.clone()), ("crates/ui-egui/src/x_tests.rs".to_owned(), src)];
+        let unlisted_in_tests = |sources: &[(String, String)]| {
+            let known = Known::of(sources, sources, &|path| source_of(sources, path));
+            super::unlisted_in_tests(sources, &known)
+        };
         let shown = unlisted_in_tests(&files(test("")));
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert!(
@@ -1291,5 +1305,11 @@ mod tests {
         );
         assert!(unlisted_in_tests(&files(test("    // test-lint: allow unlisted-param the test is about the key\n"))).is_empty());
         assert!(unlisted_in_tests(&files(test("").replace("charStyle.set", "paraStyle.set"))).is_empty(), "the text lists it");
+        let run = "fn run(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).unwrap();\n}\n";
+        let calls = "include!(\"tests/support.rs\");\n#[test]\nfn t() {\n    run(&mut session(), \"charStyle.set\", json!({\"charAttrs\": 1}));\n}\n";
+        let mut included = files(calls.to_owned()).to_vec();
+        included.push(("crates/ui-egui/src/tests/support.rs".to_owned(), run.to_owned()));
+        let shown = unlisted_in_tests(&included);
+        assert!(matches!(&shown[..], [one] if one.starts_with("crates/ui-egui/src/x_tests.rs:4:")), "a file that runs nothing itself: {shown:?}");
     }
 }
