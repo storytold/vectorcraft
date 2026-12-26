@@ -1322,6 +1322,336 @@ fn the_draws_of_images_in_images_multiply() {
     assert_eq!(counts, [None, Some((10, 1)), Some((30, 2))]);
 }
 
+/// The places that the Transform effects of `n`, an instance of the symbol "Square" with the art `art`,
+/// put its Rasterize image in; `None` when they place none.
+fn instance_places(n: &Node, art: &Node) -> Option<Vec<Affine>> {
+    let mut d = Document::new(100.0, 100.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art.clone()) });
+    let at = crate::rasterize_stage(n)?;
+    crate::art_stage_maps(Some(&d), &crate::staged(n, &at), n, &at)
+}
+
+/// The Transform effects after a Rasterize effect of a symbol instance place its image, one place for
+/// each copy, about the center of the box of its art, and raster effects after them paint around a
+/// group of the instance with the effects before them.
+#[test]
+fn the_image_of_a_symbol_instance_moves_about_the_center_of_its_art() {
+    let effects = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30, "copies": 2})), shadow(5.0, 5.0, 2.0)];
+    // The art covers (40, 40) to (60, 60).
+    let (n, art) = instance(1, effects[..2].to_vec());
+    let turn = |deg: f64| Affine::translate((50.0, 50.0)) * Affine::rotate(-deg.to_radians()) * Affine::translate((-50.0, -50.0));
+    let maps = instance_places(&n, &art).unwrap();
+    assert!(same_maps(&maps, &[turn(60.0), turn(30.0), Affine::IDENTITY]), "{maps:?}");
+
+    let (n, _) = instance(1, effects.clone());
+    let group = crate::placed_image_group(&n).unwrap();
+    assert_eq!((group.id, &group.appearance.effects[..]), (n.id, &effects[2..]));
+    let [placed] = &group.children().unwrap()[..] else { panic!("one member") };
+    assert_eq!((&placed.kind, &placed.appearance.effects[..]), (&n.kind, &effects[..2]));
+}
+
+/// A document with the symbols "Mark", with the art `inner`, "Outer", which shows an instance of "Mark"
+/// 4 pt to the right, and "Flat", with the paths of "Outer" in place of that instance.
+fn nested_symbols(inner: PathData) -> Document {
+    let by = Affine::translate((4.0, 0.0));
+    let path = |id, path| Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let flat = path(901, inner.transformed(by));
+    let nested = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: by });
+    let group = |id, member| Node::group(NodeId(id), vec![Arc::new(member)]);
+    let mut d = Document::new(200.0, 200.0);
+    for (name, art) in [("Mark", path(900, inner)), ("Outer", group(903, nested)), ("Flat", group(904, flat))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    d
+}
+
+/// An instance of `symbol` at (50, 50) with `effects`.
+fn instance_of(symbol: &str, effects: &[Effect]) -> Node {
+    let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((50.0, 50.0)) });
+    n.appearance.effects = effects.to_vec();
+    n
+}
+
+/// Where the first instance of the symbol "Mark" in `art` is.
+fn mark_in(art: &Node) -> Affine {
+    let mut found = None;
+    art.walk(&mut |n| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+            && symbol == "Mark"
+        {
+            found = found.or(Some(*xf));
+        }
+    });
+    found.expect("an instance of the nested symbol")
+}
+
+/// A Transform effect of an instance whose art shows an instance of another symbol turns it about the
+/// center of the art that instance draws: the image of a Rasterize effect before it, and the art without
+/// one. So does the Transform effect of a group with such an instance in it.
+#[test]
+fn a_nested_symbol_instance_counts_by_its_art_in_the_center_of_a_transform() {
+    let d = nested_symbols(shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 10.0)));
+    // The art covers (54, 50) to (84, 60).
+    let want = Affine::translate((69.0, 55.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-69.0, -55.0));
+    let turn = transform(json!({"rotate": 30}));
+    let places = |n: &Node| {
+        let at = crate::rasterize_stage(n).unwrap();
+        crate::art_stage_maps(Some(&d), &crate::staged(n, &at), n, &at).unwrap()
+    };
+    let image = places(&instance_of("Outer", &[fx(crate::RASTERIZE, json!({})), turn.clone()]));
+    assert!(same_maps(&image, &[want]), "the image: {image:?}");
+
+    let n = instance_of("Outer", std::slice::from_ref(&turn));
+    let art = crate::reshape(Some(&d), &n, Some(&d.symbols[1].art)).unwrap();
+    assert!(same_map(mark_in(&art), want * Affine::translate((54.0, 50.0))), "the art: {:?}", mark_in(&art));
+
+    let mark = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((54.0, 50.0)) });
+    let mut group = Node::group(NodeId(2), vec![Arc::new(mark)]);
+    group.appearance.effects = vec![turn];
+    let art = crate::evaluate_container(Some(&d), &group).unwrap();
+    assert!(same_map(mark_in(&art), want * Affine::translate((54.0, 50.0))), "in a group: {:?}", mark_in(&art));
+}
+
+/// After a turn that is not square to the page, the next Transform effect takes the paths of a nested
+/// instance, not the box around them: the image moves as that of a symbol with those paths in its own art.
+#[test]
+fn a_nested_symbol_instance_counts_by_its_paths_after_a_turn() {
+    let corner = |x, y| Anchor::corner(Point::new(x, y));
+    let d = nested_symbols(PathData::single(SubPath::new(vec![corner(0.0, 0.0), corner(40.0, 0.0), corner(0.0, 20.0)], true)));
+    let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30})), transform(json!({"scaleH": 200, "scaleV": 50}))];
+    let places = |symbol: &str| {
+        let n = instance_of(symbol, &effects);
+        let at = crate::rasterize_stage(&n).unwrap();
+        crate::art_stage_maps(Some(&d), &crate::staged(&n, &at), &n, &at).unwrap()
+    };
+    let (nested, flat) = (places("Outer"), places("Flat"));
+    assert_eq!(flat.len(), 1);
+    assert!(same_maps(&nested, &flat), "{nested:?}, not {flat:?}");
+    // The center of the triangle stays where the first effect turns it about its box.
+    let center = Point::new(74.0, 60.0);
+    assert!((flat[0] * center).distance(center) > 0.1, "the second effect takes the turned triangle: {flat:?}");
+}
+
+/// A symbol instance in perspective, one whose active fill or stroke has a Rasterize effect of its own,
+/// one with a color adjustment and one whose symbol the document does not have place no image.
+#[test]
+fn symbol_instances_drawn_through_other_art_place_no_image() {
+    let effects = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let (n, art) = instance(1, effects());
+    assert_eq!(instance_places(&n, &art).map(|maps| maps.len()), Some(1));
+    let row = |stroke| with_row(n.clone(), stroke, vec![fx(crate::RASTERIZE, json!({}))]);
+    let mut adjusted = n.clone();
+    adjusted.appearance.effects.insert(0, fx("adjust.hueSaturation", json!({"hue": 90})));
+    let mut missing = n.clone();
+    missing.kind = NodeKind::SymbolInstance { symbol: "Circle".into(), xf: Affine::IDENTITY };
+    let cases = [
+        ("in perspective", in_perspective(n.clone())),
+        ("a rasterized fill", row(false)),
+        ("a rasterized stroke", row(true)),
+        ("an adjustment", adjusted),
+        ("no symbol", missing),
+    ];
+    for (what, n) in cases {
+        assert_eq!(instance_places(&n, &art), None, "{what}");
+    }
+}
+
+/// The images that the art of a symbol instance places count those that Transform effects place of the
+/// instance: 4004 draws and nine images inside one another in all. Past either limit the first Transform
+/// effects in the art move the art of a later image, and as many of the last images as fit are placed.
+#[test]
+fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let pairs = |n: usize| -> Vec<Effect> {
+        std::iter::repeat_with(|| [rasterize(), transform(json!({"scaleH": 200, "scaleV": 200}))]).take(n).flatten().collect()
+    };
+    // The effects of the instance, those of the path in its art, and which of the latter place an image
+    // in the innermost image of the instance, or the end of those before the raster effects around it.
+    let cases = [
+        // 1001 × 4 = 4004 draws, and 1001 × 5.
+        (vec![rasterize(), copies(1000)], vec![rasterize(), copies(3)], Some(vec![1]), None),
+        (vec![rasterize(), copies(1000)], vec![rasterize(), copies(4)], None, None),
+        // The shadow draws each place once more.
+        (vec![rasterize(), copies(1000)], vec![rasterize(), copies(1), shadow(5.0, 5.0, 2.0)], None, Some(2)),
+        (vec![rasterize(), copies(1000)], vec![rasterize(), copies(2), shadow(5.0, 5.0, 2.0)], None, None),
+        (pairs(8), pairs(1), Some(vec![1]), None),
+        (pairs(9), pairs(1), None, None),
+        (pairs(8), pairs(2), Some(vec![3]), None),
+        // 20 × 20 × 2 × 20 = 16000 draws, and 400 of the last image alone, or 800 with a shadow around it.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19)], Some(vec![3]), None),
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19), shadow(5.0, 5.0, 2.0)], None, Some(4)),
+        // The last image alone is drawn 20 × 301 = 6020 times.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(300)], None, None),
+    ];
+    for (own, inside, at, end) in cases {
+        let what = format!("{} effects around {}, {end:?}", own.len(), inside.len());
+        let (mut n, _) = instance(1, own);
+        let art = square(2, inside);
+        assert!(crate::rasterize_stage(&art).is_some() || crate::raster::placed_image_end(&art).is_some(), "{what}: alone it places an image");
+        // The instance in its innermost image.
+        loop {
+            if let Some(at) = crate::rasterize_stage(&n) {
+                n = crate::staged(&n, &at);
+            } else if let Some(group) = crate::placed_image_group(&n) {
+                n = Node::clone(&group.children().unwrap()[0]);
+            } else {
+                break;
+            }
+        }
+        let shown = vectorcraft_doc::symbol_overrides::instance_art(&art, &n);
+        assert_eq!((crate::rasterize_stage(&shown), crate::raster::placed_image_end(&shown)), (at, end), "{what}");
+    }
+}
+
+/// In 20 places of a symbol instance, an object in its art, or a fill of that object, with two images in
+/// 20 places each keeps the last one. The first Transform effect copies the art of that image.
+#[test]
+fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
+    let pair = || [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 19}))];
+    let (outer, _) = instance(1, pair().to_vec());
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+    let in_stage = |art: &Node| vectorcraft_doc::symbol_overrides::instance_art(art, &stage);
+    let twice: Vec<Effect> = [pair(), pair()].concat();
+
+    let shown = in_stage(&square(2, twice.clone()));
+    assert_eq!(crate::rasterize_stage(&shown), Some(vec![3]));
+    let image = crate::staged(&shown, &[3]);
+    let marks = image.extras().image_marks.as_deref().expect("the images around it are counted");
+    // 20 places of the instance times 20 of the image.
+    assert_eq!((marks.draws, marks.images, marks.symbol_images, &marks.moves_art[..]), (400, 2, 1, &[1][..]));
+    assert_eq!(crate::rasterize_stage(&image), None);
+
+    let group = crate::item_image_group(&in_stage(&filled(vec![twice], vec![]))).expect("the last image of the fill fits");
+    let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
+    assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
+    assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
+/// own and those of a symbol instance that shows it, in the outlines of the type: 1001 × 4 draws fit and
+/// 1001 × 5 do not.
+#[test]
+fn images_in_an_outlined_inline_graphic_share_the_outer_image_limit() {
+    use vectorcraft_doc::{InlineArt, OpacityMask, TextObject, TextRun};
+
+    let placed = |copies: u32| vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+    let staged = |n: &Node| crate::staged(n, &crate::rasterize_stage(n).expect("the outer images fit on their own"));
+    let mut text = TextObject::point(Point::new(10.0, 60.0), "", Default::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Masked"), Default::default())];
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    let mut own = text.clone();
+    own.appearance.effects = placed(1000);
+    let (outer, _) = instance(1, placed(1000));
+    let in_instance = vectorcraft_doc::symbol_overrides::instance_art(&text, &staged(&outer));
+
+    for (what, shown, inner_copies, fits) in [
+        ("no images around the type", &text, 4, true),
+        ("the type's images", &staged(&own), 3, true),
+        ("the type's images", &staged(&own), 4, false),
+        ("the instance's images", &in_instance, 3, true),
+        ("the instance's images", &in_instance, 4, false),
+    ] {
+        let mut art = square(900, vec![]);
+        // An unlinked mask keeps the effects in it.
+        art.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(square(901, placed(inner_copies)), true) }));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        let outlines = crate::outline_text_with_graphics(&doc, shown).expect("the type draws its graphic");
+        let mut fit = vec![];
+        outlines.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                fit.push(crate::rasterize_stage(&mask.art).is_some());
+            }
+        });
+        assert_eq!(fit, [fits], "{what}, {} inner places", inner_copies + 1);
+    }
+}
+
+/// The images that the effects of a painted type frame, or of its fill, place in the art of a symbol
+/// instance count those of the instance: 1001 × 4 draws fit in the limit and 1001 × 5 do not.
+#[test]
+fn images_of_a_type_frame_share_the_outer_image_limit() {
+    use vectorcraft_doc::symbol_overrides::{counts_images, instance_art};
+    use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let (outer, _) = instance(1, vec![rasterize(), copies(1000)]);
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+    let places_image = |text: &Node| {
+        let frame = text.type_path_shape().expect("a painted frame");
+        crate::rasterize_stage(&frame).is_some() || crate::item_image_group(&frame).is_some()
+    };
+
+    for on_fill in [false, true] {
+        for (inner_copies, fits) in [(3, true), (4, false)] {
+            let what = format!("effects on the fill: {on_fill}, 1001 outer places times {} inner places", inner_copies + 1);
+            let effects = vec![rasterize(), copies(inner_copies)];
+            let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            if on_fill {
+                paint.fill_mut().unwrap().effects = effects;
+            } else {
+                paint.effects = effects;
+            }
+            let mut area = TextObject::point(Point::ZERO, "", CharStyle::default());
+            area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)) };
+            area.type_path_paint = Some(Box::new(paint));
+            let text = Node::new(NodeId(2), NodeKind::Text(Box::new(area)));
+            assert!(places_image(&text), "{what}: alone it places an image");
+            assert!(counts_images(&text, &stage), "{what}: the art is not shared");
+            assert_eq!(places_image(&instance_art(&text, &stage)), fits, "{what}");
+        }
+    }
+}
+
+/// Images from a nested instance's fill effects share the draw limit with the outer instance's images.
+#[test]
+fn images_from_a_nested_instances_fill_effects_share_the_outer_image_limit() {
+    use vectorcraft_doc::symbol_overrides::dynamic_art;
+
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let outer = instance_of("Outer", &[rasterize(), copies(1000)]);
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+
+    for (what, live_type) in [("path", false), ("point type", true)] {
+        if live_type && !fonts() {
+            eprintln!("skipped point type: built without the default font");
+            continue;
+        }
+        for (inner_copies, fits) in [(3, true), (4, false)] {
+            let (nested, square) = instance(2, vec![]);
+            let nested = with_row(nested, false, vec![rasterize(), copies(inner_copies)]);
+            let source = Arc::new(if live_type { type_node(900, vec![]) } else { square });
+            let outer_art = Arc::new(Node::group(NodeId(3), vec![Arc::new(nested)]));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: source.clone() });
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: outer_art.clone() });
+
+            let places_fill_image = |nested: &Node| {
+                let shown = dynamic_art(&source, nested);
+                let art = crate::outline_art(Some(&doc), nested, Some(&shown)).unwrap();
+                let mut first = None;
+                art.walk(&mut |n| {
+                    if first.is_none()
+                        && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+                        && n.appearance.items.iter().any(crate::paints)
+                    {
+                        first = Some(n);
+                    }
+                });
+                crate::item_image_group(first.expect("a painted path in the nested instance's art")).is_some()
+            };
+            let [alone] = &outer_art.children().unwrap()[..] else { panic!("one nested instance") };
+            assert!(places_fill_image(alone), "{what}: {} inner places fit on their own", inner_copies + 1);
+            let shown = dynamic_art(&outer_art, &stage);
+            let [nested] = &shown.children().unwrap()[..] else { panic!("one nested instance in the outer image") };
+            assert_eq!(places_fill_image(nested), fits, "{what}: 1001 outer places times {} inner places", inner_copies + 1);
+        }
+    }
+}
+
 /// A fill's own shadow in its moved image follows the Transform effects of the object that apply before
 /// the fill's effects, as it does on a fill without an image: at 200% its offset and blur double.
 #[test]

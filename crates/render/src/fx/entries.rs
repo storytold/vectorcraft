@@ -19,6 +19,8 @@ pub(super) struct Content<'a> {
     pub(super) node: &'a Node,
     /// The `Arc` holding `node`, when known: cached rasters keep it and match it by identity.
     pub(super) owner: Option<&'a Arc<Node>>,
+    /// The symbol instance's own object count for a repeated shadow or glow draw.
+    pub(super) instance: Option<u64>,
     /// First shadow-cache slot of these effects (`None`: don't cache).
     pub(super) cache: Option<usize>,
     /// Document-space bounds of the painted content.
@@ -381,7 +383,7 @@ pub(super) struct Shadow {
     /// rect it was made for, in this frame's device pixels ([`ViewCrop::served`]).
     pub(super) cropped: Option<Rect>,
     /// [`RasterCharge::left_out_at`] of its silhouette.
-    pub(super) left_out_at: Option<(u64, u64)>,
+    pub(super) left_out_at: Option<(u64, u64, u64)>,
 }
 
 impl ShadowEntry {

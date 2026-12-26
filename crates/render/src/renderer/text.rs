@@ -8,6 +8,7 @@ use crate::paint;
 use crate::text_geom::RunItems;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
+use vectorcraft_doc::symbol_overrides::inline_art_in_images;
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
@@ -36,8 +37,9 @@ impl Renderer {
 
     /// Draw the inline graphics of type `t` (laid out in `g`): each symbol's art through the
     /// normal node path, placed by the layout (inside the text's own transparency group, so its
-    /// opacity and blend mode apply). A missing symbol draws nothing.
-    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    /// opacity and blend mode apply). The images that the art places count those around the type `n`
+    /// ([`inline_art_in_images`]). A missing symbol draws nothing.
+    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &TextGeom) {
         if g.inlines.is_empty() && !t.runs.iter().any(|r| r.inline.is_some()) {
             return;
         }
@@ -54,7 +56,11 @@ impl Renderer {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
             let placement = f.doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let (node, kept) = self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None);
+            let (node, kept) = match inline_art_in_images(&sym.art, n) {
+                // The key of kept art does not tell the images around the type apart.
+                Some(counted) => (place(&counted, placement.xf, Some(placement.stroke_scale), None), false),
+                None => self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None),
+            };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
@@ -73,10 +79,13 @@ impl Renderer {
     /// placed again when the fonts or the hyphenation exceptions change.
     pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, stroke_scale: Option<f64>, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
-        // An instance with appearance changes of its own, or that scales the strokes in its art,
-        // isn't kept: the key doesn't tell them apart.
+        // An instance with appearance changes of its own, that scales the strokes in its art, or whose
+        // art counts the images around it, isn't kept: the key doesn't tell them apart.
         let overridden = inst.is_some_and(|i| {
-            !i.extras().symbol_overrides.is_empty() || i.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+            !i.extras().symbol_overrides.is_empty()
+                || i.extras().repeater_color.is_some()
+                || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+                || vectorcraft_doc::symbol_overrides::counts_images(art, i)
         });
         if !kept_kind || overridden || fx::has_object_fx(art) {
             return (place(art, xf, stroke_scale, inst), false);
@@ -123,7 +132,8 @@ impl Renderer {
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
             || inst.extras().repeater_color.is_some()
-            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst);
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst)
+            || vectorcraft_doc::symbol_overrides::counts_images(art, inst);
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
@@ -278,7 +288,7 @@ impl Renderer {
             for art in g.colours.iter() {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
-            self.draw_inlines(ctx, f, t, g);
+            self.draw_inlines(ctx, f, n, t, g);
             return;
         }
         let tb = t.xf.transform_rect_bbox(g.bounds);
@@ -409,7 +419,7 @@ impl Renderer {
             }
         }
         overprint(ctx, false);
-        self.draw_inlines(ctx, f, t, g);
+        self.draw_inlines(ctx, f, n, t, g);
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }

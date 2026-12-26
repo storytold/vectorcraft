@@ -19,6 +19,21 @@ use super::raster::{BandPixels, BandRecord, TileId};
 #[cfg(test)]
 mod tests;
 
+/// Frame charges for the current symbol instance's raster effects.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RepeatCharge {
+    /// The most nested objects drawn in one draw that shares the instance's frame charge.
+    pub(super) most: u64,
+    /// The frame charges for draws that do not fit in the repeat allowance.
+    pub(super) past_limit: u64,
+}
+
+impl RepeatCharge {
+    pub(super) fn max(self, other: Self) -> Self {
+        Self { most: self.most.max(other.most), past_limit: self.past_limit.max(other.past_limit) }
+    }
+}
+
 /// Symbol totals charged to a frame's allowances. Band pixels are charged as [`BandPixels`], which
 /// count each shared draw once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,11 +42,17 @@ pub(crate) struct WorkCounts {
     symbols: u64,
     /// [`Renderer::band_extra_symbol_nodes`].
     band_symbols: u64,
+    /// [`Renderer::repeat_symbol_nodes`].
+    repeat_symbols: u64,
 }
 
 impl WorkCounts {
     fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
-        Self { symbols: f(self.symbols, other.symbols), band_symbols: f(self.band_symbols, other.band_symbols) }
+        Self {
+            symbols: f(self.symbols, other.symbols),
+            band_symbols: f(self.band_symbols, other.band_symbols),
+            repeat_symbols: f(self.repeat_symbols, other.repeat_symbols),
+        }
     }
 
     fn plus(self, other: Self) -> Self {
@@ -52,7 +73,9 @@ impl WorkCounts {
 pub(crate) struct WorkAsked {
     /// The highest totals an admitted draw needed room for.
     most: WorkCounts,
-    /// Whether a symbol was left out for lack of room.
+    /// Whether a symbol was left out for lack of room, or a repeated draw was charged to the frame for
+    /// lack of room among the repeats ([`Renderer::hold_symbol_repeat`]): what the content draws and
+    /// charges then depends on the totals it starts from.
     left_out: bool,
 }
 
@@ -65,7 +88,7 @@ pub(super) struct RasterWork {
     spent: WorkCounts,
     /// The room past `start` that all of its admitted draws need.
     most: WorkCounts,
-    /// Whether it left out a symbol for lack of room.
+    /// [`WorkAsked::left_out`].
     left_out: bool,
 }
 
@@ -81,7 +104,7 @@ impl RasterWork {
         }
         // Content that asked nothing of an allowance draws whatever is left of it.
         let fits = |most: u64, now: u64| most == 0 || now.saturating_add(most) <= MAX_SYMBOL_NODES;
-        fits(self.most.symbols, now.symbols) && fits(self.most.band_symbols, now.band_symbols)
+        fits(self.most.symbols, now.symbols) && fits(self.most.band_symbols, now.band_symbols) && fits(self.most.repeat_symbols, now.repeat_symbols)
     }
 }
 
@@ -167,15 +190,17 @@ impl RasterCharge {
         bands
     }
 
-    /// The frame's symbol totals the content drew from when it left out a symbol for lack of room.
-    pub(super) fn left_out_at(&self) -> Option<(u64, u64)> {
-        self.work.left_out.then_some((self.work.start.symbols, self.work.start.band_symbols))
+    /// The frame's symbol totals the content drew from when it left out a symbol for lack of room, or
+    /// charged a repeated draw to the frame ([`WorkAsked::left_out`]).
+    pub(super) fn left_out_at(&self) -> Option<(u64, u64, u64)> {
+        let WorkCounts { symbols, band_symbols, repeat_symbols } = self.work.start;
+        self.work.left_out.then_some((symbols, band_symbols, repeat_symbols))
     }
 }
 
 /// A shadow or glow whose silhouette left out a symbol: its place among those made before the one
 /// it is drawn into, and [`RasterCharge::left_out_at`], which decide the symbols it shows.
-pub(super) type ShortShadow = (usize, (u64, u64));
+pub(super) type ShortShadow = (usize, (u64, u64, u64));
 
 /// Work being measured: the totals and the charged images it starts from, and what the content
 /// around it asked.
@@ -188,11 +213,32 @@ pub(super) struct Measure {
 
 impl Renderer {
     fn work_counts(&self) -> WorkCounts {
-        WorkCounts { symbols: self.symbol_nodes, band_symbols: self.band_extra_symbol_nodes }
+        WorkCounts { symbols: self.symbol_nodes, band_symbols: self.band_extra_symbol_nodes, repeat_symbols: self.repeat_symbol_nodes }
     }
 
     fn set_work_counts(&mut self, counts: WorkCounts) {
         (self.symbol_nodes, self.band_extra_symbol_nodes) = (counts.symbols, counts.band_symbols);
+        self.repeat_symbol_nodes = counts.repeat_symbols;
+    }
+
+    /// Whether a repeated draw fits in the repeat allowance or can charge the frame instead.
+    pub(super) fn has_room_for_symbol_repeat(&self, own: u64) -> bool {
+        self.repeat_symbol_nodes.saturating_add(own).saturating_add(self.repeat_charge.most) <= MAX_SYMBOL_NODES
+            || self.symbol_nodes.saturating_add(own) <= MAX_SYMBOL_NODES
+    }
+
+    /// Check room for the instance and its expected nested objects, and count the instance's own
+    /// objects now. The nested objects are counted as drawn. Return false if the draw needs to
+    /// charge the frame instead.
+    pub(super) fn hold_symbol_repeat(&mut self, own: u64, most: u64) -> bool {
+        let total = self.repeat_symbol_nodes.saturating_add(own).saturating_add(most);
+        if total > MAX_SYMBOL_NODES {
+            self.work_asked.left_out = true;
+            return false;
+        }
+        self.work_asked.most = self.work_asked.most.max(WorkCounts { repeat_symbols: total, ..Default::default() });
+        self.repeat_symbol_nodes = self.repeat_symbol_nodes.saturating_add(own);
+        true
     }
 
     /// Notes that symbol art was admitted with room for `most` objects past the frame's total,
