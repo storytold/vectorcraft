@@ -414,9 +414,16 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
 /// blends with.
 #[test]
 fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
-    for frame_effects in [vec![], vec![blur()]] {
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let translate = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    for (what, frame_effects) in [
+        ("plain frame", vec![]),
+        ("blurred frame", vec![blur()]),
+        ("offset frame", vec![offset]),
+        ("rasterized and moved frame", vec![rasterize, translate]),
+    ] {
         let mut d = Document::new(200.0, 200.0);
-        let what = format!("{} effects on the frame", frame_effects.len());
         let mut t = type_over_blue_frame(&mut d, frame_effects);
         t.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
         t.appearance.set_contents_at(1);
@@ -424,7 +431,7 @@ fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
         t.appearance.fill_mut().unwrap().effects = vec![Effect { params, ..shadow() }, blur()];
         add(&mut d, t);
 
-        assert_pdf_blends_with_blue_frame(&d, &what);
+        assert_pdf_blends_with_blue_frame(&d, what);
     }
 }
 
@@ -573,7 +580,7 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
             } else {
                 n.appearance.stroke_mut().unwrap().opacity = opacity;
             }
-            let warns = mode == "multiply" && (opacity < 1.0 || stop_opacity < 1.0);
+            let translucent = opacity < 1.0 || stop_opacity < 1.0;
             for (on_object, isolate, opaque_fill) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
                 let mut art = n.clone();
                 art.isolate = isolate;
@@ -590,9 +597,11 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
                 add(&mut d, if opaque_fill { two_rows } else { art });
 
                 let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+                // The object's glow also paints inside a stroke, where there is no paint.
+                let shows_behind = translucent || (on_object && !on_fill);
                 assert_eq!(
                     pdf.warnings.iter().any(|w| w == BLENDS_LOST),
-                    warns && !isolate && !opaque_fill,
+                    mode == "multiply" && shows_behind && !isolate && !opaque_fill,
                     "fill {on_fill}, opacity {opacity}, stop {stop_opacity}, mode {mode}, object {on_object}, isolate {isolate}, opaque {opaque_fill}"
                 );
                 d.remove(n.id).unwrap();

@@ -17,7 +17,6 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -1008,12 +1007,19 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
     loses_row_or_shadow_blend(n) || loses_inner_glow(n)
 }
 
+/// Does shadow or outer glow `fx` paint with a blend mode?
+fn blends_below(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::DropShadow { mode, opacity, .. } | RasterFx::OuterGlow { mode, opacity, .. } => *mode != BlendMode::Normal && *opacity > 0.0,
+        _ => false,
+    }
+}
+
 fn loses_row_or_shadow_blend(n: &Node) -> bool {
-    let blends = |fx: &RasterFx| fx.is_below() && fx.mode().is_some_and(|mode| mode != BlendMode::Normal);
-    let row_blends =
-        |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || effects::raster_effects(i.effects()).iter().any(blends));
+    let shadows = |effects: &[Effect]| effects::raster_effects(effects).iter().any(blends_below);
+    let row_blends = |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
     let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
-    !n.isolate && (effects::raster_effects(&n.appearance.effects).iter().any(blends) || rows())
+    !n.isolate && (shadows(&n.appearance.effects) || rows())
 }
 
 fn loses_inner_glow(n: &Node) -> bool {
@@ -1026,8 +1032,9 @@ fn loses_inner_glow(n: &Node) -> bool {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && effects::raster_effects(&n.appearance.effects).iter().any(blends)
     {
-        let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i));
-        return rows.next().is_some_and(translucent) && rows.all(translucent);
+        // An opaque fill covers all that the glow paints on, and a stroke does not.
+        let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
+        return rows.peek().is_some() && rows.all(|i| !i.is_fill() || translucent(i));
     }
     row_blends_reach_backdrop(n)
         && n.appearance
@@ -1048,8 +1055,7 @@ fn row_blends_reach_backdrop(n: &Node) -> bool {
 pub(crate) fn image_needs_frame(n: &Node) -> bool {
     let held = |i: &AppearanceItem| {
         let fx = effects::raster_effects(i.effects());
-        let blends = |fx: &RasterFx| fx.is_below() && fx.mode().is_some_and(|mode| mode != BlendMode::Normal);
-        effects::paints(i) && !fx.iter().all(RasterFx::is_below) && fx.iter().any(blends)
+        effects::paints(i) && !fx.iter().all(RasterFx::is_below) && fx.iter().any(blends_below)
     };
     effects::has_type_row_raster(n)
         && effects::has_painted_type_frame(n)
@@ -1490,6 +1496,11 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         }
         return Some(prepared);
     }
+    if n.visible && imaged(n, report.which) && image_needs_frame(n) {
+        let mut v = n.clone();
+        strip_raster(&mut v, false);
+        return staged_image(out, n, v, report);
+    }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
         && let Some(group) = effects::separate_type_path(out, n)
@@ -1599,10 +1610,12 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
-/// effects after those ([`effects::placed_image_group`])?
+/// effects after those ([`effects::placed_image_group`])? Type that becomes one image with its frame
+/// ([`image_needs_frame`]) does so before the geometry effects of the frame are applied.
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
+        || image_needs_frame(n)
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
@@ -1705,7 +1718,7 @@ pub fn flatten_pixel_effects(doc: &Document) -> Option<Document> {
 }
 
 /// The keys and pixels of generated images that lose a blend mode.
-pub(in crate::cmd) type BlendLosses = BTreeMap<String, Arc<Vec<u8>>>;
+pub(in crate::cmd) type BlendLosses = std::collections::BTreeMap<String, Arc<Vec<u8>>>;
 
 /// [`flatten_pixel_effects`] for SVG that has filters (`filters`) or not (SVG Tiny 1.2): without
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image. Reports whether an

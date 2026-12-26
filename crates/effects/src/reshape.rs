@@ -2711,7 +2711,8 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
         let paths = |rows: &[AppearanceItem]| -> Option<Vec<Arc<Node>>> {
             let mut pieces = vec![];
             for row in rows.iter().filter(|i| crate::paints(i)) {
-                pieces.extend(outlined_type_rows(n.id, std::slice::from_ref(row), &all, boundary, (layout.bounds, t.xf), &reserve).ok()?);
+                let row = std::slice::from_ref(row);
+                pieces.extend(outlined_type_rows(n.id, row, &all, boundary, (layout.bounds, t.xf), false, &reserve).ok()?);
             }
             Some(pieces)
         };
