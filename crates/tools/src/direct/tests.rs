@@ -434,6 +434,14 @@ fn a_press_beside_a_hidden_segment_needs_its_own_width() {
     }
 }
 
+/// The miter tip where a closed subpath of one curved segment closes takes a press for that segment, though
+/// the mask hides the whole curve.
+#[test]
+fn a_press_on_the_visible_tip_of_a_hidden_loop_takes_its_segment() {
+    let anchor = Anchor::with_handles(Point::new(510.0, 450.0), Point::new(560.0, 470.0), Point::new(560.0, 430.0));
+    assert_eq!(hidden_segment_taken(craft_geom::SubPath::new(vec![anchor], true), |_| {}), Some(0));
+}
+
 /// The part of a width profile taken for some segments of a subpath has the widths the whole profile has
 /// there, also with steps, a shifted start and a part that runs past the start of a closed subpath.
 #[test]

@@ -1639,8 +1639,11 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     let index = paths[..before].iter().map(|(_, path)| lines(&path.subpaths)).sum::<usize>() + lines(&pd.subpaths[..si]);
     let count = paths.iter().map(|(_, path)| lines(&path.subpaths)).sum();
     let closed = paths.iter().flat_map(|(_, path)| &path.subpaths).rfind(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed);
-    let anchors = (0..=len).map(|k| sp.anchors[(start + k) % sp.anchors.len()]).collect();
-    let own = PathData::single(craft_geom::SubPath::new(anchors, false)).to_bezpath();
+    // All of a closed subpath keeps the join where it closes.
+    let round = sp.closed && len == segments;
+    let own =
+        if round { sp.clone() } else { craft_geom::SubPath::new((0..=len).map(|k| sp.anchors[(start + k) % sp.anchors.len()]).collect(), false) };
+    let own = PathData::single(own).to_bezpath();
     // Where the part starts and ends along the subpath, as fractions of its length.
     let span = LazyCell::new(|| {
         let lengths: Vec<f64> = (0..segments).map(|k| segment_length(&PathSeg::Cubic(sp.segment(k)), NEAR)).collect();
@@ -1657,7 +1660,9 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     }
     painting.any(|s| {
         let mut alone = s.clone();
-        alone.profile = s.profile.as_ref().map(|profile| profile_of_part(s, profile, sp.closed, *span));
+        if !round {
+            alone.profile = s.profile.as_ref().map(|profile| profile_of_part(s, profile, sp.closed, *span));
+        }
         // The hit test takes the gaps between dashes for paint, and a dash can end anywhere along the part.
         // Only the projecting caps of the dashes make a difference, so without them the stroke is solid.
         if s.cap == LineCap::Butt || !s.dash.as_ref().is_some_and(Dash::is_dashed) {

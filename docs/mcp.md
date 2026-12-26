@@ -15223,6 +15223,7 @@ default except `fromCenter`, `roundSizes` and `tangentToStartPath`, which are of
   to that circle, and `dragThird` does not apply to it: switching `dragThird` keeps a placed center.
 - `tangentToStartPath` (Tangent to Start Path) on places the first point on the nearest editable path within picking
   tolerance and constrains the diameter to the normal there. The circle touches the path at that point, on either side.
+  The path is measured where the canvas draws it, on the parts that clipping masks show (all of it in Outline view).
   A start away from a path uses the usual Circle behavior. From Center retains its usual behavior because its first
   point is the center. Alt still rounds the diameter. The setting is taken when the first point is placed.
   A typed diameter keeps its size. The angle chooses the side of the normal; if it points along the path,
@@ -28039,7 +28040,8 @@ Tools:
   to its Shared Edges section and puts the keyboard focus on Diameter with its value selected;
   `addon.pathtools.sharedEdgeTool` does not move the focus to Diameter.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
-  not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
+  not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment,
+  measured where the canvas draws it, on the parts that clipping masks show (all of it in Outline view);
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
   touch points (`center`, `radii`) and its radius, or a note that there is none. A click there draws the
   circle that is tangent to the first segment at the point clicked and touches the second (its center on the first
