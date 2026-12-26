@@ -819,7 +819,9 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 
 /// Selects the stop at `index` of the active gradient, as it is on show, for the popover. A preview that shows a stop as
 /// selected ends first and keeps what it shows as its own undo step, so `index` stays that stop's index and the popover's
-/// edits build on the preview; a preview that a tool drag began or joined stays open for that drag and shows this stop.
+/// edits build on the preview. A preview that a tool drag began or joined stays open and shows this stop until the
+/// popover makes an edit, which keeps the preview and the edit as one undo step, as an edit in a panel field does. The
+/// drag's next preview would replace the edit if it stayed open past that.
 /// An error means the preview could not be kept, and the selected stop and the shown one stay as they were.
 fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
@@ -2853,7 +2855,7 @@ mod tests {
     }
 
     /// Opening the popover does not end a preview that a tool drag has joined: the drag keeps it, and the popover opens
-    /// on the stop it shows. An edit there goes to that stop and keeps the preview's move.
+    /// on the stop it shows. An edit there goes to that stop, and keeps the preview's move and itself as one undo step.
     #[test]
     fn opening_the_popover_leaves_a_preview_a_tool_drag_joined_open() {
         use vectorcraft_engine::ViewInfo;
@@ -2878,6 +2880,8 @@ mod tests {
         host::pump(&mut app, &ctx);
         let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#00ff00", 0.25, 80.0), ("#000000", 1.0, 100.0)];
         assert_eq!(listed(&app), listed_as(faded), "the moved green stop takes the opacity");
+        assert!(!app.session.in_interaction(), "the edit ends the preview, whose next change would replace it");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the move and the edit are one undo step");
     }
 
     /// The Color Picker opened from the popover starts at the color of the stop a preview moved, and its OK recolors
