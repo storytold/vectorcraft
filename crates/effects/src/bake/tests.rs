@@ -1887,6 +1887,17 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
         n.appearance = Appearance::basic(Paint::None, vectorcraft_doc::pattern::pattern_paint("Tile"), width).into();
         n
     };
+    let characters = |width: f64| {
+        let stroke = vectorcraft_doc::pattern::pattern_paint("Tile");
+        let style = CharStyle { stroke, stroke_width: width, ..Default::default() };
+        Node::new(NodeId(700), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 40.0), "A", style))))
+    };
+    let frame = |width: f64| {
+        let mut t = TextObject::point(Point::new(10.0, 40.0), "A", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, vectorcraft_doc::pattern::pattern_paint("Tile"), width)));
+        Node::new(NodeId(700), NodeKind::Text(Box::new(t)))
+    };
     let hidden_fill = |id: u64| {
         let mut n = patterned(id, "Tile");
         n.appearance.fill_mut().unwrap().visible = false;
@@ -1896,6 +1907,10 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     for (what, n, used) in [
         ("a stroke", stroked(700, 1.0), true),
         ("a stroke without a width", stroked(700, 0.0), false),
+        ("a stroke of characters", characters(1.0), true),
+        ("a stroke of characters without a width", characters(0.0), false),
+        ("a stroke of a type path", frame(1.0), true),
+        ("a stroke of a type path without a width", frame(0.0), false),
         ("a hidden fill", hidden_fill(700), false),
         ("a hidden fill in a blend", blend(hidden_fill(701), patterned(702, "None")), true),
         ("a Repeater's copies", repeater(patterned(701, "Tile"), patterned(702, "None"), false), true),

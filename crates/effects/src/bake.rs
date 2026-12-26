@@ -1373,10 +1373,16 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         let in_blend = hidden == Hidden::InBlend;
         let members = if shows_hidden_members(n, in_blend) { Hidden::InBlend } else { Hidden::LeftOut };
         // Hidden fills and strokes and strokes without a width are not written, except that the steps
-        // of a blend can show them. The object's own fills and strokes come first in `node_paints`.
-        let items = &n.appearance.items;
-        let written = |i: usize| in_blend || members == Hidden::InBlend || items.get(i).is_none_or(paints);
-        let own = node_paints(n).enumerate().filter(|(i, _)| written(*i)).map(|(_, paint)| paint);
+        // of a blend can show them. In the order of `node_paints`: the object's own, those of the
+        // characters and those of a type path.
+        let any = in_blend || members == Hidden::InBlend;
+        let (runs, type_path) = match &n.kind {
+            NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+            _ => (&[][..], &[][..]),
+        };
+        let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
+        let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
+        let own = node_paints(n).zip(written).filter(|(_, written)| any || *written).map(|(paint, _)| paint);
         for paint in own.chain(override_paints(n)) {
             if let Paint::Pattern { pattern, .. } = paint {
                 drawn(&mut stack, true, pattern.as_str(), at.deeper(1));
