@@ -579,12 +579,13 @@ fn tool_of(e: &HelpEntry) -> Option<&str> {
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
-/// command, the one its result id stands for ([`crate::keymap::command_of`]); the runner runs a
-/// command with no params as its menu item does. An entry is found by its label, its English name,
-/// its menu path, its id (and the id of the engine command a UI command wraps) and its
-/// description, and shows its home ([`home_text`]) in place of its path. The homes name places in
+/// command, the one its result id stands for ([`crate::keymap::command_of`]) or the one that opens a
+/// setting's window; the runner runs a command with no params as its menu item does. An entry
+/// is found by its label, its English name, its menu path, its id (and the id of the engine command a
+/// UI command wraps) and its description, and shows its home ([`home_text`]) in place of its path. The homes name places in
 /// the menu bar as it is shown now. The Preferences pages follow the commands, and the settings
-/// inside windows ([`settings`]) follow the pages while the preference that lists them is on.
+/// inside windows ([`settings`]) follow the pages while the preference that lists them is on; while it
+/// is off, only the preferences that a tool's options hold do ([`settings::tool_preferences`]).
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     entries_with(app, lang, app.session.prefs.search_finds_settings)
 }
@@ -653,10 +654,8 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
         if words.is_empty() { entry } else { entry.with_words(words) }
     });
     let mut entries: Vec<HelpEntry> = commands.into_iter().chain(pages).collect();
-    if every {
-        let settings = settings::entries(app, lang, &entries);
-        entries.extend(settings);
-    }
+    let settings = if every { settings::entries(app, lang, &entries) } else { settings::tool_preferences(lang, &entries) };
+    entries.extend(settings);
     entries
 }
 
@@ -1025,7 +1024,8 @@ pub(crate) fn record_pick(app: &mut VectorcraftApp, command: &CommandRef) {
 /// Why a palette pick of `command` runs nothing now, as the status line says it, or `None` while it
 /// can run: a panel can't be shown in Presentation Mode, and any other result's menu item is dimmed
 /// (an effect's or a filter's while nothing is selected), with the engine's reason when it gives one.
-/// A tool can always be chosen; a choice that fails says so itself.
+/// The Width tool's option needs the Control bar ([`crate::toolbar::width_options_off`]). A tool can
+/// always be chosen; a choice that fails says so itself.
 pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<String> {
     let id = command.id.as_str();
     if id.starts_with("tool:") {
@@ -1033,6 +1033,9 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
     }
     if id == "window.panel" {
         return (app.ui.screen_mode >= 3).then(|| "panels can't be shown in Presentation Mode".to_string());
+    }
+    if id == "tool.options" && command.params["tool"] == crate::toolbar::WIDTH {
+        return crate::toolbar::width_options_off(app).map(str::to_string);
     }
     let why = match crate::menus::why_off(app, id)? {
         Some(why) => Some(why),
@@ -1834,6 +1837,8 @@ mod tests {
         for e in &entries {
             if let Some(page) = id_of(e).strip_prefix("preferences:") {
                 assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else if id_of(e) == "tool:width#Start Arrow" {
+                assert_eq!(e.command(), &CommandRef::with_params("tool.options", json!({"tool": "width"})));
             } else {
                 assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
             }

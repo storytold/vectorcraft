@@ -153,6 +153,38 @@ fn an_external_reset_keeps_rows_edited_in_preferences() {
     assert_eq!(a.ui.view.smart_guides, smart);
 }
 
+/// A switch outside the window that sets a preference: the open window shows the value and does not write it back, and a
+/// row changed in the window keeps its change.
+#[test]
+fn an_open_window_shows_a_switch_set_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(a.ui.engine_prefs["interpolateControlPoints"], json!(true), "with the preferences it saves");
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("interpolateControlPoints"), "OK has nothing to write");
+
+    set_field(&mut a, "interpolateControlPoints", json!(false)).unwrap();
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(false), "the row changed in the window stays");
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.interpolate_control_points);
+}
+
+/// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
+/// it back.
+#[test]
+fn an_open_window_shows_a_point_option_turned_on_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    a.take_prefs_changed();
+    a.run("pointOptions.doubleClickAddsAnchors", json!({})).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(field(&a, "doubleClickAddsAnchorPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("doubleClickAddsAnchorPoints"), "OK has nothing to write");
+}
+
 #[test]
 fn an_external_editor_reset_requests_a_settings_save() {
     let mut a = app();
@@ -3638,6 +3670,77 @@ fn an_options_dialog_clears_a_pending_reset_for_a_field_already_set() {
     let prefs = a.session.prefs.to_json();
     assert_eq!(prefs["pixelSnap"]["drawing"], false, "the accepted value survives the reset");
     assert_eq!(prefs["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"], "the other field still resets");
+}
+
+/// The start arrow's switch is in the Control bar. A search of the window finds it there: the button of its row selects
+/// the Width tool, shows the bar and closes the window. While the window holds a change to apply, the button is disabled
+/// and its help says what to do first; Apply enables it.
+#[test]
+fn a_search_leads_to_the_start_arrow_switch_in_the_control_bar() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for changed in [false, true] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        a.ui.control_bar = false;
+        a.ui.control_bar_hidden_groups = ["toolOptions".to_string()].into();
+        let tool = a.session.tool_id().to_string();
+        let other = !a.session.prefs.select_newly_drawn_objects;
+        open(&mut a, Some("Selection & Anchor Display"));
+        if changed {
+            set_field(&mut a, "selectNewlyDrawnObjects", json!(other)).unwrap();
+        }
+        assert!(named(&settled_tree(&mut a), "Show in the Control Bar", Role::Button).is_empty(), "the page has no row for it before a search");
+        set_field(&mut a, "__search", json!("start arrow")).unwrap();
+        let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+        let state = |a: &mut VectorcraftApp| {
+            let tree = settled_tree(a);
+            let disabled = tree.nodes.iter().any(|(id, node)| *id == button && node.is_disabled());
+            let says = |node: &egui::accesskit::Node| {
+                [node.label(), node.value(), node.description()].into_iter().flatten().any(|t| t.contains("choose Apply"))
+            };
+            (disabled, tree.nodes.iter().any(|(_, node)| says(node)))
+        };
+        assert_eq!(state(&mut a), (changed, changed), "the button is disabled, with the next step in its help, only while a change waits");
+        if changed {
+            act(&mut a, button, egui::accesskit::Action::Click);
+            app_tree(&mut a, vec![]);
+            assert_eq!((a.session.tool_id(), a.ui.control_bar, is_open(&a)), (tool.as_str(), false, true), "nothing changes behind the window");
+            let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+            act(&mut a, apply, egui::accesskit::Action::Click);
+            assert_eq!(state(&mut a), (false, false), "Apply leaves nothing to apply");
+            assert_eq!(a.session.prefs.select_newly_drawn_objects, other);
+        }
+        act(&mut a, button, egui::accesskit::Action::Click);
+        app_tree(&mut a, vec![]);
+        assert_eq!(a.session.tool_id(), "width", "{}", a.ui.status);
+        assert!(a.ui.control_bar);
+        assert!(!is_open(&a), "the window closes on the way there");
+        assert!(names(&settled_tree(&mut a)).iter().any(|name| name == "Start Arrow"), "the bar shows the switch");
+    }
+}
+
+/// Translators get the help of a setting that is in the Control bar from the scan of the sources.
+#[test]
+fn the_help_of_a_setting_elsewhere_is_listed_for_translation() {
+    let literals = crate::i18n::tests::tl_literals();
+    let help = model::ELSEWHERE.iter().flat_map(|elsewhere| [elsewhere.place, elsewhere.off, elsewhere.unapplied]);
+    let missing: Vec<&str> = help.filter(|text| !literals.contains(*text)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// With no document, the Control bar can't show the switch: the search still finds it, and its button is disabled.
+#[test]
+fn the_start_arrow_button_is_disabled_with_no_document() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    settled_tree(&mut a);
+    set_field(&mut a, "__search", json!("start arrow")).unwrap();
+    let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+    let tree = settled_tree(&mut a);
+    assert!(tree.nodes.iter().any(|(id, node)| *id == button && node.is_disabled()));
 }
 
 /// OK in an options dialog with the values it opened with runs nothing; OK with a changed value runs its command once.

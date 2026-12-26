@@ -1,6 +1,7 @@
 //! The palette's results for the settings inside windows: one per setting that the tables here and the row builders of
 //! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that window. The palette lists them while
-//! Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on.
+//! Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on, and the settings of
+//! [`TOOL_PREFERENCES`] while it is off too.
 //!
 //! The results do not follow the selection, as the palette's other results do not: a window that shows a setting only
 //! for some selections, such as Repeat Options' Grid Type for a grid repeat, has a result for it at any time.
@@ -1234,15 +1235,38 @@ const KEYED: &[(&str, &[&str])] = &[
     ("object.path.offsetPath", &["offset", "joins", "miterLimit"]),
 ];
 
-/// The labels of the tool options dialogs' settings, as the dialogs write them: (tool id, labels). Their results open
-/// the dialog as a double-click on the tool does ([`opening`]).
-const TOOL_OPTIONS: &[(&str, &[&str])] = &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"])];
+/// The labels of the tools' options, as their dialogs write them or, for the Width tool, as its Control bar switch is
+/// named: (tool id, labels). Their results show the options as a double-click on the tool does ([`opening`]).
+const TOOL_OPTIONS: &[(&str, &[&str])] =
+    &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]), ("width", &["Start Arrow"])];
+
+/// The tools' options that are preferences and have no row in the Preferences window: (tool id, label in
+/// [`TOOL_OPTIONS`], key). Each has a result while settings are not listed too ([`tool_preferences`]).
+const TOOL_PREFERENCES: &[(&str, &str, &str)] = &[("width", "Start Arrow", "widthToolStartArrow")];
 
 /// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
 pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {
     let tool = id.strip_prefix("tool:");
     let labels = TOOL_OPTIONS.iter().filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter());
     labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
+}
+
+/// The names, in English and in `lang`, of the preference that the setting with result `id` turns on and off
+/// ([`TOOL_PREFERENCES`]), one per line: a search for the preference finds the setting by them.
+fn preference_names(id: &str, lang: Lang) -> Option<String> {
+    let (.., key) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}"))?;
+    let (english, shown) = in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label);
+    Some(format!("{english}\n{shown}"))
+}
+
+/// The results in `lang` of [`TOOL_PREFERENCES`], which the palette lists while the other settings are not listed:
+/// each shows its control, as its result in [`entries`] does. `windows` are the palette's other results.
+pub(super) fn tool_preferences(lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEntry> {
+    let mut found = Settings::new(lang, windows);
+    for (tool, label, _) in TOOL_PREFERENCES {
+        found.add_tool(tool, &[*label]);
+    }
+    found.finish()
 }
 
 /// The settings' results in `lang` for the windows `windows` open (the palette's other results): Preferences pages, then
@@ -1292,9 +1316,7 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         found.add(command, Some(heading), DIALOG_ORDER, names);
     }
     for (tool, labels) in TOOL_OPTIONS {
-        let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
-        let names = labels.iter().map(|label| in_both(lang, label));
-        found.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+        found.add_tool(tool, labels);
     }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {
@@ -1464,6 +1486,14 @@ impl<'a> Settings<'a> {
         }
     }
 
+    /// Adds each of `labels` as a setting of the options of `tool` ([`TOOL_OPTIONS`]).
+    fn add_tool(&mut self, tool: &str, labels: &[&'static str]) {
+        let lang = self.lang;
+        let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
+        let names = labels.iter().copied().map(|label| in_both(lang, label));
+        self.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+    }
+
     /// The results of the settings found. Where two windows would give results the same label, as Object › Rasterize and
     /// Effect › Rasterize do, both name their window with its menu path.
     fn finish(self) -> Vec<HelpEntry> {
@@ -1489,7 +1519,11 @@ impl<'a> Settings<'a> {
                 };
                 // Sharing the window's command lets recents resolve to the window's own entry.
                 let command = opening(entry.target, opens.command());
+                let words = preference_names(&entry.id, self.lang);
                 let mut result = HelpEntry::new(command, shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
+                if let Some(words) = words {
+                    result = result.with_words(words);
+                }
                 if let Some(home) = opens.home() {
                     result = result.with_home(home.clone());
                 }

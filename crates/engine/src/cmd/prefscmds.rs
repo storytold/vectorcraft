@@ -266,7 +266,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
-    p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
+    p!(
+        at "Control bar with the Width tool: Start Arrow",
+        "widthToolStartArrow",
+        "Selection & Anchor Display",
+        "Selection",
+        "Show a Start Arrow with the Width Tool",
+        bool
+    ),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),

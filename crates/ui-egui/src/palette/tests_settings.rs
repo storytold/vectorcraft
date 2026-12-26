@@ -38,9 +38,10 @@ fn pick(app: &mut VectorcraftApp, built: &Built, id: &str) {
 }
 
 #[test]
-fn settings_are_no_results_until_the_preference_is_on() {
+fn only_start_arrow_is_a_result_until_settings_are_listed() {
     let built = built_for(&app_on(Session::new()));
-    assert!(!built.entries.iter().any(|e| is_setting(id_of(e))), "no setting is listed");
+    let settings: Vec<&str> = built.entries.iter().map(id_of).filter(|id| is_setting(id)).collect();
+    assert_eq!(settings, ["tool:width#Start Arrow"], "only the preference with no row in the Preferences window is listed");
     assert!(!built.entries.iter().any(|e| id_of(e) == "preferences:General"), "General is no result");
     assert!(built.entries.iter().any(|e| id_of(e) == "preferences:Units"), "the drawing pages stay listed");
 }
@@ -147,6 +148,44 @@ fn a_tools_option_opens_the_tools_options() {
     crate::custom_toolbars::find_mut(&mut app.ui, "Checks").unwrap().slots = vec![vec!["measureInspect".into()]];
     let after = homes(&mut app);
     assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
+}
+
+/// The Width tool's setting is a switch in the Control bar: its result selects the tool and shows the bar and its Tool
+/// Options group, whether the other settings are listed or not.
+#[test]
+fn the_width_tools_setting_leads_to_the_control_bar() {
+    let id = "tool:width#Start Arrow";
+    for listed in [false, true] {
+        let mut app = listing();
+        app.run("prefs.set", json!({"key": "searchFindsSettings", "value": listed})).unwrap();
+        app.ui.control_bar = false;
+        app.ui.control_bar_hidden_groups = ["toolOptions".to_string()].into();
+        let built = built_for(&app);
+        assert_eq!(label(&built, id), "Start Arrow, in Width Tool Options");
+        assert!(ranked(&built, "start arrow").iter().any(|found| found == id), "listed: {listed}");
+        let found = ranked(&built, "show a start arrow with the width tool");
+        assert!(found.iter().any(|found| found == id), "the preference's own name finds it, listed: {listed}: {found:?}");
+        pick(&mut app, &built, id);
+        assert_eq!(app.session.tool_id(), "width", "{}", app.ui.status);
+        assert!(app.ui.control_bar, "listed: {listed}");
+        assert!(!app.ui.control_bar_hidden_groups.contains("toolOptions"), "listed: {listed}");
+    }
+}
+
+/// Where the Control bar can't show the Width tool's switch, a pick of its result says why, keeps the tool in use and is
+/// not counted.
+#[test]
+fn the_width_tools_setting_is_refused_where_the_bar_cannot_show_it() {
+    let mut presenting = listing();
+    presenting.ui.screen_mode = 3;
+    for (mut app, why) in [(app_on(Session::new()), "no document"), (presenting, "Presentation Mode")] {
+        let tool = app.session.tool_id().to_string();
+        let built = built_for(&app);
+        pick(&mut app, &built, "tool:width#Start Arrow");
+        assert!(app.ui.status.contains(why), "{}", app.ui.status);
+        assert_eq!(app.session.tool_id(), tool);
+        assert!(app.ui.command_uses.is_empty(), "{why}: a refused pick is not counted");
+    }
 }
 
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings

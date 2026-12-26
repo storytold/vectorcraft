@@ -2080,6 +2080,248 @@ fn control_shown(app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1600.0, 300.0), super::control_bar)
 }
 
+/// Clicks the switch `name` on and off again: each click sets the preference that `value` reads and asks the host to
+/// save it, and the switch shows it.
+fn switches_its_preference(bar: &mut Shown, name: &str, value: fn(&vectorcraft_engine::Prefs) -> bool) {
+    bar.app().take_prefs_changed();
+    for want in [true, false] {
+        bar.click(name).settle();
+        assert_eq!(value(&bar.app().session.prefs), want, "a click on {name} sets the preference");
+        assert!(bar.app().take_prefs_changed(), "a click on {name} asks the host to save the preferences");
+        let target = bar.named(name);
+        assert_eq!(bar.checked(&target), want, "{name} shows the preference");
+    }
+}
+
+/// While the Width tool is active, the Control bar has the switch of the start arrow preference; with another tool it
+/// does not.
+#[test]
+fn the_width_tools_start_arrow_switch_sets_its_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find(name).is_none(), "the Selection tool has no start arrow");
+    bar.app().select_tool("width");
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
+/// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
+/// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
+#[test]
+fn the_interpolate_switch_shows_with_selected_anchor_points() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Interpolate Control Points When Moving Anchors";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.settle();
+    assert!(bar.find("Convert Selected Anchor Points to Corner").is_some(), "the whole path shows the convert buttons");
+    assert!(bar.find(name).is_none(), "the whole path has no switch");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    switches_its_preference(&mut bar, name, |prefs| prefs.interpolate_control_points);
+
+    let seen = control_bar_widths(&mut bar, &[name, "Remove Anchor Points"]);
+    assert!(seen.iter().all(|shown| !shown[0] || shown[1]), "the switch leaves before the anchor buttons");
+    assert!(seen.iter().any(|shown| shown[1] && !shown[0]), "some width shows the anchor buttons without the switch");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
+#[test]
+fn the_control_slot_follows_the_interpolate_preference() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let before = super::control_version(&app, &ctx).expect("the slot has a version");
+    assert_eq!(super::control_version(&app, &ctx), Some(before));
+    app.run("prefs.set", json!({"key": "interpolateControlPoints", "value": true})).unwrap();
+    assert_ne!(super::control_version(&app, &ctx), Some(before));
+}
+
+/// The Control bar over a new document with one open path and the Direct Selection tool, in a window with room for a
+/// menu, and the path's id. Nothing is selected.
+fn direct_selection_bar() -> (Shown, serde_json::Value) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 500.0)).settle();
+    (bar, id)
+}
+
+/// Each row of the Point Options menu turns its preference the other way, which `prefs.get` and the saved preferences
+/// then hold, and shows it when the menu opens again. The other three stay as they were.
+#[test]
+fn the_point_options_menu_sets_each_preference() {
+    let (mut bar, _) = direct_selection_bar();
+    let rows = [
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
+        ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
+        ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
+    ];
+    let values = |bar: &Shown| rows.map(|(_, key, _)| bar.app().run("prefs.get", json!({ "key": key })).unwrap());
+    for (i, (label, key, want)) in rows.into_iter().enumerate() {
+        let mut expected = values(&bar);
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), !want, "{label} before the click");
+        bar.click_on(&row).settle();
+        expected[i] = json!(want);
+        assert_eq!(values(&bar), expected, "{label} changes its own preference");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(want), "{label} is saved");
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), want, "{label} after the click");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Point Options menu shows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_point_options_menu_follows_the_preferences() {
+    let (mut bar, _) = direct_selection_bar();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.settle().click("Point Options").settle();
+    for (label, on) in [
+        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Double-Click Adds Anchor Points", false),
+        ("Keep Handle Angles When Reshaping Segments", true),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Point Options menu shows only with the Direct Selection tool, a document open and the bar's Tool Options on, with
+/// or without the anchor buttons beside it.
+#[test]
+fn the_point_options_menu_shows_only_with_direct_selection() {
+    let (mut bar, id) = direct_selection_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Point Options").is_some();
+    assert!(shows(&mut bar), "nothing is selected");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert!(shows(&mut bar), "an anchor point is selected");
+    assert!(bar.find("Remove Anchor Points").is_some());
+    for tool in ["selection", "groupSelection", "anchorPoint", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("directSelection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    for (group, menu) in [("anchors", true), ("toolOptions", false)] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+        assert_eq!(shows(&mut bar), menu, "{group} is off");
+        bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
+        assert!(shows(&mut bar), "{group} is on again");
+    }
+    bar.app().run("file.close", json!({"force": true})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With an anchor point selected, a narrow bar leaves Snapping out before the Point Options menu, and the menu before the
+/// Interpolate switch and the anchor buttons.
+#[test]
+fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate() {
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let names = ["Point Options", "Snapping", "Interpolate Control Points When Moving Anchors", "Remove Anchor Points"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|shown| shown.iter().all(|shows| *shows)), "a wide bar shows them all");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the menu without Snapping");
+    assert!(seen.iter().all(|shown| !shown[1] || shown[0]), "Snapping leaves before the menu");
+    assert!(seen.iter().any(|shown| !shown[0] && shown[2] && shown[3]), "some width shows the anchor controls without the menu");
+    assert!(seen.iter().all(|shown| !shown[0] || shown[2] && shown[3]), "the menu leaves before the anchor controls");
+}
+
+/// Once its label has left the bar, the Interpolate switch stands as far from the last anchor button as the anchor buttons
+/// stand from each other. The Point Options menu stands farther from the button before it, whether anchor points or a
+/// whole path are selected.
+#[test]
+fn the_interpolate_switch_and_the_point_options_menu_keep_clear_of_the_anchor_buttons() {
+    /// The distance from the end of the control named `before` to the start of the one named `after`, when both show.
+    fn between(bar: &Shown, before: &str, after: &str) -> Option<f32> {
+        Some(bar.find(after)?.rect.left() - bar.find(before)?.rect.right())
+    }
+    let (join, cut) = ("Connect Selected End Points", "Cut Path at Selected Anchor Points");
+    let (switch, menu) = ("Interpolate Control Points When Moving Anchors", "Point Options");
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    let gap = between(&bar, join, cut).expect("the anchor buttons show");
+    assert!(gap > 0.0, "the anchor buttons stand apart");
+    let labeled = between(&bar, cut, switch).expect("a wide bar shows the switch");
+    let mut least = labeled;
+    for width in (8..=24).rev().map(|hundreds| hundreds as f32 * 100.0) {
+        bar.room(egui::vec2(width, 500.0)).settle();
+        least = between(&bar, cut, switch).map_or(least, |distance| least.min(distance));
+        if let Some(distance) = between(&bar, switch, menu) {
+            assert!(distance > gap, "at {width} the menu is {distance} from the switch, the anchor buttons {gap} apart");
+        }
+    }
+    assert!(least < labeled, "some width shows the switch without its label");
+    assert!((least - gap).abs() < 0.5, "the switch is {least} from the anchor buttons, which are {gap} apart");
+
+    bar.room(egui::vec2(2400.0, 500.0));
+    bar.app().run("select.set", json!({"ids": [id]})).unwrap();
+    bar.settle();
+    assert!(bar.find(cut).is_none(), "a whole path has only the Convert buttons");
+    let distance = between(&bar, "Convert Selected Anchor Points to Smooth", menu).expect("the menu shows after the Convert buttons");
+    assert!(distance > gap, "the menu is {distance} from the Convert buttons");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
+/// the Tool Icons style of its button.
+#[test]
+fn the_control_slot_follows_the_point_options() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for (key, value) in [
+        ("showHandlesMultipleAnchors", json!(false)),
+        ("deleteKeepsPathsJoined", json!(true)),
+        ("doubleClickAddsAnchorPoints", json!(true)),
+        ("reshapeKeepsHandleAngles", json!(true)),
+        ("uiToolIcons", json!("current")),
+    ] {
+        let before = super::control_version(&app, &ctx).expect("the slot has a version");
+        assert_eq!(super::control_version(&app, &ctx), Some(before), "nothing changed before {key}");
+        app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        assert_ne!(super::control_version(&app, &ctx), Some(before), "{key}");
+    }
+}
+
 /// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
 /// it, and a second click turns it off and unchecks it.
 #[test]
