@@ -438,7 +438,7 @@ fn an_isolating_overprinting_object_opens_no_group_without_overprint_or_in_pdf_1
 /// mode and no paint, one whose stroke has a blend mode and no width, one whose second fill has a blend
 /// mode at opacity 0, one whose second fill is a pattern at opacity 0 with a tile that overprints, and
 /// a symbol instance, also with a fill in a blend mode, on it or on an instance in its art, which only
-/// stains the symbol's art.
+/// stains the symbol's art. The file has as many isolated groups as without the setting.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
@@ -491,9 +491,15 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             }
             _ => {}
         }
-        add(&mut d, n);
-        let t = text(&d);
-        assert!(!t.contains("/Itrue"), "{case}: {t}");
+        // The tiles of a see-through tiling pattern are in a group of their own in the pattern's cell,
+        // whether the object isolates blending or not.
+        let in_cell = usize::from(case == "pattern at opacity 0");
+        for isolate in [false, true] {
+            let mut d = d.clone();
+            add(&mut d, Node { isolate, ..n.clone() });
+            let t = text(&d);
+            assert_eq!(t.matches("/Itrue").count(), in_cell, "{case}, isolate {isolate}: {t}");
+        }
     }
 }
 
