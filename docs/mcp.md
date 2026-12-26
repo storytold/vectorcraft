@@ -26899,6 +26899,11 @@ grid already, the command records no undo step. Objects that a perspective move 
 the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
 corner within a quarter cell of a gridline moves onto it.
 
+An edit that would take part of an object past the plane's horizon fails with an error and leaves the document as it
+is. Images, placed documents, gradient meshes, envelopes, repeats and Intertwine groups move as a whole, so all four
+corners of their box have to stay in front of the horizon, both as the edit maps them and as they lie once the object
+has moved. Such an edit can be refused although a path in the same place could make it. This is VectorCraft's own rule.
+
 ## Perspective Selection
 
 Objects in perspective keep their attachment themselves (`perspective` on the object: `plane` and `depth`, the

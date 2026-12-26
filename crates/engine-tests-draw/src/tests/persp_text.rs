@@ -1910,6 +1910,46 @@ fn moving_the_art_of_an_instance_past_the_horizon_is_refused() {
     assert_eq!((node(&s, id), undo_len(&s)), (before, steps));
 }
 
+/// A wide image is moved as a whole by the derivative of the move at its center. A move that takes its
+/// right edge past the plane's vanishing point that way is refused, although a path in the same place
+/// makes the move. The image and the undo history stay as they are.
+#[test]
+fn moving_an_image_whose_moved_box_would_cross_the_horizon_is_refused() {
+    let mut s = art_session();
+    // The right edge is 10 pt before the vanishing point at x = 784.
+    let place = Rect::new(104.0, 360.0, 774.0, 400.0);
+    let image = vectorcraft_doc::ImageObject {
+        key: "wide".into(),
+        width: 670,
+        height: 40,
+        xf: craft_geom::Affine::translate((place.x0, place.y0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let [path, image] = [None, Some(image)].map(|image| {
+        insert(&mut s, |d| {
+            let mut n = match image {
+                Some(image) => vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
+                None => box_path(d, place),
+            };
+            persp::set_attachment(&mut n, Plane::Right, 0.0);
+            n
+        })
+    });
+    assert!((grid(&s).vp_right - 784.0).abs() < 1e-6);
+    assert_same_box(plane_box(&s, image), plane_box(&s, path), "before the move");
+    let toward_the_viewer = |id: NodeId| json!({"ids": [id.0], "from": [584, 380], "to": [551, 380], "snap": false});
+    s.execute("perspective.move", &toward_the_viewer(path)).unwrap();
+    let (before, steps) = (node(&s, image), undo_len(&s));
+    let e = s.execute("perspective.move", &toward_the_viewer(image)).unwrap_err();
+    assert!(e.to_string().contains("would cross the horizon"), "{e}");
+    assert_eq!((node(&s, image), undo_len(&s)), (before, steps));
+    // A shorter move keeps the whole box in front of the viewer, and the plane can measure it.
+    s.execute("perspective.move", &json!({"ids": [image.0], "from": [584, 380], "to": [583, 380], "snap": false})).unwrap();
+    assert!(grid(&s).plane_bounds(&s.doc().unwrap().doc, &[image]).is_some());
+}
+
 /// An instance on a plane whose projection puts part of its art behind the viewer can still be moved
 /// there, released and attached again.
 #[test]

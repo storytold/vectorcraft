@@ -274,10 +274,11 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
 /// beyond the horizon has no place on the plane, drawn or not. The spine of a blend with a single key
 /// object is left out, because it places no steps. The objects it moves as a whole count by what they
-/// draw: a symbol instance by the corners of the box of its art
+/// draw: a symbol instance or type by the corners of the box of its art as projected
 /// ([`Node::projected_corners`]), or of its [`Node::geometric_bounds`] when its projection puts part of
-/// that box behind the viewer, and other objects by the four corners of [`bounds_in_perspective`]. What
-/// an envelope, a repeat or an Intertwine group is made from is left out.
+/// that box behind the viewer, and other objects by the four corners of [`bounds_in_perspective`]. Type
+/// that Edit Text shows flat counts by the projection it keeps. What an envelope, a repeat or an
+/// Intertwine group is made from is left out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
     if let Some((spine, _)) = blend_spine(n) {
         collect_path(&spine, out);
@@ -292,7 +293,15 @@ pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>
                 collect_points_with(c, symbols, out);
             }
         }
-        NodeKind::SymbolInstance { .. } => match n.projected_corners(symbols) {
+        // Edit Text shows type flat, and its projection still maps with the plane.
+        NodeKind::Text(_) if n.extras().perspective.as_deref().is_some_and(|p| p.editing) => {
+            let mut shown = n.clone();
+            if let Some(p) = shown.extras_mut().perspective.as_deref_mut() {
+                p.editing = false;
+            }
+            collect_points_with(&shown, symbols, out);
+        }
+        NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => match n.projected_corners(symbols) {
             Some(corners) => out.extend(corners),
             None => out.extend(n.geometric_bounds().into_iter().flat_map(rect_corners)),
         },
