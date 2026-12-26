@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use super::flow::arguments;
-use super::loops::shipped;
+use super::loops::{shipped, test_only};
 use super::{File, Hit, Rule, calls_at, crate_of, in_regions, literals_in, name_at, norm, parallel, skip_ws, statement_end, unescape, words};
 
 /// The fewest words and bytes of a text that count as a part of a message.
@@ -86,12 +86,15 @@ fn constants(path: &str, src: &str, module_cfgs: &[String]) -> Vec<Message> {
     found
 }
 
-pub(super) fn hits(file: &File, messages: &Messages) -> Vec<Hit> {
-    let Some(known) = messages.get(&crate_of(file.path)).filter(|_| !file.regions.is_empty()) else { return vec![] };
+/// The calls of `file` whose text is a part of one of the `messages`. `module_cfgs` are the predicates that
+/// its module inherits.
+pub(super) fn hits(file: &File, module_cfgs: &[String], messages: &Messages) -> Vec<Hit> {
+    let only_tests = module_cfgs.iter().any(|pred| test_only(pred));
+    let Some(known) = messages.get(&crate_of(file.path)).filter(|_| only_tests || !file.regions.is_empty()) else { return vec![] };
     let m = &file.m;
     let mut hits = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        if !method || !matches!(name.as_str(), "contains" | "starts_with" | "ends_with") || !in_regions(&file.regions, at) {
+        if !method || !matches!(name.as_str(), "contains" | "starts_with" | "ends_with") || !(only_tests || in_regions(&file.regions, at)) {
             continue;
         }
         let [(from, to)] = arguments(m, at)[..] else { continue };
@@ -202,12 +205,15 @@ mod tests {
     #[test]
     fn the_messages_of_another_crate_and_shipped_calls_are_left_out() {
         let files = [("crates/x/src/load.rs".to_owned(), CODE.to_owned())];
-        let ctx = Ctx { messages: super::messages(&files, &HashMap::new()), ..Ctx::default() };
+        let checks = "crates/x/src/checks.rs";
+        let module_cfgs = [(checks.to_owned(), vec!["test".to_owned()])].into();
+        let ctx = Ctx { messages: super::messages(&files, &HashMap::new()), module_cfgs, ..Ctx::default() };
         let found = |path: &str| {
             let src = "fn kept(note: &str) -> bool {\n    note.contains(\"keep the colors they were read with\")\n}\n";
             lint_file(path, src, &ctx).iter().filter(|h| h.rule.id() == "copied-message").count()
         };
         assert_eq!(found("crates/x/tests/load.rs"), 1);
+        assert_eq!(found(checks), 1, "a module that only tests load");
         assert_eq!(found("crates/x/src/show.rs"), 0);
         assert_eq!(found("crates/y/tests/load.rs"), 0);
     }

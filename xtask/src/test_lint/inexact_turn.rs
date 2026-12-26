@@ -132,6 +132,8 @@ mod tests {
         assert_eq!(lines("let t = angle.to_radians();\nAffine::rotate_about(-t, c)"), [3]);
         assert_eq!(lines("let t = (c - grid.at).atan2();\nAffine::rotate(t)"), NONE);
         assert_eq!(lines("let t = angle.to_radians();\nlet t = t.sin();\nAffine::rotate(t)"), NONE, "the later value");
+        assert_eq!(lines("let mut t = 90f64.to_radians();\nt *= 0.5;\nAffine::rotate(t)"), NONE, "half of it");
+        assert_eq!(lines("let t = 90f64.to_radians();\nif t <= limit {}\nAffine::rotate(t)"), [4], "only read");
     }
 
     #[test]

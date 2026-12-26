@@ -162,9 +162,10 @@ fn compared(m: &[u8], c: &Callable, limit: &str) -> bool {
         let before = m[..path_start(m, at)].trim_ascii_end();
         let after = &m[skip_ws(m, at + limit.len())..];
         let operators = [&b"<"[..], b">", b"<=", b">=", b"==", b"!="];
-        // The `=>` of a match arm compares nothing, and neither does `read::<MAX_ROWS>(…)`.
-        let is_right = !before.ends_with(b"=>") && operators.iter().any(|op| before.ends_with(op));
-        (is_right || operators.iter().any(|op| after.starts_with(op))) && !before.ends_with(b"::<")
+        // The `=>` of a match arm compares nothing, and neither do a shift and `read::<MAX_ROWS>(…)`.
+        let left = !after.starts_with(b"<<") && !after.starts_with(b">>") && operators.iter().any(|op| after.starts_with(op));
+        let right = ![&b"=>"[..], b"<<", b">>", b"<<=", b">>="].iter().any(|op| before.ends_with(op));
+        (left || right && operators.iter().any(|op| before.ends_with(op))) && !before.ends_with(b"::<")
     })
 }
 
@@ -234,6 +235,11 @@ mod tests {
             count(&format!("let cap = match kind {{ Full => {value}, _ => 4 }};\nself.rows = list.iter().take(MAX_ROWS).cloned().collect();"))
         };
         assert_eq!((arm("MAX_ROWS"), arm("MAX_ROWS > list.len()")), (1, 0));
+        // A shift compares nothing.
+        for size in ["MAX_ROWS >> 1", "MAX_ROWS << 1", "1 << MAX_ROWS", "size >> MAX_ROWS"] {
+            let body = format!("let mut out = Vec::with_capacity({size});\nfor row in list.iter().take(MAX_ROWS) {{ out.push(row); }}");
+            assert_eq!(count(&body), 1, "{size}");
+        }
     }
 
     #[test]

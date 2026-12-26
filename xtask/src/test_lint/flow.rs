@@ -567,6 +567,9 @@ pub(super) fn value_of(m: &[u8], callable: &Callable) -> Option<Span> {
     (!m[from..to].contains(&b';')).then_some((from, to))
 }
 
+/// The operators that change the value on their left.
+const COMPOUND: [&str; 10] = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+
 /// Where the value of `name` at `pos` comes from. `None` for a name that a loop, a `match` arm, a
 /// pattern or a closure without a name binds, for one that gets another value before `pos`, and for one from outside the function.
 pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<Source> {
@@ -598,7 +601,9 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
         words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
             let equals = skip_ws(m, at + name.len());
             let head = m[..at].trim_ascii_end();
-            is_assignment(m, equals) && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
+            // `last *= 2` too.
+            let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
+            gets && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
         })
     };
     let source = if again() {
