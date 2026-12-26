@@ -1723,13 +1723,13 @@ impl Writer<'_> {
     /// it is written live ([`Self::live_art`]). Cut short at a limit, it is written without the style.
     fn with_live_style(&mut self, n: &Node, orig: &Node) -> bool {
         let (budget, gradients) = (self.blend_budget, (self.wrote_gradient_art, self.wrote_freeform));
-        let Some(live) = self.live_art(n) else { return false };
+        let Some(mut live) = self.live_art(n) else { return false };
         let charges = self.charges();
         let styling = self.object_style(n, orig).and_then(|name| {
             // As for the other objects of [`Self::with_style`].
             self.define_mask_symbols(orig);
             let copies_left = self.copies_after(orig)?;
-            Some(self.styled_object(n, orig, &name, None, copies_left, Some(&live)))
+            Some(self.styled_object(n, orig, &name, None, copies_left, Some(&mut live)))
         });
         if styling == Some(Styling::Written) {
             return true;
@@ -2026,7 +2026,7 @@ impl Writer<'_> {
         name: &str,
         typed: Option<&StyledType>,
         copies_left: crate::import::CopyChecks,
-        live: Option<&LiveArt>,
+        live: Option<&mut LiveArt>,
     ) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -2099,9 +2099,9 @@ impl Writer<'_> {
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
         if vectorcraft_effects::has_pathfinder(orig) {
-            self.look_art(&pieces(n), live);
+            self.look_art(&pieces(n), live.as_deref());
         } else {
-            self.look_art(n, live);
+            self.look_art(n, live.as_deref());
         }
         self.line("U");
         self.write_xy(xy);
@@ -2284,7 +2284,7 @@ impl Writer<'_> {
     /// is written without a style, but for the state block after it. The reader takes its transparency
     /// from the look. False when it isn't written: at a limit, or an envelope that isn't written live
     /// after all ([`Self::write_envelope`]).
-    fn styled_live(&mut self, live: &LiveArt, xy: Xy) -> bool {
+    fn styled_live(&mut self, live: &mut LiveArt, xy: Xy) -> bool {
         match live {
             LiveArt::Mesh(mesh) => self.write_styled_mesh(mesh, xy),
             LiveArt::Blend(plain, blend) => self.write_blend(blend, plain),
