@@ -2718,6 +2718,186 @@ fn cmyk_layers_with_transparency_convert_through_the_embedded_profile() {
     assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
 }
 
+/// The warnings of PSD file `f` opened and placed, with its layers and as its merged image, under
+/// color management policy `policy`.
+fn route_warnings(f: &[u8], policy: vectorcraft_color::cms::Policy) -> [(&'static str, Value); 4] {
+    use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+    let settings = ColorSettings { rgb_policy: policy, cmyk_policy: policy, ..Default::default() };
+    let active = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    with_active(active, || {
+        let opened = |layers: bool| open(f, json!({"layers": layers})).1["warnings"].clone();
+        let placed = |layers: bool| place(f, json!({"layers": layers})).1.unwrap()["warnings"].clone();
+        [
+            ("opened with layers", opened(true)),
+            ("opened merged", opened(false)),
+            ("placed with layers", placed(true)),
+            ("placed merged", placed(false)),
+        ]
+    })
+}
+
+/// One red layer in a file of mode `mode` and `depth` bits per channel whose resource 1039 is `icc`.
+fn profiled_file(mode: u16, depth: u16, icc: &[u8]) -> Vec<u8> {
+    let inks = (mode == 4).then_some([0, 255, 255, 255]);
+    let layers = [L { inks, ..layer("Layer", [0, 0, 1, 1], [200, 40, 90, 255]) }];
+    file_in(1, 1, &layers, depth, (false, false), mode, &super::tests_psdread::icc_resource(icc))
+}
+
+/// A profile that can't be used for the file's colors gives one warning, which says why: opened and
+/// placed, with the layers and as the merged image, whether the color management policies keep
+/// embedded profiles or convert to the working space.
+#[test]
+fn an_embedded_profile_that_cannot_be_used_gives_one_warning() {
+    use super::tests_psdread::{black_ink_only_profile, gray_profile, one_way_rgb_profile, swapped_rgb_profile};
+    use vectorcraft_color::cms::Policy;
+    let [rgb, gray, inks] = [swapped_rgb_profile(), gray_profile(&[461]), black_ink_only_profile()];
+    let cut = |icc: &[u8]| icc[..icc.len() - 1].to_vec();
+    let sized = |icc: &[u8], len: usize| {
+        let mut icc = icc.to_vec();
+        icc.resize(len, 0);
+        icc[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        icc
+    };
+    let not = |colors: &str| format!("it is damaged or isn't a profile of {colors} colors");
+    let (limit, large) = ("invalid ICC profile: it takes 10 MB or more", "it is larger than 16 MiB");
+    let cases = [
+        ("RGB, cut short", (3, 8), cut(&rgb), "RGB", not("RGB")),
+        ("RGB, a CMYK profile", (3, 8), inks.clone(), "RGB", not("RGB")),
+        ("RGB, 10 MiB", (3, 8), sized(&rgb, 10 << 20), "RGB", limit.into()),
+        ("RGB, over 16 MiB", (3, 16), sized(&rgb, (16 << 20) + 1), "RGB", large.into()),
+        ("RGB of 32 bits, cut short", (3, 32), cut(&rgb), "RGB", not("RGB")),
+        ("RGB of 32 bits, tables alone", (3, 32), one_way_rgb_profile(), "RGB", "it has no usable primaries for 32-bit colors".into()),
+        ("Grayscale, an RGB profile", (1, 8), rgb.clone(), "gray", not("gray")),
+        ("Duotone, cut short", (8, 16), cut(&gray), "gray", not("gray")),
+        ("CMYK, cut short", (4, 8), cut(&inks), "CMYK", not("CMYK")),
+        ("CMYK, an RGB profile", (4, 8), rgb.clone(), "CMYK", not("CMYK")),
+    ];
+    for (what, (mode, depth), icc, colors, why) in cases {
+        let want = format!("the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one");
+        let f = profiled_file(mode, depth, &icc);
+        for policy in [Policy::PreserveEmbedded, Policy::Convert] {
+            for (route, warnings) in route_warnings(&f, policy) {
+                assert_eq!(warnings, json!([want]), "{what}, {route}, {policy:?}");
+            }
+        }
+    }
+}
+
+/// A well-formed CMYK profile the color engine can't read stays with the layers that keep their
+/// inks and gives one reader warning on every route, including when Convert to Working Space takes
+/// in a file with both opaque and transparent ink layers.
+#[test]
+fn an_unreadable_cmyk_profile_gives_one_warning_for_each_import_route() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
+
+    let profile = super::tests_psdread::large_ink_profile();
+    let f = profiled_file(4, 8, &profile);
+    let why = "invalid ICC profile: it takes 10 MB or more";
+    let embedded_note = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+    for policy in [Policy::PreserveEmbedded, Policy::Convert] {
+        for (route, warnings) in route_warnings(&f, policy) {
+            assert_eq!(warnings, json!([embedded_note]), "{route}, {policy:?}");
+        }
+    }
+
+    let resources = super::tests_psdread::icc_resource(&profile);
+    let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
+    let mixed = cmyk_file(1, 1, &[ink(255), ink(128)], 8, &resources);
+    let settings = ColorSettings { rgb_policy: Policy::Convert, cmyk_policy: Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    with_active(active, || {
+        let (_, opened) = open(&mixed, json!({"layers": true}));
+        let (_, placed) = place(&mixed, json!({"layers": true}));
+        assert_eq!(opened["warnings"], json!([embedded_note]), "mixed layers opened with Convert");
+        assert_eq!(placed.unwrap()["warnings"], json!([embedded_note]), "mixed layers placed with Convert");
+    });
+}
+
+/// No warning for a file without a profile, with one that is used, with sRGB, and with one that its
+/// colors have no use for: 32-bit grays are linear, and Lab colors need none.
+#[test]
+fn a_file_whose_profile_is_used_or_not_needed_gives_no_warning() {
+    use super::tests_psdread::{gray_profile, swapped_rgb_profile};
+    use vectorcraft_color::cms::{self, Policy};
+    let built_in = |name: &str| cms::icc_bytes(name).unwrap().to_vec();
+    let cases = [
+        ("no profile", (3, 8), vec![]),
+        ("sRGB", (3, 8), built_in(cms::SRGB)),
+        ("sRGB at 32 bits", (3, 32), built_in(cms::SRGB)),
+        ("other primaries", (3, 8), swapped_rgb_profile()),
+        ("other primaries at 32 bits", (3, 32), swapped_rgb_profile()),
+        ("gray", (1, 8), gray_profile(&[461])),
+        ("gray at 32 bits", (1, 32), gray_profile(&[461])),
+        ("CMYK", (4, 8), built_in(cms::GENERIC_CMYK)),
+        ("Lab", (9, 8), swapped_rgb_profile()),
+    ];
+    for (what, (mode, depth), icc) in cases {
+        for (route, warnings) in route_warnings(&profiled_file(mode, depth, &icc), Policy::PreserveEmbedded) {
+            assert_eq!(warnings, json!([]), "{what}, {route}");
+        }
+    }
+}
+
+/// A file opened or placed as its merged image because its layers can't be read, or because none has
+/// art, gives the warning for its profile once, after the one for the layers.
+#[test]
+fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
+    let resources = super::tests_psdread::icc_resource(b"not a profile");
+    let profile = "the profile the file embeds can't be used for its RGB colors";
+    let mut cut = file_in(4, 4, &[layer("x", [0, 0, 4, 4], [9, 9, 9, 255])], 8, (false, false), 3, &resources);
+    // The length of the layer's first channel, 16 pixels after 2 bytes, reaches past the file's end.
+    let at = cut.windows(4).position(|w| w == [0, 0, 0, 18]).unwrap();
+    cut[at..at + 4].copy_from_slice(&1000u32.to_be_bytes());
+    let hidden = L { hidden: true, ..layer("Gone", [0, 0, 2, 2], [9, 9, 9, 255]) };
+    let gone = file_in(2, 2, &[hidden], 8, (false, false), 3, &resources);
+    let cases = [
+        ("opened, layers cut short", open(&cut, json!({})).1, "the layers can't be read"),
+        ("placed, layers cut short", place(&cut, json!({"layers": true})).1.unwrap(), "the layers can't be read"),
+        ("placed, no layer with art", place(&gone, json!({"layers": true})).1.unwrap(), HIDDEN_1),
+    ];
+    for (what, r, first) in cases {
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(warnings.len(), 2, "{what}: {warnings:?}");
+        assert!(warnings[0].starts_with(first) && warnings[1].starts_with(profile), "{what}: {warnings:?}");
+    }
+}
+
+/// A CMYK profile that nothing converts into gives one warning when a layer comes in as RGB, and
+/// none when the layers keep their inks, a solid color fill's included, though a hidden layer that is
+/// left out was drawn as RGB first.
+#[test]
+fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
+    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+    let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
+    let color = descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]);
+    let fill = L { blocks: vec![(*b"SoCo", color)], ..layer("Fill", [0, 0, 0, 0], [0; 4]) };
+    let (_, r) = open(&cmyk_file(1, 1, &[fill, ink(255)], 8, &resources), json!({}));
+    assert_eq!(r["warnings"], json!([]), "kept inks");
+    let hidden = L { hidden: true, ..knockout(ink(255), 1, 255) };
+    let layers = [group_end(), ink(255), hidden, group("Group", b"norm")];
+    let (_, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({"hiddenLayers": true}));
+    assert_eq!(r["warnings"], json!([HIDDEN_1]), "a hidden knockout left out");
+    let (_, r) = open(&cmyk_file(1, 1, &[ink(128), ink(128)], 8, &resources), json!({}));
+    assert_eq!(r["warnings"], json!([super::psdread::UNUSABLE_INK_PROFILE]), "transparent layers");
+    // Clipped layers warn only when the merge includes ink colors.
+    let red = || {
+        let color = descriptor(&[(b"redFloat", 1.0), (b"greenFloat", 0.0), (b"blueFloat", 0.0)]);
+        L { blocks: vec![(*b"SoCo", color)], ..layer("Red", [0, 0, 0, 0], [0; 4]) }
+    };
+    let mut clear_ink = ink(255);
+    clear_ink.blocks.push((*b"iOpa", vec![0]));
+    for (what, below, above, want) in [
+        ("RGB fills", red(), red(), json!([])),
+        ("ink base", ink(255), red(), json!([super::psdread::UNUSABLE_INK_PROFILE])),
+        ("ink base at zero fill", clear_ink, red(), json!([])),
+        ("clipped ink at zero opacity", red(), L { opacity: 0, ..ink(255) }, json!([])),
+    ] {
+        let (s, r) = open(&cmyk_file(1, 1, &[below, L { clipped: true, ..above }], 8, &resources), json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{what}: merged");
+        assert_eq!(r["warnings"], want, "{what}");
+    }
+}
+
 /// Every layer kept as inks holds its own copy of the file's profile, which counts against the
 /// import's memory allowance (eight times the allowance for one image): as many 1 × 1 layers as
 /// that allowance holds, with 4 bytes of inks and a profile each, fit, and one more doesn't.

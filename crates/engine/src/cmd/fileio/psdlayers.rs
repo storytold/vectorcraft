@@ -38,7 +38,9 @@
 //! any other gray of a fill is converted into the profile, which has no place for a color that isn't
 //! gray. The images of layer masks carry none, and a shape that comes in as a path has a color in the
 //! file's numbers converted from the profile. A profile that is damaged, too large, or not one of the
-//! file's kind of colors is left out. The linear colors of a 32-bit file get sRGB's curve: the profile
+//! file's kind of colors is left out, with a warning; images kept as inks also keep a CMYK profile that
+//! only the color engine can't read, with that warning. A CMYK profile that can't convert the inks that
+//! come in as RGB has a warning too. The linear colors of a 32-bit file get sRGB's curve: the profile
 //! of an RGB one is that curve with the primaries and media white of the one the file embeds, and a
 //! gray one has none ([`samples_profile`]). Merges, blend modes and adjustments work on the file's
 //! color numbers, whatever its profile, except where a fill whose color can't be converted into the
@@ -107,7 +109,6 @@
 //! counted apart too: together they take at most the memory allowed for one image, and the images
 //! past that are converted to sRGB instead.
 
-use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -117,7 +118,7 @@ use craft_geom::{Affine, FillRule, PathData};
 use image::RgbaImage;
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{blend_rgb, composite};
-use vectorcraft_color::cms::{IccProfile, Intent, Lab, ProfileKind, lab::lab_to_srgb};
+use vectorcraft_color::cms::{Intent, Lab, ProfileKind, lab::lab_to_srgb};
 use vectorcraft_color::{BlendMode, Color, Paint as Fill};
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::zeroed;
@@ -127,8 +128,8 @@ use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColo
 use super::load::{RasterImage, as_png, stored};
 use super::psdcomps::{LayerComp, layer_settings};
 use super::psdread::{
-    Header, Mode, Reader, byte, cmyk_profile, gray_image, header, ink_converter, layer_channel, layer_info, long_key, no_memory, row_bytes, sample,
-    samples_profile, to_rgb,
+    Header, Mode, Reader, Tagged, byte, cmyk_profile, gray_image, header, ink_converter, ink_profile_note, layer_channel, layer_info, long_key,
+    no_memory, row_bytes, sample, samples_profile, to_rgb,
 };
 use super::psdvector::{Frame, Gray, MAX_COMBINED, VectorMask, readable, soften};
 use crate::cmd::Session;
@@ -1148,12 +1149,14 @@ struct Canvas {
     /// Its colors are sRGB in a file whose other colors are numbers of its profile: a fill that
     /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
     srgb: bool,
+    /// Some of its colors are inks converted to RGB ([`Builder::drawn_from_inks`]).
+    inks: bool,
 }
 
 impl Canvas {
     fn from_image(left: i64, top: i64, img: &RgbaImage) -> Self {
         let px = img.pixels().map(|p| p.0.map(|v| f32::from(v) / 255.0)).collect();
-        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false }
+        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false, inks: false }
     }
     /// Its left, top, right and bottom.
     fn edges(&self) -> [i64; 4] {
@@ -1357,6 +1360,9 @@ struct Notes {
     clipped_out: usize,
     /// Opaque CMYK layers read as RGB because their inks need more memory than allowed.
     rgb_inks: usize,
+    /// Whether a layer of the document has colors that, in a CMYK file, are inks converted to RGB
+    /// ([`Builder::drawn_from_inks`]).
+    converted: bool,
 }
 
 /// The counts a merge that can't be made gives back.
@@ -1497,7 +1503,7 @@ struct Builder<'a, F> {
     icc: Option<&'a [u8]>,
     /// The gray or RGB ICC profile the file's gray or RGB numbers are in, as a file and as read
     /// ([`samples_profile`]).
-    profile: Option<(Cow<'a, [u8]>, IccProfile)>,
+    profile: Option<Tagged<'a>>,
     /// Bytes of the copies of [`Self::profile`] the images made so far carry.
     tagged: u64,
     doc: Document,
@@ -1680,6 +1686,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let rec = self.record(i)?;
         let Content::Solid(Some(paint)) = rec.content else { return Ok(false) };
         Ok(rec.color_over_canvas() && self.file_rgb(paint).1)
+    }
+
+    /// Whether record `i`'s RGBA pixels are inks converted to RGB, in a CMYK file: not those of a
+    /// fill over the canvas in another kind of color.
+    fn drawn_from_inks(&self, i: usize) -> Result<bool, String> {
+        let rec = self.record(i)?;
+        Ok(match rec.content {
+            Content::Solid(Some(paint)) if rec.color_over_canvas() => matches!(paint, Paint::Cmyk(_)),
+            _ => true,
+        })
     }
 
     /// The whole canvas: left, top, right, bottom.
@@ -2403,6 +2419,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         for p in &mut c.px {
                             p[3] = fill;
                         }
+                        c.inks = c.inks && fill > 0.0;
                         (c, Clip::Shape(shape))
                     }
                 }
@@ -2442,12 +2459,12 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 // sRGB colors that show nowhere in the shape don't change the base's.
                 layer.srgb = layer.srgb && (c.srgb || self.shows_in(c, shape, &layer));
                 self.same_colors(c, &mut layer, opacity);
-                clip_onto(c, &layer, blend, opacity, i);
+                clip_onto(c, shape, &layer, blend, opacity, i);
             }
             _ => {
                 let mut acc = (!c.px.is_empty()).then(|| std::mem::take(c));
                 let laid = match self.ready(&mut acc, &mut layer, opacity, room) {
-                    Ok(true) => blend_onto(&mut acc, &layer, blend, opacity, i, room, &|n| self.spend(n)),
+                    Ok(true) => blend_onto(&mut acc, &layer, (blend, i), opacity, Some(self.canvas()), room, &|n| self.spend(n)),
                     other => other,
                 };
                 *c = acc.unwrap_or_default();
@@ -3129,7 +3146,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let clear = |c: &Canvas| c.px.iter().all(|p| p[3] <= 0.0);
         let below_clear = clear(below);
         if !self.ready(&mut acc, &mut k, fill * opacity, self.room())?
-            || !knock_onto(&mut acc, &k, top.blend, fill, opacity, top.record, self.room(), &|n| self.spend(n))?
+            || !knock_onto(&mut acc, &k, (top.blend, top.record), fill, opacity, self.room(), &|n| self.spend(n))?
         {
             return Ok(Knocked::TooLarge);
         }
@@ -3327,7 +3344,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if !self.ready(acc, &mut c, u.opacity, self.room())? {
             return Ok(false);
         }
-        blend_onto(acc, &c, u.blend, u.opacity, u.record, self.room(), &|n| self.spend(n))
+        blend_onto(acc, &c, (u.blend, u.record), u.opacity, None, self.room(), &|n| self.spend(n))
     }
 
     /// `items`' layers, the layers of a group at `level`, composited onto `acc` one by one; `false`
@@ -3374,7 +3391,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 }
                 let Some((left, top, img)) = self.image(*i)? else { return Ok(Drawn::Nothing) };
                 self.spend(canvas)?;
-                Canvas { srgb: self.srgb_fill(*i)?, ..Canvas::from_image(left, top, &img) }
+                Canvas { srgb: self.srgb_fill(*i)?, inks: self.drawn_from_inks(*i)?, ..Canvas::from_image(left, top, &img) }
             }
             Body::Group(g, _) if self.fails_again(*g, None) => return Ok(Drawn::TooLarge),
             Body::Group(g, items) => {
@@ -3425,6 +3442,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         // sRGB colors that no pixel shows don't change the colors of what they are drawn onto.
         c.srgb = c.srgb && self.shows(&c);
+        c.inks = c.inks && c.px.iter().any(|p| p[3] > 0.0);
         Ok(Drawn::Canvas(c))
     }
 
@@ -3662,6 +3680,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         Some((left, top, img)) => {
                             // Only final nodes count: merge trials draw through `image`, not `node`.
                             self.notes.rgb_inks += usize::from(limited);
+                            self.notes.converted |= self.drawn_from_inks(*i)?;
                             let image = if self.srgb_fill(*i)? {
                                 self.png_node(&u.name, left, top, img, None)
                             } else {
@@ -3675,6 +3694,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             },
             Body::Merged(c) => match c.to_image() {
                 Some((left, top, img)) => {
+                    self.notes.converted |= c.inks;
                     let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
                     vec![Arc::new(image?)]
                 }
@@ -3834,8 +3854,8 @@ fn shared(a: &Canvas, b: &Canvas) -> (Range<i64>, Range<i64>) {
 }
 
 /// `layer` (of record `record`) composited onto `base`, the canvas of the layer it is clipped to,
-/// in `blend` at `opacity`, where the two overlap.
-fn clip_onto(base: &mut Canvas, layer: &Canvas, blend: Blend, opacity: f32, record: usize) {
+/// in `blend` at `opacity`, where the two overlap. The base's `shape` determines where the result shows.
+fn clip_onto(base: &mut Canvas, shape: &[f32], layer: &Canvas, blend: Blend, opacity: f32, record: usize) {
     let (columns, rows) = shared(base, layer);
     for y in rows {
         for x in columns.clone() {
@@ -3843,6 +3863,7 @@ fn clip_onto(base: &mut Canvas, layer: &Canvas, blend: Blend, opacity: f32, reco
             let k = (y - base.top) as usize * base.width + (x - base.left) as usize;
             let Some(b) = base.px.get_mut(k) else { continue };
             s[3] = coverage(blend, s[3] * opacity, x, y, record);
+            base.inks |= layer.inks && s[3] > 0.0 && shape.get(k).is_some_and(|&a| a > 0.0);
             *b = over(blend, *b, s);
         }
     }
@@ -3898,12 +3919,13 @@ fn adjust_onto(c: &mut Canvas, a: Adjust, blend: Blend, opacity: f32, mask: Opti
 /// on a canvas covering both (`acc` itself when it covers `src`; a larger one is counted with
 /// `spend`). `false`, with `acc` as it was, when the canvases held, `acc` and `src` and a larger
 /// canvas when one is needed, would take more than `max_alloc` bytes.
+/// When the result clips to the document, `clip` limits where source ink colors show.
 fn blend_onto(
     acc: &mut Option<Canvas>,
     src: &Canvas,
-    blend: Blend,
+    (blend, record): (Blend, usize),
     opacity: f32,
-    record: usize,
+    clip: Option<[i64; 4]>,
     max_alloc: u64,
     spend: &dyn Fn(u64) -> Result<(), String>,
 ) -> Result<bool, String> {
@@ -3915,7 +3937,9 @@ fn blend_onto(
     let (sw, x0, y0) = (src.width.max(1), (src.left - out.left) as usize, (src.top - out.top) as usize);
     for (k, s) in src.px.iter().enumerate() {
         let Some(p) = out.px.get_mut((y0 + k / sw) * out.width + x0 + k % sw) else { continue };
-        let a = coverage(blend, s[3] * opacity, src.left + (k % sw) as i64, src.top + (k / sw) as i64, record);
+        let (x, y) = (src.left + (k % sw) as i64, src.top + (k / sw) as i64);
+        let a = coverage(blend, s[3] * opacity, x, y, record);
+        out.inks |= src.inks && a > 0.0 && clip.is_none_or(|[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y));
         *p = over(blend, *p, [s[0], s[1], s[2], a]);
     }
     Ok(true)
@@ -3927,14 +3951,12 @@ fn blend_onto(
 /// `fill`; `opacity` then fades that back toward `acc` (in Dissolve, each pixel is cleared fully
 /// or not at all, at the share its transparency times `opacity` gives). `false`, with `acc` as it
 /// was, when the canvases would take more than `max_alloc` bytes.
-#[allow(clippy::too_many_arguments)]
 fn knock_onto(
     acc: &mut Option<Canvas>,
     knock: &Canvas,
-    blend: Blend,
+    (blend, record): (Blend, usize),
     fill: f32,
     opacity: f32,
-    record: usize,
     max_alloc: u64,
     spend: &dyn Fn(u64) -> Result<(), String>,
 ) -> Result<bool, String> {
@@ -3953,6 +3975,7 @@ fn knock_onto(
             *p = [0.0; 4];
             continue;
         }
+        out.inks |= knock.inks && t * fill > 0.0;
         let mix = |i: usize| ((1.0 - t) * below * p[i] + t * fill * s[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
@@ -3993,7 +4016,8 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
         }
         spend(bytes)?;
         let srgb = acc.as_ref().map_or(src.srgb, |a| a.srgb);
-        let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height], srgb };
+        let inks = acc.as_ref().is_some_and(|a| a.inks);
+        let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height], srgb, inks };
         if let Some(a) = acc.take() {
             for (y, row) in a.px.chunks(a.width.max(1)).enumerate() {
                 let at = (a.top - top) as usize + y;
@@ -4048,6 +4072,11 @@ pub(super) fn import_comp(
         }
     }
     let doc = Document::new(f64::from(h.width) * sx, f64::from(h.height) * sy);
+    let (profile, unusable_profile) = match samples_profile(&h) {
+        Ok(profile) => (profile, None),
+        Err(note) => (None, Some(note)),
+    };
+    let ink_profile = cmyk_profile(&h);
     let mut b = Builder {
         h: &h,
         records: &records,
@@ -4057,8 +4086,8 @@ pub(super) fn import_comp(
         held: 0,
         veils: vec![],
         cmyk,
-        icc: cmyk_profile(&h),
-        profile: samples_profile(&h),
+        icc: ink_profile.as_ref().ok().and_then(|profile| profile.as_ref()).map(|profile| profile.bytes),
+        profile,
         tagged: 0,
         doc,
         to_doc: Affine::scale_non_uniform(sx, sy),
@@ -4105,12 +4134,14 @@ pub(super) fn import_comp(
     }
     // Groups nest up to `MAX_DEPTH`, deeper than a document may: what is too deep merges into
     // the group around it, with a warning.
+    let converted = notes.converted;
     let mut warnings = notes.warnings();
     note(&mut warnings, unread_settings, COMP_SETTINGS_UNREAD);
     note(&mut warnings, placed_layer_comps, PLACED_LAYER_COMPS);
     if unchecked {
         warnings.push(UNCHECKED_WARNING.into());
     }
+    warnings.extend(unusable_profile.or_else(|| ink_profile_note(ink_profile, converted)));
     doc.limit_depth_noting(&mut warnings);
     Ok(Some((doc, warnings)))
 }

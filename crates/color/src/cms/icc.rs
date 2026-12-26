@@ -815,28 +815,33 @@ impl IccProfile {
     /// A matrix ICC profile with this RGB profile's primaries and media white and the standard sRGB
     /// tone curve. It uses an XYZ connection space and is input class unless the source is display class.
     /// Returns `None` for non-RGB profiles, profiles with missing or noninvertible colorants, or
-    /// profiles whose media white matches sRGB's and whose full primary mixes differ by less than
-    /// half an 8-bit step.
+    /// profiles with sRGB's primaries ([`Self::has_srgb_primaries`]).
     pub fn with_srgb_curve(&self) -> Option<Vec<u8>> {
         let matrix = self.profile.matrix.filter(|_| self.kind == ProfileKind::Rgb)?;
         craft_cms::math::invert(&matrix)?;
-        let srgb = Builtin::Srgb.profile();
-        // A channel near 0 moves the most, and it does so in the full mixes of the primaries.
-        let mix = |m: &[[f64; 3]; 3], bits: usize| {
-            lab::xyz_to_srgb_unclipped(m.map(|row| (0..3).filter(|i| (bits >> i) & 1 == 1).map(|i| row[i]).sum::<f64>() as f32))
-        };
-        let own = srgb.matrix?;
-        let same_white = self.profile.white_point.into_iter().zip(srgb.white_point).all(|(a, b)| (a - b).abs() < 1e-4);
-        if same_white && (1..8).all(|bits| mix(&matrix, bits).iter().zip(mix(&own, bits)).all(|(a, b)| (a - b).abs() < 0.5 / 255.0)) {
+        if self.has_srgb_primaries() {
             return None;
         }
-        let mut profile = srgb.clone();
+        let mut profile = Builtin::Srgb.profile().clone();
         profile.matrix = Some(matrix);
         profile.chad = self.profile.chad;
         profile.white_point = self.profile.white_point;
         profile.class = if self.profile.class == ProfileClass::Display { ProfileClass::Display } else { ProfileClass::Input };
         profile.pcs = Pcs::Xyz;
         Some(encode(&labelled(profile, &format!("{} (sRGB curve)", self.name))))
+    }
+
+    /// Whether this is an RGB profile with colorants whose media white matches sRGB's and whose full
+    /// primary mixes differ from sRGB's by less than half an 8-bit step.
+    pub fn has_srgb_primaries(&self) -> bool {
+        let srgb = Builtin::Srgb.profile();
+        let (Some(matrix), Some(own)) = (self.profile.matrix.filter(|_| self.kind == ProfileKind::Rgb), srgb.matrix) else { return false };
+        // A channel near 0 moves the most, and it does so in the full mixes of the primaries.
+        let mix = |m: &[[f64; 3]; 3], bits: usize| {
+            lab::xyz_to_srgb_unclipped(m.map(|row| (0..3).filter(|i| (bits >> i) & 1 == 1).map(|i| row[i]).sum::<f64>() as f32))
+        };
+        self.profile.white_point.into_iter().zip(srgb.white_point).all(|(a, b)| (a - b).abs() < 1e-4)
+            && (1..8).all(|bits| mix(&matrix, bits).iter().zip(mix(&own, bits)).all(|(a, b)| (a - b).abs() < 0.5 / 255.0))
     }
 
     /// Whether transforms can be built for this profile (checked at registration).

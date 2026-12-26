@@ -523,6 +523,21 @@ pub(super) fn black_ink_only_profile() -> Vec<u8> {
     table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab), ([b"B2A0", b"B2A1"], to_inks)])
 }
 
+/// A well-formed CMYK profile at the color engine's 10 MiB size limit.
+pub(super) fn large_ink_profile() -> Vec<u8> {
+    let len = 10 << 20;
+    let mut icc = black_ink_only_profile();
+    icc.resize(len, 0);
+    icc[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    icc
+}
+
+/// [`black_ink_only_profile`] without its table from Lab, so nothing converts into it.
+pub(super) fn one_way_ink_profile() -> Vec<u8> {
+    let to_lab = lookup_table(4, 3, [255, 128, 128, 0, 128, 128].repeat(8));
+    table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
 /// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
 /// has no table from Lab, so nothing converts into it.
 pub(in crate::cmd) fn one_way_rgb_profile() -> Vec<u8> {
@@ -876,5 +891,61 @@ fn cmyk_with_transparency_converts_through_the_embedded_profile() {
     broken[36] = b'x';
     for (what, bad) in [("no signature", broken), ("cut short", icc[..icc.len() - 1].to_vec()), ("RGB", swapped_rgb_profile())] {
         assert!(read(&icc_resource(&bad)).1 == active, "{what}: the active settings");
+    }
+}
+
+/// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as
+/// RGB, and the image says so. A readable profile with trailing padding also gives a note on
+/// conversion. An image that keeps its inks carries either profile with no note. Even under Convert
+/// to Working Space, the reader keeps a well-formed profile that exceeds the color engine's size
+/// limit and warns about it.
+/// A damaged profile is left out with a note.
+#[test]
+fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
+
+    let planes: [&[u8]; 5] = [&[0], &[255], &[255], &[255], &[128]];
+    let make = |icc: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &icc_resource(icc), &layer_count(-1, false), &raw(&planes));
+    assert_eq!(raster_image(&make(&one_way_ink_profile())).unwrap().note.as_deref(), Some(psdread::UNUSABLE_INK_PROFILE));
+    assert_eq!(raster_image(&make(&black_ink_only_profile())).unwrap().note, None);
+    let opaque = |icc: &[u8]| psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(icc), &[], &raw(&planes[..4]));
+    let img = raster_image(&opaque(&one_way_ink_profile())).unwrap();
+    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    let mut padded = black_ink_only_profile();
+    padded.extend_from_slice(&[0; 4]);
+    let img = raster_image(&opaque(&padded)).unwrap();
+    assert!(img.blob.is_cmyk());
+    assert_eq!(img.blob.icc_of_cmyk_image().as_deref(), Some(padded.as_slice()));
+    assert_eq!(img.note, None);
+    assert_eq!(raster_image(&make(&padded)).unwrap().note.as_deref(), Some(psdread::DAMAGED_INK_PROFILE));
+    let large = large_ink_profile();
+    let settings = ColorSettings { cmyk_policy: Policy::Convert, ..Default::default() };
+    let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    let img = with_active(cms, || raster_image(&opaque(&large))).unwrap();
+    assert!(img.blob.is_cmyk());
+    assert!(img.blob.icc_of_cmyk_image().as_deref() == Some(large.as_slice()), "the image keeps its profile");
+    let why = "invalid ICC profile: it takes 10 MB or more";
+    let want = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+    assert_eq!(img.note.as_deref(), Some(want.as_str()));
+    let bad = opaque(b"\0\0\0\0not a profile");
+    let native = psdread::decode_cmyk(&bad, 1 << 30).unwrap().unwrap();
+    let img = raster_image(&bad).unwrap();
+    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some()), (true, false));
+    assert_eq!(img.note, native.note);
+    let note = img.note.expect("a note");
+    assert!(note.starts_with("the profile the file embeds can't be used for its CMYK colors"), "{note}");
+}
+
+/// A profile whose resource block says it is longer than the resources are is a damaged one, and an
+/// empty block, or another block cut short, is a file without a profile.
+#[test]
+fn a_cut_short_profile_block_is_noted() {
+    let note = |r: &[u8]| raster_image(&psd(1, 3, (1, 1), 8, 3, &[], r, &[], &raw(&[&[200], &[40], &[90]]))).unwrap().note;
+    let whole = icc_resource(&swapped_rgb_profile());
+    let said = note(&whole[..whole.len() - 40]).expect("a note");
+    assert!(said.contains("it is damaged or isn't a profile of RGB colors"), "{said}");
+    let other = resource(1005, b"", &[0; 16]);
+    for (what, r) in [("whole", whole), ("empty", icc_resource(&[])), ("another block", other[..other.len() - 4].to_vec())] {
+        assert_eq!(note(&r), None, "{what}");
     }
 }
