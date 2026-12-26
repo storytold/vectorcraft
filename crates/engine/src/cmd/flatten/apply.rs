@@ -3765,11 +3765,24 @@ fn bounds_show_on(bounds: Rect, pages: Option<&[Rect]>) -> bool {
 
 /// Whether changed, visible art in `expanded` meets the geometry test.
 fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(OpaqueArt<'_>) -> bool) -> bool {
-    fn differs(before: &Node, after: &Node, clip: Option<Rect>, test: &mut impl FnMut(OpaqueArt<'_>) -> bool) -> bool {
+    fn differs(
+        before: &Node,
+        after: &Node,
+        clip: Option<Rect>,
+        symbols: &vectorcraft_doc::SymbolBoxes,
+        test: &mut impl FnMut(OpaqueArt<'_>) -> bool,
+    ) -> bool {
         if !after.visible || after.opacity <= 0.0 || after.is_guide() || before == after {
             return false;
         }
         let clipped = |bounds: Rect| clip.map_or(bounds, |clip| clip.intersect(bounds));
+        if matches!(after.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_effects(after) {
+            // Measure the container after its effects, which can move its children and clipping path.
+            return vectorcraft_render::effect_bounds(symbols, after)
+                .map(clipped)
+                .filter(|bounds| clip.is_none_or(|_| bounds.area() > 0.0))
+                .is_some_and(|bounds| test(OpaqueArt::Bounds(bounds)));
+        }
         match (&before.kind, &after.kind) {
             (NodeKind::Group { children: a, .. }, NodeKind::Group { children: b, .. })
             | (NodeKind::Layer { children: a, .. }, NodeKind::Layer { children: b, .. })
@@ -3781,7 +3794,7 @@ fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Opaque
                 } else {
                     clip
                 };
-                a.iter().zip(b).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, clip, test))
+                a.iter().zip(b).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, clip, symbols, test))
             }
             _ => {
                 let Some(bounds) = painted(after).map(clipped).filter(|bounds| clip.is_none_or(|_| bounds.area() > 0.0)) else {
@@ -3801,7 +3814,8 @@ fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Opaque
             }
         }
     }
-    doc.layers.iter().zip(&expanded.layers).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, None, test))
+    let symbols = expanded.symbol_boxes();
+    doc.layers.iter().zip(&expanded.layers).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, None, &symbols, test))
 }
 
 /// The geometry used to check flattened art against sheets laid out after flattening.

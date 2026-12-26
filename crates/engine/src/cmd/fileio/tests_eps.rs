@@ -349,6 +349,35 @@ fn a_postscript_job_reports_a_pattern_tile_on_a_repeat_copy() {
 }
 
 #[test]
+fn a_postscript_job_reports_a_pattern_tile_where_the_group_effect_moves_it() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+    use vectorcraft_doc::{Effect, Node};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/>"##);
+    let id = doc.alloc_id();
+    let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut group = Node::group(id, std::mem::take(children));
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 224}), visible: true });
+    children.push(Arc::new(group));
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    for (sheet, expected) in [(Rect::new(16.0, 16.0, 176.0, 144.0), false), (Rect::new(240.0, 16.0, 400.0, 144.0), true)] {
+        doc.artboards[0].rect = sheet;
+        // Check the live effect before print preparation bakes it.
+        let (_, live_notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+        assert_eq!(live_notes.flattened_on_pages, expected, "{sheet:?}");
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.transparency_flattened, expected, "{sheet:?}");
+    }
+}
+
+#[test]
 fn postscript_flattened_art_can_be_checked_on_new_sheets() {
     use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
     use craft_geom::Rect;
