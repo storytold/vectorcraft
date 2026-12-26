@@ -1674,8 +1674,7 @@ impl Renderer {
             .or_else(|| match rows {
                 Some(rows) => effects::reshape_type_rows_as(doc, a, rows),
                 None => effects::reshape(Some(doc), a, symbol.as_ref()),
-            })
-        {
+            }) {
             Some(r) => r,
             None if container => effects::drawn_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),

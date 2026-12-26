@@ -2200,14 +2200,9 @@ fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_ex
 #[test]
 fn an_image_that_a_transform_scales_keeps_its_place_and_size_beside_an_expanded_fill() {
     use vectorcraft_render::effects::new_effect;
-    for (pattern, own, object) in [
-        (false, true, false),
-        (false, false, true),
-        (false, true, true),
-        (true, true, false),
-        (true, false, true),
-        (true, true, true),
-    ] {
+    for (pattern, own, object) in
+        [(false, true, false), (false, false, true), (false, true, true), (true, true, false), (true, false, true), (true, true, true)]
+    {
         let mut s = session();
         run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
         run(&mut s, "paint.setFill", json!({"color": "#000000"}));
