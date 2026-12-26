@@ -52,7 +52,7 @@ const MAX_AT_USES: usize = 4 << 20;
 const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 59] = [
+const PROPERTIES: [(&str, &str); 60] = [
     ("alignment-baseline", "baseline"),
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
@@ -110,6 +110,7 @@ const PROPERTIES: [(&str, &str); 59] = [
     ("unicode-bidi", "normal"),
     ("vector-effect", "none"),
     ("visibility", "inherit"),
+    ("white-space", "inherit"),
     ("word-spacing", "inherit"),
     ("writing-mode", "inherit"),
 ];

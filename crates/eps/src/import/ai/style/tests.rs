@@ -1136,6 +1136,7 @@ fn free_distort_measures_its_corners_in_its_own_frame() {
     let p = read_effect("Adobe Free Distort", &corners([[195.0, 305.0], [305.0, 305.0], [195.0, 245.0], [305.0, 245.0]], dst)).unwrap();
     let want = [[-15.0 / 110.0, -5.0 / 60.0], [125.0 / 110.0, 5.0 / 60.0], [0.5, 0.75], [15.0 / 110.0, 65.0 / 60.0]];
     assert!(corners_near(&unit_corners(&p), &want), "{p}");
+    assert_eq!(p["version"], json!(1), "each anchor and handle moves by itself");
     // A unit frame: the same corners measured in it, far outside the unit box.
     let p = read_effect("Adobe Free Distort", &corners([[0.0, 0.0], [1.0, 0.0], [0.0, -1.0], [1.0, -1.0]], dst)).unwrap();
     assert!(corners_near(&unit_corners(&p), &[[180.0, -310.0], [320.0, -300.0], [250.0, -260.0], [210.0, -240.0]]), "{p}");
@@ -1188,10 +1189,10 @@ fn any_object_takes_the_distort_effects_that_draw_as_its_drawn_look() {
     assert!(simple("Adobe Scribble and Tweak", ""));
     assert!(simple("Adobe Punk and Bloat", ""));
     assert!(simple("Adobe Free Distort", ""));
-    // A slant: the bottom edge moved as far as the top one.
+    // A slant, and corners that make no parallelogram.
     let src = [[0.0, 0.0], [1.0, 0.0], [0.0, -1.0], [1.0, -1.0]];
     assert!(simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.0], [0.0, -1.0], [1.0, -1.0]])));
-    assert!(!simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.1], [0.0, -1.0], [1.0, -1.0]])));
+    assert!(simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.1], [0.0, -1.0], [1.0, -1.0]])));
     // Pucker & Bloat and Zig Zag: objects other than type check them against their drawn look (`read::ops`).
     assert!(simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
     assert!(simple("Adobe Zigzag", ""));
@@ -1214,7 +1215,7 @@ fn affine_corners_are_a_parallelogram_however_far_they_reach() {
     // GUARDS: a slant written in rounded decimals, in a frame of 33.333 pt, missed by a hair.
     let src = [[0.0, 0.0], [33.333, 0.0], [0.0, -33.333], [33.333, -33.333]];
     let slant = distort_effect_style("Adobe Free Distort", &corners(src, [[6.6667, 0.0], [40.0, 0.0], [0.0, -33.333], [33.333, -33.333]]));
-    assert!(slant.plain && slant.simple, "{slant:?}");
+    assert!(slant.plain && slant.simple && affine(&slant.effects[0].params), "{slant:?}");
     assert!(!affine(&json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]})));
     assert!(!affine(&json!({})));
 }
@@ -1657,12 +1658,43 @@ fn a_stroke_filter_paints_with_its_gradient() {
     }
 }
 
+/// Several gradient fills of a style as a writer checks them: the object's own gradients, bottom
+/// first, among its other fills, when each has a name of its own; nothing when two share a name,
+/// when one has no name or when the object has fewer. Type is read with two of one name.
+#[test]
+fn a_style_of_several_gradients_is_read_as_a_writer_checks_it() {
+    let read_on = |rows: &[&str], own: &[&Paint], on_type: bool| {
+        let rows: Vec<String> = rows.iter().map(|r| fill(r)).collect();
+        let data = format!(
+            "/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}",
+            compound("Chain Style Filter", &[compound("Stack Style Filter", &rows), blend(0, 1.0)])
+        );
+        crate::import::parse_art_style(data.as_bytes(), "Odd", DEFAULT_PPI).and_then(|st| crate::import::read_parsed_style(&st, own, on_type, None))
+    };
+    let read = |rows: &[&str], own: &[&Paint]| read_on(rows, own, false);
+    let (g, h) = ("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", "Bb\n1 (H) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
+    let (white, black) = (Paint::solid(vectorcraft_color::Color::WHITE), Paint::solid(vectorcraft_color::Color::BLACK));
+    // The rows of a style are written top first.
+    let got = read(&[h, "0 1 1 0 k", g], &[&white, &black]).expect("two names");
+    assert!(got.stacked && !got.simple);
+    assert_eq!(got.appearance.items.len(), 3);
+    assert_eq!((got.appearance.items[0].paint(), got.appearance.items[2].paint()), (&white, &black));
+    assert!(read(&[g, h, g], &[&white, &black, &white]).is_none());
+    assert!(read(&[g, g], &[&white, &black]).is_none());
+    assert!(read(&[g, h], &[&white]).is_none());
+    assert!(read(&[g, h], &[]).is_none());
+    assert!(read(&[g, "Bb\n1 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB"], &[&white, &black]).is_none());
+    let on_type = read_on(&[g, g], &[&white, &black], true).expect("one name on type");
+    assert_eq!(on_type.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&white, &black]);
+    assert!(read_on(&[g, g], &[&white], true).is_none());
+}
+
 /// A style as a writer checks it: the reader's appearance, with its gradients as the object's own,
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
     let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name, DEFAULT_PPI);
-    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, None));
+    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, true, None));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let stack = compound("Stack Style Filter", std::slice::from_ref(&gradient));
@@ -1676,8 +1708,8 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);
-    let first = crate::import::read_parsed_style(&parsed, &[&own], None).unwrap();
-    let second = crate::import::read_parsed_style(&parsed, &[&black], None).unwrap();
+    let first = crate::import::read_parsed_style(&parsed, &[&own], false, None).unwrap();
+    let second = crate::import::read_parsed_style(&parsed, &[&black], false, None).unwrap();
     assert_eq!((first.appearance.items[0].paint(), second.appearance.items[0].paint()), (&own, &black));
     assert_eq!(parsed.style, parse(&data, "Odd").unwrap().style);
     // A gradient that isn't the object's own, a pattern, another name, more or fewer gradients than
@@ -1689,7 +1721,7 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // With the tiles of the file's patterns, a pattern among them comes in where the style places it.
     let with_tiles = |name: &str| {
         let tiles = std::collections::HashMap::from([(name.to_owned(), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0))]);
-        crate::import::read_parsed_style(&parse(&pattern, "Odd").unwrap(), &[], Some((&tiles, craft_geom::Affine::FLIP_Y)))
+        crate::import::read_parsed_style(&parse(&pattern, "Odd").unwrap(), &[], true, Some((&tiles, craft_geom::Affine::FLIP_Y)))
     };
     let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::translate((0.0, -10.0)) };
     assert_eq!(with_tiles("Dots").unwrap().appearance.items[0].paint(), &placed);

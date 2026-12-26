@@ -13,7 +13,7 @@ use vectorcraft_doc::{
     CharStyle, GraphKind, GraphSpec, JustificationOptions, Justify, LabelStyles, Node, NodeKind, TextKind, TextObject, ValueAxisSide,
 };
 
-use super::{EDGE, END_CUSTOM, Records, as_drawn, columns_per_series, default_labels, real};
+use super::{EDGE, END_CUSTOM, Records, as_drawn, columns_per_series, default_labels, ink_style, real};
 
 /// The kinds of a graph's labels: the numbers on its value axes, the names of its categories, and the
 /// text of its legend.
@@ -303,11 +303,7 @@ impl Records {
     /// style alone.
     pub(crate) fn style_labels(&mut self, mut ops: impl FnMut(&CharStyle) -> (String, String)) {
         let Some(Kept { styles, legend_filled, axes }) = self.labels.take() else { return };
-        if self.head.ends_with(END_CUSTOM) {
-            self.head.truncate(self.head.len() - END_CUSTOM.len());
-        } else {
-            self.head.push_str("%_2 Gt\n");
-        }
+        self.open_customizations();
         for (kind, st) in styles.iter().enumerate() {
             let Some(st) = st else { continue };
             let targets = match kind {
@@ -323,13 +319,7 @@ impl Records {
             let _ = writeln!(self.head, "%_{} Tt\n%_1 TA", real(st.tracking));
             let _ = writeln!(self.head, "%_{} 0 Tl", real(st.leading.unwrap_or(1.2 * st.size)));
             if kind != LEGEND || legend_filled {
-                // `fillStyle`: 0 black or white, 1 process, 3 custom color.
-                let style = match fill.split_whitespace().next_back() {
-                    Some("g") => 0,
-                    Some("k" | "Xa") => 1,
-                    _ => 3,
-                };
-                let _ = write!(self.head, "%_1 0 {style} 0 0 Gf\n%_1 Gp\n{targets}");
+                let _ = write!(self.head, "%_1 0 {} 0 0 Gf\n%_1 Gp\n{targets}", ink_style(&fill));
             }
             let _ = write!(self.head, "%_10 Gp\n{targets}");
         }
