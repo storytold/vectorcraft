@@ -6,12 +6,18 @@
 //! each other, and the finished tiling then overprints what is below the fill. Objects that all
 //! overprint would mix their inks where they overlap in the tile. A non-isolated knockout group around
 //! them gives the canvas's result: each object overprints what is below the fill, and the topmost one
-//! shows.
+//! shows. Tiles that can't be a tiling pattern are drawn one by one in the content that holds the fill,
+//! in a group of the same kind.
 
 use vectorcraft_doc::PatternDef;
+// Objects are compared over the tile instances that reach into one cell. Tiles with more knock out.
+use vectorcraft_doc::pattern::{
+    MAX_COMPARED_TILE_OBJECTS as MAX_PAINTED, MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED,
+    TOUCHING_TILE_OBJECTS as TOUCHING, touching_tile_objects,
+};
 
 use super::nodes::opaque_paint;
-use super::paint::{may_move_object, tile_origin, writes_tiling};
+use super::paint::{may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect};
 
 /// The warning for an overprinting pattern whose tiles knock out.
@@ -19,17 +25,6 @@ pub(crate) const TILES_KNOCK_OUT: &str = concat!(
     "some overprinting patterns knock out what is below them: objects in their tiles overlap, blend, are translucent, ",
     "or contain painted text paths or frames, images, rasterized gradients, live art, effects or brushes"
 );
-
-/// The most objects a pattern's tiles are compared by, over the tile instances that reach into one
-/// cell. Tiles with more knock out.
-const MAX_PAINTED: usize = 512;
-/// The most objects looked at in a pattern's art, those in its symbols included.
-const MAX_VISITED: usize = 1 << 14;
-/// The deepest groups and symbols are looked into.
-const MAX_LEVELS: usize = 32;
-/// How far the boxes of two objects reach into each other before the objects overlap: more than
-/// rounding moves the shared side of two boxes. A pattern can be placed at a large scale.
-const TOUCHING: f64 = 1e-9;
 
 /// How the objects in a pattern's tiles overlap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +36,33 @@ pub(super) enum TileInks {
     Covered,
     /// Neither, or not known.
     Mixed,
+}
+
+/// Where the instances of a pattern's tile are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TilePlace {
+    /// In the cell of a tiling pattern.
+    Cell,
+    /// One by one in the content that holds the fill. `moved` is whether the placement of the pattern may
+    /// have all of them drawn already placed ([`may_move_tiles`]). `touching` is the bits of what
+    /// [`touching_tile_objects`] gives for it.
+    Content { moved: bool, touching: u64 },
+}
+
+impl TilePlace {
+    /// One by one, placed by `at`.
+    fn content(at: Affine) -> Self {
+        let touching = touching_tile_objects(vectorcraft_doc::image_quad::max_stretch(at)).to_bits();
+        Self::Content { moved: may_move_tiles(at), touching }
+    }
+
+    /// How far the boxes of two objects reach into each other before the objects overlap.
+    fn touching(self) -> f64 {
+        match self {
+            Self::Cell => TOUCHING,
+            Self::Content { touching, .. } => f64::from_bits(touching),
+        }
+    }
 }
 
 /// What a fill, a stroke or a type object in a tile paints.
@@ -95,13 +117,14 @@ fn may_isolate_row(i: &AppearanceItem) -> bool {
             || matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() || st.start_arrow.is_some() || st.end_arrow.is_some()))
 }
 
-/// The overlap of `painted`, in paint order.
-fn overlap(painted: &[Painted]) -> TileInks {
+/// The overlap of `painted`, in paint order. Objects that reach no more than `touching` into each other
+/// lie side by side.
+fn overlap(painted: &[Painted], touching: f64) -> TileInks {
     let (mut covers, mut mixes) = (false, false);
     for (i, above) in painted.iter().enumerate() {
         for below in painted.iter().take(i) {
             let shared = above.area.intersect(below.area);
-            if shared.width() <= TOUCHING || shared.height() <= TOUCHING {
+            if shared.width() <= touching || shared.height() <= touching {
                 continue;
             }
             if above.overprint {
@@ -130,11 +153,8 @@ impl Exporter<'_> {
         }
         let doc = self.doc;
         let def = doc.pattern(name).filter(|def| writes_tiling(def, at))?;
-        let key = std::ptr::from_ref(def).addr();
-        let known = self.tile_inks.get(&key).copied();
-        let inks = known.unwrap_or_else(|| self.inks_of_tiles(def));
-        self.tile_inks.insert(key, inks);
-        let groups = !self.pdf13 && !self.flattened;
+        let inks = self.known_inks(def, TilePlace::Cell);
+        let groups = self.holds_groups();
         let held = match inks {
             TileInks::Apart => groups || opacity >= 1.0,
             TileInks::Covered => groups,
@@ -146,25 +166,91 @@ impl Exporter<'_> {
         held.then_some(inks)
     }
 
-    /// The overlap of the objects that the instances of `def`'s tile paint in one cell.
+    /// How the instances of `def`'s tile, placed by `at` and drawn one by one in the content that holds
+    /// the fill, are written in a fill at `mode`. [`TileInks::Apart`] draws them in the graphics state of
+    /// the fill, as those of a fill that knocks out are drawn. `None` when they knock out: their objects
+    /// overlap in a fill that blends, or the file can't hold what they need.
+    pub(super) fn instance_inks(&mut self, def: &PatternDef, at: Affine, mode: BlendMode, area: Rect) -> Option<TileInks> {
+        if !(self.tiles_overprint && self.overprint) {
+            return Some(TileInks::Apart);
+        }
+        let place = TilePlace::content(at);
+        let inks = self.known_inks(def, place);
+        if inks == TileInks::Apart {
+            return Some(inks);
+        }
+        if mode != BlendMode::Normal {
+            return None;
+        }
+        let held = inks == TileInks::Covered && self.holds_groups();
+        if !held {
+            let area = at.inverse().transform_rect_bbox(area);
+            if self.inks_of_tiles(def, place, Some(area)) == TileInks::Apart {
+                return Some(TileInks::Apart);
+            }
+            self.warn(TILES_KNOCK_OUT);
+        }
+        held.then_some(inks)
+    }
+
+    /// Whether the file can hold transparency groups.
+    fn holds_groups(&self) -> bool {
+        !self.pdf13 && !self.flattened
+    }
+
+    /// [`Self::inks_of_tiles`], found once for a pattern and place.
+    fn known_inks(&mut self, def: &PatternDef, place: TilePlace) -> TileInks {
+        let key = (std::ptr::from_ref(def).addr(), place);
+        if let Some(inks) = self.tile_inks.get(&key) {
+            return *inks;
+        }
+        let inks = self.inks_of_tiles(def, place, None);
+        self.tile_inks.insert(key, inks);
+        inks
+    }
+
+    /// The overlap of the objects that the instances of `def`'s tile paint in one period of the tiling,
+    /// or in the fill's bounds in pattern space when `area` is given.
     #[inline(never)]
-    fn inks_of_tiles(&mut self, def: &PatternDef) -> TileInks {
+    fn inks_of_tiles(&mut self, def: &PatternDef, place: TilePlace, area: Option<Rect>) -> TileInks {
         let mut found = Found::default();
         for n in &def.art {
             let origin = tile_origin(def.tile, n, &self.symbols);
-            found.paint_frame = (!may_move_object(def, n, origin, true, &self.symbols)).then(|| Affine::translate(-origin));
+            let all_move = matches!(place, TilePlace::Content { moved: true, .. });
+            let moved = all_move || may_move_object(def, n, origin, place == TilePlace::Cell, &self.symbols);
+            found.paint_frame = (!moved).then(|| Affine::translate(-origin));
             if self.find_painted(n, &mut found, 0).is_none() {
                 return TileInks::Mixed;
             }
         }
         let (width, height) = def.period();
-        let cell = Rect::new(0.0, 0.0, width, height);
+        let region = area.unwrap_or_else(|| Rect::new(0.0, 0.0, width, height));
         let mut placed: Vec<Painted> = vec![];
-        for o in def.offsets_covering(cell) {
+        let offsets = if area.is_some() || place == TilePlace::Cell {
+            def.offsets_covering(region)
+        } else {
+            // The art of a symbol can reach farther than the pattern measures it.
+            let Some(reach) = found.painted.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return TileInks::Apart };
+            // Search the tile origins from which the art box can intersect the region.
+            let near = Rect::new(
+                region.x0 - (reach.x1 - def.tile.x0),
+                region.y0 - (reach.y1 - def.tile.y0),
+                region.x1 - (reach.x0 - def.tile.x0),
+                region.y1 - (reach.y0 - def.tile.y0),
+            );
+            let offsets = def.offsets_covering(near);
+            // Tiles too many to place there can still be few in the area of the fill.
+            if offsets.is_empty() {
+                return TileInks::Mixed;
+            }
+            offsets
+        };
+        let touching = place.touching();
+        for o in offsets {
             let shift = def.instance_xf(o).translation();
             for p in &found.painted {
-                let area = (p.area + shift).intersect(cell);
-                if area.width() <= TOUCHING || area.height() <= TOUCHING {
+                let area = (p.area + shift).intersect(region);
+                if area.width() <= touching || area.height() <= touching {
                     continue;
                 }
                 if placed.len() == MAX_PAINTED {
@@ -173,7 +259,7 @@ impl Exporter<'_> {
                 placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone() });
             }
         }
-        overlap(&placed)
+        overlap(&placed, touching)
     }
 
     /// Adds what `n` paints to `found`, including areas drawn at zero row opacity.
@@ -285,5 +371,5 @@ impl Exporter<'_> {
     }
 }
 
-/// The overlaps known so far, by the address of the pattern.
-pub(super) type KnownTiles = HashMap<usize, TileInks>;
+/// The overlaps known so far, by the address of the pattern and where its tiles are drawn.
+pub(super) type KnownTiles = HashMap<(usize, TilePlace), TileInks>;

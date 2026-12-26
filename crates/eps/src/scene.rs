@@ -26,6 +26,10 @@ use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
 
+mod tile_cuts;
+
+use tile_cuts::{CutTiles, TILES_KNOCK_OUT, TileCuts};
+
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
 /// Most pixels along a side of a freeform gradient's image (its colour field is smooth).
@@ -345,6 +349,20 @@ fn paints_area(p: &Paint) -> bool {
         Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
         _ => false,
     }
+}
+
+/// Append the dash operator of `st`, its lengths with at most `places` decimals.
+fn push_dash(s: &mut String, st: &StrokeLayer, places: u32) {
+    // Dashes that would all be written as 0 are no dash array: the line is solid.
+    let least = 0.5 * 10f64.powi(-(places as i32));
+    let dash = st.dash.as_ref().filter(|d| d.is_drawn() && d.pattern.iter().any(|v| *v > least));
+    s.push('[');
+    if let Some(d) = dash {
+        ps::push_nums_places(s, &d.pattern, places);
+    }
+    s.push_str("] ");
+    ps::push_num_places(s, dash.map_or(0.0, |d| d.offset), places);
+    s.push_str(" d\n");
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -1327,10 +1345,25 @@ impl<'a> Scene<'a> {
     /// ([`PatternDef::offsets_covering`]), inside the current clip. Each is drawn in the space its
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
+    /// The tiles of an overprinting fill overprint what is below it, and their objects cover each other
+    /// ([`Self::tile_cuts`]).
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
+        match self.tile_cuts(def, paint_xf, offsets) {
+            TileCuts::Apart => self.draw_tiles(def, paint_xf, offsets, None),
+            TileCuts::Cut(cuts) => self.draw_tiles(def, paint_xf, offsets, Some(&cuts)),
+            TileCuts::Mixed => {
+                self.warn(TILES_KNOCK_OUT);
+                self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));
+            }
+        }
+    }
+
+    /// [`Self::tiles`] in the current overprint state, with their objects cut out of one another as
+    /// `cuts` says.
+    fn draw_tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], cuts: Option<&CutTiles>) {
         let (region, placed) = (self.region, self.placed);
         self.pattern_depth += 1;
-        for &o in offsets {
+        for (i, &o) in offsets.iter().enumerate() {
             if self.size() >= self.max_body {
                 self.warn(TOO_LARGE);
                 break;
@@ -1344,9 +1377,13 @@ impl<'a> Scene<'a> {
             self.region = m.inverse().transform_rect_bbox(region);
             self.placed = placed * m;
             let empty = self.size();
-            // Hidden art stays hidden, as on the canvas.
-            for n in def.art.iter().filter(|n| n.visible) {
-                self.node(n, true);
+            if let Some(cuts) = cuts {
+                self.cut_tile(cuts, i);
+            } else {
+                // Hidden art stays hidden, as on the canvas.
+                for n in def.art.iter().filter(|n| n.visible) {
+                    self.node(n, true);
+                }
             }
             if self.size() == empty {
                 self.body.truncate(was);
@@ -1537,16 +1574,8 @@ impl<'a> Scene<'a> {
         ps::push_num_places(s, width, places);
         let _ = write!(s, " w {cap} J {join} j ");
         ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
-        s.push_str(" M [");
-        // Dashes that would all be written as 0 are no dash array: the line is solid.
-        let least = 0.5 * 10f64.powi(-(places as i32));
-        let dash = st.dash.as_ref().filter(|d| d.is_drawn() && d.pattern.iter().any(|v| *v > least));
-        if let Some(d) = dash {
-            ps::push_nums_places(s, &d.pattern, places);
-        }
-        s.push_str("] ");
-        ps::push_num_places(s, dash.map_or(0.0, |d| d.offset), places);
-        s.push_str(" d\n");
+        s.push_str(" M ");
+        push_dash(s, st, places);
     }
 
     /// Paint stroke `st` of `bp` with its brush art. False when it has no known brush.

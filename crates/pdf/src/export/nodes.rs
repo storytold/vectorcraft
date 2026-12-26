@@ -9,6 +9,7 @@ use crate::tags::Tagging;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::paint::CellOverprint;
+use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -1380,14 +1381,50 @@ impl Exporter<'_> {
         if def.exceeds_tile_limit(at, area) {
             return self.one_paint_pattern(s, clip, (def, PATTERN_TILES), (opacity, mode), area, page);
         }
-        let pushes = self.clip_area(s, clip, (opacity, mode), page);
+        let inks = self.instance_inks(def, at, mode, area);
+        // A group at the fill's opacity is isolated, and nothing is left to overprint in it: the opacity
+        // is a mask around the fill, as in [`Self::pattern_fill`].
+        let masked = inks == Some(TileInks::Covered) && opacity < 1.0;
+        let opacity = if masked {
+            let mask = constant_mask(s, page, opacity);
+            s.push_mask(mask);
+            self.masked = true;
+            1.0
+        } else {
+            opacity
+        };
+        let pushes = self.clip_area(s, clip, (opacity, mode), page) + usize::from(masked);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
-        self.tile_instances(s, def, at, area);
+        self.inked_instances(s, (def, at), inks, area);
         self.tagging = tagging;
         self.tagging.spell_out();
         for _ in 0..pushes {
             s.pop();
+        }
+    }
+
+    /// [`Self::tile_instances`] of `def` placed by `at`, whose objects cover each other as `inks` says
+    /// ([`Self::instance_inks`]): in a knockout group that overprints what is below it, or in a form that
+    /// knocks out.
+    #[inline(never)]
+    fn inked_instances(&mut self, s: &mut Surface, (def, at): (&vectorcraft_doc::PatternDef, Affine), inks: Option<TileInks>, area: Rect) {
+        match inks {
+            Some(TileInks::Covered) => {
+                // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
+                let knockout = std::mem::take(&mut self.knockout);
+                s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+                self.masked = true;
+                self.tile_instances(s, def, at, area);
+                s.pop();
+                self.knockout = knockout;
+            }
+            Some(_) => self.tile_instances(s, def, at, area),
+            None => {
+                let outer = (std::mem::take(&mut self.tiles_overprint), std::mem::replace(&mut self.tiles_knock_out, true));
+                crate::forms::form(s, Mark::KnockOut, |s| self.tile_instances(s, def, at, area));
+                (self.tiles_overprint, self.tiles_knock_out) = outer;
+            }
         }
     }
 

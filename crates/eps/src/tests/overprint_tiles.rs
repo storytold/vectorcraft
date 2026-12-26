@@ -1,0 +1,372 @@
+//! The tiles of overprinting pattern fills: their objects cover each other, as on the canvas, and
+//! overprint what is below the fill.
+
+use craft_geom::{BezPath, FillRule};
+use kurbo::Shape;
+use vectorcraft_color::BlendMode;
+use vectorcraft_doc::pattern::{MAX_COMPARED_TILE_OBJECTS, Overlap, TileType};
+use vectorcraft_doc::{ColorMode, NodeId, PatternDef};
+
+use super::*;
+use crate::scene::{Page, Scene};
+
+const YELLOW: &str = "0 0 1 0 k";
+const CYAN: &str = "1 0 0 0 k";
+const MAGENTA: &str = "0 1 0 0 k";
+const KNOCKS_OUT: &str = "some overprinting patterns knock out what is below them";
+
+fn cyan() -> Paint {
+    Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))
+}
+
+fn magenta() -> Paint {
+    Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))
+}
+
+fn filled(area: Rect, paint: Paint) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0))
+}
+
+/// A square of `paint` from `from` to `to` on both axes.
+fn square(from: f64, to: f64, paint: Paint) -> Node {
+    filled(Rect::new(from, from, to, to), paint)
+}
+
+/// A yellow 200 × 200 CMYK page with `area` filled with 10 × 10 tiles of `art`.
+fn tiled(art: Vec<Node>, area: Rect, overprint: bool) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    d.color_mode = ColorMode::Cmyk;
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art.into_iter().map(Arc::new).collect()) });
+    let page = filled(Rect::new(0.0, 0.0, 200.0, 200.0), Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+    let mut fill = filled(area, vectorcraft_doc::pattern::pattern_paint("Tile"));
+    fill.appearance.fill_mut().unwrap().overprint = overprint;
+    let layer = d.layers[0].id;
+    for mut n in [page, fill] {
+        n.id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    d
+}
+
+/// One tile, at 20 to 30 pt on both axes.
+fn one() -> Rect {
+    Rect::new(20.0, 20.0, 30.0, 30.0)
+}
+
+fn page(d: &Document) -> Page {
+    Scene::new(d, &opts(d)).run()
+}
+
+fn warned(page: &Page) -> bool {
+    page.warnings.iter().any(|w| w.starts_with(KNOCKS_OUT))
+}
+
+/// The colors that the fills of `body` print at (`x`, `y`): a fill that doesn't overprint takes the
+/// others away. Strokes, gradients and images are not read.
+fn inks_at(body: &str, x: f64, y: f64) -> Vec<String> {
+    #[derive(Clone)]
+    struct State {
+        xf: Affine,
+        shown: bool,
+        overprints: bool,
+        color: String,
+    }
+    let at = Point::new(x, y);
+    let mut state = State { xf: Affine::IDENTITY, shown: true, overprints: false, color: String::new() };
+    let (mut saved, mut path, mut inks) = (vec![], BezPath::new(), vec![]);
+    for line in body.lines() {
+        let (args, op) = line.rsplit_once(' ').unwrap_or(("", line));
+        let n: Vec<f64> = args.split_whitespace().filter_map(|v| v.trim_matches(['[', ']']).parse().ok()).collect();
+        let point = |i: usize| state.xf * Point::new(n[i], n[i + 1]);
+        let rule = if op.ends_with('*') { FillRule::EvenOdd } else { FillRule::NonZero };
+        match op {
+            "q" => saved.push(state.clone()),
+            "Q" => state = saved.pop().unwrap(),
+            "cm" => state.xf *= Affine::new([n[0], n[1], n[2], n[3], n[4], n[5]]),
+            "m" => path.move_to(point(0)),
+            "l" => path.line_to(point(0)),
+            "c" => path.curve_to(point(0), point(2), point(4)),
+            "h" => path.close_path(),
+            "op" => state.overprints = args == "true",
+            "k" | "setcolor" => state.color = line.to_string(),
+            "S" => path = BezPath::new(),
+            "W" | "W*" | "f" | "f*" => {
+                let winding = std::mem::take(&mut path).winding(at);
+                let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                if op.starts_with('W') {
+                    state.shown &= inside;
+                } else if inside && state.shown {
+                    if !state.overprints {
+                        inks.clear();
+                    }
+                    inks.push(state.color.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    inks
+}
+
+#[test]
+fn an_object_of_an_overprinting_tile_covers_the_ones_below_it() {
+    let d = tiled(vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, magenta())], one(), true);
+    let written = page(&d);
+    assert_eq!(inks_at(&written.body, 24.5, 24.5), [YELLOW, MAGENTA], "{}", written.body);
+    assert_eq!(inks_at(&written.body, 21.0, 21.0), [YELLOW, CYAN], "{}", written.body);
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+/// A page that the output device separates is written in the inks of each color alone, which leave each
+/// other's plates as they are.
+#[test]
+fn an_object_covers_the_ones_below_it_on_an_in_rip_page() {
+    let d = tiled(vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, magenta())], one(), true);
+    let body = Scene::new(&d, &opts(&d)).in_rip(true).run().body;
+    let covered = inks_at(&body, 24.5, 24.5);
+    let beside = inks_at(&body, 21.0, 21.0);
+    assert_eq!((covered.len(), beside.len()), (2, 2), "{body}");
+    assert_eq!((covered[0].as_str(), beside[0].as_str()), (YELLOW, YELLOW), "{body}");
+    assert!(covered[1].starts_with("VCdn") && beside[1].starts_with("VCdn") && covered[1] != beside[1], "{body}");
+}
+
+#[test]
+fn a_stroke_covers_the_fill_below_it() {
+    let line = shapes::line(Point::new(0.0, 5.0), Point::new(10.0, 5.0));
+    let line = Node::path(NodeId(0), line, Appearance::basic(Paint::None, magenta(), 4.0));
+    let mut both = square(0.0, 10.0, cyan());
+    both.appearance = Appearance::basic(cyan(), magenta(), 2.0).into();
+    let area = one();
+    let separate = page(&tiled(vec![square(0.0, 10.0, cyan()), line], area, true));
+    assert_eq!(inks_at(&separate.body, 25.5, 25.25), [YELLOW], "the cyan leaves the stroke's area to it: {}", separate.body);
+    assert_eq!(inks_at(&separate.body, 25.5, 21.0), [YELLOW, CYAN], "{}", separate.body);
+    let one_object = page(&tiled(vec![both], area, true));
+    assert_eq!(inks_at(&one_object.body, 20.5, 25.0), [YELLOW], "{}", one_object.body);
+    assert_eq!(inks_at(&one_object.body, 25.0, 25.0), [YELLOW, CYAN], "{}", one_object.body);
+    assert!(!warned(&separate) && !warned(&one_object));
+}
+
+#[test]
+fn a_device_hairline_over_another_color_knocks_out() {
+    let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));
+    let stroke = Node::path(NodeId(0), line, Appearance::basic(Paint::None, magenta(), 0.00003));
+    let written = page(&tiled(vec![square(0.0, 10.0, cyan()), stroke], one(), true));
+    assert!(written.body.contains("\n0 w "), "{}", written.body);
+    assert_eq!(inks_at(&written.body, 25.0, 24.0), [CYAN]);
+    assert!(warned(&written), "{:?}", written.warnings);
+}
+
+#[test]
+fn a_dashed_stroke_cuts_at_its_written_dash_positions() {
+    let line = shapes::line(Point::new(0.0, 5.0), Point::new(10.0, 5.0));
+    let mut look = Appearance::basic(Paint::None, magenta(), 1.0);
+    look.stroke_mut().unwrap().dash = Some(vectorcraft_doc::Dash { pattern: vec![0.050049, 0.050049], offset: 0.000049, align_corners: false });
+    let dashed = Node::path(NodeId(0), line, look);
+    let written = page(&tiled(vec![square(0.0, 10.0, cyan()), dashed], one(), true));
+    assert!(written.body.contains("[0.05 0.05 ] 0 d\n"));
+    assert_eq!(inks_at(&written.body, 28.53, 25.0), [YELLOW]);
+    assert_eq!(inks_at(&written.body, 28.554, 25.0), [YELLOW, CYAN]);
+    assert!(!warned(&written));
+}
+
+/// The left tile is in front: its cyan covers the magenta of the tile to its right.
+#[test]
+fn a_tile_covers_the_ones_below_it() {
+    let art = vec![filled(Rect::new(0.0, 0.0, 12.0, 5.0), cyan()), filled(Rect::new(0.0, 0.0, 3.0, 5.0), magenta())];
+    let written = page(&tiled(art, Rect::new(20.0, 20.0, 50.0, 30.0), true));
+    for (x, ink) in [(21.0, CYAN), (22.5, MAGENTA), (25.0, CYAN), (31.0, CYAN), (32.5, MAGENTA), (35.0, CYAN), (41.0, CYAN), (42.5, MAGENTA)] {
+        assert_eq!(inks_at(&written.body, x, 22.0), [YELLOW, ink], "at {x}: {}", written.body);
+    }
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+#[test]
+fn a_column_brick_respects_paint_order_when_the_stagger_wraps() {
+    let art = vec![filled(Rect::new(0.0, 0.0, 26.0, 9.0), cyan()), filled(Rect::new(0.0, 5.0, 4.0, 9.0), magenta())];
+    let mut d = tiled(art, Rect::new(1.0, 10.0, 18.0, 30.0), true);
+    d.patterns[0].tile_type = TileType::BrickByColumn { offset: 0.5000001 };
+    d.patterns[0].overlap = Overlap { right_in_front: true, bottom_in_front: true };
+    let written = page(&d);
+    // Column 0 starts at y = 10 and 20 in rows 1 and 2. Its cyan covers the magenta
+    // from column 1, whose tiles start near y = 5 and 15 in rows 0 and 1.
+    for y in [12.0, 22.0] {
+        assert_eq!(inks_at(&written.body, 12.0, y), [YELLOW, CYAN], "at {y}: {}", written.body);
+    }
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+#[test]
+fn an_object_of_a_symbol_and_of_a_clipping_group_is_covered() {
+    let clip = square(0.0, 4.0, Paint::None);
+    let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(0.0, 8.0, cyan()))], clip: true });
+    let mut d = tiled(vec![clipped, square(2.0, 6.0, magenta())], one(), true);
+    let written = page(&d);
+    for (at, inks) in [(21.0, vec![YELLOW, CYAN]), (23.0, vec![YELLOW, MAGENTA]), (25.0, vec![YELLOW, MAGENTA]), (27.0, vec![YELLOW])] {
+        assert_eq!(inks_at(&written.body, at, at), inks, "at {at}: {}", written.body);
+    }
+    let members = vec![Arc::new(square(0.0, 8.0, cyan())), Arc::new(square(2.0, 6.0, magenta()))];
+    let art = Arc::new(Node::new(NodeId(0), NodeKind::Group { children: members, clip: false }));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    d.patterns[0].art = vec![Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::scale(0.5) }))];
+    let written = page(&d);
+    assert_eq!(inks_at(&written.body, 22.0, 22.0), [YELLOW, MAGENTA], "{}", written.body);
+    assert_eq!(inks_at(&written.body, 20.5, 20.5), [YELLOW, CYAN], "{}", written.body);
+}
+
+/// A tile is drawn where the box of its art reaches the fill, and that box can leave out the art of a
+/// symbol. Only the tiles that are drawn cover others.
+#[test]
+fn a_tile_that_is_not_drawn_covers_nothing() {
+    // Magenta from 11 to 14 pt, over the cyan of the tile below and to the right.
+    let far = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::scale(0.01) });
+    let printed = |area: Rect| {
+        let mut d = tiled(vec![square(0.0, 4.0, cyan()), far.clone()], area, true);
+        let art = Arc::new(square(1100.0, 1400.0, magenta()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art });
+        inks_at(&page(&d).body, 22.0, 22.0)
+    };
+    assert_eq!(printed(Rect::new(10.0, 10.0, 30.0, 30.0)), [YELLOW, MAGENTA]);
+    assert_eq!(printed(one()), [YELLOW, CYAN]);
+}
+
+#[test]
+fn tile_art_far_from_its_tile_overprints() {
+    let far = 100_000.0;
+    let art = vec![square(far, far + 4.0, cyan()), filled(Rect::new(far + 4.0, far, far + 8.0, far + 4.0), magenta())];
+    let written = page(&tiled(art, one(), true));
+    assert_eq!(inks_at(&written.body, 22.0, 22.0), [YELLOW, CYAN], "{}", written.body);
+    assert_eq!(inks_at(&written.body, 26.0, 22.0), [YELLOW, MAGENTA], "{}", written.body);
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+/// Tiles whose objects have nothing to cover are written as those of a fill that knocks out, but for the
+/// overprint state.
+#[test]
+fn tiles_without_a_covered_color_are_written_without_a_clip() {
+    let mut mixes = square(2.0, 6.0, magenta());
+    mixes.appearance.fill_mut().unwrap().overprint = true;
+    let stops = vec![
+        GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) },
+        GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::WHITE) },
+    ];
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let cases = [
+        ("apart", vec![square(0.0, 4.0, cyan()), square(5.0, 9.0, magenta())]),
+        ("side by side", vec![square(0.0, 4.0, cyan()), filled(Rect::new(4.0, 0.0, 10.0, 10.0), magenta())]),
+        ("one color", vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, cyan())]),
+        ("overprinting on its own", vec![square(0.0, 8.0, cyan()), mixes]),
+        ("transparent contour gradient", vec![square(0.0, 8.0, cyan()), square(0.5, 6.0, clear)]),
+    ];
+    let bare = |page: &Page| page.body.replace("true op\n", "").replace("false op\n", "");
+    for (case, art) in cases {
+        let written = page(&tiled(art.clone(), one(), true));
+        assert_eq!(inks_at(&written.body, 21.0, 21.0), [YELLOW, CYAN], "{case}: {}", written.body);
+        assert_eq!(bare(&written), bare(&page(&tiled(art, one(), false))), "{case}");
+        assert!(!warned(&written), "{case}: {:?}", written.warnings);
+    }
+}
+
+#[test]
+fn tiles_that_knock_out_or_make_a_plate_have_no_cuts() {
+    let art = || vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, magenta())];
+    let plain = page(&tiled(art(), one(), false));
+    assert!(!plain.body.contains("W*") && !plain.body.contains(" op\n"), "{}", plain.body);
+    let d = tiled(art(), one(), true);
+    let plate = Scene::new(&d, &opts(&d)).on_plate(true).run();
+    assert!(plate.body.contains("true op\n") && !plate.body.contains("W*"), "{}", plate.body);
+}
+
+/// Tiles whose objects can't be cut out of one another knock out what is below the fill, with a warning.
+#[test]
+fn tiles_that_cannot_be_cut_knock_out() {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::BLACK) }];
+    let faded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let clip = square(2.0, 6.0, Paint::None);
+    let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(0.0, 8.0, magenta()))], clip: true });
+    let dot = |i: usize| {
+        let (x, y) = ((i % 50) as f64 * 0.2, (i / 50) as f64 * 0.2);
+        filled(Rect::new(x, y, x + 0.1, y + 0.1), cyan())
+    };
+    let dots = |n: usize| (0..n).map(dot).collect::<Vec<_>>();
+    let cases = [
+        ("a see-through gradient", vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, faded)], (21.0, 21.0)),
+        ("clipped art", vec![square(0.0, 8.0, cyan()), clipped], (21.0, 21.0)),
+        ("too many objects", dots(MAX_COMPARED_TILE_OBJECTS + 1), (20.05, 20.05)),
+    ];
+    for (case, art, (x, y)) in cases {
+        let written = page(&tiled(art, one(), true));
+        assert_eq!(inks_at(&written.body, x, y), [CYAN], "{case}: {}", written.body);
+        assert!(warned(&written), "{case}: {:?}", written.warnings);
+    }
+    let written = page(&tiled(dots(MAX_COMPARED_TILE_OBJECTS), one(), true));
+    assert_eq!(inks_at(&written.body, 20.05, 20.05), [YELLOW, CYAN]);
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+/// A brush stroke alone in its tile overprints. One over another color has no outline to cut it by.
+#[test]
+fn a_brush_stroke_overprints_unless_it_covers_another_color() {
+    let brushed = |under: Option<Node>| {
+        let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));
+        let mut look = Appearance::basic(Paint::None, magenta(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        page(&tiled(under.into_iter().chain([Node::path(NodeId(0), line, look)]).collect(), one(), true))
+    };
+    let alone = brushed(None);
+    assert_eq!(inks_at(&alone.body, 25.0, 25.0), [YELLOW, MAGENTA], "{}", alone.body);
+    assert!(!warned(&alone), "{:?}", alone.warnings);
+    let over = brushed(Some(square(0.0, 10.0, cyan())));
+    assert_eq!(inks_at(&over.body, 25.0, 25.0), [MAGENTA], "{}", over.body);
+    assert!(warned(&over), "{:?}", over.warnings);
+}
+
+#[test]
+fn a_cut_tile_draws_a_plain_stroke_at_the_symbol_nesting_limit() {
+    let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));
+    let mut look = Appearance::basic(Paint::None, cyan(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let mut art = Node::path(NodeId(0), line, look);
+    let symbols = (0..8)
+        .map(|i| {
+            let name = format!("Stroke {i}");
+            let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::IDENTITY });
+            vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(std::mem::replace(&mut art, instance)) }
+        })
+        .collect();
+    let mut d = tiled(vec![art, square(4.0, 6.0, magenta())], one(), true);
+    d.symbols = symbols;
+    let written = page(&d);
+    assert!(!warned(&written), "{:?}", written.warnings);
+    assert!(written.body.contains("W*") && written.body.contains("\nS\n"), "{}", written.body);
+}
+
+/// The cuts of a fill hold at most 2^20 segments: a shape of 4096 sides fits in the cuts of one tile and
+/// not in those of 400.
+#[test]
+fn cuts_that_would_hold_too_much_knock_out() {
+    let corner = |i: i32| {
+        let (sin, cos) = (f64::from(i) / 4096.0 * std::f64::consts::TAU).sin_cos();
+        Point::new(5.0 + 3.0 * cos, 5.0 + 3.0 * sin)
+    };
+    let mut ring = BezPath::new();
+    ring.move_to(corner(0));
+    (1..4096).for_each(|i| ring.line_to(corner(i)));
+    ring.close_path();
+    let ring = Node::path(NodeId(0), PathData::from_bezpath(&ring), Appearance::basic(magenta(), Paint::None, 0.0));
+    let art = || vec![square(1.0, 9.0, cyan()), ring.clone()];
+    let few = page(&tiled(art(), one(), true));
+    assert_eq!(inks_at(&few.body, 25.0, 25.0), [YELLOW, MAGENTA]);
+    assert!(!warned(&few), "{:?}", few.warnings);
+    assert!(warned(&page(&tiled(art(), Rect::new(0.0, 0.0, 200.0, 200.0), true))));
+}
+
+/// EPS writes a see-through group opaque with a warning, also where its art is cut.
+#[test]
+fn a_cut_tile_keeps_the_warning_of_its_groups() {
+    let mut group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(square(0.0, 8.0, cyan()))], clip: false });
+    group.blend = BlendMode::Multiply;
+    let written = page(&tiled(vec![group, square(2.0, 6.0, magenta())], one(), true));
+    assert_eq!(inks_at(&written.body, 24.5, 24.5), [YELLOW, MAGENTA], "{}", written.body);
+    assert!(written.warnings.iter().any(|w| w.starts_with("transparency")), "{:?}", written.warnings);
+}
