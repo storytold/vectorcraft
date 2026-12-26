@@ -27428,7 +27428,9 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 `object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
 edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
-adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
+adds a row and a column where it clicks inside. When a geometry effect of its own, such as Transform, draws an envelope
+or a gradient mesh away from its mesh, a Mesh tool click on the drawn art off the mesh selects the object (Shift adds it to
+the selection), and once it is selected the tool adds lines where the mesh shows. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
 point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh

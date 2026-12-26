@@ -1231,6 +1231,27 @@ fn the_keys_of_a_moved_blend_are_hit_where_they_are_drawn_and_edited_where_they_
     assert_eq!(locked_objects_at(&d, Point::new(25.0, 25.0), isolated), [key]);
 }
 
+/// The place of a mesh that its own effect draws elsewhere counts outside the mask of an isolated clip
+/// group for the selection tools, which edit what the mask hides there, and for nothing else.
+#[test]
+fn the_grid_of_a_moved_mesh_is_found_outside_the_mask_of_an_isolated_clip_group() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mesh = live_object(&mut d, "mesh");
+    let id = mesh.id;
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 50.0)), Appearance::default());
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(mesh)]);
+    group.set_clips(true);
+    let scope = Some(d.insert(Some(l), 0, group).unwrap());
+    let at = |x: f64, opt| hits_without_own_effects(&d, id, Point::new(x, 25.0), opt);
+    let (opt, tools) = (HitOptions::default(), HitOptions { clip_outlines: true, ..HitOptions::default() });
+    assert_eq!(at(40.0, HitOptions { scope, ..tools }), Some(true), "isolated, outside the mask");
+    assert_eq!(at(60.0, HitOptions { scope, ..tools }), Some(false), "isolated, off the grid");
+    assert_eq!(at(40.0, HitOptions { scope, ..opt }), Some(false), "a tool that keeps to the mask");
+    assert_eq!(at(40.0, tools), Some(false), "not isolated");
+    assert_eq!(at(10.0, tools), Some(true), "inside the mask");
+}
+
 /// A layer whose own geometry effect moves its art is clicked and marqueed where the art is
 /// drawn. With the layer's Preview off, its art is clicked at its own place, in outline.
 #[test]

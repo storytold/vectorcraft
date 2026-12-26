@@ -1023,7 +1023,9 @@ pub fn hits_without_own_effects(doc: &Document, id: NodeId, p: Point, opt: HitOp
     let chain = doc.ancestry(id)?;
     let nodes: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
     let opt = path_options(&nodes, &chain, opt).filter(|o| !o.outline)?;
-    if !AncestorClips::as_drawn(doc, id, opt).contains_inclusive(p) {
+    // The selection tools in isolation mode within a clip group take what its mask hides too.
+    let clips = |holder: &Node| !(opt.clip_outlines && edits_inside(holder, opt.scope));
+    if !AncestorClips::as_drawn_where(doc, id, opt, clips).contains_inclusive(p) {
         return Some(false);
     }
     let _walk = ArtWalk::open();
@@ -1038,10 +1040,14 @@ fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Nod
     if !edits_sources(n, opt.scope) && drawn_art(symbols, n, opt.outline).is_some() { None } else { placed_keys(n) }
 }
 
-/// Does a visible Transform effect of `n` make copies? The box round the art `n` then draws takes in the
-/// empty space between the copies, so clicks and marquees test the art itself.
+/// Does a visible Transform effect of `n` make copies, as one does unless its Transform Objects option is
+/// off? The box round the art `n` then draws takes in the empty space between the copies, so clicks and
+/// marquees test the art itself.
 fn draws_copies(n: &Node) -> bool {
-    let copies = |e: &crate::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0);
+    let copies = |e: &crate::Effect| {
+        crate::random_transform::flag(&e.params, "objects", true)
+            && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
+    };
     n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && copies(e))
 }
 
@@ -2813,6 +2819,11 @@ impl AncestorClips {
 
     /// The clipping ancestors of `id`, each where the blends around it draw it.
     pub fn as_drawn(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
+        Self::as_drawn_where(doc, id, opt, |_| true)
+    }
+
+    /// [`Self::as_drawn`] with only the masks of the containers that `counts` holds for.
+    fn as_drawn_where(doc: &Document, id: NodeId, opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
         let nodes = lineage(doc, id).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
         if !holders.iter().any(|n| n.clips()) {
@@ -2820,9 +2831,9 @@ impl AncestorClips {
         } else if holders.iter().any(|n| places_keys(n)) {
             let placed = placed_chain(&nodes);
             let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-            Self::of_lineage(&shown, opt)
+            Self::of_lineage_where(&shown, opt, counts)
         } else {
-            Self::of_lineage(&nodes, opt)
+            Self::of_lineage_where(&nodes, opt, counts)
         }
     }
 

@@ -941,6 +941,19 @@ fn a_moved_live_object_is_selected_anywhere_in_the_box_it_is_drawn_in() {
     }
 }
 
+/// A Transform effect with Transform Objects off makes no copies whatever number it holds, so a moved
+/// blend with one keeps taking clicks and marquees between its steps.
+#[test]
+fn a_copy_count_with_transform_objects_off_leaves_the_box_of_a_moved_blend_clickable() {
+    let mut s = session();
+    let id = live_object(&mut s, "blend");
+    let off = json!({"objects": false, "patterns": true, "moveH": 50, "copies": 2});
+    give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100})), ("distort.transform", off)], true);
+    assert_eq!(fresh_click(&mut s, 130.0, 50.0), [id], "a click between two steps");
+    let inside = Rect::new(126.0, 46.0, 134.0, 54.0);
+    assert_eq!(vectorcraft_doc::hit::marquee(&s.doc().unwrap().doc, inside, None, false), [id], "a marquee there");
+}
+
 /// With Object Selection by Path Only, a mesh that a Transform effect of its own moves is hit on the
 /// outline of the area it paints, and not on the edges between the pieces its colors are drawn with.
 #[test]

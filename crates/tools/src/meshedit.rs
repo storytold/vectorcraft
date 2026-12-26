@@ -21,7 +21,7 @@ use vectorcraft_doc::{Document, EnvelopeKind, Node, NodeId, NodeKind, Selection}
 
 use crate::drawn::on_canvas;
 use crate::select::past_mark;
-use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
+use crate::{Action, Mods, Overlay, ToolContext, ToolKey, in_isolation};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
 
@@ -210,8 +210,9 @@ pub fn color_points(doc: &Document, id: NodeId, p: Point, point_tol: f64) -> Opt
 
 /// The frontmost of the selected objects that `counts` holds for whose own place a click at `p` lands
 /// on, when geometry effects of its own draw it away from there ([`hits_without_own_effects`]): the
-/// place where the grid of a gradient mesh or an envelope is shown and edited. `None` when `hit`, the
-/// object drawn under `p`, is that object or lies in front of it.
+/// place where the grid of a gradient mesh or an envelope is shown and edited. In isolation mode
+/// (`opt.scope`) only the isolated object and what it holds count. `None` when `hit`, the object drawn
+/// under `p`, is that object or lies in front of it.
 pub fn moved_grid_at(
     doc: &Document,
     selection: &Selection,
@@ -220,7 +221,12 @@ pub fn moved_grid_at(
     hit: Option<NodeId>,
     counts: fn(&Node) -> bool,
 ) -> Option<NodeId> {
-    let takes = |id: &NodeId| doc.node(*id).is_some_and(counts) && doc.is_editable(*id) && hits_without_own_effects(doc, *id, p, opt) == Some(true);
+    let takes = |id: &NodeId| {
+        doc.node(*id).is_some_and(counts)
+            && doc.is_editable(*id)
+            && in_isolation(doc, opt.scope, *id)
+            && hits_without_own_effects(doc, *id, p, opt) == Some(true)
+    };
     let found: Vec<NodeId> = selection.objects.iter().copied().filter(takes).collect();
     if found.is_empty() {
         return None;
@@ -1309,6 +1315,9 @@ mod tests {
             let at = |counts| moved_grid_at(&d, &s, Point::new(125.0, 125.0), HitOptions::default(), None, counts);
             assert_eq!(at(may_have_grid), Some(envelope), "{order:?}");
             assert_eq!(at(is_gradient_mesh), Some(mesh), "{order:?}");
+            // Isolation mode leaves out a selected object outside the isolated one.
+            let isolated = HitOptions { scope: Some(mesh), ..HitOptions::default() };
+            assert_eq!(moved_grid_at(&d, &s, Point::new(125.0, 125.0), isolated, None, may_have_grid), Some(mesh), "{order:?}: isolated");
         }
     }
 
