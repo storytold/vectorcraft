@@ -199,8 +199,7 @@ impl Object<'_> {
             _ => None,
         };
         let [Some(b"q"), Some(x), Some(y), Some(b"m")] = [(); 4].map(|_| word()) else { return None };
-        let [Some(x0), Some(y0), Some(b"l"), Some(x1), Some(y1), Some(b"l"), Some(b"h"), Some(b"W"), Some(b"n")] = [(); 9].map(|_| word())
-        else {
+        let [Some(x0), Some(y0), Some(b"l"), Some(x1), Some(y1), Some(b"l"), Some(b"h"), Some(b"W"), Some(b"n")] = [(); 9].map(|_| word()) else {
             return None;
         };
         let (Tok::Word(b"Q"), _, end) = lx.next()? else { return None };
@@ -220,8 +219,7 @@ impl Object<'_> {
         let number = |w| std::str::from_utf8(w).ok()?.parse::<f64>().ok().filter(|v| v.is_finite());
         let rest = [number(x0)?, number(y0)?, number(x1)?, number(y1)?];
         let (x, y) = mark.at();
-        (matches!(mark, Mark::Layer(_)) || rest == [f64::from(x + 1.0), f64::from(y), f64::from(x + 1.0), f64::from(y + 1.0)])
-            .then_some(mark)
+        (matches!(mark, Mark::Layer(_)) || rest == [f64::from(x + 1.0), f64::from(y), f64::from(x + 1.0), f64::from(y + 1.0)]).then_some(mark)
     }
 
     /// The paper a layer's form's mark gives ([`layer_form`]): its left, top, right and bottom.
@@ -560,10 +558,8 @@ mod tests {
 
     #[test]
     fn a_pattern_clip_with_art_is_kept() {
-        let cell = |content: &[u8]| Object {
-            dict: Lexer::at(b"<< /TilingType 1 >>", 0).object(0).unwrap(),
-            stream: Some(((0, 0), (0, content.len()))),
-        };
+        let cell =
+            |content: &[u8]| Object { dict: Lexer::at(b"<< /TilingType 1 >>", 0).object(0).unwrap(), stream: Some(((0, 0), (0, content.len()))) };
         let empty = b"q -32001 0 m -32000 0 l -32000 1 l h W n Q";
         let painted = b"q -32001 0 m -32000 0 l -32000 1 l h W n -32001 0 1 1 re f Q";
         assert_eq!(cell(empty).mark(empty), Some(Mark::Overprint));

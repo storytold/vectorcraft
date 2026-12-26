@@ -198,9 +198,9 @@ impl Exporter<'_> {
         !self.pdf13 && !self.flattened
     }
 
-    /// [`Self::inks_of_tiles`], found once for a pattern and place.
+    /// [`Self::inks_of_tiles`], found once for a pattern, the level its tiles are nested at and place.
     fn known_inks(&mut self, def: &PatternDef, place: TilePlace) -> TileInks {
-        let key = (std::ptr::from_ref(def).addr(), place);
+        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, place);
         if let Some(inks) = self.tile_inks.get(&key) {
             return *inks;
         }
@@ -347,12 +347,23 @@ impl Exporter<'_> {
     }
 
     /// Area gradients can paint every process ink as images. Pattern tiles drawn inline can mix their own inks.
-    fn paint_may_mix(&self, paint: &Paint, fill: bool, frame: Option<Affine>) -> bool {
-        match paint {
-            Paint::Gradient(_) => self.area_paint(paint, fill),
-            Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_some_and(|def| frame.is_none_or(|at| !writes_tiling(def, at * *xf))),
-            _ => false,
+    /// The one paint of a pattern nested too deep ([`Self::one_paint_pattern`]) is drawn in the cell itself,
+    /// so its blend mode would reach the art below the fill.
+    fn paint_may_mix(&mut self, paint: &Paint, fill: bool, frame: Option<Affine>) -> bool {
+        let Paint::Pattern { pattern, xf } = paint else {
+            return matches!(paint, Paint::Gradient(_)) && self.area_paint(paint, fill);
+        };
+        let doc = self.doc;
+        let Some(def) = doc.pattern(pattern) else { return false };
+        // The objects of a tile are drawn one level below the fill that the tile is for.
+        if !def.nests_too_deep(*xf, self.pattern_depth + 1) {
+            return frame.is_none_or(|at| !writes_tiling(def, at * *xf));
         }
+        let (plate, brushes) = (self.brush_plate.is_some(), &self.brushes);
+        *self.blending_stand_ins.entry((std::ptr::from_ref(def).addr(), plate)).or_insert_with(|| {
+            let one = def.stand_in_paint(plate, &|st| brushes.stroke(doc, st).is_some());
+            one.is_some_and(|one| !one.paint.is_none() && one.blend != BlendMode::Normal)
+        })
     }
 
     /// The art that instance `n` of `symbol` draws, placed by `xf`. `None` for one that 9-slice guides
@@ -371,5 +382,10 @@ impl Exporter<'_> {
     }
 }
 
-/// The overlaps known so far, by the address of the pattern and where its tiles are drawn.
-pub(super) type KnownTiles = HashMap<(usize, TilePlace), TileInks>;
+/// The overlaps known so far, by the address of the pattern, the level its tiles are nested at and where
+/// they are drawn: the patterns in them are written as one paint past the deepest level.
+pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace), TileInks>;
+
+/// Whether the one paint of a pattern nested too deep has a blend mode, by the address of the pattern and
+/// whether it is written on a plate. Many patterns can be painted with the same one.
+pub(super) type BlendingStandIns = HashMap<(usize, bool), bool>;

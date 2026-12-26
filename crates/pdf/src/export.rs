@@ -189,6 +189,8 @@ pub(crate) struct Exporter<'a> {
     tiles_knock_out: bool,
     /// How the objects in the tiles of the overprinting patterns written so far overlap.
     tile_inks: tile_inks::KnownTiles,
+    /// Which patterns nested too deep in such tiles are written as one paint with a blend mode.
+    blending_stand_ins: tile_inks::BlendingStandIns,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
     /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
     pub darken_overprints: bool,

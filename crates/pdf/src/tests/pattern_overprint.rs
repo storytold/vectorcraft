@@ -153,6 +153,40 @@ fn an_inline_pattern_in_the_tiles_of_an_overprinting_fill_knocks_out() {
     assert!(r.warnings.iter().any(|w| w == TILES_KNOCK_OUT), "{:?}", r.warnings);
 }
 
+/// The fifth pattern of a nest is written as one paint in the cell of the fourth. In a blend mode, that
+/// paint would reach the art below the fill, so the fourth cell knocks out. Where the fourth pattern
+/// fills an object itself, its cell holds the cell of the fifth and overprints.
+#[test]
+fn a_cell_with_a_blending_paint_for_a_pattern_nested_too_deep_knocks_out() {
+    for (blend, direct, states) in [
+        (BlendMode::Normal, false, vec![Some(SET); 4]),
+        (BlendMode::Screen, false, vec![Some(RESET), Some(SET), Some(SET), Some(SET)]),
+        (BlendMode::Screen, true, vec![Some(RESET), Some(RESET), Some(SET), Some(SET), Some(SET), Some(SET)]),
+    ] {
+        let painted = |name: &str| {
+            let mut n = square(0.0, 8.0, CYAN);
+            n.appearance.fill_mut().unwrap().paint = pattern_paint(name);
+            n
+        };
+        let mut d = overprinting(vec![painted("Level 2")]);
+        let mut last = square(0.0, 5.0, CYAN);
+        last.appearance.fill_mut().unwrap().blend = blend;
+        for (level, art) in [(2, painted("Level 3")), (3, painted("Level 4")), (4, painted("Level 5")), (5, last)] {
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]) });
+        }
+        if direct {
+            let id = add_painted(&mut d, false, true);
+            d.node_mut(id).unwrap().appearance.fill_mut().unwrap().paint = pattern_paint("Level 4");
+        }
+
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{blend:?}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w == TILES_KNOCK_OUT), blend != BlendMode::Normal, "{blend:?}: {:?}", r.warnings);
+        assert_eq!(cell_states(&d, &options()), states, "{blend:?}, the fourth pattern in a fill of its own: {direct}");
+    }
+}
+
 #[test]
 fn a_cell_overprints_in_mode_0_in_pdf_a() {
     let mut o = options();
@@ -250,8 +284,7 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
     let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
     let gradient = Gradient { dither: false, method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
     let stroke = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
-    let mut sliced =
-        Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, stroke, 1.0));
+    let mut sliced = Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, stroke, 1.0));
     let stroke = sliced.appearance.stroke_mut().unwrap();
     stroke.gradient_mode = StrokeGradientMode::Along;
     stroke.opacity = 0.5;
