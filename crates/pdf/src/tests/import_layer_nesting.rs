@@ -192,7 +192,9 @@ fn an_empty_tag_adds_no_layer_to_a_group_with_art() {
     assert_eq!(opened, (["0 Child", "1 red", "0 Parent hidden"].map(String::from).to_vec(), false));
 }
 
-/// A group that only marks empty content opens as its own top-level layer, whatever the content round it does.
+/// An empty tag of a top-level group opens that group's empty layer with its own print state, whatever the
+/// content round the tag does. One of a group listed under another adds no sublayer: it opens the top-level
+/// group's layer, when that group has none yet.
 #[test]
 fn a_group_without_art_opens_with_its_own_states() {
     let notes = [("Child", ""), ("Notes", "/Usage << /Print << /PrintState /OFF >> >>")];
@@ -202,6 +204,11 @@ fn a_group_without_art_opens_with_its_own_states() {
     let content = format!("{GREEN} /OC /G1 BDC EMC");
     let expected = ["0 Page 1", "1 green", "0 Parent hidden"].map(String::from);
     assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, &format!("/OFF [{{0}}] {NESTED}"))), (expected.to_vec(), false));
+    let expected = ["0 Page 1", "1 green", "0 Parent"].map(String::from);
+    assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, NESTED)), (expected.to_vec(), false));
+    let content = format!("/OC /G0 BDC {RED} EMC /OC /G1 BDC EMC");
+    let expected = ["0 Parent", "1 red"].map(String::from);
+    assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, NESTED)), (expected.to_vec(), false));
 }
 
 /// Print states follow the content like the visibility. A lock only keeps a viewer's user from changing

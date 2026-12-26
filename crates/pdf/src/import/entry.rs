@@ -219,8 +219,8 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
-/// `slots`, stacked as `order` says, with a layer for each group of `order` that no art was drawn in,
-/// right below the next group of `order` that has one: the layers with art keep their places among the
+/// `slots`, stacked as `order` (top-level groups) says, with a layer for each group of `order` that no art
+/// was drawn in, right below the next group of `order` that has one: the layers with art keep their places among the
 /// pages' own. The groups that art was moved out of ([`Ocgs::left_out`]) get one in the same way, a
 /// sublayer at the top of the layer of the group it is listed under. A group that has a layer already,
 /// its own or a copy ([`Ocgs::group_of_layer`]), gets no empty one.
