@@ -1538,7 +1538,7 @@ impl Writer<'_> {
         let Some((objects, images)) = look_size(n) else { return false };
         let effects = &orig.appearance.effects;
         // A placed file has its preview whole in each piece.
-        let pieces = effects.iter().any(|e| e.id.starts_with("warp.")) && !self.image_placed(shown);
+        let pieces = effects.iter().any(|e| e.visible && e.id.starts_with("warp.")) && !self.image_placed(shown);
         let copies = if pieces { warped_copies(orig) } else { images.saturating_add(1) };
         if !self.has_room(objects.saturating_add(2)) {
             return false;

@@ -19133,6 +19133,31 @@ fn a_transformed_image_with_room_for_its_drawn_images_alone_is_those_images() {
     }
 }
 
+/// A hidden Warp cuts no pieces. The image keeps both effects with room for itself and the image its
+/// Transform draws, and is written once without the effects one byte below that limit.
+#[test]
+fn a_hidden_warp_leaves_room_for_a_transformed_image() {
+    let mut doc = Document::new(200.0, 200.0);
+    let mut n = speckled_photo(&mut doc);
+    let warp = vectorcraft_doc::Effect { visible: false, ..fx("warp.arc", serde_json::json!({"bend": 40.0})) };
+    n.appearance.effects = vec![warp, fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    put(&mut doc, n);
+    let exact = 2 * (SPECKLED_WHOLE - 2);
+    for (limit, fits) in [(exact, true), (exact - 1, false)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (copies, back) = (sample_copies(&doc), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert_eq!(copies, if fits { 2 } else { 1 }, "{limit}");
+        let [image] = back.layers[0].children().unwrap().as_slice() else { panic!("{limit}: {:#?}", lines(&back)) };
+        // Without its effects, the moved image is in a clipping group.
+        let found = images_under(image);
+        assert_eq!(found.len(), 1, "{limit}: {:?}", image.kind);
+        assert!(found[0].appearance.effects.is_empty() != fits, "{limit}: {:?}", found[0].appearance);
+        let kept: Vec<(&str, bool)> = image.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+        assert_eq!(kept, if fits { vec![("warp.arc", false), ("distort.transform", true)] } else { vec![] }, "{limit}");
+    }
+}
+
 /// An image with a Transform keeps it when a second one, above it, is written moved for the image in
 /// its opacity mask: written once, the second one has room for its mask, and no image is missing. A
 /// small shadowed image in the mask then has room for its shadow too, also beside a symbol, whose
