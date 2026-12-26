@@ -250,7 +250,7 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
     let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
     let losses = separation_overprint_black(&mut d, set);
@@ -1289,6 +1289,8 @@ fn print_inner(
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints =
             separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
+        // Composite output shows the RGB and Lab stops of a spot gradient as they are.
+        ex.shown_colors = opts.settings.output.mode == OutputMode::Composite;
         ex.left_out = left_out.clone();
         if opts.settings.output.mode == OutputMode::InRip {
             ex.brush_colors = doc.brush_plate.as_ref();

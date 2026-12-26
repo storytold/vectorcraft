@@ -19,6 +19,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
@@ -31,6 +32,9 @@ use crate::{Document, SymbolBoxes, swatches};
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
 /// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
 pub const MAX_TILE_DEPTH: u32 = 4;
+/// The longest side, in pixels, of the image the canvas draws a tiling's period
+/// ([`PatternDef::period`]) as.
+pub const MAX_TILE_PX: f64 = 2048.0;
 /// What an export says about the patterns nested past [`MAX_TILE_DEPTH`].
 pub const NESTED_WARNING: &str = "patterns nested more than 4 deep are written as one color";
 /// What an export of a separation's plate says about those it has no color for
@@ -184,6 +188,19 @@ pub fn tile_period(tt: TileType, w: f64, h: f64) -> (f64, f64) {
     }
 }
 
+/// The pixels a unit of pattern space has in the image the canvas draws a tiling of `period` as,
+/// where a unit is `s` pixels long on the canvas: a power of two, or less where the period would
+/// pass [`MAX_TILE_PX`].
+pub fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
+    // A power of two that comes out a little larger from the transforms it is measured through is
+    // not rounded up to the next one.
+    let s = (s * (1.0 - 1e-6)).clamp(1e-3, 1e3);
+    let p2 = 2f64.powf(s.log2().ceil());
+    let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
+    // Above 0 for a period too long for a finite one.
+    p2.min(cap).max(f64::MIN_POSITIVE)
+}
+
 /// Pattern Options → Overlap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,6 +329,26 @@ impl PatternDef {
     /// The rectangular period of the tiling (the super-tile).
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
+    }
+    /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
+    /// `scale` pixels a unit ([`raster_scale`]).
+    pub fn raster_size(&self, scale: f64) -> (u16, u16) {
+        let (w, h) = self.period();
+        let along = |len: f64| (len * scale).ceil().clamp(1.0, MAX_TILE_PX) as u16;
+        (along(w), along(h))
+    }
+    /// How large the canvas draws the tiles' image at two pixels a point ([`Self::raster_size`]), as
+    /// a share of the tiles' size there, where a unit of pattern space is `scale` points long on the
+    /// page: more than 1 where the scale or the image's size is rounded up, and less where a period
+    /// would pass [`MAX_TILE_PX`]. 1 for a `scale` of 0.
+    pub fn drawn_share(&self, scale: f64) -> f64 {
+        let (w, h) = self.period();
+        let px = PAGE_PX * scale;
+        let (cols, rows) = self.raster_size(raster_scale(px, (w, h)));
+        // The geometric mean of the two scales, whose product can be too small for a number.
+        let (x, y) = (f64::from(cols) / w, f64::from(rows) / h);
+        let share = x * (y / x).sqrt() / px;
+        if share.is_finite() && share > 0.0 { share } else { 1.0 }
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
     pub fn swatch_bounds(&self) -> Rect {
@@ -466,7 +503,8 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), |_, _| true).unwrap_or_default()
+        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
+        self.place_tiles(&self.art, &offsets, paint_xf, scaling.into())
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -498,11 +536,11 @@ impl PatternDef {
     /// [`Self::nests_too_deep`]): the first solid fill or stroke its art shows, or the first visible
     /// stop of a gradient (the first visible point of a freeform one that has its own). `Paint::None`
     /// for art that paints nothing, and `None` for art whose color isn't looked up (images, symbols,
-    /// type, brushed strokes, other patterns and art with an opacity mask, unless the mask is black
-    /// all over and hides it). `brushed` tells whether a stroke draws with a brush: one that names a
-    /// brush the document lacks draws as a plain line. In a document separated for one plate
-    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
-    /// the first there too, so that every plate takes the same item.
+    /// type, brushed strokes, other patterns, freeform gradients without points or stops, and art with
+    /// an opacity mask, unless the mask is black all over and hides it). `brushed` tells whether a
+    /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In a
+    /// document separated for one plate (`plate`), an overprinting item without a paint is one that
+    /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
         let mut search = StandInSearch { plate, brushed, other: false, reshaped: false };
         let first = self.art.iter().find_map(|a| search.object(a, None));
@@ -511,8 +549,7 @@ impl PatternDef {
 
     /// Whether `tiles` copies of the tile's art hold at most [`MAX_TILE_WORK`] ([`art_size`]).
     pub fn copies_fit(&self, tiles: usize) -> bool {
-        let size = self.art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
-        tiles.saturating_mul(size) <= MAX_TILE_WORK
+        art_copies_fit(&self.art, tiles)
     }
 
     /// Whether a fill whose tiles aren't placed draws anything: a color its art shows
@@ -528,47 +565,72 @@ impl PatternDef {
         self.art.iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
     }
 
-    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
-    /// `None` when the expansion refuses them, when [`Self::offsets_covering`] places nothing because
-    /// the region takes too many tiles, and when the tiles are too detailed ([`Self::copies_fit`]), so
-    /// the caller keeps the pattern fill.
-    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && crate::live::reserve_placement_work(count))
+    /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
+    /// pattern stores it, with `scaling`. A bounded expansion reserves the tiles' artwork before
+    /// cloning it. `None` when the expansion has no room for the art or the tiles, for a fill that
+    /// needs too many tiles ([`Self::exceeds_tile_limit`]), and when the tiles are too detailed, as
+    /// stored ([`Self::copies_fit`]) or as evaluated, so the caller keeps the pattern fill. A placement
+    /// that can't be inverted lays none.
+    pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>, art: crate::live::TileArt) -> Option<Vec<Node>> {
+        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| true)
     }
 
-    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
-    /// them is cloned; `None` also when it refuses.
-    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && reserve(count()))
-    }
-
-    /// The tiles over `region`, once `reserve` accepts how many there are and how many objects they
-    /// hold. `None` when it refuses and for a region that takes too many tiles
-    /// ([`Self::exceeds_tile_limit`]). A placement that can't be inverted lays none.
-    fn place_tiles(
+    /// [`Self::instances_in_for_warp`] with `reserve` also charged for the tiles' objects: those of the
+    /// art as it is stored before it is evaluated, and what evaluating adds to them before any tile
+    /// is cloned. `None` also when it refuses.
+    pub fn instances_in_for_warp_reserving(
         &self,
         paint_xf: Affine,
         region: Rect,
-        scaling: Scaling,
-        reserve: impl FnOnce(usize, &dyn Fn() -> usize) -> bool,
+        scaling: impl Into<Scaling>,
+        art: crate::live::TileArt,
+        reserve: impl Fn(usize) -> bool,
     ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        let count = || {
-            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-            offsets.len().saturating_mul(tile_size)
-        };
-        if !reserve(offsets.len(), &count) {
+        if offsets.is_empty() {
+            return Some(vec![]);
+        }
+        if !self.copies_fit(offsets.len()) {
             return None;
         }
-        let instance = |o: Vec2| {
-            let m = paint_xf * self.instance_xf(o);
-            self.art.iter().map(move |a| placed_copy(a, m, scaling))
-        };
-        Some(offsets.into_iter().flat_map(instance).collect())
+        let size = |art: &[Arc<Node>], of: fn(&Node) -> usize| art.iter().map(|a| of(a)).fold(0usize, usize::saturating_add);
+        // Evaluating the art spends its work an object at a time, which is lost where the tiles then
+        // do not fit: look for room for the tiles first.
+        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), offsets.len())?;
+        let stored = size(&self.art, Node::count_with_masks);
+        if !reserve(stored.saturating_mul(offsets.len())) {
+            return None;
+        }
+        let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
+        if !art_copies_fit(&art, offsets.len()) {
+            return None;
+        }
+        let evaluated = size(&art, Node::count_with_masks);
+        let added = evaluated.saturating_sub(stored);
+        let objects = size(&art, Node::count);
+        let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
+        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
+        fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
+
+    /// `art` placed at each of `offsets` ([`Self::instance_xf`]) under `paint_xf`.
+    fn place_tiles(&self, art: &[Arc<Node>], offsets: &[Vec2], paint_xf: Affine, scaling: Scaling) -> Vec<Node> {
+        let instance = |&o: &Vec2| {
+            let m = paint_xf * self.instance_xf(o);
+            art.iter().map(move |a| placed_copy(a, m, scaling))
+        };
+        offsets.iter().flat_map(instance).collect()
+    }
+}
+
+/// Whether `tiles` copies of `art` hold at most [`MAX_TILE_WORK`] ([`art_size`]).
+fn art_copies_fit(art: &[Arc<Node>], tiles: usize) -> bool {
+    let size = art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
+    tiles.saturating_mul(size) <= MAX_TILE_WORK
 }
 
 /// A copy of pattern art `a` placed by `m` with `scaling` ([`place_art`]), without ids (id 0).
@@ -796,6 +858,8 @@ impl StandInSearch<'_> {
                         return shown(Paint::solid(p.color), p.opacity);
                     }
                 }
+                // One without points or stops is drawn from the points placed automatically.
+                Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.gradient.stops.is_empty() => self.other = true,
                 Paint::Gradient(g) => {
                     if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
                         // A spot ink mixed with process inks is written as the mix looks.
@@ -1012,13 +1076,17 @@ pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scali
 pub struct MaskScope {
     /// The objects around are in a graph.
     graph: bool,
-    /// The objects around are in a graph's copy of a design.
+    /// The objects around are in a graph's copy of a design, or in a pattern's tile.
     design: bool,
 }
 
 impl MaskScope {
     /// The scope of a graph's children.
     pub const GRAPH: Self = Self { graph: true, design: false };
+
+    /// The scope of the art of a pattern's tile, which its placement moves with all its masks
+    /// ([`place_art`]).
+    pub const TILE: Self = Self { graph: false, design: true };
 
     /// The scope of `n`'s own mask and children, where `self` is the scope around `n`.
     pub fn at(self, n: &Node) -> Self {
@@ -6953,6 +7021,64 @@ mod tests {
     }
 
     #[test]
+    fn tiles_are_drawn_smaller_where_their_period_passes_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 512.0, 100.0);
+        assert_eq!([1.0, 2.0, 8.0].map(|scale| def.drawn_share(scale)), [1.0, 1.0, 0.25]);
+        // A period of four columns.
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        assert_eq!([0.5, 1.0].map(|scale| def.drawn_share(scale)), [1.0, 0.5]);
+        assert_eq!([0.0, f64::INFINITY, f64::NAN].map(|scale| def.drawn_share(scale)), [1.0; 3]);
+    }
+
+    /// Three pixels a unit are drawn as four, up to the longest side, and a scale of a power of two
+    /// that comes out a little larger is not drawn twice as large.
+    #[test]
+    fn tiles_are_drawn_larger_where_their_scale_is_rounded_up() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        for (scale, pixels) in [(1.5, 4.0), (3.0, 8.0), (4.5, 10.24), (2.0 * (1.0 + 1e-8), 4.0)] {
+            let drawn = PAGE_PX * scale * def.drawn_share(scale);
+            assert!((drawn - pixels).abs() < 1e-6, "{scale}: {drawn}, not {pixels}");
+        }
+        // A period of 80.5 by 80 pixels is drawn 81 by 80 pixels large.
+        def.tile = Rect::new(0.0, 0.0, 40.25, 40.0);
+        assert_eq!(def.raster_size(2.0), (81, 80));
+        assert!((def.drawn_share(1.0) - (81.0f64 / 80.5).sqrt()).abs() < 1e-9, "{}", def.drawn_share(1.0));
+    }
+
+    /// A period of millions of units still gets an image of at most the longest side, and a share of
+    /// the size it has there.
+    #[test]
+    fn the_longest_periods_are_drawn_at_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        for side in [2_048_001.0, 1e9, 1e200] {
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            let longest = MAX_TILE_PX as u16;
+            assert_eq!(def.raster_size(raster_scale(PAGE_PX, def.period())), (longest, longest), "{side}");
+            let want = MAX_TILE_PX / side / PAGE_PX;
+            assert!((def.drawn_share(1.0) / want - 1.0).abs() < 1e-9, "{side}: {}, not {want}", def.drawn_share(1.0));
+        }
+        // The width of a brick tiling's period can pass the largest number.
+        def.tile = Rect::new(0.0, 0.0, 1e308, 10.0);
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        let (cols, rows) = def.raster_size(raster_scale(PAGE_PX, def.period()));
+        assert!(cols > 0 && rows > 0, "{cols} by {rows}");
+    }
+
+    #[test]
+    fn raster_scale_is_power_of_two_and_capped() {
+        assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
+        assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
+        assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
+        // Turning art by a degree a few times leaves its scale a rounding error above 2.
+        assert_eq!(raster_scale(2.0 + 4.0 * f64::EPSILON, (10.0, 10.0)), 2.0);
+        // A change within 2× keeps the raster.
+        assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
+        assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
+    }
+
+    #[test]
     fn tile_type_parse() {
         assert_eq!(TileType::parse("brickByRow", Some(0.25)), Some(TileType::BrickByRow { offset: 0.25 }));
         assert_eq!(TileType::parse("hex-by-row", None), Some(TileType::HexByRow));
@@ -7045,12 +7171,39 @@ mod tests {
     fn tiles_past_the_position_cap_leave_the_pattern_fill_to_the_envelope() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, past).is_none());
-        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, |_| true).is_none());
+        let as_stored = |a: &Node| Some(a.clone());
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, past, false, &as_stored).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| true).is_none());
         let near = Rect::new(1.0, 1.0, 9.0, 9.0);
-        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near).map(|tiles| tiles.len()), Some(1));
-        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, |_| true).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near, false, &as_stored).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| true).map(|tiles| tiles.len()), Some(1));
         assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
+    }
+
+    /// A caller is charged for the tiles' objects as the art is stored before it is evaluated, and
+    /// then for what evaluating adds to every tile. When it refuses the first, nothing is evaluated.
+    #[test]
+    fn a_warp_asks_its_caller_for_the_objects_of_the_tiles() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let evaluated = std::cell::Cell::new(0);
+        // The object in a group: two objects for the one stored.
+        let grouped = |a: &Node| {
+            evaluated.set(evaluated.get() + 1);
+            Some(Node::group(NodeId(0), vec![Arc::new(a.clone())]))
+        };
+        let placed = |room: usize| {
+            let charged = std::cell::RefCell::new(vec![]);
+            let reserve = |count: usize| {
+                charged.borrow_mut().push(count);
+                charged.borrow().iter().sum::<usize>() <= room
+            };
+            evaluated.set(0);
+            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, reserve);
+            (tiles.map(|tiles| tiles.len()), charged.into_inner(), evaluated.get())
+        };
+        assert_eq!(placed(8), (Some(4), vec![4, 4], 1));
+        assert_eq!(placed(7), (None, vec![4, 4], 1));
+        assert_eq!(placed(3), (None, vec![4], 0));
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts
@@ -7164,14 +7317,67 @@ mod tests {
         assert!(!PatternDef::new("empty", vec![]).exceeds_tile_limit(Affine::scale(1e-3), region));
     }
 
-    /// An envelope is told that a fill needs too many tiles, apart from one that lays none.
+    /// An envelope is told that a fill needs too many tiles, apart from one that lays none. The art is
+    /// evaluated once for all the tiles, and not for a fill that lays none.
     #[test]
     fn a_warp_gets_no_tiles_for_a_fill_of_too_many() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let region = Rect::new(0.0, 0.0, 100.0, 100.0);
-        assert_eq!(def.instances_in_for_warp(Affine::scale(1e-3), region), None);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, region).is_some_and(|tiles| tiles.len() >= 100));
-        assert_eq!(def.instances_in_for_warp(Affine::scale(0.0), region), Some(vec![]));
+        let evaluated = std::cell::Cell::new(0);
+        let tiles = |xf: Affine| {
+            evaluated.set(0);
+            let art = |a: &Node| {
+                evaluated.set(evaluated.get() + 1);
+                Some(a.clone())
+            };
+            (def.instances_in_for_warp(xf, region, false, &art), evaluated.get())
+        };
+        assert_eq!(tiles(Affine::scale(1e-3)), (None, 0));
+        let (placed, times) = tiles(Affine::IDENTITY);
+        assert!(placed.is_some_and(|tiles| tiles.len() >= 100));
+        assert_eq!(times, 1, "the art is evaluated once for all the tiles");
+        assert_eq!(tiles(Affine::scale(0.0)), (Some(vec![]), 0));
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, region, false, &|_| None), None, "art that the budget refuses");
+    }
+
+    /// The tiles of a warp have the work of evaluating their art counted for the first of them, and
+    /// the live art in every one of them, without spending what is left when they do not fit.
+    #[test]
+    fn a_warp_charges_the_tiles_it_places() {
+        use crate::live::{charge_generated, generation_left, reserve_placement_work, with_generation_budget, with_placement_work};
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        // Four tiles of one object each.
+        let place = |art: crate::live::TileArt| def.instances_in_for_warp(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, art);
+        let bounded = |mut left: usize| {
+            let evaluate = |a: &Node| reserve_placement_work(|| 1).then(|| a.clone());
+            let placed = with_placement_work(&mut left, || (place(&evaluate).map_or(0, |tiles| tiles.len()), 0));
+            (placed.map(|(tiles, _)| tiles), left)
+        };
+        assert_eq!((bounded(4), bounded(3)), ((Some(4), 0), (None, 3)));
+        // Evaluating the art generates 10 objects, and each tile is an object of the finished art.
+        let generated = |budget: usize| {
+            let evaluate = |a: &Node| charge_generated(10).then(|| a.clone());
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((generated(44), generated(43)), ((Some(4), Some(4)), (None, Some(33))));
+        // Evaluating the art gives 3 objects that nothing is charged for.
+        let uncharged = |budget: usize| {
+            let evaluate = |a: &Node| Some(Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]));
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((uncharged(12), uncharged(11)), ((Some(4), Some(12)), (None, Some(11))));
+        // Evaluating the art gives it a mask of 3 objects, which the finished art's charge leaves out:
+        // each tile is one object and those 3.
+        let masked = |budget: usize| {
+            let evaluate = |a: &Node| {
+                let mask = Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]);
+                let mut n = a.clone();
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(mask, true)));
+                Some(n)
+            };
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((masked(16), masked(15)), ((Some(4), Some(4)), (None, Some(15))));
     }
 
     /// The tiles of a detailed pattern are counted with their path points: 100 tiles that hold
@@ -7189,8 +7395,9 @@ mod tests {
         assert!(!def.copies_fit(usize::MAX));
         // 101 tiles in a row.
         assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, 1010.0, 10.0)).len(), 101);
-        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 1010.0, 10.0)), None);
-        assert!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 20.0, 10.0)).is_some_and(|tiles| tiles.len() == 2));
+        let tiles = |width: f64| def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, width, 10.0), false, &|a| Some(a.clone()));
+        assert_eq!(tiles(1010.0), None);
+        assert!(tiles(20.0).is_some_and(|tiles| tiles.len() == 2));
     }
 
     /// The paths that objects of other kinds keep count toward the detail of a tile as a path's own do:

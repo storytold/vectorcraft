@@ -386,6 +386,9 @@ pub(crate) struct Scene<'a> {
     /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
     /// page asks for.
     placed: Affine,
+    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
+    /// size on the page ([`PatternDef::drawn_share`]): 1 outside of tiles.
+    drawn_share: f64,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -481,6 +484,7 @@ impl<'a> Scene<'a> {
             o,
             region: o.region,
             placed: Affine::IDENTITY,
+            drawn_share: 1.0,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -1295,7 +1299,8 @@ impl<'a> Scene<'a> {
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
-        let (region, placed) = (self.region, self.placed);
+        let (region, placed, share) = (self.region, self.placed, self.drawn_share);
+        self.drawn_share *= def.drawn_share((placed * paint_xf).determinant().abs().sqrt() * share);
         self.pattern_depth += 1;
         for &o in offsets {
             if self.size() >= self.max_body {
@@ -1322,7 +1327,7 @@ impl<'a> Scene<'a> {
             }
         }
         self.pattern_depth -= 1;
-        (self.region, self.placed) = (region, placed);
+        (self.region, self.placed, self.drawn_share) = (region, placed, share);
     }
 
     /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too
@@ -1455,16 +1460,25 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Paint character stroke `st` of the glyphs `bp` in text space ([`Self::placed`]). A stroke
-    /// written as its outline is drawn in a space enlarged to about the size it is shown at
-    /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
-    /// number is written with.
+    /// Paint character stroke `st` of the glyphs `bp` in text space, which [`Self::placed`] places.
+    /// A stroke written as its outline is drawn in a space enlarged to about the size it is shown at
+    /// ([`stroke::enlarged_for_writer`]). Other strokes are drawn in text space. The inner lobes
+    /// trimmed are those the stroke loses at its own size, as on the canvas.
     fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect) {
         let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
-        let area_paint = paints_area(&st.paint);
-        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, area_paint) };
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, paints_area(&st.paint)) };
         let Some((enlarged, area)) = enlarged else {
-            self.stroke(bp, FillRule::NonZero, st, bounds);
+            let stretch = max_stretch(self.placed).max(1.0);
+            if matches!(st.paint, Paint::Pattern { .. }) {
+                // The strokes in the pattern's tiles are trimmed at the size they are placed at.
+                let (path, placed) = (PathData::from_bezpath(bp), self.placed);
+                let area = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&path, FillRule::NonZero, st, placed));
+                self.note_item(st.opacity, st.blend);
+                let overprint = self.overprints(st.overprint, &st.paint);
+                self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint, st.paint_bounds(bounds), overprint);
+            } else {
+                stroke::with_enlarged_lobe_cutoff(stretch, || self.stroke(bp, FillRule::NonZero, st, bounds));
+            }
             return;
         };
         let st = &enlarged.stroke;
@@ -1476,13 +1490,16 @@ impl<'a> Scene<'a> {
         self.region = larger.transform_rect_bbox(region);
         self.placed = placed * larger.inverse();
         match area {
-            // Where the enlarged space is still drawn larger, the area is outlined as fine as it is shown.
-            Some(area) if max_stretch(self.placed) <= 1.0 + 1e-6 => {
+            Some(area) => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
                 self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);
             }
-            _ => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+            None => {
+                // A path enlarged by less than it is shown at is outlined larger by the rest.
+                let scale = enlarged.scale * max_stretch(self.placed).max(1.0);
+                stroke::with_enlarged_lobe_cutoff(scale, || self.stroke(&enlarged.path, FillRule::NonZero, st, bounds));
+            }
         }
         (self.region, self.placed) = (region, placed);
         self.line("Q");
@@ -2104,7 +2121,7 @@ impl<'a> Scene<'a> {
                 self.diamond_quadrants(geom, area, space, stops, smooth);
             }
             GradientKind::Radial => {
-                let r = geom.length().max(1e-6 / max_stretch(self.placed).max(1.0));
+                let r = geom.length().max(1e-6);
                 let squash = geom.radial_squash();
                 let inv = squash.inverse();
                 let (f, c) = (inv * geom.focal_point(), geom.start);
@@ -2125,7 +2142,8 @@ impl<'a> Scene<'a> {
             }
             _ => {
                 let (s, mut e) = (geom.start, geom.end);
-                if s.distance(e) * max_stretch(self.placed).max(1.0) < 1e-9 {
+                // The canvas gives a shorter one this length too, in the tile's own space.
+                if s.distance(e) < 1e-9 {
                     e = s + Vec2::new(1.0, 0.0);
                 }
                 if let Some(spans) = &spans {
@@ -2525,7 +2543,8 @@ impl<'a> Scene<'a> {
     }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
-    /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side).
+    /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side). Its colors at the
+    /// edge of `bounds` run on past it, as on the canvas.
     fn field_image(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -2552,7 +2571,9 @@ impl<'a> Scene<'a> {
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
-        let field = g.freeform_on(b).model_field(spread_scale(b));
+        let points = g.freeform_on(b);
+        let cells = points.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share, self.doc.color_mode == ColorMode::Cmyk);
+        let field = points.model_field(spread_scale(b)).padded(b, cells);
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));
         let in_inks = field.model() == Some(Model::Cmyk) || (self.cmyk && field.model() == Some(Model::Gray));

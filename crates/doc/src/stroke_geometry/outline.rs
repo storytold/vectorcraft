@@ -729,6 +729,11 @@ pub(super) fn enlarged(path: &BezPath, st: &StrokeLayer, placed: Affine) -> Opti
     Some((Affine::scale(k) * path, st, Affine::scale(k.recip())))
 }
 
+/// [`enlarged`] of `path`, which is left as it is where `placed` doesn't enlarge it.
+fn enlarged_data(path: &PathData, st: &StrokeLayer, placed: Affine) -> Option<(BezPath, StrokeLayer, Affine)> {
+    (max_stretch(placed) > 1.0).then(|| enlarged(&path.to_bezpath(), st, placed)).flatten()
+}
+
 /// [`for_writer`] for a stroke the writer draws under `placed`: its outlines are as close to the
 /// stroke there as other outlines are, however much `placed` enlarges them.
 pub fn for_writer_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Written {
@@ -744,7 +749,7 @@ pub fn for_writer_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, placed:
 /// [`outline_region`] for a stroke that `placed` places: as close to the stroke there as other
 /// outlines are, however much `placed` enlarges it.
 pub fn outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> PathData {
-    match enlarged(&path.to_bezpath(), st, placed) {
+    match enlarged_data(path, st, placed) {
         Some((large, st, back)) => outline_region(&PathData::from_bezpath(&large), rule, &st).transformed(back),
         None => outline_region(path, rule, st),
     }
@@ -752,7 +757,7 @@ pub fn outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, 
 
 /// [`contour_region`] for a stroke that `placed` places, as [`outline_region_placed`] makes it.
 pub fn contour_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, PathOpsError> {
-    match enlarged(&path.to_bezpath(), st, placed) {
+    match enlarged_data(path, st, placed) {
         Some((large, st, back)) => contour_region(&PathData::from_bezpath(&large), rule, &st, 0.0).map(|region| region.transformed(back)),
         None => contour_region(path, rule, st, 0.0),
     }
@@ -785,6 +790,14 @@ pub struct TooComplex;
 /// cannot be completed. A stroke that paints no area returns an empty path.
 pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
     region_by(path, rule, st, trims_inner_lobes(), false, &clean, &clip_region).map(|(region, _)| region)
+}
+
+/// [`try_outline_region`] for a stroke that `placed` places, as [`outline_region_placed`] makes it.
+pub fn try_outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, TooComplex> {
+    match enlarged_data(path, st, placed) {
+        Some((large, st, back)) => try_outline_region(&PathData::from_bezpath(&large), rule, &st).map(|region| region.transformed(back)),
+        None => try_outline_region(path, rule, st),
+    }
 }
 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.

@@ -11,8 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::cms::Model;
-use vectorcraft_color::freeform::{grid_size, painted_box, spread_scale};
+use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{Freeform, GradientPaint};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
@@ -24,10 +23,6 @@ thread_local! {
     /// Grids by [`key`], within [`lru::FREEFORM_BUDGET`], least recently used first out.
     static GRIDS: RefCell<FrameCache<u64, Arc<Pixmap>>> = RefCell::new(FrameCache::new(lru::FREEFORM_BUDGET, usize::MAX));
 }
-
-/// Most cells along a side of a grid of Lab points on an ink plane, where each cell separates its
-/// color through the profile; the paint smooths the grid.
-const MAX_LAB_PLANE_CELLS: u16 = 64;
 
 /// Cache key of the grid of `f` on box `b` at `cols` × `rows` painted with `ink` (and the active
 /// colour settings, which turn colours into display RGB or inks).
@@ -45,11 +40,7 @@ fn key(f: &Freeform, b: Rect, cols: u16, rows: u16, ink: Ink) -> u64 {
 
 /// The grid size of `f` on box `b` drawn `device` pixels long with `ink`.
 pub(crate) fn cells(f: &Freeform, b: Rect, device: f64, ink: Ink) -> (u16, u16) {
-    let (cols, rows) = grid_size(b, device);
-    if f.shared_model() == Some(Model::Lab) && matches!(ink.base(), Ink::Cmy | Ink::K) {
-        return (cols.min(MAX_LAB_PLANE_CELLS), rows.min(MAX_LAB_PLANE_CELLS));
-    }
-    (cols, rows)
+    f.grid_size(b, device, matches!(ink.base(), Ink::Cmy | Ink::K))
 }
 
 /// Sample `f` at the centres of a `cols` × `rows` grid over `b` (premultiplied, colours as `ink`

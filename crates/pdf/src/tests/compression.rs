@@ -103,7 +103,7 @@ fn resampled_images_keep_their_color_beside_clear_pixels() {
 }
 
 /// The width and height of each image XObject in `pdf`.
-fn image_sizes(pdf: &[u8]) -> Vec<(u32, u32)> {
+pub(super) fn image_sizes(pdf: &[u8]) -> Vec<(u32, u32)> {
     let file = craft::pdf::syntax::Pdf::new(std::sync::Arc::new(pdf.to_vec())).unwrap();
     file.objects()
         .into_iter()

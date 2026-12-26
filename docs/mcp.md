@@ -3391,7 +3391,10 @@ choosing a standard without giving `compatibility` sets its version (PDF 1.3 for
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at
 1.7 and 2.0) with its permissions; either password opens it (`document.open {password}`), and a password with PDF/A or PDF/X is refused.
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
-dashes, caps, profile, arrowheads and alignment), and freeform gradients as an image of their colour field at the
+dashes, caps, profile, arrowheads and alignment). Strokes in the tiles scale with the pattern. Tile art whose
+coordinates PDF cannot hold until the pattern shrinks it is written at its place on the page: when the pattern is
+stretched more in one direction, its strokes have an even width there, scaled by the geometric mean of the two scales,
+with a warning. Freeform gradients are written as an image of their colour field at the
 document's raster effects resolution, clipped the same way (a CMYK image when every point is CMYK or, in a CMYK
 document, every point is Gray; the Output settings convert it as they convert any CMYK image).
 `createLayers` writes each layer and sublayer (template layers are left out) as a PDF layer, an optional content group
@@ -4063,10 +4066,17 @@ the numbered name.
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
-stops whose other stops are all paper white or written in CMYK or gray, that is not a dithered fill and whose curve
-does not have too many stops (a diamond as four such shadings). An export that converts colors to a CMYK destination profile writes RGB and Lab stops in CMYK, and so does a
-CMYK document unless the export converts colors to an RGB destination profile. PDF writes tints of one spot ink as a Separation shading in that ink, and spot inks mixed with other spot, CMYK
-or gray inks as a DeviceN shading. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
+stops that is not a dithered fill and has at most 4,096 stops on its curve. A diamond is four such shadings when its
+stops are opaque: with a translucent stop it is an image in process colors, without the spot plate. So is a conic
+gradient with more than 97 stops on its curve, and any conic gradient in a PDF/A file. PDF
+writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
+or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
+shading that needs more than 32 inks, process inks included, is written without the spot inks, with a warning. A PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
+other than paper white that the file writes in RGB or Lab in opacity mask art and in a composite print job. Along or
+across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
+between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
+white that the file writes in RGB or Lab, and in a PDF/A export when it has any other color than the ink and paper
+white. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
 `hue-clockwise` and `hue-counterclockwise` (VectorCraft's own methods) mix a linear, radial, conic or diamond
 gradient's colors around the hue wheel: hue, saturation and brightness each change evenly from one stop to the next.
@@ -4126,7 +4136,12 @@ Resolution decreases for large or complex paths. When sampling exceeds its limit
 and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.
-PDF omits artwork whose opacity mask cannot be fully written.
+PDF omits artwork whose opacity mask cannot be fully written, with a warning. It keeps the artwork
+when the mask art that cannot be written is clear, or when the box around what that art paints is off
+the page, beside the masked artwork, outside the art's clipping path, or between the parts of a
+pattern tile that show. Art whose box shows counts even when nothing it paints does, such as a stroked
+rectangle that surrounds the page. Clear art in a knockout group also counts where it can knock out
+an element below it: where its box overlaps the box of one that is not clear.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
 The visual bounds of scaled type reach at least as far as an outward contour, with the distance
@@ -13596,9 +13611,11 @@ group that is a key. A Repeater at 0% opacity that is in no such object or insta
 it. In a document whose raster effects are drawn before the file is written, hidden Repeaters take nothing from the shown
 ones. The limit does not count the Repeaters that an instance expands while it is in perspective, has a color adjustment
 of its own or has effects on its fill or stroke. It also does not count what is expanded only to find the shapes that the
-fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect, or Repeaters that are only in an
-opacity mask. Print as Bitmap draws each Repeater with its distortion and effects, so it gives no such warning. A legacy
-`.ai` file (`aiVersion`) holds each
+fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect. The Repeaters in the enabled opacity
+masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
+object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
+PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
+effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each
 distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
 way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
 the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
@@ -14357,11 +14374,16 @@ highlights it; new stops drop the link). A gradient stop can link to a global or
 give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `color` in `paint.editGradient
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
-paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with other spot, CMYK or gray
-inks exports as a DeviceN shading. A gradient that mixes a spot ink with colors written in RGB or Lab is written in
-process colors, with a warning; an export that converts colors to a CMYK destination profile writes RGB and Lab stops
-in CMYK, and so does a CMYK document unless the export converts colors to an RGB destination profile. Freeform gradients and dithered fills export to PDF as images in process colors, and Method
-above covers Perceptual gradients and gradients mixed around the hue wheel.
+paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
+colors exports as a DeviceN shading of the spot and process inks. A shading that needs more than 32 inks, process inks
+included, is written without the spot inks, with a warning. RGB and Lab stops of a DeviceN shading are written in
+their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
+and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
+the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
+gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
+a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Freeform gradients, dithered fills, diamond gradients with a translucent
+stop, and conic gradients with more than 97 stops on their curve or in a PDF/A file export to PDF as images in process
+colors, and Method above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stops":[{"offset":0,"swatch":"Ink"},{"offset":1,"swatch":"Ink","tint":20}]}}}
@@ -27637,7 +27659,13 @@ an envelope: each copy of a Transform effect bends where it stands, and the grad
 When the bent pieces of an object's images need more room than one evaluation has left of its 4,000,000 objects, a
 Warp effect on it leaves its images unwarped. The pieces count when they are made and again in the finished art.
 Without Distort Appearance, the effects apply to the bent image or mesh. Also with Distort Appearance, Distort Linear
-Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. A tile is placed before it bends, and its
+strokes, dashes and effects scale and stretch with the pattern. Brushed strokes and the strokes of type in it stay
+strokes, at the scaled weight; type's become outlines where the pattern is stretched or slanted. In a pattern that is
+stretched more in one direction, raster effects such as Drop Shadow in the tiles scale by the geometric mean of the two
+scales, and so do brushed strokes and, when the envelope has effects of its own, strokes with a gradient along or across
+them. A geometry effect on a group in a tile, such as Transform, also scales by that mean, and applies to the group after
+it bends. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
@@ -28467,7 +28495,9 @@ by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch th
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
 at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
 Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
-32 total colorants, including process inks. PDF export warns when inks cannot share that space or when expansion of a
+32 total colorants, including process inks, and writes RGB and Lab points in their CMYK amounts. A mesh that mixes a
+spot ink with colors other than paper white is written in process colors in a PDF/A export, and so is one with a point
+other than paper white that the file writes in RGB or Lab in opacity mask art or a composite print job. PDF export warns when inks cannot share that space or when expansion of a
 translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.
