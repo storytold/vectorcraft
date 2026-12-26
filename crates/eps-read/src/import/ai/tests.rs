@@ -20895,6 +20895,8 @@ fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
     let painted = stroked_axes("%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n", "0.5 0 0 0 K\n2 w");
     // A closed box around the part of the plot above 0.
     let boxed = format!("100 200 m\n100 100 L\nS\n{}s\n", rect_path(100.0, 140.0, 300.0, 200.0));
+    // Three sides of that box, open on the right, with a fill.
+    let open_box = "100 200 m\n100 100 L\nS\n0 g\n300 200 m\n100 200 L\n100 140 L\n300 140 L\nB\n";
     // The series West as a line at 0 from side to side of the plot.
     let west = west_line().replace("140 120 m\n180 150 L", "100 140 m\n300 140 L");
     let series_line = below(&customized("%_1 Gl\n%_7 0 0 14 0 1 0 0 6 44 Gy\n%_2 1 Gx\n%_GX\n", [series_bar(110.0), west]));
@@ -20910,6 +20912,7 @@ fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
         ("limits below 0, the line in the plot", with_edges(&left_limits("-20 -10 5"), &left(140)), true),
         ("no values below 0, the line above the bottom edge", with_edges(&live_graph(), &left(140)), true),
         ("values below 0, a box in place of the axis line", with_edges(&below(&live_graph()), &boxed), true),
+        ("values below 0, an open filled box in place of the axis line", with_edges(&below(&live_graph()), open_box), true),
         ("values below 0, a series' line along the axis line", with_edges(&series_line, &left(140)), false),
         ("values below 0, a series' line and no axis line", with_edges(&series_line, "100 200 m\n100 100 L\nS\n"), true),
     ] {
