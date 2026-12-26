@@ -382,6 +382,7 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
 /// linked image). OK runs `command` with `params` again on that document, now replacing those
 /// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
+#[cfg(test)]
 pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
     let command = command.to_string();
     ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));

@@ -1039,6 +1039,39 @@ fn a_request_that_accepts_the_losses_is_asked_about_a_changed_file() {
     assert!(packaged.is_file(), "{}", app.ui.status);
 }
 
+/// A package's save checks its own file again after the files beside it are approved.
+#[test]
+fn a_request_that_approves_files_beside_the_document_is_asked_about_a_changed_file() {
+    use craft::ui::dialog::{PromptKind, StandardPrompt};
+
+    let dir = Folder::new("beside-changed");
+    let mut app = saved_beside_others(&dir, None);
+    let (doc, out) = (dir.path("card.eps"), dir.path("out"));
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    package_dialog(&mut app, &out);
+    app.saves.hold_answers = true;
+    let asked = crate::file_asks::as_automated(&mut app, true, reply).unwrap();
+    assert_eq!(asked["pending"], "checkingFile");
+    reach_files_question(&mut app);
+    assert!(confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+
+    std::fs::write(&doc, OTHER).unwrap();
+    crate::tests::picks::answer_replace(&mut app, true);
+    reach_files_question(&mut app);
+    let id = question_id(&app).expect("the save asks about the changed file");
+    assert!(app.dialogs().unwrap().with(|host| {
+        matches!(host.get_by_id::<StandardPrompt>(id).map(StandardPrompt::kind), Some(PromptKind::ChangedOnDisk { name }) if name == "card.eps")
+    }));
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER);
+    assert!(beside_untouched(&dir) && !packaged.exists(), "nothing is written before the second answer");
+
+    answer_changed_file(&mut app, Some("proceed"));
+    reach_files_question(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "{}", app.ui.status);
+    assert!(!beside_untouched(&dir) && packaged.is_file(), "{}", app.ui.status);
+    assert!(confirm::open_replace_files(&app).is_none(), "the side files were already approved");
+}
+
 /// A document closes once its save is written after OK in the question about what replacing its file loses. Cancel keeps
 /// the document open.
 #[test]
