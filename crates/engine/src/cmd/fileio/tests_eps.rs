@@ -396,6 +396,118 @@ fn postscript_flattened_art_can_be_checked_on_new_sheets() {
     assert!(art.shows_on(Some(&after)));
 }
 
+/// 1,100 bars across a 551 × 551 pt artboard and 1,100 down it, the latter at 50% opacity, under a
+/// small image that fades out. They have more pairs of edges with overlapping bounds than an
+/// arrangement is built from, so the art becomes one image. With pixels written white, that image is
+/// clipped to outlines that cannot be intersected either. A second artboard is empty.
+fn fading_image_over_crossing_bars() -> Session {
+    use craft_geom::{PathData, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let mut s = session(551.0, 551.0, 2);
+    s.edit("Add Paths", |doc, _| {
+        let layer = doc.default_layer().unwrap();
+        for (i, (across, opacity)) in [(true, 1.0), (false, 0.5)].into_iter().enumerate() {
+            let bar = |k: u32| {
+                let at = f64::from(k) * 0.5;
+                let r = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                shapes::rectangle(r).subpaths
+            };
+            let path = PathData::new((0..1100).flat_map(bar).collect());
+            let mut n = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.opacity = opacity;
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    s
+}
+
+/// An image clipped to outlines too complex to intersect gives the flattening warning in an EPS of
+/// its artboard, and none in an EPS of the other one.
+#[test]
+fn a_flattened_image_with_a_complex_clip_gives_the_eps_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = fading_image_over_crossing_bars();
+    for (artboard, expected) in [(0, true), (1, false)] {
+        let options = json!({"level": 2, "artboards": [artboard], "flattener": {"lineArtPpi": 72, "gradientPpi": 72}});
+        let (_, _, w) = flat_eps_with(&mut s, "medium", options);
+        assert_eq!(image_notes(&w).0, expected, "artboard {artboard}: {w:?}");
+    }
+}
+
+/// The same image counts as flattened art on a printed PostScript sheet, and on a sheet laid out
+/// after the flattening.
+#[test]
+fn a_flattened_image_with_a_complex_clip_shows_on_postscript_sheets() {
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let s = fading_image_over_crossing_bars();
+    let doc = &s.doc().unwrap().doc;
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Two), &mut notes).unwrap();
+    assert!(notes.transparency_flattened);
+
+    let over_white = Some(OverWhite::of(doc, false).unwrap());
+    let options = FlattenOptions { over_white, line_art_ppi: 72.0, gradient_ppi: 72.0, ..FlattenOptions::default() };
+    let before = [Rect::new(2000.0, 0.0, 2200.0, 200.0)];
+    let mut art = FlattenedArt::default();
+    let (_, notes) = flatten_document_noting_undecoded(doc, &options, Some(&before), Some(&mut art)).unwrap();
+    assert!(notes.flattened);
+    assert!(!notes.flattened_on_pages);
+    assert!(!art.shows_on(Some(&before)));
+    assert!(art.shows_on(Some(&[doc.artboards[0].rect])));
+}
+
+/// An expanded see-through pattern warns on sheets that meet the visible bars or triangle.
+/// Sheets in the gap, in the triangle's blank corner, or hidden by the clip give no warning.
+#[test]
+fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let bars = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let end = at + 0.25;
+        format!("M0 {at}H550V{end}H0ZM{at} 0H{end}V550H{at}Z")
+    };
+    let shape = format!(r##"<path d="{}M900 0H1000L900 200Z" fill="url(#p)"/>"##, (0..1100).map(bars).collect::<String>());
+    for clipped in [false, true] {
+        let mut doc = with_a_see_through_pattern_tile(&shape);
+        if clipped {
+            let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 150.0)), Appearance::default());
+            let id = doc.alloc_id();
+            let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+            let mut members = vec![Arc::new(clip)];
+            members.append(children);
+            let mut group = Node::group(id, members);
+            group.set_clips(true);
+            children.push(Arc::new(group));
+        }
+        let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+        for (sheet, expected) in [
+            (Rect::new(10.0, 10.0, 210.0, 210.0), true),
+            (Rect::new(700.0, 10.0, 900.0, 210.0), false),
+            (Rect::new(970.0, 100.0, 990.0, 130.0), false),
+            (Rect::new(910.0, 10.0, 930.0, 50.0), true),
+            (Rect::new(901.0, 160.0, 908.0, 175.0), !clipped),
+        ] {
+            let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+            assert_eq!(notes.flattened_on_pages, expected, "clipped {clipped}, {sheet:?}");
+        }
+    }
+}
+
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
 /// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
 /// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written

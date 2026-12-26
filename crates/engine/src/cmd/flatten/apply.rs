@@ -650,7 +650,7 @@ fn plan_keeping(
                             let op = po::BoolOp::Intersect;
                             let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
                                 .unwrap_or(part_outline);
-                            if po::area(&hit, FillRule::NonZero) > 1e-6 {
+                            if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
                                 a.undecoded.push(hit);
                                 break;
                             }
@@ -2813,12 +2813,7 @@ impl ClippedPage {
     /// Whether part of `bounds` is visible.
     fn shows(&self, bounds: Rect) -> bool {
         let part = self.bounds.intersect(bounds);
-        part.area() > 0.0
-            && self.outline.as_deref().is_none_or(|outline| {
-                let part = shapes::rectangle(part);
-                po::try_boolean(outline, FillRule::NonZero, &part, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-                    .map_or(true, |hit| po::area(&hit, FillRule::NonZero) > 1e-6)
-            })
+        part.area() > 0.0 && self.outline.as_deref().is_none_or(|outline| covers_part_of(outline, FillRule::NonZero, part))
     }
 }
 
@@ -3748,15 +3743,39 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 fn path_shows_on(path: &PathData, rule: FillRule, regions: Option<&[Rect]>) -> bool {
-    regions.is_none_or(|rs| {
-        rs.iter().any(|r| {
-            path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
-                && po::area(
-                    &po::boolean(path, rule, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
-                    FillRule::NonZero,
-                ) > 1e-6
-        })
-    })
+    regions.is_none_or(|rs| rs.iter().any(|r| path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0) && covers_part_of(path, rule, *r)))
+}
+
+/// Whether `path` covers part of `rect`, which its bounds meet. An outline whose contours there are
+/// too complex to intersect counts as covering it.
+fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
+    let region = shapes::rectangle(rect);
+    let intersect = |path: &PathData| po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
+    let hit = match intersect(path) {
+        Ok(hit) => hit,
+        Err(_) => {
+            // Contours outside the rectangle do not affect winding inside it.
+            let subpaths: Vec<_> = path
+                .subpaths
+                .iter()
+                .cloned()
+                .filter_map(|subpath| {
+                    let mut contour = PathData::single(subpath);
+                    contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
+                    contour.subpaths.pop()
+                })
+                .collect();
+            if subpaths.is_empty() {
+                return false;
+            }
+            if subpaths.len() == path.subpaths.len() {
+                return true;
+            }
+            let Ok(hit) = intersect(&PathData::new(subpaths)) else { return true };
+            hit
+        }
+    };
+    po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
 }
 
 fn bounds_show_on(bounds: Rect, pages: Option<&[Rect]>) -> bool {
@@ -3805,10 +3824,9 @@ fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Opaque
                 {
                     let path = PathData::from_bezpath(&outline);
                     if let Some(clip) = clip.filter(|clip| path.bounds().is_some_and(|bounds| !clip.contains_rect(bounds))) {
-                        let path = po::boolean(&path, rule, &shapes::rectangle(clip), FillRule::NonZero, po::BoolOp::Intersect);
-                        return !path.is_empty() && test(OpaqueArt::Path(Cow::Owned(path), FillRule::NonZero));
+                        return covers_part_of(&path, rule, clip) && test(OpaqueArt::Path(Cow::Owned(path), rule, Some(clip)));
                     }
-                    return test(OpaqueArt::Path(Cow::Owned(path), rule));
+                    return test(OpaqueArt::Path(Cow::Owned(path), rule, None));
                 }
                 test(OpaqueArt::Bounds(bounds))
             }
@@ -3830,7 +3848,7 @@ impl FlattenedArt {
 
 enum OpaqueArt<'a> {
     Bounds(Rect),
-    Path(Cow<'a, PathData>, FillRule),
+    Path(Cow<'a, PathData>, FillRule, Option<Rect>),
     Raster { pixels: Rect, clips: [Option<Cow<'a, PathData>>; 2] },
 }
 
@@ -3838,7 +3856,14 @@ impl OpaqueArt<'_> {
     fn shows_on(&self, pages: Option<&[Rect]>) -> bool {
         match self {
             Self::Bounds(bounds) => bounds_show_on(*bounds, pages),
-            Self::Path(path, rule) => path_shows_on(path, *rule, pages),
+            Self::Path(path, rule, Some(clip)) => match pages {
+                None => path_shows_on(path, *rule, Some(std::slice::from_ref(clip))),
+                Some(pages) => pages.iter().any(|page| {
+                    let part = clip.intersect(*page);
+                    part.area() > 1e-6 && path_shows_on(path, *rule, Some(std::slice::from_ref(&part)))
+                }),
+            },
+            Self::Path(path, rule, None) => path_shows_on(path, *rule, pages),
             Self::Raster { pixels, clips } => pages.is_none_or(|pages| {
                 pages.iter().any(|page| {
                     let part = pixels.intersect(*page);
@@ -3851,7 +3876,7 @@ impl OpaqueArt<'_> {
     fn into_owned(self) -> OpaqueArt<'static> {
         match self {
             Self::Bounds(bounds) => OpaqueArt::Bounds(bounds),
-            Self::Path(path, rule) => OpaqueArt::Path(Cow::Owned(path.into_owned()), rule),
+            Self::Path(path, rule, clip) => OpaqueArt::Path(Cow::Owned(path.into_owned()), rule, clip),
             Self::Raster { pixels, clips } => OpaqueArt::Raster { pixels, clips: clips.map(|clip| clip.map(|c| Cow::Owned(c.into_owned()))) },
         }
     }
@@ -3859,7 +3884,7 @@ impl OpaqueArt<'_> {
 
 fn opaque_art<'a>(plan: &'a Plan, d: &'a Document) -> impl Iterator<Item = OpaqueArt<'a>> {
     let replaced = plan.flat.iter().flat_map(|f| {
-        let paths = f.regions.iter().map(|(path, _)| OpaqueArt::Path(Cow::Borrowed(path), FillRule::NonZero));
+        let paths = f.regions.iter().map(|(path, _)| OpaqueArt::Path(Cow::Borrowed(path), FillRule::NonZero, None));
         let raster = f.raster.iter().map(|r| OpaqueArt::Raster {
             pixels: r.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(r.width), f64::from(r.height))),
             clips: [&r.clip, &r.painted].map(|clip| clip.as_ref().map(Cow::Borrowed)),
