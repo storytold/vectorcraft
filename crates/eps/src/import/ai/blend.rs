@@ -720,7 +720,7 @@ fn least_step_work(a: &Node, b: &Node) -> usize {
         }
     } else {
         // Missing contours grow to match their partners, but an existing empty contour stays empty.
-        let paired = |i| match (a.get(i), b.get(i)) {
+        let paired = |i: usize| match (a.get(i), b.get(i)) {
             (Some(a), Some(b)) if a.anchors.is_empty() || b.anchors.is_empty() => 0,
             (a, b) => count(a).max(count(b)),
         };
