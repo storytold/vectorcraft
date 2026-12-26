@@ -1748,6 +1748,7 @@ impl Exporter<'_> {
                     && let Some(clip) = to_path(s, &ws.clip)
                 {
                     self.warn("gradients along or across strokes are exported as slices of linear gradients");
+                    self.warn_straightened(ws.straightened);
                     if st.opacity < 1.0 {
                         s.push_opacity(norm(st.opacity));
                         pushes += 1;

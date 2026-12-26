@@ -1468,6 +1468,9 @@ impl<'a> Scene<'a> {
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines.
                 if let Some(ws) = stroke::written_slices_placed(bp, rule, st, outlines, self.placed) {
+                    if ws.straightened {
+                        self.warn(SPREAD_STRAIGHTENED);
+                    }
                     self.line("q");
                     self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));

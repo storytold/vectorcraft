@@ -446,8 +446,17 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
             repeats,
             ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
         };
-        let r = export_with_report(&gold_doc(g), &PdfOptions::default()).unwrap();
-        assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{repeats}: {:?}", r.warnings);
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(gold_doc(g), "fill"), (along, "stroke")] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{what} {repeats}: {:?}", r.warnings);
+        }
     }
 }
 

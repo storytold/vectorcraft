@@ -5,6 +5,7 @@ use craft_svg::tree::usvg;
 use vectorcraft_color::MidpointCurve;
 
 use super::budget::svg_name;
+use super::linear_rgb::for_copies;
 use super::prepass::UNCLIPPED;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
@@ -53,18 +54,26 @@ fn midpoint_mark(v: &str) -> Option<MidpointMark> {
 
 /// The stops our export added for midpoints (`data-vc-midpoint`), by gradient id: for each stop,
 /// the mark of the midpoint it stands for ([`whole_marks`]). A stop without one is an ordinary
-/// stop.
-pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<MidpointMark>>> {
-    xml.descendants()
+/// stop. The copies usvg makes of a gradient have the marks of that gradient ([`for_copies`]).
+pub(super) fn midpoint_stops(xml: &roxmltree::Document, tree: &usvg::Tree) -> HashMap<String, Vec<Option<MidpointMark>>> {
+    let mut named = HashSet::new();
+    let mut marked: HashMap<String, Vec<Option<MidpointMark>>> = xml
+        .descendants()
         .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
         .filter_map(|g| {
             let id = g.attribute("id")?;
+            named.insert(id);
             let written: Vec<Option<&str>> =
                 g.children().filter(|c| c.tag_name().name() == "stop").map(|c| c.attribute("data-vc-midpoint")).collect();
             let marks = whole_marks(&written);
             marks.iter().any(Option::is_some).then(|| (id.to_string(), marks))
         })
-        .collect()
+        .collect();
+    if !marked.is_empty() {
+        let copies = for_copies(tree, &named, |id| marked.get(id).cloned());
+        marked.extend(copies);
+    }
+    marked
 }
 
 /// The marks `written` on a gradient's stops, those that still stand for a midpoint as our export

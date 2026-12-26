@@ -85,6 +85,34 @@ fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
         .is_some_and(|profile| profile.to_srgb(white, vectorcraft_color::cms::Intent::RelativeColorimetric).is_some())
 }
 
+/// How far apart two offsets must be for usvg to read them as different: just over four steps of
+/// single precision below 1.
+const OFFSET_GAP: f32 = 2.5e-7;
+
+/// Do viewers and our import read two gradient stops, each at its offset and the same as written, at
+/// one place?
+fn same_place(a: &(f32, String), b: &(f32, String)) -> bool {
+    a.1 == b.1 || (a.0 - b.0).abs() < OFFSET_GAP
+}
+
+/// How many decimals the offsets of `stops` with Smooth midpoints are written with: six, or as many
+/// more, up to the nine that hold single precision, as keep rounding from moving a color on the
+/// steepest curve by more than about half a color level.
+fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) -> u8 {
+    let needed = stops
+        .windows(2)
+        .filter(|w| w[0].offset < w[1].offset && w[0].has_moved_midpoint())
+        .map(|w| {
+            // The curve is a power of the way between the stops: the power is how steep it gets.
+            let m = f64::from(w[0].half_mix());
+            let steepest = 0.5f64.ln() / m.max(1.0 - m).ln() / f64::from(w[1].offset - w[0].offset);
+            // A number written with `d` decimals is off by half of 10^-d at most.
+            (steepest * 255.0).log10().ceil()
+        })
+        .fold(6.0, f64::max);
+    needed.min(9.0) as u8
+}
+
 /// The usual file extension of an image MIME type.
 fn image_ext(mime: &str) -> &str {
     match mime {
@@ -539,19 +567,38 @@ impl Writer<'_> {
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
         // Of three stops at one written offset, viewers and our import drop the middle one, so a
-        // stop along a Smooth curve is left out where another is written. Six decimals keep one of
-        // them, and with it the midpoint, between any two stops that four would tell apart.
-        let decimals = if curve.is_empty() { 4 } else { 6 };
-        let mut written = g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| (fmt_num(offset as f64, decimals), c, o, mid)).peekable();
-        let mut last = String::new();
-        let stops: Vec<String> = std::iter::from_fn(|| written.next().map(|s| (written.peek().is_some_and(|n| n.0 == s.0), s)))
-            .filter_map(|(followed, (offset, c, o, mid))| {
-                if mid.is_some() && !curve.is_empty() && (followed || offset == last) {
+        // stop along a Smooth curve is left out where another is written ([`same_place`]). Six
+        // decimals, or more where the curve is steep, keep one of them, and with it the midpoint,
+        // between any two stops that four would tell apart.
+        let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
+        let expanded: Vec<_> =
+            g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| ((offset, fmt_num(offset as f64, decimals)), c, o, mid)).collect();
+        let mut last = None;
+        // Where the next stop that stands for no midpoint is, for each stop, from the last one back.
+        let mut end = None;
+        let mut ends: Vec<_> = expanded
+            .iter()
+            .rev()
+            .map(|(place, .., mid)| {
+                let after = end;
+                if mid.is_none() {
+                    end = Some(place);
+                }
+                after
+            })
+            .collect();
+        ends.reverse();
+        let stops: Vec<String> = expanded
+            .iter()
+            .zip(ends)
+            .filter_map(|((place, c, o, mid), end)| {
+                if mid.is_some() && !curve.is_empty() && [last, end].into_iter().flatten().any(|other| same_place(place, other)) {
                     return None;
                 }
-                last.clone_from(&offset);
-                let op = if o < 1.0 { format!(" stop-opacity=\"{}\"", fmt_num(o as f64, 3)) } else { String::new() };
-                let mid = mid.map(|m| format!(" data-vc-midpoint=\"{}{curve}\"", fmt_num(m as f64, 4))).unwrap_or_default();
+                last = Some(place);
+                let offset = &place.1;
+                let op = if *o < 1.0 { format!(" stop-opacity=\"{}\"", fmt_num(f64::from(*o), 3)) } else { String::new() };
+                let mid = mid.map(|m| format!(" data-vc-midpoint=\"{}{curve}\"", fmt_num(f64::from(m), 4))).unwrap_or_default();
                 Some(format!("<stop offset=\"{offset}\" stop-color=\"{}\"{op}{mid}/>", c.to_hex()))
             })
             .collect();

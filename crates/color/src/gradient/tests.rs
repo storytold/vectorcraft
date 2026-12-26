@@ -1889,6 +1889,34 @@ fn ink_mixes_follow_the_perceptual_curve() {
     assert_eq!(g.ink_mixes(), None);
 }
 
+/// Between two spot inks of one color, the weights follow a Smooth midpoint's curve, though the
+/// colors shown need no stops for it.
+#[test]
+fn ink_mixes_of_two_inks_of_one_color_follow_the_curve() {
+    let ink = |offset: f32, name: &str| GradientStop {
+        midpoint: 0.8,
+        swatch: Some(name.into()),
+        ..GradientStop::new(offset, Color::cmyk(0.0, 0.4, 0.9, 0.1))
+    };
+    let g = Gradient {
+        method: GradientMethod::Perceptual,
+        midpoints: MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, vec![ink(0.0, "Gold Ink"), ink(1.0, "Leaf Ink")])
+    };
+    assert_eq!(g.expanded_stops().len(), 3, "the colors shown");
+    let mixes = g.ink_mixes().expect("the curve");
+    // The last stop has weight 0 of the stop after it, which is weight 1 of itself.
+    let points: Vec<(f32, f32)> = mixes.iter().map(|&(t, i, w, _)| (t, w + i as f32)).collect();
+    let weight = |t: f32| {
+        let w = points.windows(2).find(|w| w[0].0 <= t && t <= w[1].0).expect("a span");
+        w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0)
+    };
+    for t in [0.25, 0.5, 0.7, 0.9] {
+        let want = MidpointCurve::Smooth.mix_at(&g.stops[0], &g.stops[1], t);
+        assert!((weight(t) - want).abs() < 0.003, "at {t}: {} vs {want}", weight(t));
+    }
+}
+
 /// From red to blue the display RGB mix darkens past blue's lightness and comes back, so a
 /// weight found by lightness near the blue stop would be a red-side one and the inks would jump
 /// there. The weights are the mix positions instead, and reach the blue stop's inks steadily.

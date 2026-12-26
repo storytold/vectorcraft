@@ -702,21 +702,33 @@ pub struct WrittenSlices {
     pub clip: BezPath,
     /// The slices in paint order, each with its piece of the gradient.
     pub slices: Vec<(BezPath, Paint)>,
+    /// The slices show Smooth midpoints between a swatch and another color Straight
+    /// ([`Gradient::straightens`]).
+    pub straightened: bool,
 }
 
 /// How a file writer paints stroke `st` of `bp` (filled with `rule`) when its gradient runs along
 /// or across it ([`StrokeLayer::path_gradient`]), given the filled outlines it writes for the
-/// stroke ([`for_writer`](super::for_writer)): [`gradient_slices`] clipped to them. Where the
-/// gradient is opaque the slices overlap a little, so viewers that antialias every shape show no
-/// seams. `None` without such a gradient.
+/// stroke ([`for_writer`](super::for_writer)): [`gradient_slices`] clipped to them, in the colors on
+/// screen. Where the gradient is opaque the slices overlap a little, so viewers that antialias every
+/// shape show no seams. `None` without such a gradient.
 pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath]) -> Option<WrittenSlices> {
+    slices_written(bp, rule, st, outlines, false)
+}
+
+/// [`written_slices`], whose colors keep their links to swatches with `in_inks`.
+fn slices_written(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath], in_inks: bool) -> Option<WrittenSlices> {
     let g = &st.path_gradient()?.gradient;
     let clip = match outlines {
         [one] => one.clone(),
         _ => craft_pathops::stroke_region(outlines).to_bezpath(),
     };
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
-    let unrolled = g.unrolled();
+    let mut unrolled = g.unrolled();
+    let straightened = in_inks && unrolled.straightens(g);
+    if !in_inks && unrolled.straightens(g) {
+        unrolled = std::borrow::Cow::Owned(g.without_links().unrolled().into_owned());
+    }
     let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
         .into_iter()
         .map(|s| {
@@ -724,16 +736,16 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
             (s.shape, paint)
         })
         .collect();
-    Some(WrittenSlices { clip, slices })
+    Some(WrittenSlices { clip, slices, straightened })
 }
 
-/// [`written_slices`] for a stroke the writer draws under `placed`: the slices follow the stroke,
-/// and reach into their neighbors, by the same lengths there as others do, however much `placed`
-/// enlarges them.
+/// [`written_slices`] for a stroke that a writer of inks draws under `placed`: the colors keep their
+/// links to swatches, and the slices follow the stroke, and reach into their neighbors, by the same
+/// lengths there as others do, however much `placed` enlarges them.
 pub fn written_slices_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath], placed: Affine) -> Option<WrittenSlices> {
-    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return written_slices(bp, rule, st, outlines) };
+    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return slices_written(bp, rule, st, outlines, true) };
     let outlines: Vec<_> = outlines.iter().map(|outline| back.inverse() * outline).collect();
-    let mut written = written_slices(&path, rule, &large, &outlines)?;
+    let mut written = slices_written(&path, rule, &large, &outlines, true)?;
     written.clip.apply_affine(back);
     for (shape, paint) in &mut written.slices {
         shape.apply_affine(back);

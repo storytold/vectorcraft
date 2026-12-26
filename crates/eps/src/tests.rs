@@ -1317,14 +1317,22 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
         GradientStop { midpoint: 0.8, ..spot_stop(f32::from(i) / 3.0, name, color, 1.0) }
     };
     for (repeats, reported) in [(20, false), (100, true)] {
-        let d = spot_gradient_doc_of(Gradient {
+        let g = Gradient {
             midpoints: vectorcraft_color::MidpointCurve::Smooth,
             spread: vectorcraft_color::GradientSpread::Repeat,
             repeats,
             ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
-        });
-        let out = export(&d, &opts(&d), None, None).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{repeats}: {:?}", out.warnings);
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{what} {repeats}: {:?}", out.warnings);
+        }
     }
 }
 

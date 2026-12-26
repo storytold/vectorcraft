@@ -344,16 +344,18 @@ fn distance_to_segment(a: Vec2, b: Vec2, c: Vec2) -> f64 {
     (a + d * u - c).hypot()
 }
 
-/// The stops of one run, from offset 0 to 1: the end colors held out to the ends.
+/// The stops of one run, from offset 0 to 1: the end colors held out to the ends, where a centered
+/// midpoint does not count toward [`MAX_SMOOTH_MIDPOINTS`].
 fn whole_run(stops: &[GradientStop]) -> Vec<GradientStop> {
     let mut out = stops.to_vec();
     if let Some(first) = out.first().filter(|s| s.offset > 0.0).cloned() {
-        out.insert(0, GradientStop { offset: 0.0, ..first });
+        out.insert(0, GradientStop { offset: 0.0, midpoint: 0.5, ..first });
     }
     if let Some(last) = out.last_mut() {
         // The last stop's midpoint leads nowhere; the copy at 1 takes over.
         if last.offset < 1.0 {
             let end = GradientStop { offset: 1.0, ..last.clone() };
+            last.midpoint = 0.5;
             out.push(end);
         }
     }

@@ -1002,7 +1002,7 @@ impl Exporter<'_> {
 
     /// Warn when the runs written of a gradient that repeats or reflects mix Smooth midpoints
     /// Straight ([`vectorcraft_color::Gradient::straightens`]).
-    fn warn_straightened(&mut self, straightened: bool) {
+    pub(super) fn warn_straightened(&mut self, straightened: bool) {
         if straightened {
             self.warn(format!(
                 "gradients that repeat or reflect with more than {} Smooth midpoints in all are exported with those between a swatch and another color Straight",

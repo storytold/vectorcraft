@@ -352,8 +352,6 @@ fn curve_mixes<const N: usize>(at: &impl Fn(f32) -> [f32; N], most: u32) -> Vec<
 /// [`Gradient::ink_mixes`]) take, and the mix itself is followed, which the opacity takes.
 fn perceptual_mixes(method: GradientMethod, curve: MidpointCurve, a: &GradientStop, b: &GradientStop) -> Vec<f32> {
     let converted = method == GradientMethod::Perceptual && !crate::cms::rgb_is_srgb();
-    // Two stops that look the same throughout need no stop but the midpoint, whatever its curve.
-    let curve = if a.color == b.color && a.opacity == b.opacity { MidpointCurve::Straight } else { curve };
     let at = |w: f32| {
         let v = curve.shape(a, w);
         let shown = method.mix(&a.color, &b.color, v).to_rgb();
@@ -881,7 +879,10 @@ impl Gradient {
                         };
                         (t, c, o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
                     };
-                    curve_stops(s, n, perceptual_mixes(self.method, smooth, s, n), smooth).into_iter().map(stop).collect()
+                    // Two stops that look the same throughout need no stop but the midpoint, whatever
+                    // its curve.
+                    let shown = if s.color == n.color && s.opacity == n.opacity { MidpointCurve::Straight } else { smooth };
+                    curve_stops(s, n, perceptual_mixes(self.method, shown, s, n), smooth).into_iter().map(stop).collect()
                 })
                 .unwrap_or_default();
             std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(curve)
@@ -975,7 +976,10 @@ impl Gradient {
                     monotonic
                 })
             };
-            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, curve, s, n), curve) {
+            // Two stops that look the same may still hold different inks, whose amounts follow the curve.
+            let same = GradientStop { offset: n.offset, midpoint: n.midpoint, ..s.clone() } == *n;
+            let shaped = if same { MidpointCurve::Straight } else { curve };
+            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, shaped, s, n), curve) {
                 let weight = if by_position {
                     v
                 } else {

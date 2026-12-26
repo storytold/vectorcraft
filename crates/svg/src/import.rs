@@ -315,7 +315,7 @@ pub(crate) fn import_finding(
         links: found.links,
         slots,
         patterns: HashMap::new(),
-        midpoints: midpoint_stops(&xml),
+        midpoints: midpoint_stops(&xml, &tree),
         linear_rgb: linear_rgb::linear_rgb_ids(&xml, &tree),
         labels: labels(&xml),
         hidden: found.hidden,
