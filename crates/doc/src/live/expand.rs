@@ -315,14 +315,15 @@ impl Warper<'_> {
     /// Object `art` of a pattern's tile evaluated where the pattern stores it, for tiles placed by
     /// `placed` ([`TileArt`]). Its opacity masks are evaluated with it, unlinked ones included, as
     /// the tile's placement moves them all. Type keeps its strokes as strokes, whose weight the
-    /// placement scales, unless it stretches or slants them. In a bounded expansion a hidden `art`
-    /// isn't evaluated, as the hidden members of a group aren't.
+    /// placement scales, unless it stretches or slants them. In a bounded expansion, and in one of
+    /// only what shows ([`Hooks::skips`]), a hidden `art` isn't evaluated, as the hidden members of a
+    /// group aren't.
     fn tile_art(&self, art: &Node, placed: Affine) -> Option<Node> {
         let appearance = self.hooks.painted_hooks.map_or(self.hooks.appearance, |(appearance, _, _)| appearance);
         let options = EnvelopeOptions { distort_linear_gradients: false, distort_pattern_fills: false, ..self.options };
         let hooks = Hooks { appearance, ..self.hooks };
         let (scope, tiles) = (MaskScope::TILE, Tiles::Evaluate(placed));
-        let hidden = self.hidden || (hooks.reserve.is_some() && !art.visible);
+        let hidden = self.hidden || hooks.skips(art) || (hooks.reserve.is_some() && !art.visible);
         map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, hidden, scope, tiles, ..*self })
     }
 
@@ -560,9 +561,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     let deeper = w.deeper();
-    // Distort Appearance: strokes and geometry effects bend with the art.
+    // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
+    // baked when it was evaluated.
     let before = PlacementBudget::left();
     if w.options.distort_appearance
+        && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
         && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
     {
@@ -3281,13 +3284,38 @@ mod tests {
         }
     }
 
-    /// A bounded expansion evaluates the shown art of a pattern's tile and not the hidden art, which
-    /// spends nothing.
+    fn tile_square(id: u64, fill: Paint) -> Node {
+        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(id), rect, Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    /// An envelope with Distort Appearance and Distort Pattern Fills around a square with a pattern.
+    fn patterned_envelope() -> Node {
+        let NodeKind::Envelope { kind, frame, .. } = image_envelope().kind else { panic!("expected an envelope") };
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..EnvelopeOptions::NEW };
+        let content = vec![Arc::new(tile_square(3, crate::pattern::pattern_paint("Tiles")))];
+        Node::new(NodeId(4), NodeKind::Envelope { content, kind, fidelity: 100.0, options, frame, editing: false })
+    }
+
+    /// The appearance of a tile's art is baked when the tile is evaluated, and not again when it bends.
+    #[test]
+    fn an_envelope_bakes_the_appearance_of_a_tile_once() {
+        let square = tile_square(5, Paint::solid(Color::BLACK));
+        let tiles = |_: &str, _: Affine, _: Rect, art: TileArt| Some(vec![art(&square)?]);
+        let baked = std::cell::Cell::new(0);
+        let appearance = |n: &Node| {
+            baked.set(baked.get() + u32::from(n.id == NodeId(5)));
+            None
+        };
+        expand_live_hooks(&patterned_envelope(), Hooks { pattern: Some(&tiles), appearance: Some(&appearance), ..Default::default() });
+        assert_eq!(baked.get(), 1);
+    }
+
+    /// A bounded expansion, and one of only what shows, evaluate the shown art of a pattern's tile and
+    /// not the hidden art, which spends nothing.
     #[test]
     fn a_bounded_envelope_does_not_evaluate_the_hidden_art_of_a_tile() {
-        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
-        let square = |id, fill| Node::path(NodeId(id), rect.clone(), Appearance::basic(fill, Paint::None, 0.0));
-        let copied = Arc::new(square(1, Paint::solid(Color::BLACK)));
+        let copied = Arc::new(tile_square(1, Paint::solid(Color::BLACK)));
         let repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![copied], 2.0, 2.0)));
         let hidden = Node { visible: false, ..repeat.clone() };
         let live = std::cell::RefCell::new(vec![]);
@@ -3296,16 +3324,12 @@ mod tests {
             live.borrow_mut().extend(art.iter().map(is_live));
             Some(vec![])
         };
-        let envelope = |content| {
-            let NodeKind::Envelope { kind, frame, .. } = image_envelope().kind else { panic!("expected an envelope") };
-            let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..EnvelopeOptions::NEW };
-            let content = vec![Arc::new(content)];
-            Node::new(NodeId(4), NodeKind::Envelope { content, kind, fidelity: 100.0, options, frame, editing: false })
-        };
-        let patterned = envelope(square(3, crate::pattern::pattern_paint("Tiles")));
+        let patterned = patterned_envelope();
         let hooks = Hooks { pattern: Some(&tiles), ..Default::default() };
         expand_live_hooks(&patterned, Hooks { reserve: Some(&|_| true), ..hooks });
         assert_eq!(live.take(), [false, true], "bounded");
+        expand_live_hooks(&patterned, Hooks { visible_appearance_only: true, ..hooks });
+        assert_eq!(live.take(), [false, true], "only what shows");
         expand_live_hooks(&patterned, hooks);
         assert_eq!(live.take(), [false, false], "unbounded");
     }
