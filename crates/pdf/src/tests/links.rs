@@ -132,6 +132,48 @@ fn a_linked_instance_keeps_its_link_under_its_own_effect() {
     assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
 }
 
+/// A linked blend, envelope, repeat and symbol instance link once each in a group with a geometry
+/// effect, as they do without one.
+#[test]
+fn linked_live_objects_keep_their_links_in_a_group_with_an_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatSpec, live::EnvelopeOptions};
+
+    for offset in [None, Some(1.0)] {
+        let mut d = doc(200.0, 200.0);
+        let mut square = |x: f64, y: f64| Arc::new(d.reid(&rect_node(Rect::new(x, y, x + 10.0, y + 10.0), Color::BLACK)));
+        let art = square(20.0, 150.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = NodeKind::Blend { children: vec![square(20.0, 20.0), square(80.0, 20.0)], spec };
+        let envelope = NodeKind::Envelope {
+            content: vec![square(20.0, 60.0)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![square(20.0, 100.0)], 5.0, 5.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY };
+        let members = [("blend", blend), ("envelope", envelope), ("repeat", repeat), ("instance", instance)].map(|(name, kind)| {
+            let mut n = Node::new(d.alloc_id(), kind);
+            n.edit_attrs(|a| a.url = format!("https://example.com/{name}"));
+            Arc::new(n)
+        });
+        let mut group = Node::group(NodeId(0), members.into());
+        group.appearance.effects.extend(offset.map(|offset| vectorcraft_doc::Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": offset}),
+            visible: true,
+        }));
+        add(&mut d, group);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let urls: Vec<&str> = pages[0].iter().map(|(uri, _)| uri.as_str()).collect();
+        let want = ["blend", "envelope", "repeat", "instance"].map(|name| format!("https://example.com/{name}"));
+        assert_eq!(urls, want, "offset {offset:?}");
+    }
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);

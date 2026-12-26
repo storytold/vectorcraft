@@ -992,8 +992,9 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
                 return true;
             }
             let boundary = boundary_later_effects(n);
-            let Some(art) = evaluate_row_art(n, transfer) else { return false };
+            let Some(mut art) = evaluate_row_art(n, transfer) else { return false };
             drop(boundary);
+            art.stand_in_for(n);
             *n = art;
             evaluated_on_canvas = transfer.print.is_none();
         }
@@ -3186,13 +3187,11 @@ fn copied_count(n: &Node) -> u64 {
 }
 
 /// `art`, the art of symbol instance `n`, in the place of `n`: with its name, visibility and
-/// transparency, and its shape mode in a compound shape.
+/// transparency, its shape mode in a compound shape and its attributes ([`Node::stand_in_for`]).
 pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
-    if art.extras().shape_mode != n.extras().shape_mode {
-        art.extras_mut().shape_mode = n.extras().shape_mode;
-    }
+    art.stand_in_for(n);
     art
 }
 
@@ -11446,6 +11445,31 @@ mod row_effect_transfer_tests {
             }
         });
         assert_eq!(nested, vec![Some(projection)]);
+    }
+
+    /// The art of a blend in a symbol has the blend's link and its mode in a compound shape when the
+    /// fill of the symbol's instance has an effect.
+    #[test]
+    fn live_objects_in_symbol_art_with_row_effects_keep_their_attributes_and_shape_mode() {
+        let mut doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![key(3, 0.0), key(4, 40.0)], spec: Box::new(spec) });
+        blend.edit_attrs(|a| a.url = "https://example.com/blend".into());
+        blend.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let mut art = Node::group(NodeId(1), vec![Arc::new(blend)]);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::None);
+        fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 3}), visible: true });
+        instance.appearance.items.push(AppearanceItem::Fill(fill));
+
+        add_instance_row_effects(Some(&doc), &instance, &mut art);
+
+        let [member] = art.children().unwrap().as_slice() else { panic!("one member") };
+        assert_eq!(member.children().map(|c| c.len()), Some(3), "the keys and the step: {member:?}");
+        assert_eq!(member.url(), Some("https://example.com/blend"));
+        assert_eq!(member.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract);
     }
 
     /// A blend with Offset Path inside a repeat in symbol art draws with the offset when its instance's

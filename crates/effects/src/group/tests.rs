@@ -4194,6 +4194,37 @@ fn an_instance_in_a_symbols_compound_shape_keeps_its_shape_mode() {
     }
 }
 
+/// A blend, a repeat and a symbol instance in a compound shape keep their shape mode when a group
+/// around the shape has an effect: each covers the right half of a 10 pt square and cuts it away.
+#[test]
+fn live_members_of_a_compound_shape_keep_their_shape_mode_under_a_group_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+    let doc = doc_with_symbols(vec![("front", Node::group(NodeId(20), vec![sq(21, 5.0, Color::BLACK)]))]);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = NodeKind::Blend { children: vec![sq(2, 5.0, Color::BLACK), sq(3, 7.0, Color::BLACK)], spec };
+    let mut repeat = RepeatSpec::grid(vec![sq(4, 5.0, Color::BLACK)], 0.0, 0.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let fronts = [Node::new(NodeId(7), blend), Node::new(NodeId(7), NodeKind::Repeat(repeat)), instance_of(7, "front")];
+    for (mut front, name) in fronts.into_iter().zip(["blend", "repeat", "instance"]) {
+        front.extras_mut().shape_mode = ShapeMode::Subtract;
+        let mut shape = Node::group(NodeId(8), vec![sq(1, 0.0, Color::BLACK), Arc::new(front)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        let art = drawn_group(&doc, vec![shape], effect("distort.transform", serde_json::json!({"moveH": 100})));
+        let mut painted = vec![];
+        art.walk(&mut |n| {
+            if n.path_data().is_some() && !n.appearance.items.is_empty() {
+                painted.push(area(n));
+            }
+        });
+        let [painted] = painted.as_slice() else { panic!("{name}: one painted area, not {painted:?}") };
+        assert!((painted - 50.0).abs() < 0.01, "{name}: {painted}");
+    }
+}
+
 /// The pieces of two instances of one symbol, drawn with their own effects in the linked masks of a
 /// group's members, have ids of their own in export.
 #[test]

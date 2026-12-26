@@ -442,9 +442,10 @@ impl Document {
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
     /// group carries the placed document's appearance, without the visible Pathfinder effects, which
-    /// would combine the art ([`Node::effects_as_group`]). One in a clipping path, which clips by its
-    /// frame, is replaced by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
-    /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
+    /// would combine the art ([`Node::effects_as_group`]), and its attributes and mode in a compound
+    /// shape ([`Node::stand_in_for`]). One in a clipping path, which clips by its frame, is replaced
+    /// by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys,
+    /// because the steps between two frames are not the frames of the steps. Once the steps of such blends in
     /// the document pass [`crate::live::MAX_GENERATED`] objects together, or those in a graph design
     /// could take it past [`crate::GraphDesign::MAX_NODES`] objects, a blend is stored between the
     /// frames of its keys, and turned keys then clip to another region in those apps. So is a blend in
@@ -534,6 +535,7 @@ impl Document {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
                 g.appearance.effects = n.effects_as_group();
+                g.stand_in_for(n);
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
@@ -3480,6 +3482,33 @@ mod tests {
         let group = older.node(NodeId(7)).unwrap();
         assert!(matches!(group.kind, NodeKind::Group { .. }));
         assert_eq!(group.appearance.effects, kept);
+    }
+
+    /// The plain group for a placed document has its link, SVG id, class, data and event, and its
+    /// mode in a compound shape.
+    #[test]
+    fn a_placed_document_as_a_group_keeps_its_attributes_and_shape_mode() {
+        set_loader(stub_loader);
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("doc-attributes".into(), ImageBlob::new("application/json", b"leaf: attributes".to_vec()));
+        let mut n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("doc-attributes"))));
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/placed".into();
+            a.svg_id = Some("the-file".into());
+            a.classes = vec!["file".into()];
+            a.data = vec![("part".into(), "file".into())];
+            a.events = vec![("onclick".into(), "show()".into())];
+        });
+        n.extras_mut().shape_mode = crate::ShapeMode::Subtract;
+        let attrs = n.extras().attrs.clone();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let mut older = d.with_editable_placed_art().into_owned();
+        older.placed_as_groups();
+        let group = older.node(NodeId(7)).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(group.url(), Some("https://example.com/placed"));
+        assert_eq!(group.extras().attrs, attrs);
+        assert_eq!(group.extras().shape_mode, crate::ShapeMode::Subtract);
     }
 
     #[test]

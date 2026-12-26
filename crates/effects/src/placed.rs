@@ -324,8 +324,7 @@ impl<'a> LiveInstances<'a> {
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
             art.appearance.effects = symbol_overrides::art_effects(n);
-            art.extras_mut().shape_mode = n.extras().shape_mode;
-            art.extras_mut().attrs = n.extras_mut().attrs.take();
+            art.stand_in_for(n);
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = usize::from(n.clips());
@@ -1140,6 +1139,7 @@ fn members_as_art(
             }
             art.name = n.name.clone();
             (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
+            art.stand_in_for(n);
             *n = art;
         }
     } else if vectorcraft_doc::live::is_live(n) {
@@ -1167,6 +1167,7 @@ fn members_as_art(
         }
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
         drop(later);
+        art.stand_in_for(n);
         *n = art;
     } else {
         let clipping_path = usize::from(n.clips());
@@ -1403,6 +1404,34 @@ mod mask_tests {
 
         assert!(!holds_instance(&art), "every mask holds the art of the symbol");
         assert!(MAX_SYMBOL_NODES - left >= 3 * each, "all of it counts: {left} left");
+    }
+
+    /// The art that replaces a live object or a symbol instance has the object's attributes and its
+    /// mode in a compound shape.
+    #[test]
+    fn the_art_of_live_objects_and_instances_has_their_attributes_and_shape_mode() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square(20)), dynamic: false });
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![Arc::new(square(3)), Arc::new(square(4))], spec: Box::new(spec) });
+        blend.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let mut members = [blend, instance];
+        for (member, url) in members.iter_mut().zip(["https://example.com/blend", "https://example.com/instance"]) {
+            member.edit_attrs(|a| a.url = url.into());
+            member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        }
+        let mut art = Node::group(NodeId(1), members.into_iter().map(Arc::new).collect());
+
+        let symbols = doc.symbol_boxes();
+        members_as_art(&doc, &mut art, &|n: &Node| drawn_instance(&symbols, n), &SymbolNodes::default(), &[], (0, None));
+
+        let [blend, instance] = art.children().unwrap().as_slice() else { panic!("two members") };
+        for (member, url) in [(blend, "https://example.com/blend"), (instance, "https://example.com/instance")] {
+            assert!(!vectorcraft_doc::live::is_live(member) && !holds_instance(member), "{url}: {member:?}");
+            assert_eq!(member.url(), Some(url));
+            assert_eq!(member.extras().shape_mode, vectorcraft_doc::ShapeMode::Subtract, "{url}");
+        }
     }
 
     /// The art of an instance with an effect of its own counts toward the symbol art limit wherever it
