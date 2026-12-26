@@ -594,6 +594,15 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
+/// Whether effect `e` can paint where the art it applies to draws nothing, as a white Rasterize background
+/// and an SVG filter can ([`raster_effects_draw`]), and an installed plug-in that gives its result paints of
+/// its own. An SVG filter that was deleted from the document and a missing plug-in paint nothing.
+pub fn paints_without_art(e: &Effect) -> bool {
+    use vectorcraft_plugins::effect::{paints_output, plugin_id};
+    let paints = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_)));
+    e.visible && (plugin_id(&e.id).is_some_and(paints_output) || raster_effects(std::slice::from_ref(e)).iter().any(paints))
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an

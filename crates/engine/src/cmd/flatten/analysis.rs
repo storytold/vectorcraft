@@ -1935,25 +1935,29 @@ pub(super) fn painted_clips(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
 /// draw ([`has_nothing_to_draw`]).
 fn region_shows(n: &Node, parent_knockout: bool) -> bool {
     let knockout = n.knocks_out(parent_knockout);
-    has_own_look(n) || n.children().into_iter().flatten().skip(1).any(|c| can_show(c, knockout) && !has_nothing_to_draw(c))
+    has_own_look(n) || n.children().into_iter().flatten().skip(1).any(|c| can_show(c, knockout) && !has_nothing_to_draw(c, knockout))
 }
 
-/// Whether `n` is a path without paint or effects, or a group or layer without a look of its own
-/// ([`has_own_look`]) whose visible members are such objects and whose clipping path paints nothing.
-fn has_nothing_to_draw(n: &Node) -> bool {
+/// Whether `n` is a path that paints nothing, or a group or layer without a look of its own
+/// ([`has_own_look`]) whose visible members are such objects and whose clipping path paints nothing. Paint
+/// at 0% opacity counts as none ([`effects::is_clear_path`]) unless `n` is in a knockout group
+/// (`parent_knockout`), where its shape removes the art below it.
+fn has_nothing_to_draw(n: &Node, parent_knockout: bool) -> bool {
     // An Image Trace object can show its hidden source image.
     // The effects of a fill at 0% opacity can paint, as Rasterize's white background does.
     let row_effects = n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
     let plain = n.extras().trace.is_none() && !uses_hidden_members(n) && !has_own_look(n) && !row_effects;
     let group = plain && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    effects::is_unpainted_path(n)
+    let knockout = n.knocks_out(parent_knockout);
+    let paints_nothing = if parent_knockout { effects::is_unpainted_path } else { effects::is_clear_path };
+    paints_nothing(n)
         || (group
             && n.children().into_iter().flatten().enumerate().all(|(i, c)| {
                 if i == 0 && n.clips() {
                     let paint = c.clip_paint();
-                    !c.visible || (paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none())
+                    !c.visible || [paint.background, paint.fill, paint.stroke].iter().flatten().all(|part| has_nothing_to_draw(part, knockout))
                 } else {
-                    !c.visible || has_nothing_to_draw(c)
+                    !c.visible || has_nothing_to_draw(c, knockout)
                 }
             }))
 }
@@ -2341,15 +2345,6 @@ fn may_draw(n: &Node, parent_knockout: bool) -> bool {
     if uses_hidden_members(n) { n.visible && (n.opacity > 0.0 || parent_knockout) } else { can_show(n, parent_knockout) }
 }
 
-/// Whether effect `e` can paint where the art it applies to draws nothing, as a white Rasterize background
-/// and an SVG filter can ([`effects::raster_effects_draw`]). An SVG filter that was deleted from the document
-/// paints nothing.
-fn paints_without_art(e: &Effect) -> bool {
-    use effects::{PixelFx, RasterFx, Rasterize};
-    let paints = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_)));
-    effects::raster_effects(std::slice::from_ref(e)).iter().any(paints)
-}
-
 /// Clear the effects of `n`, of its fills and strokes, of the frame of type, and of the art in it and in
 /// its opacity masks.
 fn clear_all_effects(n: &mut Node) {
@@ -2398,7 +2393,7 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
         if draws {
             visit(n, clear, true, false);
         }
-        if !draws || (!clear.shows() && has_nothing_to_draw(n)) {
+        if !draws || (!clear.shows() && has_nothing_to_draw(n, false)) {
             clear_all_effects(n);
         }
     }
@@ -2407,7 +2402,7 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     fn visit(n: &mut Node, clear: ClearShape, drawn: bool, measured: bool) {
         // The knockout shape of an object is what its rows paint.
         if !clear.in_shapes() {
-            for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0 && !row.effects().iter().any(paints_without_art)) {
+            for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0 && !row.effects().iter().any(effects::paints_without_art)) {
                 row.effects_mut().clear();
             }
         }
@@ -2442,7 +2437,7 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
             // A knockout shape that follows the opacity removes nothing at 0%.
             let removes = c.opacity > 0.0 || !c.knockout_shape;
             let shows = if clear.in_shapes() { c.visible } else { drawn && removes && may_draw(c, clear.knockout) };
-            if shows && !clear.shows() && has_nothing_to_draw(c) {
+            if shows && !clear.shows() && has_nothing_to_draw(c, false) {
                 clear_all_effects(Arc::make_mut(c));
             } else if shows {
                 visit(Arc::make_mut(c), clear, drawn, measured);

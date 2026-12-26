@@ -702,6 +702,9 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
         ("a painted path around hidden art", true),
         ("hidden art", false),
         ("art without paint", false),
+        ("art with a clear fill", false),
+        ("art with a clear fill on white", true),
+        ("art with a clear fill in a knockout group", true),
         ("art at 0% opacity", false),
         ("art at 0% opacity in a knockout group", true),
     ];
@@ -716,6 +719,14 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
                 n.opacity = if clipped.contains("0% opacity") { 0.0 } else { 1.0 };
                 if clipped.ends_with("without paint") {
                     n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+                }
+                if clipped.contains("clear fill") {
+                    n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                    let fill = n.appearance.fill_mut().unwrap();
+                    fill.opacity = 0.0;
+                    if clipped.ends_with("on white") {
+                        fill.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+                    }
                 }
             });
             edit(&mut s, clip, |n| {
