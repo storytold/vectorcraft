@@ -1730,7 +1730,8 @@ impl Writer<'_> {
     /// is a picture of its own. The mask's flags name that group, so import leaves it out.
     fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
         let backdrop = !m.clip || m.invert;
-        let isolated = backdrop && self.blends_with_backdrop(&m.art);
+        let drawn = m.drawn_art();
+        let isolated = backdrop && self.blends_with_backdrop(&drawn);
         let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
@@ -1739,7 +1740,7 @@ impl Writer<'_> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
-        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
+        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&drawn));
         self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
