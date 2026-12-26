@@ -290,6 +290,10 @@ struct Builder<'a> {
     /// The first place in `stack` whose object was the reason to leave one out since the tile being
     /// made was started, or `usize::MAX`.
     cut_at: usize,
+    /// The objects read for the tile being made. `None` outside a tile.
+    held: Option<tile::Held>,
+    /// The ids of the objects read for any tile so far.
+    in_tiles: HashSet<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed. `None` in the art of
     /// a tile.
@@ -345,6 +349,8 @@ impl<'a> Builder<'a> {
             stack: Vec::new(),
             deepest: 0,
             cut_at: usize::MAX,
+            held: None,
+            in_tiles: HashSet::new(),
             mask_only: false,
             corner: Some([0.0, 0.0]),
         }
@@ -563,11 +569,19 @@ impl<'a> Builder<'a> {
             return Ok(Vec::new());
         }
         self.spend_work(1)?;
-        self.stack.push(id);
-        self.deepest = self.deepest.max(self.stack.len());
+        self.enter(id);
         let items = self.dispatch(id, matrix);
         self.stack.pop();
         items
+    }
+
+    /// Put object `id` on the stack, and among the objects of the tile being made.
+    fn enter(&mut self, id: u32) {
+        if let Some(held) = &mut self.held {
+            held.ids.push(id);
+        }
+        self.stack.push(id);
+        self.deepest = self.deepest.max(self.stack.len());
     }
 
     fn dispatch(&mut self, id: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -818,8 +832,7 @@ impl<'a> Builder<'a> {
                 }
                 Some(Rec::Composite { .. }) if self.cut_off(id) => {}
                 Some(Rec::Composite { style, elements }) => {
-                    self.stack.push(id);
-                    self.deepest = self.deepest.max(self.stack.len());
+                    self.enter(id);
                     let inner = self.compound_paths(*style, *elements, out);
                     self.stack.pop();
                     let inner = inner?;
@@ -2725,6 +2738,38 @@ mod tests {
             }
             assert_eq!(builder.notes.keys().collect::<Vec<_>>(), notes, "{id}");
         }
+    }
+
+    #[test]
+    fn a_clip_group_that_loses_its_art_still_sizes_the_envelope_around_it() {
+        let square = |side| Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0.0, 0.0, side, side], rx: 0.0, ry: 0.0 });
+        let group = |elements, clip| Rec::Group { style: 0, elements, xform: 0, clip };
+        let corners = Some([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]);
+        // Square 1 is beside clip group 5, whose clipping path 2 is twice as wide and whose only art is a movie.
+        let file = RawFile {
+            version: 10,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: vec![],
+            recs: vec![
+                square(10.0),
+                square(20.0),
+                Rec::Movie,
+                Rec::List { ids: vec![2, 3] },
+                group(4, true),
+                Rec::List { ids: vec![1, 5] },
+                group(6, false),
+                Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+            ],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(8, IDENTITY).expect("within the budgets");
+        let [Item::Group(kids)] = items.as_slice() else { panic!("{items:?}") };
+        let [Item::Path(shape), Item::ClipGroup { children, .. }] = kids.as_slice() else { panic!("{kids:?}") };
+        assert!(children.is_empty(), "{children:?}");
+        let found = outline_bounds(&shape.subpaths, Affine::IDENTITY).expect("an outline");
+        assert!((found.width() - 50.0).abs() < 1e-6 && (found.height() - 50.0).abs() < 1e-6, "half of the envelope: {found:?}");
     }
 
     #[test]

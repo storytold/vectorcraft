@@ -74,7 +74,8 @@ glows and other filters are not applied. Guides are not drawn.
 In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
 between its projected objects. A blend opens without its steps when a part of an object was left
 out or has nothing to draw, or when its two objects hold envelopes with curves. A clip group is
-measured by its clipping path. A path that reaches too far outside the envelope to be projected is
+measured by its clipping path, also when nothing is left in it and there is other art in the
+envelope. A path that reaches too far outside the envelope to be projected is
 left out whole, also when a clipping path would hide that part. A fill or stroke of the envelope
 itself is not drawn. When some of the art was left out, has nothing to draw, or is text on a path or
 without a stored size, the art can be too large. An envelope with bent sides, or with more than four

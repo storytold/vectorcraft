@@ -1,5 +1,6 @@
 //! Tile fills: the art of a group, repeated across a shape.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect};
@@ -39,6 +40,85 @@ pub(super) struct BuiltTile {
     levels: usize,
     /// Set when objects were left out of its art because of an object around the tile.
     cut: Option<Cut>,
+    /// The objects read for its art.
+    holds: Arc<Holds>,
+    /// The ids of objects that were around it and that it does not hold.
+    outside: HashSet<u32>,
+}
+
+/// The objects read for a tile.
+#[derive(Default)]
+struct Holds {
+    /// Their ids, except those in the tiles inside it, sorted.
+    ids: Vec<u32>,
+    /// The tiles inside it.
+    tiles: Vec<Arc<Holds>>,
+}
+
+impl Holds {
+    /// Whether an object of `stack` is in the tile or in a tile inside it, and how many places a
+    /// tile inside another one was looked up.
+    fn meets(&self, stack: &[u32]) -> (bool, usize) {
+        let (mut looked, mut seen, mut left) = (0, HashSet::new(), vec![self]);
+        while let Some(holds) = left.pop() {
+            if stack.iter().any(|id| holds.ids.binary_search(id).is_ok()) {
+                return (true, looked);
+            }
+            looked += holds.tiles.len();
+            left.extend(holds.tiles.iter().filter(|tile| seen.insert(Arc::as_ptr(tile))).map(|tile| &**tile));
+        }
+        (false, looked)
+    }
+}
+
+/// What the tile being made holds so far.
+#[derive(Default)]
+pub(super) struct Held {
+    /// The ids of its objects, in the order they are read.
+    pub(super) ids: Vec<u32>,
+    /// The tiles inside it.
+    tiles: Vec<Arc<Holds>>,
+    /// Where the last tile made of a record is in `tiles`, by the id of the record.
+    last: HashMap<u32, usize>,
+}
+
+impl Held {
+    /// Add the tile made of record `art`, once for all the shapes filled with it.
+    fn add(&mut self, art: u32, holds: &Arc<Holds>) {
+        let last = self.last.get(&art).and_then(|&at| self.tiles.get(at));
+        if last.is_none_or(|last| !Arc::ptr_eq(last, holds)) {
+            self.last.insert(art, self.tiles.len());
+            self.tiles.push(Arc::clone(holds));
+        }
+    }
+
+    fn done(mut self) -> Holds {
+        self.ids.sort_unstable();
+        self.ids.dedup();
+        Holds { ids: self.ids, tiles: self.tiles }
+    }
+}
+
+impl BuiltTile {
+    /// Whether the tile can be used inside the objects of `stack`, and the work to find out.
+    /// `in_tiles` are the ids of the objects read for any tile so far. A tile that lacks art because of an object
+    /// around it needs that object. Any other one can be used unless one of the objects it holds is
+    /// around it: that object would be left out of a tile made there.
+    fn applies(&mut self, stack: &[u32], in_tiles: &HashSet<u32>) -> (bool, usize) {
+        if let Some(cut) = &self.cut {
+            return (cut.applies(stack), 0);
+        }
+        // Most objects around a tile are in no tile, and the others are looked up once.
+        let shared: Vec<u32> = stack.iter().copied().filter(|id| in_tiles.contains(id) && !self.outside.contains(id)).collect();
+        if shared.is_empty() {
+            return (true, 0);
+        }
+        let (meets, looked) = self.holds.meets(&shared);
+        if !meets {
+            self.outside.extend(shared);
+        }
+        (!meets, looked)
+    }
 }
 
 /// Why a tile lacks some of its art.
@@ -53,8 +133,9 @@ struct Cut {
 impl Cut {
     /// Whether the tile can be used again inside the objects of `stack`: the object is still around
     /// it, and there is no more room than there was. Only the first object is compared. When several
-    /// were the reason, the tile can lack art of one that is no longer around it. Comparing them all
-    /// would build a tile again for each set of objects around it.
+    /// were the reason, the tile can lack art of one that is no longer around it, and it can show one
+    /// that is around it now and was not then. Comparing them all would build a tile again for each
+    /// set of objects around it.
     fn applies(&self, stack: &[u32]) -> bool {
         stack.get(self.at) == Some(&self.id) && stack.len() >= self.base
     }
@@ -79,10 +160,19 @@ impl Builder<'_> {
 
     /// The tile made of record `art`. `None` when it draws nothing, has no size, or is nested too
     /// deep. A tile is built once, unless objects were left out of it because of where it is used:
-    /// it is then built again outside the object that was the reason, which may show them.
+    /// it is then built again outside the object that was the reason, which may show them. A tile that
+    /// shows all its objects is built again inside one of them, without that one, as it is when the
+    /// object is drawn first.
     fn tile(&mut self, art: u32) -> Result<Option<Arc<Tile>>, Error> {
-        let kept = self.tiles.get(&art).filter(|kept| kept.cut.as_ref().is_none_or(|cut| cut.applies(&self.stack)));
-        if let Some(BuiltTile { tile, levels, cut }) = kept {
+        // A tile is never drawn inside its own art, also when it is already kept.
+        let lost = self.lost;
+        if art != 0 && self.cut_off(art) {
+            self.lost = lost;
+            return Ok(None);
+        }
+        let (applies, looked) = self.tiles.get_mut(&art).map_or((false, 0), |kept| kept.applies(&self.stack, &self.in_tiles));
+        self.spend_work(looked)?;
+        if applies && let Some(BuiltTile { tile, levels, cut, holds, .. }) = self.tiles.get(&art) {
             // A tile around this one lacks the same art.
             self.cut_at = self.cut_at.min(cut.as_ref().map_or(usize::MAX, |cut| cut.at));
             // A kept tile that does not fit here is left out whole.
@@ -90,6 +180,9 @@ impl Builder<'_> {
             if deepest > usize::from(self.depth_cap) {
                 self.note_too_deep();
                 return Ok(None);
+            }
+            if let Some(held) = &mut self.held {
+                held.add(art, holds);
             }
             let tile = tile.clone();
             self.deepest = self.deepest.max(deepest);
@@ -102,6 +195,7 @@ impl Builder<'_> {
         // The page's corner is no place in the art of a tile.
         let corner = self.corner.take();
         let cut_around = std::mem::replace(&mut self.cut_at, usize::MAX);
+        let held_around = self.held.replace(Held::default());
         // A tile is only a fill. Blends in it, objects it lacks and curves cut in its envelopes do not
         // count for a blend or an envelope around a shape filled with it.
         let before = (self.lost, self.blends, self.added);
@@ -117,7 +211,13 @@ impl Builder<'_> {
         self.deepest = self.deepest.max(around);
         let cut_at = self.cut_at;
         self.cut_at = cut_at.min(cut_around);
+        let held = std::mem::replace(&mut self.held, held_around);
         let items = items?;
+        let holds = Arc::new(held.unwrap_or_default().done());
+        self.in_tiles.extend(&holds.ids);
+        if let Some(held) = &mut self.held {
+            held.add(art, &holds);
+        }
         let tile = items_box(&items)
             .filter(|b| b.is_finite() && b.width() >= MIN_SIDE && b.height() >= MIN_SIDE && has_drawable(&items))
             .map(|b| Arc::new(Tile { items, bounds: [b.x0, b.y0, b.x1, b.y1] }));
@@ -127,7 +227,7 @@ impl Builder<'_> {
         // Art cut off by an object inside the tile, past the end of the stack here, is cut off
         // everywhere.
         let cut = self.stack.get(cut_at).map(|&id| Cut { at: cut_at, id, base });
-        self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut });
+        self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut, holds, outside: HashSet::new() });
         Ok(tile)
     }
 }
@@ -193,7 +293,7 @@ fn has_text(items: &[Item]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, RawFile, Rec, Rgba, ShapeRec, rect_sub};
+    use super::super::{FillRec, IDENTITY, Limits, PATHLESS_TEXT, Path, RawFile, Rec, Rgba, ShapeRec, rect_sub};
     use super::*;
     use crate::records::{ColorRec, Node3, PerspectiveRec};
 
@@ -401,6 +501,147 @@ mod tests {
         assert_eq!(drawn.iter().map(tiles_deep).sum::<usize>(), 0);
         let (tile, _) = filled(&mut builder, rec(14), false).expect("a tile");
         assert_eq!(tile.bounds, [0.0, -44.0, 34.0, 0.0], "both squares");
+    }
+
+    /// Drawing `id` gives the same art whether or not a tile of group 14 was made before.
+    fn drawn_the_same_after_the_tile(file: &RawFile, id: u32) {
+        let mut first = Builder::new(file, &Limits::default());
+        let alone = first.one(id, FLIP).expect("within the budgets");
+        let mut second = Builder::new(file, &Limits::default());
+        let (whole, _) = filled(&mut second, rec(14), false).expect("a tile");
+        assert_eq!(second.one(id, FLIP).expect("within the budgets"), alone);
+        assert_eq!((first.lost, second.lost), (0, 0), "an envelope around the shapes gets no warning");
+        for notes in [first.notes, second.notes.clone()] {
+            assert!(notes.contains_key("cyclic or deeply nested objects were left out"), "{notes:?}");
+        }
+        // The tile made inside its own art does not take the place of the whole one.
+        let (again, _) = filled(&mut second, rec(14), false).expect("a tile");
+        assert_eq!(again, whole);
+    }
+
+    #[test]
+    fn a_kept_tile_does_not_fill_a_shape_in_its_own_art() {
+        let file = tile_in_itself();
+        drawn_the_same_after_the_tile(&file, 14);
+        let mut builder = Builder::new(&file, &Limits::default());
+        filled(&mut builder, rec(14), false).expect("a tile");
+        let drawn = builder.one(14, FLIP).expect("within the budgets");
+        assert_eq!(drawn.iter().map(tiles_deep).sum::<usize>(), 0, "the square in the group stays unfilled");
+    }
+
+    #[test]
+    fn a_kept_tile_is_made_again_inside_a_group_it_holds() {
+        // Group 14 holds the black square and group 16, whose square 15 is filled with the art of group 14.
+        let file = tile_file(vec![
+            Rec::Fill(FillRec::Tile(rec(14))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 10)] },
+            Rec::List { ids: vec![15] },
+            Rec::List { ids: vec![5, 16] },
+            group(13),
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+            group(12),
+        ]);
+        drawn_the_same_after_the_tile(&file, 16);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let (whole, _) = filled(&mut builder, rec(14), false).expect("a tile");
+        assert_eq!(whole.bounds, [0.0, -44.0, 34.0, 0.0], "both squares");
+        let drawn = builder.one(16, FLIP).expect("within the budgets");
+        let [Item::Group(kids)] = drawn.as_slice() else { panic!("{drawn:?}") };
+        let [Item::Path(Path { fill: Fill::Tile { tile, .. }, .. })] = kids.as_slice() else { panic!("{kids:?}") };
+        assert_eq!(tile.bounds, [30.0, -44.0, 34.0, -40.0], "without the group around it");
+    }
+
+    #[test]
+    fn a_kept_tile_is_made_again_inside_a_compound_path_it_holds() {
+        let path = |side: f64| {
+            let nodes = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+            Rec::Path { style: 0, closed: true, even_odd: false, nodes }
+        };
+        // Group 14 holds the black square and compound path 15, made of path 17 and compound path 18.
+        // Compound path 18 is filled with the art of group 14.
+        let file = tile_file(vec![
+            Rec::Fill(FillRec::Tile(rec(14))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 10)] },
+            Rec::List { ids: vec![5, 15] },
+            Rec::List { ids: vec![17, 18] },
+            group(12),
+            Rec::Composite { style: 3, elements: 13 },
+            Rec::List { ids: vec![19] },
+            path(9.0),
+            Rec::Composite { style: 11, elements: 16 },
+            path(20.0),
+        ]);
+        drawn_the_same_after_the_tile(&file, 18);
+    }
+
+    #[test]
+    fn a_kept_tile_is_made_again_inside_the_content_fill_of_a_mask_it_holds() {
+        // Group 14 holds the black square and clip group 15. Its mask, square 17, has square 19 as its
+        // content fill, and square 19 is filled with the art of group 14.
+        let mut file = tile_file(vec![
+            Rec::Fill(FillRec::Tile(rec(14))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 10)] },
+            Rec::List { ids: vec![5, 15] },
+            Rec::List { ids: vec![17, 18] },
+            group(12),
+            Rec::Group { style: 0, elements: 13, xform: 0, clip: true },
+            Rec::Pairs { parent: 0, pairs: vec![(20, 19)] },
+            rect(16, [0.0, 0.0, 9.0, 9.0]),
+            rect(3, [1.0, 1.0, 5.0, 5.0]),
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+            Rec::Str("contents".into()),
+        ]);
+        file.names[19] = "MName".into();
+        drawn_the_same_after_the_tile(&file, 17);
+    }
+
+    #[test]
+    fn a_nested_tile_costs_the_shapes_that_share_it_no_more_work() {
+        // Group 11 holds the black square `squares` times. Square 14 is filled with that tile, and
+        // square 17 with a tile of square 14. Group 19 holds square 17 `shapes` times.
+        let work = |squares: usize, shapes: usize| {
+            let file = tile_file(vec![
+                Rec::List { ids: vec![5; squares] },
+                group(10),
+                Rec::Fill(FillRec::Tile(rec(11))),
+                Rec::Pairs { parent: 0, pairs: vec![(2, 12)] },
+                rect(13, [0.0, 0.0, 9.0, 9.0]),
+                Rec::Fill(FillRec::Tile(rec(14))),
+                Rec::Pairs { parent: 0, pairs: vec![(2, 15)] },
+                rect(16, [0.0, 0.0, 9.0, 9.0]),
+                Rec::List { ids: vec![17; shapes] },
+                group(18),
+            ]);
+            let budget = 1_000;
+            let mut builder = Builder::new(&file, &Limits { max_items: budget, ..Limits::default() });
+            // Square 17 is in a tile of its own too, so it is looked up in the tile it is filled with.
+            filled(&mut builder, rec(17), false).expect("a tile");
+            let drawn = builder.one(19, FLIP).expect("within the budgets");
+            assert_eq!(drawn.iter().map(tiles_deep).sum::<usize>(), 2);
+            budget - builder.budget
+        };
+        // Each square takes one unit in the list and one when it is read.
+        assert_eq!(work(41, 2) - work(1, 2), 80, "more squares in the innermost tile");
+        assert_eq!(work(1, 41) - work(1, 1), 80, "more shapes with the tile");
+    }
+
+    #[test]
+    fn a_kept_tile_is_made_again_inside_an_object_of_a_tile_in_it() {
+        // Group 14 holds the black square and square 15, which is filled with the art of group 18.
+        // Group 18 holds the black square and square 19, which is filled with the art of group 14.
+        let file = tile_file(vec![
+            Rec::Fill(FillRec::Tile(rec(18))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 10)] },
+            Rec::List { ids: vec![5, 15] },
+            Rec::Fill(FillRec::Tile(rec(14))),
+            group(12),
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 13)] },
+            Rec::List { ids: vec![5, 19] },
+            group(17),
+            rect(16, [0.0, 0.0, 9.0, 9.0]),
+        ]);
+        drawn_the_same_after_the_tile(&file, 18);
     }
 
     /// Eight groups hold eight squares each, filled with the art of the next group, and the last
@@ -625,7 +866,7 @@ mod tests {
 
     #[test]
     fn the_box_of_clipped_art_text_and_images_is_what_they_cover() {
-        let square = |b| super::super::Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
+        let square = |b| Path { subpaths: vec![rect_sub(b, 0.0, 0.0).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
         let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
         assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
         let file = Arc::new(vec![]);
