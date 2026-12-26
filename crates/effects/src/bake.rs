@@ -17,6 +17,9 @@
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
 //! the caller).
 
+mod copies;
+pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -159,7 +162,8 @@ thread_local! {
     static PLACED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The objects in the baked art of the instances that [`bake_node`] baked for one export and
     /// then left as they are ([`placed_fits`] refused the art), counted with [`PLACED_NODES`]
-    /// against [`Placing::most_nodes`] before more art is baked. Never given back.
+    /// against [`Placing::most_nodes`] before more art is baked. Given back only with an attempt that
+    /// is discarded ([`copies::counted`]).
     static DROPPED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How deep the object [`bake_node`] is baking sits in the tree it returns: a top-level layer
     /// is 1 deep.
@@ -1109,7 +1113,7 @@ fn capture_baked_lobes<T>(bake: impl FnOnce() -> T) -> (T, bool) {
 fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
     let deeper = usize::from(n.extras().drawn_instance);
     INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() + deeper);
-    let out = baked_with_lobes(|| bake_node_inner(d, n));
+    let out = copies::counted(d, n, |d| baked_with_lobes(|| bake_node_inner(d, n)));
     INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() - deeper);
     out
 }
@@ -1147,9 +1151,10 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
 /// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
 /// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
 /// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
-/// out, apart from the build that draws it.
+/// out, apart from the build that draws it and from the room for its copies
+/// ([`vectorcraft_doc::live::with_copy_room`]).
 pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
-    if crate::three_d_bounds_art_in(Some(doc), n).is_some() {
+    if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
     }
     let mut group = n.separate_type_path()?;
@@ -1283,10 +1288,11 @@ pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: 
 
 /// Does a visible 3D effect of `n`, or of its fills and strokes, build art? It is measured with the
 /// limits it is drawn with. An evaluation around this one is not charged for the art and does not
-/// fail for an effect or a stroke outline left incomplete in it.
+/// fail for an effect or a stroke outline left incomplete in it, and its room for copies isn't taken
+/// by it ([`vectorcraft_doc::live::with_copy_room`]).
 fn builds_three_d_art(doc: &Document, n: &Node) -> bool {
     let refusals = vectorcraft_doc::live::generation_refusals();
-    let built = || crate::three_d_bounds_art_in(Some(doc), n).is_some();
+    let built = || vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some();
     crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
 }
 
@@ -1580,7 +1586,8 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 /// ([`crate::group::member_shapes`]) are not charged.
 fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterRefused> {
     let keeping_type = || {
-        let (art, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
+        // Without type that stays type, [`evaluate_container`] makes the copies again.
+        let (art, incomplete) = crate::trial_effects(|| vectorcraft_doc::live::dropping_unused_copies(|| container_keeping_type(d, n)));
         if incomplete && art.is_some() {
             crate::note_incomplete_effect();
         }
@@ -1713,17 +1720,11 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     }
     let mut clip = clip_region_path(first)?;
     clip.name = None;
-    if let Some(wrap) = first.extras().wrap {
-        clip.extras_mut().wrap = Some(wrap);
-    }
     let mut paint = first.clip_paint();
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     for part in [&mut paint.fill, &mut paint.stroke].into_iter().flatten() {
         part.set_clipping_path(false);
         part.name = None;
-        if part.extras().wrap.is_some() {
-            part.extras_mut().wrap = None;
-        }
     }
     let has_fill = paint.fill.is_some();
     let fill = paint.fill.map(|p| Arc::new(identified(p, first.name.clone())));
@@ -1956,10 +1957,11 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 }
 
 /// Type `n` in each place that Transform effects that only move ([`transform_moves`]) copy its
-/// glyph outlines to: `n` moved there, the original's place first. `None` for other objects; for
-/// type that is hidden, in perspective, has effects, transparency, an opacity mask or fills and
-/// strokes of its own (beyond its characters'), has characters painted with a gradient or pattern,
-/// underlined or struck through, has character strokes and is scaled or sheared, holds inline
+/// glyph outlines to: `n` moved there, the original's place first, with the copies there is room for
+/// ([`vectorcraft_doc::live::copies_fit`]), each of the anchors of `n`'s frame or path. `None` for
+/// other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
+/// mask or fills and strokes of its own (beyond its characters'), has characters painted with a
+/// gradient or pattern, underlined or struck through, has character strokes and is scaled or sheared, holds inline
 /// graphics or has no glyphs; when the effects would stop copies of its outlines early
 /// ([`transform_offsets`]); when the copies would pass [`MAX_TYPE_COPIES`] or
 /// [`MAX_TYPE_COPY_BYTES`]; and when the copies overlap: what one copy paints (its
@@ -2000,10 +2002,13 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
     if !apart(&offsets, ink.inflate(strokes, strokes)) {
         return None;
     }
+    let held = vectorcraft_doc::live::own_anchors(n);
     Some(
         offsets
             .into_iter()
-            .map(|o| {
+            .enumerate()
+            .take_while(|(copies, _)| *copies == 0 || vectorcraft_doc::live::copies_fit(held.saturating_mul(*copies)))
+            .map(|(_, o)| {
                 let mut c = n.clone();
                 c.transform(Affine::translate(o), false);
                 c
@@ -2178,7 +2183,9 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         // What the live members draw and the other members share one total of placed art.
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
+        let keeps_type = crate::reshape::KeepsType::enter();
         let mut m = crate::reshape::evaluated(Some(d), n);
+        drop(keeps_type);
         crate::group::drop_shaper_sources(&mut m);
         let mut kept = false;
         keep(d, &mut m, &moves, false, &mut kept);

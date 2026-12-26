@@ -14,6 +14,7 @@ use super::*;
 
 mod copies;
 mod on_path;
+mod read_symbols;
 mod v14;
 mod v15_v16;
 
@@ -2535,9 +2536,9 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
-/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
-/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
-/// own that no effect reads makes no copy.
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance while
+/// the editing data is baked, as on the pages, and both keep the art of their template sublayers. An
+/// instance on its own that no effect reads makes no copy.
 #[test]
 fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
     let mut doc = Document::new(100.0, 80.0);
@@ -22007,8 +22008,8 @@ fn objects_with_crop_marks_keep_their_variables() {
 }
 
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
-/// the object limit, keeps its visibility variable only: its graph variable is left out with the
-/// warning, and the reader isn't given a binding it can't make.
+/// the object limit, stays bound to its visibility variable only: its binding to the graph variable
+/// is left out with the warning, so the reader isn't given a binding it can't make.
 #[test]
 fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
     use crate::ai_graph::sample;
@@ -22017,10 +22018,14 @@ fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
         // The visibility variable's binding.
         assert_eq!(String::from_utf8_lossy(&out.program).matches("/XMLUIDREF").count(), 1);
     };
-    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Pie)));
-    left_out(&export_ai_editing(&doc, &opts()).unwrap());
+    // A graph type the records have no code for.
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Radar)));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    left_out(&out);
     let back = read_back(&doc);
-    assert_eq!(back.variables.objects_of("show").len(), 1);
+    let art = back.layers[0].children().unwrap()[0].id;
+    assert_eq!(back.variables.objects_of("show"), [art], "the group of the graph's art");
     assert!(back.variables.objects_of("chart").is_empty());
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 
@@ -25499,9 +25504,10 @@ fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art(
     assert_eq!(faded, 1, "the group of the axis lines");
 }
 
-/// Type with a stroke of its own in a graph is written as its outlines, and those of an E are level and
+/// Type with a stroke of its own in a live graph is written as its outlines, and those of an E are level and
 /// upright lines, as axis lines are: the reader would find two strokes for painted axis lines, so the graph
-/// is written as its art. The outlines of an O are curves, and the graph stays live.
+/// gets no records and is written as its art from the start, where the E stays type with its stroke. The
+/// outlines of an O are curves, and the graph stays live.
 #[test]
 fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_reads_back_so() {
     use crate::ai_graph::sample;
@@ -25512,10 +25518,25 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
         let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
         doc.insert(Some(axes), usize::MAX, n).unwrap();
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{text}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), live, "{text}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{text}: {:?}", out.warnings);
         assert_eq!(program(&doc).contains("%_Gs"), live, "{text}");
-        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{text}");
+        let read = read_back(&doc);
+        assert_eq!(sample::graphs(&read).len(), usize::from(live), "{text}");
+        // The strokes of each type object with the text.
+        let mut typed = vec![];
+        read.walk(|n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            if t.runs.iter().map(|r| r.text.as_str()).collect::<String>() == text {
+                let strokes = n.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Stroke(s) if s.visible => Some((s.paint.clone(), s.width)),
+                    _ => None,
+                });
+                typed.push(strokes.collect::<Vec<_>>());
+            }
+        });
+        let expected = if live { vec![] } else { vec![vec![(solid(Color::BLACK), 1.0)]] };
+        assert_eq!(typed, expected, "{text}: type with its stroke");
     }
 }
 
