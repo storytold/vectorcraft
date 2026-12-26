@@ -23941,6 +23941,32 @@ found, and the limits start again for that match.
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
 ```
 
+Outlined letters united into one contour, with Pathfinder › Unite for example, are read too, unless `tolerance` is 0. An
+upright outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink.
+Each piece is a glyph or is cut into letters, as letters that touch in an image are (below), in the loaded fonts. A letter
+may lie `tolerance` from its glyph, 0.02 when it is omitted, which is less than for an image's letters. The shape becomes
+type only when every piece reads, all of them in one font, and when at least one piece was cut. A piece that a glyph fits
+whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
+
+- a piece reads about as well with other cuts;
+- no letter or digit in it is more than a plain bar, or it reads as one glyph repeated at one size, as a drawn chain does;
+- it has a stroke, which type would also draw between the letters;
+- it has an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill, and its letters would become
+  more than one object;
+- its letters overlap deeply or lean over each other, or it is turned.
+
+When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
+When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
+of neighboring exact matches intact. With a positive `tolerance`, united letters may share a line with neighboring outlines
+when their paint and placement allow it.
+The type replaces the whole shape, with its fill, opacity and blend mode, in one undo step. `type.retypeFonts` and
+`type.retypeScan` compare such letters whatever the shape's paint is. Letters that lie closer
+than the font sets them become one object each. The 64 shapes, 2,048 cuts and 2,048 pieces that a command has for letters that
+touch hold for the letters of images and of outlines together, the images first. A command looks for united letters in
+outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
+limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
+These rules are VectorCraft's own.
+
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
 255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
@@ -23956,12 +23982,24 @@ least a tenth of the image is transparent and no opaque pixel is darker. The dar
 - The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
   not change this: light text that only Overprint Preview shows stays in the image.
 
-One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
-a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
-tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
-dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
-quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
-three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+The opaque pixels left over are the image's other ink, and the letters in them are read as well: light text on a dark
+banner in a light image or on a dark badge with a transparent margin, and dark text on a light label in a dark image
+with light text.
+
+- The other ink's parts inside one part of the first ink are a group, and so are those inside none. The parts inside none
+  are left out when one of them touches the edge of the image.
+- A part of the other ink with two or more shapes of the first ink directly inside it, each at least 6 pixels high and
+  more than a solid shape, is paper or a label and is left out.
+- A group becomes type when at least half of its letters match glyphs, one of them a letter or a digit that is more than
+  a solid shape. Otherwise it is left out whole and is not counted in the result.
+- One place is read in one ink. Inside a matched letter of the first ink nothing else is read. A solid shape inside a
+  matched letter of the other ink, such as the inside of an o, is part of that letter; a matched shape there that is not
+  solid is read instead of the letter around it. A solid shape is one outline that fills nine tenths of its convex hull.
+- The letters of each group are filled with the color of that group. They come after those of the first ink.
+
+These stay in the image: a word of solid shapes alone in the other ink, such as Ill in a sans serif font; lettering in the
+other ink that reaches the edge of the image; and all light lettering of a colorized image whose white pixels are clear on
+the canvas. When the background and the lettering are both darker than `threshold`, a lower `threshold`
 between the two tones reads the lettering. These rules are VectorCraft's own.
 
 The ink parts are then grouped into letters:
@@ -23998,7 +24036,30 @@ The image stays. The matched letters become point type just above it, one object
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
 for white letters), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image.
+when any of its text became type.
+
+Letters that touch trace as one shape. When that shape is no glyph itself, it is cut from top to bottom at the narrow
+places of its ink and read as letters. Every piece between two cuts must be a glyph within `tolerance`, all of one font,
+size, turn and baseline: those of up to three matched letters in its row that lie no farther from it than its height, when there are any.
+For an image with matched letters, each shape tries up to four fonts. Fonts that fit the letters beside the shape come
+first, ranked by how many of those letters they fit, then by the least summed leftover distance. The image's fonts fill
+any remaining slots in the same vote order across all its matched letters, with each font tried once. If no letter in
+the image matched, the loaded fonts are tried. A shape that fits a whole glyph in the fonts tried for it is read as one
+letter. Otherwise, the closest split reading is taken. A shape that fits only combining marks stays whole and does
+not count as a neighboring letter. A font only gets a vote for a shape if it fits a glyph other than a combining mark.
+A shape that needs cuts stays in the image when it reads about as well with other cuts, when every glyph it reads as
+is a plain bar, when the letters overlap deeply, and when they lean over each other. A command cuts at most 64 shapes,
+each at its 8 narrowest places, into at most 2,048 pieces in all. Each piece is one near-match lookup, with the limits of
+those lookups given above. The result sets `truncated` when a processing limit
+leaves shapes or cuts out, when the glyph comparison budget runs out, when a shape with more than 8 narrow places yields no
+reading, or when an intersection fails while cutting a shape. A shape that needs cuts stays in the image if the search
+cannot finish checking its cuts or if an intersection fails while cutting it. These rules are VectorCraft's own.
+Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
+closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
+As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
+The letters on either side can still become type.
+The search for similar fonts to download compares letters that touch as one shape.
+
 An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
@@ -25587,10 +25648,12 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
-Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
-before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
-search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`, and the
+shapes are matched and the letters that touch or are united are read there.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage, font search
+before its next file or the reading of letters before its next part, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts and letters the
+search found, without reading the installed fonts or the letters again. If fonts were added, or the installed fonts
+scanned again, while it ran, the search first runs again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
@@ -25641,17 +25704,23 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape compared has a number, from 0 in paint order.
+first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+image's other ink right after those in its first. Letters of an image
+that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
-`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area. The part
+`[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
+Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
+shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
-ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled
+ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
+light one in the same area, when each holds two or more letters of the other tone. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does
 around a small area in its middle, is left out: ink all around the area is taken for a frame or a background. On an
 opaque ground, the part of one tone that holds the most of the area's edge is the ground: an area inside a light label on
-a dark ground reads the dark letters on the label, and an area around the label takes the label for ink. When
+a dark ground reads the dark letters on the label, and an area around the label takes the label for ink and reads the
+letters on it as `type.retype` reads those in the other ink. When
 the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched only for the outlined shapes, unless `installed` is false: the

@@ -76,7 +76,7 @@ const MAX_NEAR_GLYPHS: usize = 32_768;
 pub const MAX_NEAR_KEYS: usize = 1024;
 /// Point comparisons near matching makes in all, over every shape of one index: past them, shapes
 /// are not near matched.
-const NEAR_WORK: u64 = 2_000_000_000;
+pub const NEAR_WORK: u64 = 2_000_000_000;
 /// Point comparisons near matching makes for one shape, at most.
 const NEAR_SHAPE_WORK: u64 = 50_000_000;
 /// Outlines one shape is near matched against, at most: those closest to it in proportion, each
@@ -636,6 +636,21 @@ impl RetypeIndex {
     /// its outline); once they are spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
         self.near_matches_among(shape, tolerance, None)
+    }
+
+    /// Whether the index has no comparison budget left for near matches.
+    pub fn near_work_is_spent(&self) -> bool {
+        self.near_work_left() == 0
+    }
+
+    /// The point comparisons near matching may still make, [`NEAR_WORK`] for a new index with glyphs.
+    pub fn near_work_left(&self) -> u64 {
+        self.near_work.load(Ordering::Acquire)
+    }
+
+    /// The index with at most `work` point comparisons for near matching ([`NEAR_WORK`] at most).
+    pub fn with_near_work(self, work: u64) -> Self {
+        Self { near_work: AtomicU64::new(work.min(NEAR_WORK)), ..self }
     }
 
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
@@ -2779,6 +2794,14 @@ mod tests {
         let mut aside = a.clone();
         aside.extend(apart.iter());
         assert!(parts_paint_alike(&aside, &[a, apart], false, 0.0));
+    }
+
+    #[test]
+    fn near_work_is_spent_only_at_zero() {
+        let index = RetypeIndex { near_work: AtomicU64::new(1), ..RetypeIndex::default() };
+        assert!(!index.near_work_is_spent());
+        index.near_work.store(0, Ordering::Release);
+        assert!(index.near_work_is_spent());
     }
 
     #[test]

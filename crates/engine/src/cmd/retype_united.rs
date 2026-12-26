@@ -1,0 +1,408 @@
+//! Outlined letters whose shapes are united into one contour. Such a shape matches no glyph and has no
+//! contour of its own for each letter, so it is cut and read as the touching letters of an image are
+//! ([`touching`]). A shape can hold several pieces of ink, such as a word with a gap in it: each piece
+//! is a whole glyph or is cut, and all of them must read in one font.
+//!
+//! Outlines have no pixels to blur them, so their letters must lie closer to the glyphs than traced ones
+//! ([`TOLERANCE`]) when the command is given no tolerance. A piece of ink that a glyph fits whole is
+//! never cut. A shape stays an outline when it reads as one glyph repeated, or without any letter or
+//! digit that is more than a bar: borders, chains and dots are drawn that way too. These rules are
+//! VectorCraft's own.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use craft_geom::{FillRule, PathData};
+use craft_pathops as po;
+use kurbo::{BezPath, PathEl, Shape};
+use vectorcraft_doc::{Appearance, NodeId};
+use vectorcraft_text::FontFace;
+use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, RetypeIndex, is_plain, near_key, shape_key};
+
+use super::super::Result;
+use super::image::{self, grouped, reading_order};
+use super::touching::{self, Cut, Room, Search, Touching};
+use super::{
+    MAX_PIECES, MAX_SPLIT_CONTOURS, MAX_SPLIT_ELEMENTS, MAX_SPLIT_TOTAL_CONTOURS, Piece, candidates, paints_once, split_groups_with_limit,
+    traced_candidates,
+};
+
+/// How far a united letter may lie from its glyph when the command is given no tolerance. The cut
+/// takes the overlap from both letters, so none is exactly a glyph.
+pub(super) const TOLERANCE: f64 = 0.02;
+
+/// The path elements of all the shapes one command looks for united letters in, at most.
+const MAX_TOTAL_ELEMENTS: usize = 1 << 18;
+
+/// Two letters whose glyph has sizes this close, as a share of the size, are one glyph repeated.
+const SAME_SIZE: f64 = 0.05;
+
+/// A letter's ink and the glyphs it matches.
+type Letter = (BezPath, Vec<GlyphMatch>);
+
+/// A shape read as united letters, in reading order.
+pub(super) struct United {
+    /// The shape's number among the pieces.
+    piece: usize,
+    /// Its letters. Each matches glyphs of the same fonts.
+    letters: Vec<Letter>,
+}
+
+impl United {
+    /// The letters as [`touching::separated`] takes them, matching every font they fit.
+    pub(super) fn into_touching(self) -> Option<Touching> {
+        let face = self.letters.first()?.1.first()?.face.id();
+        Some(Touching::new(self.piece, self.letters, face))
+    }
+
+    /// The font to set the letters in: of those they all fit, the one with the most of `votes`
+    /// ([`super::face_votes`]), then the least distance there, then the closest to these letters.
+    fn font(&self, votes: &[(u32, usize, f64)]) -> Option<u32> {
+        let rank = |face: u32| {
+            let (count, distance) = votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
+            let own: f64 =
+                self.letters.iter().map(|(_, ms)| ms.iter().filter(|m| m.face.id() == face).map(|m| m.residual).fold(f64::INFINITY, f64::min)).sum();
+            (count, distance, own)
+        };
+        let faces = self.letters.first()?.1.iter().map(|m| (rank(m.face.id()), m.face.id()));
+        faces.min_by(|(a, _), (b, _)| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2))).map(|(_, face)| face)
+    }
+}
+
+/// Gives each shape in `read` its letters in `found`, all in one font, and returns the shapes' numbers.
+pub(super) fn into_found(read: Vec<United>, votes: &[(u32, usize, f64)], found: &mut [Vec<Vec<GlyphMatch>>]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for shape in read {
+        let Some((face, parts)) = shape.font(votes).zip(found.get_mut(shape.piece)) else { continue };
+        *parts = shape.letters.into_iter().map(|(_, ms)| ms.into_iter().filter(|m| m.face.id() == face).collect()).collect();
+        out.insert(shape.piece);
+    }
+    out
+}
+
+/// The slack of a line that shape `pc` starts. It uses the command's `tolerance` or the tolerance
+/// of this shape's recovered letters, whichever is wider. A shape with wider slack keeps its own lines.
+pub(super) fn line_slack(pc: &Piece, tolerance: f64, united: Option<f64>) -> f64 {
+    united.filter(|_| pc.image.is_none()).map_or(tolerance, |u| tolerance.max(u))
+}
+
+/// Does a shape read as united letters need a line of its own to preserve how it paints?
+pub(super) fn needs_own_line(pc: &Piece) -> bool {
+    !paints_once(pc.opacity, pc.blend, &pc.appearance)
+}
+
+/// The lines, by index, that set part of a shape which several lines set although it does not paint its
+/// overlaps as several objects do ([`paints_once`]). `united` gives the shapes read as united letters.
+pub(super) fn painted_apart<'a>(lines: &[Vec<NodeId>], united: impl Iterator<Item = &'a Piece>) -> HashSet<usize> {
+    let together: HashSet<NodeId> = united.filter(|pc| needs_own_line(pc)).map(|pc| pc.id).collect();
+    let mut set_by: HashMap<NodeId, BTreeSet<usize>> = HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        for id in line.iter().filter(|id| together.contains(id)) {
+            set_by.entry(*id).or_default().insert(i);
+        }
+    }
+    set_by.into_values().filter(|lines| lines.len() > 1).flatten().collect()
+}
+
+/// A shape and the numbers of its pieces of ink among all of them.
+struct Joined {
+    piece: usize,
+    ink: Range<usize>,
+}
+
+/// The shapes of `s` that match nothing and read as united letters, and whether a limit left some
+/// unread. If `room` has no cuttable parts or extra piece slots, eligible shapes count as unread.
+/// With `any_paint`, shapes with a stroke and those that keep their outline are read too. `faces`
+/// supplies the fonts, compared [`MAX_FACES`] at a time.
+pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
+    #[cfg(test)]
+    super::reading_starts();
+    // A letter cut from its neighbor is never exactly a glyph.
+    if s.tolerance.is_nan() || s.tolerance <= 0.0 {
+        return Ok((vec![], false));
+    }
+    if room.pieces == 0 || room.parts == 0 {
+        vectorcraft_doc::cancel::check()?;
+        return Ok((vec![], eligible_shapes(s, any_paint).next().is_some()));
+    }
+    let (shapes, mut ink, mut limited) = shapes(s, any_paint)?;
+    if shapes.is_empty() {
+        return Ok((vec![], limited));
+    }
+    let faces = faces();
+    let (whole, complete) = whole_glyphs(&Search { pieces: &ink, fitted: &[], ..*s }, &shapes, &faces)?;
+    limited |= !complete;
+    let shapes: Vec<Joined> = shapes.into_iter().filter(|shape| whole.get(shape.ink.clone()).is_some_and(can_read)).collect();
+    // Only the ink of the shapes that can still read is cut.
+    let open: HashSet<usize> = shapes.iter().flat_map(|shape| shape.ink.clone()).collect();
+    for (k, pc) in ink.iter_mut().enumerate() {
+        pc.keeps_outline = !open.contains(&k);
+    }
+    let fitted: Vec<touching::Fitted> = whole.iter().map(|w| touching::fitted(std::slice::from_ref(&w.upright))).collect();
+    let search = Search { pieces: &ink, fitted: &fitted, ..*s };
+    let verified: Vec<_> = whole.iter().map(|w| w.upright.as_slice()).collect();
+    let (cut, cut_limited) = touching::read_cuts(&search, room, Some(&verified), None, || faces)?;
+    limited |= cut_limited;
+    let cut: HashMap<usize, Cut> = cut.into_iter().map(|c| (c.piece(), c)).collect();
+    let mut out = vec![];
+    for shape in shapes {
+        vectorcraft_doc::cancel::check()?;
+        let Some(letters) = read_shape(&search, &shape, &whole, &cut) else {
+            limited |= cuts_limited(&search, &shape, &whole, &cut);
+            continue;
+        };
+        limited |= any_paint && fonts_limited(&shape, &whole, &cut);
+        match room.pieces.checked_sub(letters.len().saturating_sub(1)) {
+            Some(left) => {
+                room.pieces = left;
+                out.push(United { piece: shape.piece, letters });
+            }
+            None => limited = true,
+        }
+    }
+    Ok((out, limited))
+}
+
+/// The unmatched outlines eligible for splitting, before normalizing their ink.
+fn eligible_shapes<'a>(s: &Search<'a>, any_paint: bool) -> impl Iterator<Item = (usize, &'a Piece)> {
+    s.pieces.iter().zip(s.fitted).enumerate().filter_map(move |(piece, (pc, fit))| {
+        // Type strokes each letter, also where the shape has no edge between two.
+        let painted = || !pc.keeps_outline && matches!(pc.appearance.stroke_paint(), vectorcraft_color::Paint::None);
+        let read = pc.image.is_none() && fit.is_empty() && (any_paint || painted());
+        (read && pc.path.is_finite() && !is_plain(&pc.path)).then_some((piece, pc))
+    })
+}
+
+/// The shapes that may be united letters, the ink of them all, and whether a limit left some out.
+fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)> {
+    let (mut out, mut all, mut limited) = (vec![], vec![], false);
+    let (mut contours, mut elements) = (MAX_SPLIT_TOTAL_CONTOURS, MAX_TOTAL_ELEMENTS);
+    for (piece, pc) in eligible_shapes(s, any_paint) {
+        vectorcraft_doc::cancel::check()?;
+        let count = pc.path.elements().len();
+        let Some(left) = elements.checked_sub(count).filter(|_| count <= MAX_SPLIT_ELEMENTS) else {
+            limited = true;
+            continue;
+        };
+        elements = left;
+        let Some(ink) = ink_of(pc, &mut contours).filter(|ink| all.len() + ink.len() <= MAX_PIECES) else {
+            limited = true;
+            continue;
+        };
+        let from = all.len();
+        all.extend(ink.into_iter().map(|path| Piece {
+            id: pc.id,
+            parent: None,
+            after_barrier: false,
+            path,
+            nonzero: false,
+            filled: true,
+            appearance: Appearance::default(),
+            opacity: 1.0,
+            blend: vectorcraft_color::BlendMode::Normal,
+            keeps_outline: false,
+            // The ink of one shape is read together, as the letters of one image are.
+            image: Some(pc.id),
+            other: None,
+            sampled: None,
+        }));
+        if all.len() > from {
+            out.push(Joined { piece, ink: from..all.len() });
+        }
+    }
+    Ok((out, all, limited))
+}
+
+/// The pieces of ink of `pc` in reading order, each one letter or several united ones, under the
+/// even-odd rule. `None` when the shape is too complex. Its contours are taken from `contours`.
+fn ink_of(pc: &Piece, contours: &mut usize) -> Option<Vec<BezPath>> {
+    let count = pc.path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    *contours = contours.checked_sub(count).filter(|_| count <= MAX_SPLIT_CONTOURS)?;
+    // Its contours apart, so letters of their own paint what the shape paints.
+    let rule = if pc.nonzero { FillRule::NonZero } else { FillRule::EvenOdd };
+    let ink = po::try_normalize(&PathData::from_bezpath(&pc.path), rule).ok()?.to_bezpath();
+    if ink.elements().is_empty() {
+        return Some(vec![]);
+    }
+    // The shape's own contours are counted already.
+    let mut room = MAX_SPLIT_CONTOURS;
+    let (mut groups, limited) = split_groups_with_limit(&ink, &mut room);
+    if limited {
+        return None;
+    }
+    if groups.is_empty() {
+        groups.push(ink);
+    }
+    keep_contours(&pc.path, &mut groups);
+    Some(reading_order(grouped(groups)))
+}
+
+/// Keep contour order and segments where an isolated group paints the same ink under even-odd fill.
+fn keep_contours(path: &BezPath, ink: &mut [BezPath]) {
+    let original = vectorcraft_text::retype::clusters(path);
+    let boxes: Vec<_> = original.iter().map(Shape::bounding_box).collect();
+    for part in ink {
+        let b = part.bounding_box();
+        let rounding = 1e-6 * b.width().max(b.height()).max(1.0);
+        let same_box = |a: kurbo::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().all(|d| d.abs() <= rounding);
+        let Some((i, a)) = boxes.iter().copied().enumerate().find(|&(_, a)| same_box(a)) else { continue };
+        if boxes.iter().enumerate().any(|(j, c)| j != i && a.x0 <= c.x1 && c.x0 <= a.x1 && a.y0 <= c.y1 && c.y0 <= a.y1) {
+            continue;
+        }
+        let rule = FillRule::EvenOdd;
+        let before = PathData::from_bezpath(&original[i]);
+        let after = PathData::from_bezpath(part);
+        if po::try_boolean_checked(&before, rule, &after, rule, po::BoolOp::Xor, rounding)
+            .is_ok_and(|diff| diff.to_bezpath().area().abs() <= rounding * (b.width() + b.height()))
+        {
+            part.clone_from(&original[i]);
+        }
+    }
+}
+
+/// What a piece of ink is as one glyph.
+#[derive(Clone, Default)]
+struct Whole {
+    /// Some glyph fits it, perhaps turned, or with the distance a traced letter may have: it is not cut.
+    fits: bool,
+    /// The upright glyphs within the tolerance, the closest first.
+    upright: Vec<GlyphMatch>,
+    /// A limit kept it from being compared with every font.
+    unknown: bool,
+}
+
+/// Can a shape with the pieces of ink `ink` read as united letters: is one left to cut, and is every
+/// other one a letter?
+fn can_read(ink: &[Whole]) -> bool {
+    ink.iter().any(|w| !w.fits) && ink.iter().all(|w| !w.unknown && (!w.fits || !w.upright.is_empty()))
+}
+
+/// What each of `s.pieces`, the ink of `shapes`, is as one glyph in `faces`, and whether no limit left
+/// any of them unknown.
+fn whole_glyphs(s: &Search, shapes: &[Joined], faces: &[Arc<FontFace>]) -> Result<(Vec<Whole>, bool)> {
+    let mut out = vec![Whole::default(); s.pieces.len()];
+    let exact_keys: BTreeSet<u64> = s.pieces.iter().filter_map(|pc| shape_key(&pc.path)).collect();
+    let mut keys = vec![];
+    for (pc, whole) in s.pieces.iter().zip(&mut out) {
+        whole.unknown = near_key(&pc.path).is_some_and(|key| !touching::add_near_key(&mut keys, key, MAX_NEAR_KEYS, None));
+    }
+    let tolerance = s.tolerance.max(image::DEFAULT_TOLERANCE);
+    for group in faces.chunks(MAX_FACES) {
+        let index = RetypeIndex::build_near_in(s.db, group.to_vec(), &exact_keys, &keys, s.script);
+        for (pc, whole) in s.pieces.iter().zip(&mut out) {
+            vectorcraft_doc::cancel::check()?;
+            let mut found = candidates(&[&index], &pc.path, true, false, Some(false), 0.0);
+            if !whole.unknown && !index.near_work_is_spent() {
+                found.extend(traced_candidates(&[&index], &pc.path, tolerance));
+            }
+            whole.fits |= !found.is_empty();
+            whole.upright.extend(touching::upright(&found, 0.0).filter(|m| m.residual <= s.tolerance));
+            // The comparison that spends the last of the work may have stopped early.
+            whole.unknown |= index.near_work_is_spent();
+        }
+    }
+    for whole in &mut out {
+        whole.upright.sort_by(|a, b| a.residual.total_cmp(&b.residual));
+    }
+    let complete = shapes.iter().all(|shape| out.get(shape.ink.clone()).is_some_and(|ink| ink.iter().all(|w| !w.unknown)));
+    Ok((out, complete))
+}
+
+/// Uses the closest cuts when they share a font. Otherwise, compares complete readings in each
+/// font common to the pieces of ink and rejects competing cuts.
+fn read_shape(s: &Search, shape: &Joined, whole: &[Whole], cut: &HashMap<usize, Cut>) -> Option<Vec<Letter>> {
+    let preferred = letters(s, shape, whole, cut, None);
+    if preferred.is_some() || shape.ink.len() == 1 {
+        return preferred;
+    }
+    let mut common: Option<BTreeSet<u32>> = None;
+    for k in shape.ink.clone() {
+        let faces: BTreeSet<_> = if whole[k].fits { whole[k].upright.iter().map(|m| m.face.id()).collect() } else { cut.get(&k)?.faces().collect() };
+        common = Some(match common {
+            Some(before) => before.intersection(&faces).copied().collect(),
+            None => faces,
+        });
+    }
+    let distance = |letters: &[Letter]| -> f64 { letters.iter().filter_map(|(_, ms)| ms.first()).map(|m| m.residual).sum() };
+    let mut readings: Vec<_> = common?.into_iter().filter_map(|face| letters(s, shape, whole, cut, Some(face)).map(|ls| (face, ls))).collect();
+    let complete = readings.iter().map(|(face, _)| *face).collect::<BTreeSet<_>>();
+    readings.sort_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
+    let mut readings = readings.into_iter();
+    let (face, mut closest) = readings.next()?;
+    let ambiguous = complete.len() > 1
+        && shape.ink.clone().filter(|k| !whole[*k].fits).filter_map(|k| cut.get(&k)).any(|c| c.has_competing_cuts(face, &complete, s.tolerance));
+    if ambiguous {
+        return None;
+    }
+    for (_, other) in readings {
+        if closest.iter().map(|(path, _)| path).eq(other.iter().map(|(path, _)| path)) {
+            for ((_, matches), (_, more)) in closest.iter_mut().zip(other) {
+                matches.extend(more);
+            }
+        }
+    }
+    Some(closest)
+}
+
+/// Whether the cut or font limits may leave part of this shape unread.
+fn cuts_limited(s: &Search, shape: &Joined, whole: &[Whole], cut: &HashMap<usize, Cut>) -> bool {
+    shape.ink.clone().filter_map(|k| cut.get(&k)).any(|c| c.limited() && (shape.ink.len() > 1 || c.letters(s, None).is_none()))
+        || fonts_limited(shape, whole, cut)
+}
+
+/// Whether a font that matches every whole glyph is skipped for any cut piece.
+fn fonts_limited(shape: &Joined, whole: &[Whole], cut: &HashMap<usize, Cut>) -> bool {
+    let mut uncut = whole[shape.ink.clone()].iter().filter(|w| w.fits);
+    uncut.next().is_some_and(|first| {
+        first.upright.iter().any(|m| {
+            let face = m.face.id();
+            shape.ink.clone().filter_map(|k| cut.get(&k)).any(|c| !c.tried(face))
+                && uncut.clone().all(|w| w.upright.iter().any(|m| m.face.id() == face))
+        })
+    })
+}
+
+/// The whole and cut letters of the shape, with matches in the fonts that read all of them as lettering.
+fn letters(s: &Search, shape: &Joined, whole: &[Whole], cut: &HashMap<usize, Cut>, face: Option<u32>) -> Option<Vec<Letter>> {
+    let mut out: Vec<Letter> = vec![];
+    let mut divided = false;
+    for k in shape.ink.clone() {
+        if whole[k].fits {
+            let glyphs = whole[k].upright.iter().filter(|m| face.is_none_or(|face| m.face.id() == face)).cloned().collect();
+            out.push((s.pieces.get(k)?.path.clone(), glyphs));
+        } else {
+            let letters = cut.get(&k)?.letters(s, face)?;
+            divided |= letters.len() > 1;
+            out.extend(letters);
+        }
+    }
+    if !divided {
+        return None;
+    }
+    let first: HashSet<u32> = out.first()?.1.iter().map(|m| m.face.id()).collect();
+    let faces: HashSet<u32> = first.into_iter().filter(|face| is_lettering(s, &out, *face)).collect();
+    for (_, ms) in &mut out {
+        ms.retain(|m| faces.contains(&m.face.id()));
+    }
+    (!faces.is_empty()).then_some(out)
+}
+
+/// Are `letters` all glyphs of the font `face`, with a letter or digit among them that is more than a
+/// bar, and not one glyph repeated at one size?
+fn is_lettering(s: &Search, letters: &[Letter], face: u32) -> bool {
+    let glyphs = |letter: &Letter| letter.1.iter().filter(|m| m.face.id() == face).cloned().collect::<Vec<_>>();
+    let letters: Vec<Vec<GlyphMatch>> = letters.iter().map(glyphs).collect();
+    let Some((first, rest)) = letters.split_first() else { return false };
+    if letters.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let repeats = |a: &GlyphMatch, b: &GlyphMatch| a.gid == b.gid && (a.scale - b.scale).abs() <= SAME_SIZE * a.scale;
+    let repeated = first.iter().any(|a| rest.iter().all(|ms| ms.iter().any(|b| repeats(a, b))));
+    let character = |m: &GlyphMatch| m.ch.is_alphanumeric() && !is_plain(&s.db.outline(&m.face, m.gid));
+    !repeated && letters.iter().flatten().any(character)
+}
+
+#[cfg(test)]
+#[path = "retype_united_tests.rs"]
+mod tests;

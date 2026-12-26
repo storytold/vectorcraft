@@ -19,6 +19,8 @@ fn piece(id: u64, path: BezPath, image: Option<NodeId>) -> Piece {
         blend: Default::default(),
         keeps_outline: false,
         image,
+        other: None,
+        sampled: None,
     }
 }
 
