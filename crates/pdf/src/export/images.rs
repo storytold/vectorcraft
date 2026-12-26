@@ -9,6 +9,9 @@ use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 /// has inks for.
 const PLATES_IN_PROCESS: &str = "the spot plates of an image that can't be read or don't share a DeviceN color space are written in process colors";
 
+/// The warning for an image with spot plates in a file that holds none of them for it.
+const PLATES_LEFT_OUT: &str = "the spot plates of images are written in their composite colors in PDF/A files, in files whose colors are RGB and in images with a color profile of their own";
+
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
@@ -281,16 +284,25 @@ impl Exporter<'_> {
     /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
     /// other images and where the file can't hold the plates (its colors are RGB, it is a PDF/A file,
     /// it converts inks from the image's own profile, or the inks don't share a DeviceN space): those
-    /// are written in their composite colors.
+    /// are written in their composite colors, with a warning except in a print job in sRGB
+    /// ([`Self::plain_rgb`]), where every spot ink is.
     fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
-        if !blob.is_separated() || self.plain_rgb || self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+        if !blob.is_separated() || self.plain_rgb {
             return None;
         }
         let out = self.out.clone();
+        let doc = self.doc;
+        let spot = |name: &str| doc.swatch(name).is_some_and(|w| w.spot);
+        if !blob.spot_plates().iter().any(|(name, _)| spot(name)) {
+            return None;
+        }
+        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+            // The plates are not decoded, so ones without ink warn too.
+            self.warn(PLATES_LEFT_OUT);
+            return None;
+        }
         let Some(image) = blob.separated() else {
-            if blob.spot_plates().iter().any(|(name, _)| self.doc.swatch(name).is_some_and(|w| w.spot)) {
-                self.warn(PLATES_IN_PROCESS);
-            }
+            self.warn(PLATES_IN_PROCESS);
             return None;
         };
         let mut kept: Vec<(&vectorcraft_doc::separated::InkPlate, Colorant)> = vec![];
@@ -307,7 +319,10 @@ impl Exporter<'_> {
         let inks = match out.cmyk_pixels().map(|p| p.convert(&inks)) {
             None => inks,
             Some((inks, ImageColorspace::Cmyk)) => inks,
-            Some(_) => return None,
+            Some(_) => {
+                self.warn(PLATES_LEFT_OUT);
+                return None;
+            }
         };
         let inks = inks.as_chunks::<4>().0;
         let process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|px| px[i] > 0)).collect();

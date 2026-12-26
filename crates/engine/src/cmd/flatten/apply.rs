@@ -217,8 +217,9 @@ impl Raster {
                 }
                 None => plate.name.clone(),
             };
-            // Two placed files can define the same ink: they share its plate. Art knocks out the ink
-            // under it on both plates, so a pixel that both print on holds their sum.
+            // Art of two placed files in one ink is drawn on one plate ([`FlattenedSpots::of`]). Other
+            // plates can still take the name of one swatch. Art knocks out the ink under it on both,
+            // so a pixel that both print on holds their sum.
             match kept.iter_mut().find(|p| p.name == name) {
                 Some(same) => same.data.iter_mut().zip(&plate.data).for_each(|(a, b)| *a = a.saturating_add(*b)),
                 None => kept.push(InkPlate { name, ..plate.clone() }),
@@ -2214,7 +2215,8 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, coverage_b
 /// [`vectorcraft_render::RenderOptions::coverage_bands`].
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
     let scale = raster_scale(rect, ppi);
-    let clip = around.clip.map(|c| grown_clip(c, 1.0 / scale, po::Join::Miter));
+    let shown = around.clip;
+    let clip = shown.clone().map(|c| grown_clip(c, 1.0 / scale, po::Join::Miter));
     let region = raster_region(rect, scale);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     let tmp = isolated_doc(doc, art.to_vec());
@@ -2307,7 +2309,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         let plates = plates(&mut r, false, None)?;
         // Past the size of a CMYK image: drawn in screen colours, below.
         if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
-            let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+            let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?;
             return Ok((Raster { blob, width, height, xf, clip, painted: None, mixed_spots }, false));
         }
     }
@@ -2365,7 +2367,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             if let Some(painted) = painted
                 && let Some(blob) = Inks::new(width, height, inks.pixels).and_then(|i| ink_image(i, plates))
             {
-                let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+                let mixed_spots = kept.is_none() && prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?;
                 return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted), mixed_spots }, coverage_bands));
             }
         }
@@ -2419,7 +2421,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
-    let mixed_spots = prints_spots(doc, &whole, &spots, region, clip.as_ref(), scale)?;
+    let mixed_spots = prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?;
     let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None, mixed_spots };
     Ok((raster, coverage_bands))
 }
@@ -2446,34 +2448,67 @@ fn ink_image(inks: Inks, plates: Vec<InkPlate>) -> Option<ImageBlob> {
 
 /// Whether one of the spot inks `spots` of `art`, art of `doc`, prints in the part of `region` that
 /// `clip` shows; always for inks that can't be told apart. It is drawn at `scale` pixels per point,
-/// two at most. Fails on cancellation.
+/// two at most, with smooth edges, which show hairlines thinner than a pixel. Fails on cancellation.
 fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect, clip: Option<&PathData>, scale: f64) -> Result<bool> {
     let spots = match spots {
         FlattenedSpots::None => return Ok(false),
         FlattenedSpots::Mixed => return Ok(true),
         FlattenedSpots::Kept(spots) | FlattenedSpots::Process(spots) => spots,
     };
-    // Smooth edges show hairlines thinner than a pixel. With a clip the edges are hard: a pixel on the
-    // edge that the clip shares with other art is on one side of it.
-    let opts = vectorcraft_render::RenderOptions {
-        background: Some([255; 4]),
-        skip_templates: true,
-        anti_alias: if clip.is_some() { vectorcraft_render::AntiAlias::None } else { Default::default() },
-        ..Default::default()
+    let scale = scale.min(2.0);
+    let draw = |d: &Document, art: Node, region: Rect, scale: f64, anti_alias: vectorcraft_render::AntiAlias| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, anti_alias, ..Default::default() };
+        let drawn = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
+        vectorcraft_doc::cancel::check().map(|()| (rasterfx::coverage(&drawn.pixels), drawn.width.max(1) as usize))
+    };
+    let shown = match clip {
+        Some(clip) => {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let (shown, _) = draw(doc, Node::path(NodeId(0), clip.clone(), look), region, scale, Default::default())?;
+            Some((clip, shown))
+        }
+        None => None,
     };
     for ink in spots.inks() {
-        let (mut d, mut art) = spots.plate(doc, art, ink);
-        if let Some(clip) = clip {
-            art = rasterfx::clip_group(&mut d, clip.clone(), FillRule::NonZero, art);
-        }
-        let plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale.min(2.0), &opts);
-        vectorcraft_doc::cancel::check()?;
-        if rasterfx::coverage(&plate.pixels).iter().any(|v| *v > 0) {
+        let (mut d, plate) = spots.plate(doc, art, ink);
+        let (inked, width) = draw(&d, plate.clone(), region, scale, Default::default())?;
+        let Some((clip, shown)) = &shown else {
+            if inked.iter().any(|v| *v > 0) {
+                return Ok(true);
+            }
+            continue;
+        };
+        if inked.iter().zip(shown).any(|(ink, clip)| *ink > 0 && *clip == 255) {
             return Ok(true);
+        }
+        // A pixel on the clip's edge can hold art beside the clip only. Those pixels are drawn again,
+        // larger and with hard edges, which the clip and the art beside it share.
+        let clipped = rasterfx::clip_group(&mut d, (*clip).clone(), FillRule::NonZero, plate);
+        // The pixels to draw again in each tile that has some: the first and the last column and row.
+        let mut tiles = std::collections::BTreeMap::<(usize, usize), [usize; 4]>::new();
+        for (i, _) in inked.iter().zip(shown).enumerate().filter(|(_, (ink, clip))| **ink > 0 && **clip > 0) {
+            let (x, y) = (i % width, i / width);
+            let [x0, y0, x1, y1] = tiles.entry((y / EDGE_TILE, x / EDGE_TILE)).or_insert([x, y, x, y]);
+            (*x0, *y0, *x1, *y1) = ((*x0).min(x), (*y0).min(y), (*x1).max(x), (*y1).max(y));
+        }
+        for [x0, y0, x1, y1] in tiles.into_values() {
+            let at = |x: usize, y: usize| region.origin() + craft_geom::Vec2::new(x as f64, y as f64) / scale;
+            let part = Rect::from_points(at(x0, y0), at(x1 + 1, y1 + 1));
+            let (inked, _) = draw(&d, clipped.clone(), part, scale * EDGE_ZOOM, vectorcraft_render::AntiAlias::None)?;
+            if inked.iter().any(|v| *v > 0) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
+
+/// How many times larger [`prints_spots`] draws the pixels on the edge of a clip. Ink that shows there
+/// in less than one of the smaller pixels can go unnoticed.
+const EDGE_ZOOM: f64 = 8.0;
+/// The most of the pixels on the edge of a clip that it draws in a row and in a column at once. Small,
+/// as few pixels of a tile lie on a slanted edge.
+const EDGE_TILE: usize = 64;
 
 /// Whether drawing `part` at the flattening raster's scale counts an image decode failure.
 fn draws_undecoded(doc: &Document, art: &[Node], part: Rect, scale: f64, o: &FlattenOptions) -> Result<bool> {
@@ -7979,7 +8014,7 @@ mod tests {
         }
     }
 
-    /// Two placed files' plates of one ink become one plate with the ink of both.
+    /// Two plates that take the name of one swatch become one plate with the ink of both.
     #[test]
     fn plates_of_one_ink_add_up_to_one_plate() {
         let plate = |name: &str, data: &[u8]| InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: data.to_vec() };
@@ -8002,7 +8037,20 @@ mod tests {
         let look = Appearance::basic(spot_tint("Gold", color, 1.0), Paint::None, 0.0);
         let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.2, 5.0, 10.4, 15.0)), look);
         let spots = FlattenedSpots::of(&d, &art, &BTreeSet::new());
-        assert!(prints_spots(&d, &art, &spots, Rect::new(0.0, 0.0, 40.0, 20.0), None, 1.0).unwrap());
+        // The clip can hold it, start in its pixel, end beside it, share an edge inside a pixel with
+        // it, or be as thin.
+        let clips = [
+            (None, true),
+            (Some(Rect::new(2.0, 2.0, 30.0, 18.0)), true),
+            (Some(Rect::new(10.1, 2.0, 30.0, 18.0)), true),
+            (Some(Rect::new(20.0, 2.0, 30.0, 18.0)), false),
+            (Some(Rect::new(10.4, 2.0, 30.0, 18.0)), false),
+            (Some(Rect::new(10.2, 5.0, 10.4, 15.0)), true),
+        ];
+        for (clip, prints) in clips {
+            let path = clip.map(shapes::rectangle);
+            assert_eq!(prints_spots(&d, &art, &spots, Rect::new(0.0, 0.0, 40.0, 20.0), path.as_ref(), 1.0).unwrap(), prints, "{clip:?}");
+        }
     }
 
     /// The image that a CMYK document prints with is opaque, in the inks of its art,

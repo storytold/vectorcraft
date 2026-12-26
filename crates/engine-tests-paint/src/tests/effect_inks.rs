@@ -9,7 +9,6 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, Node, NodeId, NodeKind, OpacityMask, PatternDef};
 use vectorcraft_render::Renderer;
 
-use crate::cmd::rasterfx::{images_made, raster_image, raster_images};
 use crate::*;
 
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
@@ -274,23 +273,6 @@ fn expanded_effects_are_cmyk_images_in_a_cmyk_document_alone() {
         assert_eq!(at(inks.width / 2, inks.height / 2), [0, 0, 0, 255], "{settings}: the middle");
         if masked == 0 {
             assert_eq!(at(0, 0), [0; 4], "{settings}: paper at the corner");
-        }
-    }
-}
-
-/// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
-/// its opacity mask is an image of its own.
-#[test]
-fn an_effect_image_and_its_mask_count_as_one_image() {
-    for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
-        for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
-            let (mut s, id) = square(mode, cmyk(BLACK.0));
-            apply(&mut s, id, effect, &json!({}));
-            let mut d = (*s.doc().unwrap().doc).clone();
-            let n = d.node(id).unwrap().clone();
-            let counted = raster_images(&d, &n, below, true);
-            let made = raster_image(&mut d, &n, below, true).unwrap();
-            assert_eq!((counted, images_made(&made)), (1, made_images), "{mode}, {effect}");
         }
     }
 }

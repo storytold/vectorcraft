@@ -86,10 +86,11 @@ impl Tint {
 }
 
 impl FillPlates {
-    /// How much of spot ink `ink` it prints, at place `along` of a gradient fill.
+    /// How much of spot ink `ink` it prints, at place `along` of a gradient fill. Between a stop in
+    /// the ink and one in Registration, each gives its share of the ink.
     fn tint(&self, ink: usize, along: Option<f32>) -> f32 {
         let own = self.spots.iter().find(|(i, _)| *i == ink).map_or(0.0, |(_, tint)| tint.at(along));
-        own.max(self.registration.as_ref().map_or(0.0, |tint| tint.at(along)))
+        (own + self.registration.as_ref().map_or(0.0, |tint| tint.at(along))).min(1.0)
     }
 }
 
@@ -1551,6 +1552,27 @@ mod tests {
             let near_gray = Color::rgb(0.501, 0.5, 0.5);
             assert!(!plates(hue, near_gray, paper).by_plate, "a near-gray still interpolates saturation");
         });
+    }
+
+    /// Registration prints on every plate, so a gradient from it to a spot ink keeps the plate of that
+    /// ink at the tint its stops have.
+    #[test]
+    fn a_gradient_from_registration_to_a_spot_ink_adds_both_up_on_its_plate() {
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        let mut doc = super::super::Document::new(10.0, 10.0);
+        doc.swatches.push(spot_swatch("Gold", gold));
+        let (placed, converted) = Default::default();
+        for tint in [1.0, 0.4] {
+            let stop = |offset, color, name: &str| GradientStop { swatch: Some(name.into()), tint, ..GradientStop::new(offset, color) };
+            let stops = vec![stop(0.0, Color::cmyk(1.0, 1.0, 1.0, 1.0), REGISTRATION), stop(1.0, gold, "Gold")];
+            let g = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
+            let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
+            let plates = inks.gradient(&g, true).unwrap();
+            for at in [0.0, 0.25, 0.5, 1.0] {
+                let got = plates.tint(0, Some(at));
+                assert!((got - tint).abs() < 0.02, "{tint} at {at}: {got}");
+            }
+        }
     }
 
     /// The swatches of two placed files share a plate when they define the same ink.

@@ -242,6 +242,50 @@ fn flattened_art_keeps_as_many_inks_as_a_color_space_holds() {
     }
 }
 
+/// The art of two placed files that define the same spot ink blends on one plate: two half-opaque
+/// squares, the upper one multiplied, leave a quarter of the paper there.
+#[test]
+fn placed_files_that_define_the_same_ink_blend_on_one_plate() {
+    let dir = crate::tests_links::Folder::new("one-ink-of-two-files");
+    for (color, one_ink) in [("#cc0066", true), ("#0066cc", false)] {
+        let mut s = crate::tests_links::session();
+        let mut placed = vec![];
+        for (name, color, side) in [("first", "#cc0066", 40), ("second", color, 30)] {
+            let mut file = crate::tests_links::session();
+            file.execute("swatch.new", &json!({"name": "Ink", "color": color, "spot": true})).unwrap();
+            file.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
+            file.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+            let path = dir.file(&format!("{name}-{one_ink}.vectorcraft"));
+            crate::tests_links::save(&mut file, &path);
+            let id = crate::tests_links::place(&mut s, &path);
+            let NodeKind::PlacedDocument(p) = s.doc().unwrap().doc.node(id).unwrap().kind.clone() else { panic!("a placed document") };
+            placed.push(*p);
+        }
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.separate_placed_swatches();
+        d.mount_placed_resources(placed);
+        let names: Vec<String> = d.private_placed_swatches().iter().filter(|(_, w)| w.name == "Ink").map(|(key, _)| key.clone()).collect();
+        assert_eq!(names.len(), 2, "each file's art names its own swatch");
+        let mut art: Vec<Node> =
+            names.iter().map(|name| square(Paint::Solid { color: Color::BLACK, swatch: Some(name.clone()), tint: 1.0 })).collect();
+        art.iter_mut().for_each(|n| n.opacity = 0.5);
+        art[1].blend = BlendMode::Multiply;
+        let art = Node::group(NodeId(107), art.into_iter().map(Arc::new).collect());
+        let FlattenedSpots::Kept(found) = FlattenedSpots::of(&d, &art, &BTreeSet::new()) else { panic!("{color}: art in spot inks alone") };
+        let covers: Vec<u8> = found
+            .inks()
+            .map(|ink| {
+                let (plate, art) = found.plate(&d, &art, ink);
+                coverage_at(&plate, art)
+            })
+            .collect();
+        let want: &[u8] = if one_ink { &[191] } else { &[128, 128] };
+        assert!(covers.len() == want.len() && covers.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 2), "{color}: {covers:?}, not {want:?}");
+        let (process, process_art) = found.process(&d, &art);
+        assert_eq!(coverage_at(&process, process_art), 0, "{color}: no process ink");
+    }
+}
+
 /// The colors around the hue wheel between two colors are no mixes of their inks, so a gradient that
 /// goes through them from a spot ink leaves it. A freeform gradient ignores the method, and a hard
 /// edge between two colors goes through none.
@@ -357,7 +401,8 @@ fn an_image_without_the_requested_ink_is_whitened_without_replacing_the_cached_p
     let mut art = separated_image(&mut d, plates(128));
     let other = plates(64);
     let cached = other.separated().unwrap();
-    let found = Spots { inks: vec!["Absent".into()], symbols: BTreeSet::new(), patterns: BTreeSet::new(), image_plates: true };
+    let inks = vec!["Absent".into()];
+    let found = Spots { inks, shared: BTreeMap::new(), symbols: BTreeSet::new(), patterns: BTreeSet::new(), image_plates: true };
     let (_, process_art) = found.process(&d, &art);
     assert_eq!(process_art, art);
     assert!(Arc::ptr_eq(&cached, &other.separated().unwrap()));

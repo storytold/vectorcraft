@@ -2125,6 +2125,31 @@ mod tests {
         }
     }
 
+    /// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
+    /// its opacity mask is an image of its own.
+    #[test]
+    fn an_effect_image_and_its_mask_count_as_one_image() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
+            for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+                s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+                let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+                s.execute("effect.apply", &json!({"effect": effect, "ids": [id]})).unwrap();
+                let mut d = (*s.doc().unwrap().doc).clone();
+                let black = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+                d.node_mut(NodeId(id)).unwrap().appearance.items = black.items;
+                let n = d.node(NodeId(id)).unwrap().clone();
+                let counted = super::raster_images(&d, &n, below, true);
+                let made = super::raster_image(&mut d, &n, below, true).unwrap();
+                assert_eq!((counted, super::images_made(&made)), (1, made_images), "{mode}, {effect}");
+            }
+        }
+    }
+
     #[test]
     fn settings_and_pdf_flattening() {
         let mut s = Session::new();

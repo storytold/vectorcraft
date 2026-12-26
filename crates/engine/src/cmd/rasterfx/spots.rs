@@ -46,18 +46,34 @@ impl FlattenedSpots {
             // The visit stopped before it saw all of the art.
             return if paints_spots(d, art, converted) { FlattenedSpots::Mixed } else { FlattenedSpots::None };
         }
-        let inks: Vec<String> = found.inks.into_iter().filter(|ink| !converted.contains(ink)).collect();
+        let (mut inks, mut shared) = (Vec::<String>::new(), BTreeMap::new());
+        for ink in found.inks.into_iter().filter(|ink| !converted.contains(ink)) {
+            let plate = inks.iter().find(|other| same_placed_ink(d, other, &ink)).cloned();
+            if let Some(plate) = plate {
+                shared.insert(ink, plate);
+            } else {
+                inks.push(ink);
+                if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
+                    return FlattenedSpots::Mixed;
+                }
+            }
+        }
         if inks.is_empty() {
             return FlattenedSpots::None;
         }
-        if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
-            return FlattenedSpots::Mixed;
-        }
         let look = &d.raster_effects;
         let kept = !found.raster_effects || (look.preserve_spot_colors && look.color_model == RasterColorModel::Document);
-        let spots = Spots { inks, symbols: found.symbols, patterns: found.patterns, image_plates: true };
+        let spots = Spots { inks, shared, symbols: found.symbols, patterns: found.patterns, image_plates: true };
         if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
     }
+}
+
+/// Whether `a` and `b` are the private names ([`Document::private_placed_swatches`]) of one spot ink
+/// that two files placed in `d` define in the same way: it has one plate, so the art of both blends
+/// on it.
+fn same_placed_ink(d: &Document, a: &str, b: &str) -> bool {
+    let placed = d.private_placed_swatches();
+    placed.get(a).zip(placed.get(b)).is_some_and(|(a, b)| a == b) && spot_color(d, a) == spot_color(d, b)
 }
 
 /// Whether `art` of `d`, or a symbol, pattern, brush or placed document it draws, is painted in a
@@ -153,6 +169,9 @@ impl<'a> Drawn<'a> {
 pub(in crate::cmd) struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
     inks: Vec<String>,
+    /// The other names of those inks, with the name among `inks` whose plate each prints on
+    /// ([`same_placed_ink`]).
+    shared: BTreeMap<String, String>,
     /// The symbols and patterns the art shows, by name.
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
@@ -173,7 +192,13 @@ impl Spots {
         let mut found = Found::default();
         found.visit(d, art, true).then_some(())?;
         let inks: Vec<String> = found.inks.into_iter().collect();
-        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols: found.symbols, patterns: found.patterns, image_plates: false })
+        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots {
+            inks,
+            shared: BTreeMap::new(),
+            symbols: found.symbols,
+            patterns: found.patterns,
+            image_plates: false,
+        })
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors' and
@@ -219,7 +244,7 @@ impl Spots {
     fn recolor(&self, d: &Document, n: &mut Node, ink: Option<&str>, images: &mut BTreeMap<String, ImageBlob>) {
         let c = cms::active();
         visit_node_colors(n, &mut |color, swatch, tint, plates| {
-            let name = swatch.as_deref();
+            let name = swatch.as_deref().map(|name| self.shared.get(name).map_or(name, String::as_str));
             let spot = name.is_some_and(|s| self.inks.iter().any(|ink| ink == s));
             *color = match ink {
                 Some(ink) => {

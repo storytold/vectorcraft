@@ -9344,6 +9344,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-pathops",
  "craft-zip",
+ "flate2",
  "image",
  "kurbo 0.13.1",
  "serde_json",
