@@ -491,6 +491,17 @@ fn a_plain_group_leaves_the_image_of_a_member_in_the_exports() {
     assert_eq!(places, image_places(&flat(false)));
 }
 
+/// How many images the layers of `d` place.
+fn image_keys(d: &Document) -> usize {
+    let mut keys = std::collections::HashSet::new();
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            keys.insert(im.key.clone());
+        }
+    });
+    keys.len()
+}
+
 /// The copies that a member's Transform effect moves share one image when the group's effects give them
 /// the same shape.
 #[test]
@@ -504,14 +515,27 @@ fn copies_of_a_members_image_with_one_shape_share_it_in_the_exports() {
 
     let flat = assert_exports_match_canvas("a copied member", &d);
     assert_eq!(image_places(&flat).len(), 3);
-    let mut keys = std::collections::HashSet::new();
-    flat.walk(|n| {
-        if let NodeKind::Image(im) = &n.kind {
-            keys.insert(im.key.clone());
-        }
-    });
     // The two moved copies share one. The original, which no Transform effect moves, has its own.
-    assert_eq!(keys.len(), 2);
+    assert_eq!(image_keys(&flat), 2);
+}
+
+/// The copies of a group of many members share the image of each member.
+#[test]
+fn copies_of_a_group_share_the_images_of_its_members_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut members = vec![];
+    for i in 0..9 {
+        let mut member = turned_image(&mut d);
+        member.transform(Affine::translate((f64::from(i) * 5.0, 0.0)), false);
+        members.push(Arc::new(member));
+    }
+    let mut group = Node::group(d.alloc_id(), members);
+    group.appearance.effects = vec![offset_path(), effect("distort.transform", json!({"moveV": 50, "copies": 1}))];
+    add(&mut d, group);
+
+    let flat = assert_exports_match_canvas("a copied group", &d);
+    assert_eq!(image_places(&flat).len(), 18);
+    assert_eq!(image_keys(&flat), 9);
 }
 
 /// A group in a symbol keeps its effects, fills and members in the art for PDF and SVG: each instance

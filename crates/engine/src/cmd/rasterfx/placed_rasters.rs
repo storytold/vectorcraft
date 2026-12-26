@@ -8,7 +8,12 @@ use craft_geom::{PathData, Point};
 use serde_json::Value;
 use vectorcraft_doc::{Node, NodeKind};
 
-const MAX_ENTRIES: usize = 8;
+/// A copied group makes the images of all its members before those of its next copy.
+const MAX_ENTRIES: usize = 256;
+
+/// The most anchors that the paths of the images kept have together, when there are several: as many as
+/// the images of one member have ([`super::effects::drawn_container`]).
+const MAX_ANCHORS: usize = 2_000_000;
 
 /// The rounding in pt of a point moved to its place and back: at 2400 ppi, a small part of the
 /// millionth of a pixel that the size of an image leaves out ([`super::effects::Rasterize`]).
@@ -44,9 +49,14 @@ impl Key {
         Some(Self { look, paths, params: params.clone() })
     }
 
+    fn anchors(&self) -> usize {
+        self.paths.iter().map(PathData::anchor_count).sum()
+    }
+
     fn matches(&self, other: &Self) -> bool {
-        self.params == other.params
-            && self.look == other.look
+        // The art of another object ends the comparison at its id.
+        self.look == other.look
+            && self.params == other.params
             && self.paths.len() == other.paths.len()
             && self.paths.iter().zip(&other.paths).all(|(a, b)| same_path(a, b))
     }
@@ -65,21 +75,66 @@ fn same_path(a: &PathData, b: &PathData) -> bool {
 
 /// The images made last, before they are placed.
 #[derive(Default)]
-pub(super) struct PlacedRasters(VecDeque<(Key, Node)>);
+pub(super) struct PlacedRasters {
+    made: VecDeque<(Key, Node)>,
+    anchors: usize,
+}
 
 impl PlacedRasters {
     pub(super) fn get(&self, key: &Key) -> Option<&Node> {
-        self.0.iter().rev().find(|(made, _)| made.matches(key)).map(|(_, image)| image)
+        self.made.iter().rev().find(|(made, _)| made.matches(key)).map(|(_, image)| image)
     }
 
     pub(super) fn keep(&mut self, key: Key, image: Node) {
-        if self.0.len() == MAX_ENTRIES {
-            self.0.pop_front();
+        self.keep_within(MAX_ANCHORS, key, image);
+    }
+
+    /// Keep `image` in place of the oldest ones past [`MAX_ENTRIES`] or `most` anchors, and that of a
+    /// path with more anchors alone.
+    fn keep_within(&mut self, most: usize, key: Key, image: Node) {
+        let anchors = key.anchors();
+        while (self.made.len() >= MAX_ENTRIES || self.anchors + anchors > most)
+            && let Some((oldest, _)) = self.made.pop_front()
+        {
+            self.anchors -= oldest.anchors();
         }
-        self.0.push_back((key, image));
+        self.anchors += anchors;
+        self.made.push_back((key, image));
     }
 
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    use super::*;
+
+    /// Images past the limits on their number and on the anchors of their paths take the place of the
+    /// oldest ones.
+    #[test]
+    fn the_oldest_images_go_past_the_limits() {
+        let key = |id: usize| {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Key::new(&Node::path(NodeId(id as u64), square, Appearance::default()), &Value::Null).unwrap()
+        };
+        let image = || Node::group(NodeId(0), vec![]);
+        let mut rasters = PlacedRasters::default();
+        for id in 0..=MAX_ENTRIES {
+            rasters.keep(key(id), image());
+        }
+        assert_eq!((rasters.made.len(), rasters.anchors), (MAX_ENTRIES, 4 * MAX_ENTRIES));
+        assert!(rasters.get(&key(0)).is_none());
+        assert!(rasters.get(&key(1)).is_some());
+
+        rasters.keep_within(8, key(0), image());
+        assert_eq!((rasters.made.len(), rasters.anchors), (2, 8));
+        assert!(rasters.get(&key(MAX_ENTRIES)).is_some());
+        rasters.keep_within(3, key(1), image());
+        assert_eq!((rasters.made.len(), rasters.anchors), (1, 4));
     }
 }
