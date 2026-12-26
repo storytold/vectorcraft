@@ -1655,7 +1655,8 @@ pub(crate) struct Imported {
     /// The names in the document of the definitions that repeat the name of an earlier one, by that
     /// name, in their order.
     repeated: BTreeMap<(Res, String), VecDeque<String>>,
-    /// File-font resources refused while binding pasted type.
+    /// File-font resources refused while binding pasted type, and what of another app's art was
+    /// merged or left out because it nested too deep where it was pasted.
     pub warnings: Vec<String>,
     /// The graph designs the pasted graphs draw with that the document has under the same name
     /// and that would draw them otherwise than the art they were pasted with: the document keeps

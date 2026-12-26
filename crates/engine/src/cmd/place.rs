@@ -69,7 +69,7 @@ use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Nod
 pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
-use super::clipboard::layer_looks;
+use super::clipboard::{layer_has_look, layer_looks};
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, RasterImage};
 use super::{
@@ -541,7 +541,7 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     if matches!(format.id, "svg" | "svgz") {
-        group_knockout_layers(&mut doc, true, &mut warnings);
+        group_styled_layers(&mut doc, true, &mut warnings);
     }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
@@ -974,43 +974,88 @@ fn layer_objects(layer: &Arc<Node>, path_guides: bool) -> Vec<Node> {
     art
 }
 
-/// Puts the art of each knockout layer of `doc` in one group with the layer's look, for the readers
-/// that leave the layers out: the objects alone would no longer knock each other out. `placed`: for
-/// Place, which leaves hidden layers out and puts the art in one more group; pasting takes the art
-/// of every layer, visible. The group is unlocked, as the objects of other layers arrive. That of a
-/// clipping layer clips in its place, and hidden sublayers become hidden groups. Guides and
-/// template sublayers are left out, as [`art_with_guides`] does with those of other layers. What the
-/// added levels nest too deep in the group is merged, and symbol instances and pattern paints they
-/// draw too deep are left out, as importers do, with a warning.
-pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
-    /// Turns layer `n` into a group, and its sublayers into groups in it.
-    fn into_group(n: &mut Node) {
-        let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
+/// The warning of [`group_styled_layers`] for the template sublayers pasting leaves out.
+pub(crate) const OMITTED_TEMPLATE_SUBLAYERS_WARNING: &str = "the template sublayers of layers with a look of their own were left out";
+
+/// Puts the art of each layer of `doc` with a look of its own in one group with that look, for the
+/// readers that leave the layers out: the objects alone would lose it. Pasting groups every layer
+/// that [`layer_has_look`], hidden ones too, and the group is visible. `placed`: for Place, which
+/// leaves hidden layers out and puts the art in one more group. It groups the knockout layers here
+/// and the others in [`layer_objects`]. The group is unlocked, as the objects of other layers arrive.
+/// That of a clipping layer clips in its place, and hidden sublayers become hidden groups. Ruler
+/// guides, template sublayers, and sublayers emptied by omitting templates are left out. Place
+/// leaves out the paths made into guides too. These paths paste as those of other layers do, and
+/// a layer that holds nothing else makes no group. A warning tells of the template sublayers
+/// pasting leaves out. What the added levels nest too deep in the group is merged, and symbol
+/// instances and pattern paints they draw too deep are left out, as importers do, with a warning. A
+/// group that loses all its art this way is left out too, and only its guides are kept.
+pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
+    /// Turns layer `n` into a group and converts its sublayers, omitting templates and sublayers
+    /// emptied by their omission. Keeps paths made into guides when `path_guides` is set and
+    /// always keeps clipping paths. Returns whether it omits a template sublayer.
+    fn into_group(n: &mut Node, path_guides: bool) -> bool {
+        let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return false };
         let mut children = std::mem::take(children);
         // The clipping path of a clipping layer stays, whatever it is.
-        let mut clips = *clip;
-        children.retain(|c| std::mem::take(&mut clips) || !(c.is_guide() || c.is_template()));
-        for c in children.iter_mut().filter(|c| c.is_layer()) {
-            into_group(Arc::make_mut(c));
-        }
+        let (mut clips, mut templates) = (*clip, false);
+        children.retain_mut(|c| {
+            let clipping_path = std::mem::take(&mut clips);
+            if !clipping_path {
+                if c.is_template() {
+                    templates = true;
+                    return false;
+                }
+                if c.is_guide() && !path_guides {
+                    return false;
+                }
+            }
+            if c.is_layer() && into_group(Arc::make_mut(c), path_guides) {
+                templates = true;
+                return clipping_path || c.children().is_some_and(|children| !children.is_empty());
+            }
+            true
+        });
         n.kind = NodeKind::Group { children, clip: *clip };
+        templates
     }
+    // The index of each layer that makes a group, and the groups.
+    let (mut layers, mut groups) = (vec![], vec![]);
+    let mut templates = false;
     for i in 0..doc.layers.len() {
-        if doc.layers[i].knockout != Knockout::On || (placed && !placeable(&doc.layers[i])) {
+        let layer = &doc.layers[i];
+        let grouped = if placed { layer.knockout == Knockout::On && placeable(layer) } else { layer_has_look(layer) };
+        if !grouped {
             continue;
         }
-        let mut group = (*doc.layers[i]).clone();
+        let mut group = (**layer).clone();
         group.id = doc.alloc_id();
         (group.visible, group.locked) = (true, false);
         group.strip_ruler_guides();
-        into_group(&mut group);
-        // A layer without art makes no group.
-        if group.children().is_none_or(Vec::is_empty) {
+        let left_out = into_group(&mut group, !placed) && !placed;
+        templates |= left_out;
+        // A layer without art makes no group: its guides paste as those of other layers do.
+        if group.children().is_none_or(|children| children.iter().all(|c| c.is_guide())) {
+            if left_out
+                && let Some(converted) = group.children_mut()
+                && let Some(children) = Arc::make_mut(&mut doc.layers[i]).children_mut()
+            {
+                *children = std::mem::take(converted);
+            }
             continue;
         }
-        // A layer is 1 deep, what it holds 2.
-        let mut art = vec![Arc::new(group)];
-        doc.limit_art_noting(&mut art, 2 + usize::from(placed), warnings);
+        layers.push(i);
+        groups.push(Arc::new(group));
+    }
+    if templates {
+        warnings.push(OMITTED_TEMPLATE_SUBLAYERS_WARNING.into());
+    }
+    let held: Vec<bool> = groups.iter().map(|group| holds_objects(group, false)).collect();
+    // A layer is 1 deep, what it holds 2. None of the groups is as deep as an object can be, so each
+    // is still there.
+    doc.limit_art_noting(&mut groups, 2 + usize::from(placed), warnings);
+    for ((i, group), held) in layers.into_iter().zip(groups).zip(held) {
+        // A group that lost all its art is left out: its guides come in loose.
+        let emptied = held && !holds_objects(&group, false);
         // The group has the layer's look now: kept on the layer too, it would apply twice.
         let layer = Arc::make_mut(&mut doc.layers[i]);
         layer.set_clips(false);
@@ -1021,23 +1066,74 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: 
             extras.mask = None;
         }
         if let Some(children) = layer.children_mut() {
-            *children = art;
+            *children = if emptied {
+                let mut guides = vec![];
+                take_guides(&group, true, &mut guides);
+                guides
+            } else {
+                vec![group]
+            };
         }
     }
+}
+
+/// Adds the guides in `n`, at any depth and without clipping paths, to `out`, hidden when they or a
+/// group around them are. `visible`: whether what holds `n` shows.
+fn take_guides(n: &Arc<Node>, visible: bool, out: &mut Vec<Arc<Node>>) {
+    let visible = visible && n.visible;
+    if let Some(held) = n.children() {
+        for c in held.iter().skip(usize::from(n.clips())) {
+            take_guides(c, visible, out);
+        }
+    } else if n.is_guide() {
+        let mut guide = Arc::clone(n);
+        if guide.visible != visible {
+            Arc::make_mut(&mut guide).visible = visible;
+        }
+        out.push(guide);
+    }
+}
+
+/// Does `n` hold an object besides guides and clipping paths that paint nothing, hidden or not?
+/// A compound path with members counts as an object because it paints their contours even if they are guides.
+/// A clipping path counts if it paints or if a container paints its clipping region with fills or strokes.
+/// `painted` is true if a container around `n` paints its members.
+fn holds_objects(n: &Node, painted: bool) -> bool {
+    if let NodeKind::Compound { children, .. } = &n.kind {
+        return !children.is_empty();
+    }
+    let painted = painted || n.appearance.paints_members();
+    let Some(held) = n.children() else { return !n.is_guide() };
+    held.iter().enumerate().any(|(i, c)| if i == 0 && n.clips() { painted || clip_paints(c) } else { holds_objects(c, painted) })
+}
+
+/// Does clipping path `clip` paint a fill, a stroke or the art along a type path, hidden or not?
+fn clip_paints(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+}
+
+/// Does `n` hold a visible object besides clipping paths that paint nothing, whether or not `n`
+/// itself shows? A clipping path counts as in [`holds_objects`], and `painted` is as there, but a
+/// hidden one paints nothing of its own.
+pub(super) fn holds_art(n: &Node, painted: bool) -> bool {
+    let Some(held) = n.children() else { return true };
+    let painted = painted || n.appearance.paints_members();
+    held.iter().enumerate().any(|(i, c)| {
+        let clip = i == 0 && n.clips();
+        (clip && painted) || (c.visible && if clip { clip_paints(c) } else { holds_art(c, painted) })
+    })
 }
 
 /// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
 /// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
 /// as it is, and the edit refuses it. Returns whether anything changed.
 fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<bool> {
-    /// Does `n` hold a visible object besides clipping paths, whether or not `n` itself shows?
-    fn holds_art(n: &Node) -> bool {
-        n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| c.visible && holds_art(c)))
-    }
     let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(false) };
     let changed = d.limit_art_noting(children, depth + 1, warnings);
-    // Placing only empty groups, or the frame that clips the art, is no use.
-    if changed && !holds_art(group) {
+    // Placing only empty groups, or the frame that clips the art, is no use, also where a group
+    // around them paints its members.
+    if changed && !holds_art(group, false) {
         return Err(EngineError::Other(crate::TOO_DEEP.into()));
     }
     Ok(changed)
