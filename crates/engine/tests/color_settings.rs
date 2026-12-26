@@ -5216,15 +5216,33 @@ fn a_profiles_converted_shipped_style_is_known_whatever_document_is_in_front() {
         let d = &s.doc().unwrap().doc;
         d.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE).unwrap().appearance.clone()
     };
-    let device = Some(cms::DEVICE_CMYK);
-    for (i, (own, front)) in [(None, device), (device, None), (device, device)].into_iter().enumerate() {
+    let black_inks = |cmyk: Option<&str>| {
+        let c = cms::for_document(None, cmyk);
+        c.convert(&Color::BLACK, cms::Model::Cmyk, c.settings().intent)
+    };
+    let (device, coated) = (Some(cms::DEVICE_CMYK), Some(cms::FOGRA51_CMYK));
+    let [working_black, coated_black] = [None, coated].map(black_inks);
+    assert_ne!(working_black, coated_black);
+    // The CMYK profile of the New Document profile, when it is assigned, and that of the document in front.
+    let cases = [(None, false, device), (device, false, None), (device, false, device), (coated, true, None), (coated, true, device)];
+    for (i, (own, assigned_first, front)) in cases.into_iter().enumerate() {
         let mut s = session();
         s.attach_new_doc_profiles(dir.join(format!("profiles-{i}")));
         exec(&mut s, "file.newProfiles.edit", json!({"name": "Web"}));
+        if assigned_first {
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        }
         exec(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
-        // The black stroke has other inks than black alone, which a profile assigned afterward leaves.
-        assert_ne!(default_look(&s), Appearance::default_art_for_mode(ColorMode::Cmyk));
+        // The black stroke has the inks of the settings in use now, not black alone. A profile assigned
+        // afterward leaves them.
+        let look = default_look(&s);
+        assert_ne!(look, Appearance::default_art_for_mode(ColorMode::Cmyk));
+        let stroke = look.stroke().and_then(|l| l.paint.color());
+        assert_eq!(stroke, Some(if assigned_first { coated_black } else { working_black }));
         exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        // The document itself knows the shipped style too: its default stroke is black alone.
+        exec(&mut s, "paint.default", json!({}));
+        assert_eq!(s.paint.stroke.color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), "own: {own:?}");
         exec(&mut s, "document.save", json!({}));
         exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
         exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
