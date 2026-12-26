@@ -2851,10 +2851,14 @@ impl<'a> Scene<'a> {
 
     /// The DeviceN space of the process inks and the inks of `spots`, spot plates of `plates`, each
     /// the ink of a spot swatch. `None` without any, at Level 2, which has no DeviceN spaces, when
-    /// the inks can't share one ([`Self::device_n_space`]), and when they hold more samples than an
-    /// image of plates may ([`Separated::fits`]).
+    /// the inks can't share one ([`Self::device_n_space`]), when a swatch has Registration's name,
+    /// whose colorant `All` no such space may name, and when they hold more samples than an image of
+    /// plates may ([`Separated::fits`]).
     fn plates_space(&mut self, plates: &Separated, spots: &[&InkPlate]) -> Option<GradientSpace> {
         if spots.is_empty() || self.o.level == Level::Two || !Separated::fits(plates.width, plates.height, PROCESS_PLATES.len() + spots.len()) {
+            return None;
+        }
+        if spots.iter().any(|p| p.name == vectorcraft_color::swatch::REGISTRATION) {
             return None;
         }
         let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();

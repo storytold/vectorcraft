@@ -1596,6 +1596,12 @@ fn the_spot_plates_of_a_placed_dcs_image_print_in_process_colors_without_a_devic
     let out = in_rip(&placed(29), serde_json::json!({}), Level::Three);
     assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 0], [0, 0, 255, 0]]);
     assert!(warns_of_dcs_spots(&out), "{:?}", out.warnings);
+    // Nor may one name the colorant All, which a swatch with Registration's name gets.
+    let name = vectorcraft_color::swatch::REGISTRATION;
+    let d = placed_dcs(vec![dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])], &[name]);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 0], [0, 0, 255, 0]]);
+    assert!(warns_of_dcs_spots(&out), "{:?}", out.warnings);
 }
 
 #[test]
