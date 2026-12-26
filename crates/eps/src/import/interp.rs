@@ -719,7 +719,7 @@ impl<'a> Interp<'a> {
     /// Count one operation, and check what the program holds by then: the entries and elements made
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
     /// [`Self::alloc`].
-    fn tick(&mut self) -> Res {
+    pub(super) fn tick(&mut self) -> Res {
         if self.holds_too_much() {
             // Names the program dropped can still count. A program near the limit can sweep them
             // over and over, so the work is charged.

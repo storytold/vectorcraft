@@ -92,8 +92,10 @@ impl Interp<'_> {
                         None => names.push(name),
                     }
                 }
-                // The space can outlive the array the names came from.
-                let live = Live::new(names.iter().map(|n| n.len() + std::mem::size_of::<Rc<str>>()).sum());
+                // The space can outlive the array the names came from. The text of a name the scanner
+                // made counts already, for as long as anything holds it.
+                let text = |n: &Rc<str>| if Rc::weak_count(n) > 0 { 0 } else { n.len() };
+                let live = Live::new(names.iter().map(|n| text(n) + std::mem::size_of::<Rc<str>>()).sum());
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names: Rc::new(Counted::new(names, live)), alt: Rc::new(alt), tint: arg(3)? }
             }
@@ -348,8 +350,8 @@ impl Interp<'_> {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
-        // The pattern is listed with a copy of the paint an uncolored one paints in.
-        self.keep(under.as_ref().map_or(0, super::paint_bytes))?;
+        // Where the pattern is listed, it is with a copy of the paint an uncolored one paints in.
+        let under_bytes = under.as_ref().map_or(0, super::paint_bytes);
         // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
         // `PaintProc` only once.
         let stacks = if other.is_some() {
@@ -381,7 +383,9 @@ impl Interp<'_> {
                 it.g.set_paint(p);
             }
             it.push(Obj::Dict(d.clone()))?;
-            it.call(proc)
+            it.call(proc)?;
+            // What its last operator made the program hold is within that half too.
+            if it.sparing { it.tick() } else { Ok(()) }
         });
         self.out.enlarged = enlarged;
         let size = self.out.sized.then_some(shown);
@@ -420,6 +424,7 @@ impl Interp<'_> {
                 self.out.sized |= first_size.is_some();
                 // The next use at this size finds the swatch without drawing the cell.
                 let size = first_size.map(|_| shown);
+                self.keep(under_bytes)?;
                 let kept = Tiling { proc: key, tile, under, cell, images: first, size, cost, name: name.clone() };
                 self.out.list_tiling(hash, kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
@@ -443,6 +448,7 @@ impl Interp<'_> {
         self.out.add_pattern(def, mark, &warned);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
+            self.keep(under_bytes)?;
             let made = Tiling { proc: key, tile, under, cell, images, size, cost: drawn, name: name.clone() };
             self.out.list_tiling(hash, made);
         }

@@ -1553,6 +1553,21 @@ fn a_pattern_that_stores_much_when_drawn_again_leaves_half_of_the_memory() {
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
 }
 
+/// Nor with its last operator: a copy of a large dictionary that goes past half of the memory, and
+/// not past all of it.
+#[test]
+fn a_pattern_that_goes_past_half_of_the_memory_at_its_end_keeps_its_swatch() {
+    let program = "/runs 0 def /from 56000 dict def 0 1 55999 { from exch 0 put } for /to 1 dict def \
+                   /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                   /PaintProc { pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image \
+                   runs 2 eq { from to copy } if } >> def \
+                   P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+                   1 0 0 setrgbcolor runs 2 eq { 20 0 8 8 rectfill } if";
+    let r = super::interp::with_live_limit(8 << 20, || read(program));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
+}
+
 /// An image left out of a pattern's cell because the data of its file is too large to hold, and
 /// whose file is at its end when the cell is drawn for another size, isn't drawn there as zeros:
 /// the pattern keeps the swatch it has. The reader holds 12 MiB here.

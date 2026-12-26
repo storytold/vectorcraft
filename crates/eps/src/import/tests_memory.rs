@@ -387,18 +387,35 @@ fn the_names_of_the_spot_inks_used_are_counted() {
     assert!(each >= 20 * 2_000, "{each} bytes");
     let same = inks("pop pop pop", "setcolorspace") - inks("pop pop pop", "pop");
     assert!((2_000..4_000).contains(&same), "{same} bytes");
-    // Twenty tints of one ink, each with a cell that paints in it: the rectangle and the list have a copy
-    // of its name of `name` characters.
-    let tints = |name: usize| {
+    // Twenty tints of one ink, whose name has `name` characters, each with a cell that `paint` draws.
+    let tints = |name: usize, paint: &str| {
         memory(&format!(
             "/n {name} string cvn def /P << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
-             /PaintProc {{ pop 0 0 4 4 rectfill }} >> matrix makepattern def \
+             /PaintProc {{ pop {paint} }} >> matrix makepattern def \
              [/Pattern [/Separation n /DeviceGray {{ }}]] setcolorspace 0 1 19 {{ 20 div P setcolor }} for"
         ))
     };
-    // The string, the name made of it and the two lists of inks have six copies more.
-    let longer = tints(1000) - tints(1);
-    assert!(longer >= (2 * 20 + 6) * 999, "{longer} bytes");
+    // The rectangle and the list have a copy of the name. The string, the name made of it and the two
+    // lists of inks take six more.
+    let longer = |paint: &str| tints(1000, paint) - tints(1, paint);
+    let drawn = longer("0 0 4 4 rectfill");
+    assert!(drawn >= (2 * 20 + 6) * 999, "{drawn} bytes");
+    // A pattern with an empty cell isn't listed.
+    let empty = longer("");
+    assert!(empty < 20 * 999, "{empty} bytes");
+}
+
+/// The text of an ink's name that the scanner made counts once, however many color spaces hold it.
+#[test]
+fn a_scanned_ink_name_counts_once() {
+    let program = format!(
+        "/n /{} def 200 {{ [/DeviceN [32 {{ n }} repeat] /DeviceGray {{ 31 {{ pop }} repeat }}] setcolorspace gstate }} repeat",
+        "A".repeat(1000)
+    );
+    // Counted for each ink of each space, the name would take 6.4 MB.
+    let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
+    assert_eq!(end, Ok(()));
+    it.release();
 }
 
 /// Finding a font by a name longer than a font's name can be is charged for each time the name is
