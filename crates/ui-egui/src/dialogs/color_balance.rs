@@ -508,8 +508,9 @@ mod tests {
         confirm(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        // #808080 holds less than 50% black, so taking 50% away leaves none.
-        assert_eq!(fill_hex(&app, id), "#ffffff");
+        // The CMYK profile gives #808080 less than 50% black next to its other inks, so taking 50% black away
+        // leaves the gray of those inks.
+        assert_eq!(fill_hex(&app, id), "#8a8a8a");
     }
 
     /// The channel labels share one column: in each mode the sliders start at one x and end at one x, whatever the

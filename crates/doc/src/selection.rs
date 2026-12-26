@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData};
+use craft_geom::{Affine, PathData, SubPath};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -152,6 +152,42 @@ impl Selection {
         self.set(ids.iter().copied());
         self.type_paths.extend(ids);
     }
+    /// Select the type paths of `ids` too (see [`Selection::type_paths`]). Selected type paths, the
+    /// ruler guides and the key guide stay, and so does the key object while it is still selected.
+    /// Other objects can't be selected with type paths: they leave the selection, with their picked
+    /// anchors and segments, the key anchor and a key object that is not one of `ids`.
+    pub fn add_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, false);
+    }
+    /// [`Self::add_type_paths`] for those of `ids` that are not selected type paths; the ones that
+    /// are leave the selection, and a key object among them stops being the key. An id listed twice
+    /// changes twice.
+    pub fn toggle_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, true);
+    }
+    fn each_type_path(&mut self, ids: impl IntoIterator<Item = NodeId>, toggle: bool) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut type_paths = BTreeSet::new();
+        if self.is_type_paths() {
+            type_paths = std::mem::take(&mut self.type_paths);
+        } else {
+            self.objects.clear();
+            self.clear_path_picks();
+        }
+        self.each(ids.iter().copied(), toggle);
+        type_paths.extend(ids);
+        if toggle {
+            let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+            type_paths.retain(|id| selected.contains(id));
+        }
+        self.type_paths = type_paths;
+        if self.key.is_some_and(|key| !self.contains(key)) {
+            self.key = None;
+        }
+    }
     /// Is [`Selection::type_paths`] nonempty, with every selected object id in it?
     /// Other selection kinds, such as guides, are not checked.
     pub fn is_type_paths(&self) -> bool {
@@ -210,6 +246,48 @@ impl Selection {
         if self.key_anchor.is_some_and(|(k, _)| k == id) {
             self.key_anchor = None;
         }
+    }
+    /// [`Self::set`] after an edit made document `before` into `after`, keeping the direct-selected
+    /// anchors and segments of each of `ids` that was selected before and is a path whose anchors
+    /// still have their numbers ([`keeps_numbers`]). In place of a compound path that was not
+    /// selected itself, its selected members stay selected when any of them has such picks, unless a
+    /// member was added, removed or numbered anew: the others may then hold another's subpaths. Any
+    /// other object is selected whole.
+    pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
+        let mut anchors = std::mem::take(&mut self.anchors);
+        let mut segments = std::mem::take(&mut self.segments);
+        let was: HashSet<NodeId> = self.objects.iter().copied().collect();
+        // Do the anchors of paths `ids`, taken together, keep their numbers?
+        let keep = |ids: &[NodeId]| {
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for id in ids {
+                let paths = before.node(*id).and_then(|n| n.path_data()).zip(after.node(*id).and_then(|n| n.path_data()));
+                let Some((b, a)) = paths.filter(|(b, a)| b.subpaths.len() == a.subpaths.len()) else { return false };
+                old.extend(&b.subpaths);
+                new.extend(&a.subpaths);
+            }
+            keeps_numbers(&old, &new)
+        };
+        anchors.retain(|id, _| was.contains(id) && keep(&[*id]));
+        segments.retain(|id, _| anchors.contains_key(id));
+        let mut objects = Vec::new();
+        for id in ids {
+            let members: Vec<NodeId> = match (before.node(id).map(|n| &n.kind), after.node(id).map(|n| &n.kind)) {
+                (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. })) if !was.contains(&id) => {
+                    let members: Vec<NodeId> = new.iter().map(|c| c.id).collect();
+                    let same = old.iter().map(|c| c.id).eq(members.iter().copied()) && keep(&members);
+                    let picked = same && members.iter().any(|c| anchors.contains_key(c));
+                    members.into_iter().filter(|c| picked && was.contains(c)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if members.is_empty() { objects.push(id) } else { objects.extend(members) }
+        }
+        self.set(objects);
+        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+        anchors.retain(|id, _| selected.contains(id));
+        segments.retain(|id, _| anchors.contains_key(id));
+        (self.anchors, self.segments) = (anchors, segments);
     }
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
@@ -632,10 +710,10 @@ impl Selection {
             self.key_anchor = None;
         }
         // A selected part needs its instance selected alone, with no guides, its symbol dynamic
-        // and the object still in the symbol's art as a path, compound path or type, where neither
-        // it nor a group or layer around it is hidden, locked or a template.
+        // and the object still in the symbol's art as a path, compound path, type or symbol
+        // instance, where neither it nor a group or layer around it is hidden, locked or a template.
         let editable_part = |art: &crate::Node, path: &[u32]| {
-            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::takes_part_paint)
+            crate::symbol_overrides::part(art, path).is_some_and(crate::symbol_overrides::selectable_part)
                 && (0..=path.len())
                     .all(|k| crate::symbol_overrides::part(art, &path[..k]).is_some_and(|n| n.visible && !n.locked && !n.is_template()))
         };
@@ -775,6 +853,51 @@ impl Selection {
     pub fn in_paint_order(&self, doc: &Document) -> Vec<NodeId> {
         doc.paint_order(self.objects.iter().copied())
     }
+}
+
+/// Do the anchors of subpaths `before` have the same numbers in `after`: as many subpaths, each as
+/// open or closed and with as many anchors, none with its points in another order, as reversing a
+/// path or moving its start point leaves them, and none that traded places with another? Points that
+/// were moved as well as put in another order can't be told from points that were only moved.
+fn keeps_numbers(before: &[&SubPath], after: &[&SubPath]) -> bool {
+    if before.len() != after.len() || before.iter().zip(after).any(|(b, a)| b.closed != a.closed || b.anchors.len() != a.anchors.len()) {
+        return false;
+    }
+    // Each subpath's points in order, and sorted. Adding 0 makes -0 the same as 0.
+    let points = |s: &&SubPath| -> Vec<(u64, u64)> { s.anchors.iter().map(|a| ((a.p.x + 0.0).to_bits(), (a.p.y + 0.0).to_bits())).collect() };
+    let sorted = |subpaths: &[&SubPath]| -> Vec<Vec<(u64, u64)>> {
+        let sort = |mut points: Vec<(u64, u64)>| {
+            points.sort_unstable();
+            points
+        };
+        subpaths.iter().map(|s| sort(points(s))).collect()
+    };
+    let (was, is) = (sorted(before), sorted(after));
+    if (0..was.len()).any(|i| was[i] == is[i] && points(&before[i]) != points(&after[i])) {
+        return false;
+    }
+    // Subpaths traded places when the steps from old points to new ones form a ring. A row of
+    // subpaths that all moved one place along has an end: taking the steps to points no step leaves,
+    // again and again, takes them all. Two subpaths may have the same points.
+    let mut leaving: HashMap<_, usize> = HashMap::new();
+    let mut from: HashMap<_, Vec<_>> = HashMap::new();
+    for (was, is) in was.iter().zip(&is).filter(|(was, is)| was != is) {
+        *leaving.entry(was).or_default() += 1;
+        from.entry(is).or_default().push(was);
+    }
+    let mut ends: Vec<_> = from.keys().copied().filter(|points| !leaving.contains_key(points)).collect();
+    while let Some(end) = ends.pop() {
+        for was in from.remove(end).into_iter().flatten() {
+            if let Some(steps) = leaving.get_mut(was) {
+                *steps -= 1;
+                if *steps == 0 {
+                    leaving.remove(was);
+                    ends.push(was);
+                }
+            }
+        }
+    }
+    leaving.is_empty()
 }
 
 #[cfg(test)]

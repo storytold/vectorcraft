@@ -5,6 +5,9 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
+#[path = "tests_canvas.rs"]
+mod canvas;
+
 /// An app with a document and a selected rectangle, and the window the pick runs in.
 fn app() -> (VectorcraftApp, egui::Context) {
     let ctx = crate::testing::ui_context();
@@ -143,6 +146,19 @@ fn a_new_active_document_takes_no_color() {
     let before = paints(&app);
     finish(&mut app, &ctx, Ok(srgba("#123456")));
     assert_eq!(paints(&app), before);
+    assert_eq!(app.ui.status, "The active document changed while the screen color sampler was open");
+}
+
+/// Revert keeps the document's uid and replaces its content, so a color picked before it paints
+/// nothing after it.
+#[test]
+fn a_reverted_document_takes_no_color() {
+    let (mut app, ctx) = app();
+    let before = (paints(&app), undo_len(&app));
+    app.run("ui.sampleScreenColor", json!({})).unwrap();
+    app.session.active_mut().unwrap().reverts += 1;
+    finish(&mut app, &ctx, Ok(srgba("#123456")));
+    assert_eq!((paints(&app), undo_len(&app)), before);
     assert_eq!(app.ui.status, "The active document changed while the screen color sampler was open");
 }
 

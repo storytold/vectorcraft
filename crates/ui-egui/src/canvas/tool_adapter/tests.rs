@@ -297,14 +297,328 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
     assert!(!ring(&mut app), "release outside the canvas restores no hover");
 }
 
-/// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
-fn shows_tip(app: &mut VectorcraftApp) -> bool {
-    let view = app.view_info();
-    app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. }))
+/// The number keys reach the Paintbrush on the canvas with a Bristle brush, 0 and those past the perspective planes'
+/// included, and set the brush's paint opacity. In Presentation Mode they leave it.
+#[test]
+fn the_canvas_gives_the_paintbrush_the_number_keys_with_a_bristle_brush() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    for (screen_mode, key, opacity) in
+        [(0, egui::Key::Num2, 20.0), (0, egui::Key::Num8, 80.0), (0, egui::Key::Num0, 100.0), (3, egui::Key::Num3, 100.0)]
+    {
+        app.ui.screen_mode = screen_mode;
+        frame(&mut app, &ctx, vec![]);
+        let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, &ctx, vec![press(true), press(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+        assert_eq!(brush["opacity"].as_f64(), Some(opacity), "{key:?}");
+    }
 }
 
-/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair: the tool draws no
-/// tip outline around it. With both off, each shows its own pointer and the tip outline.
+/// A plain number key pressed before Cmd in the same frame still sets the opacity.
+#[test]
+fn a_number_key_pressed_just_before_cmd_is_not_lost() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    let key = egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![key, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
+    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    assert_eq!(brush["opacity"].as_f64(), Some(30.0));
+}
+
+/// What a press of a Liquify tool on a rectangle's edge did.
+struct HeldPress {
+    /// The points of the stroke the release committed.
+    points: Vec<serde_json::Value>,
+    undo_steps: usize,
+    /// Whether the canvas asked for another pass while the button was down, and after the release.
+    asks_held: bool,
+    asks_released: bool,
+}
+
+/// What happens in a pass of a held press.
+#[derive(Clone, Copy)]
+enum During {
+    Still,
+    /// The pointer moves down by this many screen points.
+    Down(f32),
+    /// The pointer moves away from where it rests and back to it.
+    AwayAndBack,
+    /// The view moved by this many screen points since the pass before, under a pointer that rests.
+    Scrolled(f64),
+    /// A control request ends the stroke and starts one of its own on the rectangle's left edge, as `ui.pointer` sends
+    /// them. The button stays down on the canvas.
+    ControlStroke,
+    /// A control request presses with Alt, which sizes the brush, and releases. The button stays down on the canvas.
+    ControlSizing,
+}
+
+/// [`press_through`] with the pointer still for a pass after each of the `waits` (seconds on the pass clock).
+fn hold_still(tool: &str, waits: &[f64]) -> HeldPress {
+    press_through(tool, &waits.iter().map(|&wait| (wait, During::Still)).collect::<Vec<_>>(), 0.0)
+}
+
+/// [`press_through`] with how far down the pointer moves in each of the `steps`.
+fn press_brush(tool: &str, steps: &[(f64, f32)], release_after: f64) -> HeldPress {
+    let steps: Vec<_> = steps.iter().map(|&(wait, down)| (wait, if down == 0.0 { During::Still } else { During::Down(down) })).collect();
+    press_through(tool, &steps, release_after)
+}
+
+/// Presses `tool` on a rectangle's edge, runs a pass for each of the `steps` (the seconds since the pass before it on
+/// the pass clock, and what happens in it), and releases in a pass `release_after` seconds later.
+fn press_through(tool: &str, steps: &[(f64, During)], release_after: f64) -> HeldPress {
+    press_with(egui::Modifiers::NONE, tool, steps, release_after)
+}
+
+/// [`press_through`] with `modifiers` held for the press and the release.
+fn press_with(modifiers: egui::Modifiers, tool: &str, steps: &[(f64, During)], release_after: f64) -> HeldPress {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.select_tool(tool);
+    let ctx = crate::testing::ui_context();
+    let mut time = 1.0;
+    let mut pass = |app: &mut VectorcraftApp, wait: f64, events| {
+        time += wait;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut asked = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            // The repaints the pass before this one asked for.
+            asked |= ui.ctx().repaint_causes().iter().any(|cause| std::path::Path::new(cause.file).ends_with("tool_adapter.rs"));
+            crate::canvas::show(app, ui);
+        });
+        out.textures_delta.clear();
+        asked
+    };
+    for _ in 0..3 {
+        pass(&mut app, 1.0, vec![]);
+    }
+    let mut at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let before = undo(&app);
+    pass(&mut app, 1.0, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at)]);
+    pass(&mut app, 1.0, vec![button(at, true)]);
+    for &(wait, during) in steps {
+        let events = match during {
+            During::Still => vec![],
+            During::Down(by) => {
+                at.y += by;
+                vec![egui::Event::PointerMoved(at)]
+            }
+            During::AwayAndBack => vec![egui::Event::PointerMoved(at + egui::vec2(0.0, 12.0)), egui::Event::PointerMoved(at)],
+            During::Scrolled(by) => {
+                let view = app.view_mut().unwrap();
+                view.center.y += by / view.zoom;
+                vec![]
+            }
+            During::ControlStroke => {
+                let view = app.view_info();
+                dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 200.0, 150.0), view);
+                dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 100.0, 150.0), view);
+                vec![]
+            }
+            During::ControlSizing => {
+                let view = app.view_info();
+                for kind in [PointerKind::Down, PointerKind::Up] {
+                    dispatch(&mut app, &PointerEvent::new(kind, 100.0, 150.0).with_mods(Mods { alt: true, ..Default::default() }), view);
+                }
+                vec![]
+            }
+        };
+        pass(&mut app, wait, events);
+    }
+    let asks_held = pass(&mut app, release_after, vec![button(at, false)]);
+    let (command, params) = app.session.journal.last().unwrap().clone();
+    assert_eq!(command, "object.liquify", "{tool}: the release commits the stroke");
+    let points = params["points"].as_array().unwrap().clone();
+    let revision = app.session.active().unwrap().revision;
+    pass(&mut app, 1.0, vec![]);
+    let asks_released = pass(&mut app, 1.0, vec![]);
+    assert_eq!(app.session.active().unwrap().revision, revision, "{tool}: time after the release changes nothing");
+    HeldPress { points, undo_steps: undo(&app) - before, asks_held, asks_released }
+}
+
+/// Twirl, Pucker and Bloat keep working on the canvas while the button is held and the pointer rests, for as long as it
+/// is held and in one undo step. The canvas asks for the passes that takes only while the button is down. The other
+/// Liquify tools do nothing more until the pointer moves.
+#[test]
+fn a_held_press_keeps_twirl_pucker_and_bloat_working() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        let click = hold_still(tool, &[]);
+        let held = hold_still(tool, &[0.2, 0.2]);
+        assert!(held.points.len() > click.points.len(), "{tool}: the time held adds to the stroke: {:?}", held.points);
+        assert!(held.points.iter().all(|p| *p == held.points[0]), "{tool}: where the pointer rests: {:?}", held.points);
+        assert_eq!(hold_still(tool, &[0.1; 4]).points, held.points, "{tool}: the same time in more passes gives the same stroke");
+        assert!(hold_still(tool, &[0.2; 4]).points.len() > held.points.len(), "{tool}: a longer hold adds more");
+        assert_eq!(hold_still(tool, &[60.0]).points, hold_still(tool, &[MAX_HELD_SECS]).points, "{tool}: a stalled frame counts for little");
+        assert_eq!(held.undo_steps, 1, "{tool}: one undo step");
+        assert!(held.asks_held && !held.asks_released, "{tool}: passes are asked for only while the button is down");
+    }
+    for tool in ["warp", "scallop", "crystallize", "wrinkle"] {
+        let held = hold_still(tool, &[0.2, 0.2]);
+        assert_eq!(held.points.len(), 1, "{tool} waits for the pointer to move");
+        assert!(!held.asks_held, "{tool} asks for no passes");
+    }
+}
+
+/// The time of a slow frame does not count as held when the pointer moved or let go in it: a click is one application
+/// of the brush, and a drag makes the same stroke as in fast frames.
+#[test]
+fn slow_frames_add_nothing_to_a_click_or_a_drag() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        assert_eq!(press_brush(tool, &[], 0.2).points.len(), 1, "{tool}: a click whose release comes in a slow frame");
+        let drag = |frame: f64| press_brush(tool, &[(frame, 12.0), (frame, 12.0), (frame, 12.0)], frame).points;
+        let fast = drag(0.01);
+        assert_eq!(drag(0.2), fast, "{tool}: a drag in slow frames");
+        let rested = press_brush(tool, &[(0.01, 12.0), (0.01, 12.0), (0.2, 0.0), (0.01, 12.0)], 0.01).points;
+        assert!(rested.len() > fast.len(), "{tool}: a rest during the drag counts: {rested:?}");
+        // Farther than the pointer moves at rest ([`REST_SLOP`]), and within the click distance (`size.hit.slop`, 3).
+        const SLIP: f32 = 2.5;
+        let click = press_brush(tool, &[(0.01, SLIP), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
+        assert_eq!(click.len(), 1, "{tool}: a click whose pointer slips: {click:?}");
+        // A slip after the press too short for a drag: the brush works where the pointer came to rest.
+        let slipped = press_brush(tool, &[(0.01, SLIP), (0.2, 0.0), (0.2, 0.0)], 0.01).points;
+        assert!(slipped.len() > 2 && slipped.last() != slipped.first(), "{tool}: a rest after a slip counts: {slipped:?}");
+        // Past the click distance the press is a drag, and the point it moved to joins the stroke.
+        let dragged = press_brush(tool, &[(0.01, 4.0), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
+        assert_eq!(dragged.len(), 2, "{tool}: a short drag: {dragged:?}");
+        assert_ne!(dragged[0], dragged[1], "{tool}: a short drag ends where the pointer went");
+    }
+}
+
+/// A pass in which the pointer left the point where it rests and came back, or the view moved by less than the pointer
+/// may slip, gives no time. The hold starts over after it, without the part of a period held before.
+#[test]
+fn a_hold_starts_over_when_the_pointer_or_the_view_moved() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        let count = |steps: &[(f64, During)]| press_through(tool, steps, 0.01).points.len();
+        assert_eq!(count(&[(0.2, During::AwayAndBack), (0.2, During::AwayAndBack)]), 1, "{tool}: the pointer left and came back");
+        assert_eq!(count(&[(0.2, During::Scrolled(0.5)), (0.2, During::Scrolled(0.5))]), 1, "{tool}: the view moved");
+        assert_eq!(count(&[(0.15, During::Still), (0.15, During::Still)]), 4, "{tool}: the press and three periods");
+        for moved in [During::AwayAndBack, During::Scrolled(0.5)] {
+            let restarted = count(&[(0.15, During::Still), (0.01, moved), (0.15, During::Still)]);
+            assert_eq!(restarted, 3, "{tool}: the press and one period on each side of the move");
+        }
+    }
+}
+
+/// The time the button is held on the canvas goes only to the stroke the canvas's own press began, not to one a control
+/// request started since. The canvas asks for no passes for that one.
+#[test]
+fn a_hold_on_the_canvas_adds_nothing_to_a_control_requests_stroke() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        let held = press_through(tool, &[(0.2, During::Still), (0.01, During::ControlStroke), (0.2, During::Still), (0.2, During::Still)], 0.01);
+        assert_eq!(held.points, [json!([100.0, 150.0])], "{tool}: the control request's press alone");
+        assert_eq!(held.undo_steps, 2, "{tool}: one undo step for each stroke");
+        assert!(!held.asks_held, "{tool}: no passes are asked for");
+        let hold = |between| press_through(tool, &[(0.2, During::Still), (0.01, between), (0.2, During::Still)], 0.01);
+        assert_eq!(hold(During::ControlSizing).points, hold(During::Still).points, "{tool}: the hold goes on after Alt sizes the brush");
+        // The canvas press sizes the brush with Alt, so the control request's stroke is the first one.
+        let steps = [(0.01, During::ControlStroke), (0.2, During::Still), (0.2, During::Still)];
+        let sized = press_with(egui::Modifiers::ALT, tool, &steps, 0.01);
+        assert_eq!(sized.points, [json!([100.0, 150.0])], "{tool}: a canvas press that sizes the brush holds no stroke");
+        assert!(!sized.asks_held, "{tool}: no passes are asked for while Alt sizes the brush");
+    }
+}
+
+/// Is the pointer the canvas last asked for a brush tip: a black ring on a white halo with its center marked?
+fn shows_tip(ctx: &egui::Context) -> bool {
+    use craft::behavior::{Cursor, PaintedCursor, RingTone};
+    matches!(
+        craft::ui::runtime::cursor::current(ctx),
+        Some(Cursor::Painted(
+            PaintedCursor::Circle { centre: true, tone: RingTone::BlackOnWhite, .. }
+                | PaintedCursor::Outline { centre: true, tone: RingTone::BlackOnWhite, .. }
+        ))
+    )
+}
+
+/// The Blob Brush, the Eraser and a liquify tool give the cursor service their tip and its center mark as one cursor, as
+/// wide as the tip is at the zoom, and the canvas draws no ring of its own that could trail the pointer.
+#[test]
+fn a_brush_tip_and_its_center_are_one_cursor() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    for (tool, option) in [("blobBrush", "size"), ("eraser", "size"), ("warp", "diameter")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        app.session.set_tool_option(option, &serde_json::json!(40));
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let at = view.to_screen(Point::new(200.0, 150.0));
+        for step in [0.0, 1.0] {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+        }
+        assert!(shows_tip(&ctx), "{tool}: {:?}", craft::ui::runtime::cursor::current(&ctx));
+        let Some(Cursor::Painted(PaintedCursor::Circle { radius, .. })) = craft::ui::runtime::cursor::current(&ctx) else {
+            panic!("{tool}: a round tip is a circle")
+        };
+        let want = view.to_screen(Point::new(20.0, 0.0)).x - view.to_screen(Point::ZERO).x;
+        assert!((radius - want).abs() < 0.01, "{tool}: {radius} points, not {want}");
+        let info = app.view_info();
+        assert_eq!(app.session.overlays(info), vec![], "{tool}: the canvas draws no ring");
+        // For a pointer that cannot show it, the canvas draws the ring.
+        let ring = tip_on_canvas(&mut app, info, Point::new(200.0, 150.0));
+        assert!(matches!(&ring[..], [vectorcraft_tools::Overlay::Path { .. }, ..]), "{tool}: {ring:?}");
+    }
+}
+
+/// The system shows no cursor for a finger, so the canvas draws the brush tip under it; a desktop pen moves the cursor.
+#[test]
+fn a_finger_has_no_cursor_to_show_the_brush_tip() {
+    use crate::touch::{Source, set_pen_seen, set_source, without_cursor};
+    assert!(without_cursor(true, false), "a finger");
+    assert!(!without_cursor(false, false), "a mouse");
+    assert!(!without_cursor(true, true), "a desktop pen");
+    set_source(Source::Pen);
+    assert!(without_cursor(true, true), "a pen on a touch screen");
+    set_source(Source::Mouse);
+    set_pen_seen(false);
+}
+
+/// Under a finger the brush tip is the canvas's alone: the pointer does not ask for it too, since the framework would
+/// paint a second ring there wherever the window takes no cursor image. A mouse after the finger has it again.
+#[test]
+fn a_finger_has_one_brush_tip() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("eraser");
+    app.session.set_tool_option("size", &serde_json::json!(40));
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(shows_tip(&ctx) && pointer_shows_tip(&app, &ctx), "a mouse");
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None };
+    frame(&mut app, &ctx, vec![touch(egui::TouchPhase::Start), egui::Event::PointerMoved(at)]);
+    assert!(!shows_tip(&ctx) && !pointer_shows_tip(&app, &ctx), "a finger: {:?}", craft::ui::runtime::cursor::current(&ctx));
+    let info = app.view_info();
+    assert!(!tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)).is_empty(), "the canvas has it");
+    frame(&mut app, &ctx, vec![touch(egui::TouchPhase::End), egui::Event::PointerMoved(at)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(shows_tip(&ctx), "the mouse again");
+}
+
+/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair. With both off, each
+/// shows its tip.
 #[test]
 fn precise_cursors_hide_the_brush_tip_outline() {
     use craft::ui::runtime::windows::WindowHost;
@@ -325,7 +639,7 @@ fn precise_cursors_hide_the_brush_tip_outline() {
             let case = format!("{tool}, Use Precise Cursors {preference}, Caps Lock {caps_lock}");
             assert_eq!(app.session.caps_lock, caps_lock, "{case}: the session takes the host's Caps Lock state");
             assert_eq!(app.view_info().precise, precise, "{case}");
-            assert_eq!(shows_tip(&mut app), !precise, "{case}");
+            assert_eq!(shows_tip(&ctx), !precise, "{case}");
             assert_eq!(craft::ui::runtime::cursor::current(&ctx) == crosshair, precise, "{case}");
         }
     }
@@ -377,25 +691,25 @@ fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
     frame(&mut app, &ctx, vec![]);
     let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
     assert!(app.session.caps_lock, "the host's unchanged state leaves the command's in place");
-    assert!(!shows_tip(&mut app));
+    assert!(!shows_tip(&ctx));
     assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     // With the host's Caps Lock on, the command turns it off for the tools and the canvas's pointer alike.
     WindowHost::of(&ctx).set_caps_lock(Some(true));
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
-    assert!(!shows_tip(&mut app));
+    assert!(!shows_tip(&ctx));
     assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     assert!(!app.session.caps_lock);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
 }
 

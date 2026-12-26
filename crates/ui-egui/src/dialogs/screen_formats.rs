@@ -122,24 +122,22 @@ pub(crate) enum PresetPick {
 }
 
 /// The format presets (the ☰ by iOS and Android) over `presets` (the rows of
-/// `document.exportPresets.list`): the built-in and saved ones to apply, Save Preset… (which sets
-/// `__savePreset`, shown by [`save_preset_row`]) and Delete Preset (the saved one applied last) → the
-/// pick to act on with [`preset_pick`].
+/// `document.exportPresets.list`): Custom (checked while no preset is applied), the built-in and saved
+/// ones to apply, Save Preset… (which sets `__savePreset`, shown by [`save_preset_row`]) and Delete
+/// Preset (the saved one applied last) → the pick to act on with [`preset_pick`]. Custom, and the
+/// checked preset picked again, clear `exportPreset` and leave the settings as they are.
 pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
     let current = text(fields, "exportPreset").to_string();
     let saved = presets.iter().any(|p| p["name"] == current.as_str() && p["builtIn"] == false);
     let name = Label::from(tl!("Format Presets"));
     let opener = IconButton::new(IconId::new("menu")).label(name.clone()).tooltip(name.clone()).id_salt("efs-presets").show(ui);
-    let mut entries: Vec<Entry<usize>> = presets
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let n = p["name"].as_str().unwrap_or_default();
-            Entry::new(i, n.to_string()).checked(n == current)
-        })
-        .collect();
-    // The rows after the presets: Save Preset… and Delete Preset, by their place past the presets.
-    let (save_at, delete_at) = (presets.len(), presets.len() + 1);
+    let applied = presets.iter().position(|p| p["name"] == current.as_str());
+    // The rows that are no preset's, numbered past the presets.
+    let (save_at, delete_at, custom_at) = (presets.len(), presets.len() + 1, presets.len() + 2);
+    let mut entries = vec![Entry::new(custom_at, tl!("Custom")).checked(applied.is_none())];
+    entries.extend(
+        presets.iter().enumerate().map(|(i, p)| Entry::new(i, p["name"].as_str().unwrap_or_default().to_string()).checked(applied == Some(i))),
+    );
     entries.push(Entry::separator());
     entries.push(Entry::new(save_at, tl!("Save Preset…")));
     entries.push(Entry::new(delete_at, tl!("Delete Preset")).enabled(saved));
@@ -149,6 +147,9 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
         None
     } else if picked == delete_at {
         Some(PresetPick::Delete(current))
+    } else if picked == custom_at || applied == Some(picked) {
+        fields.insert("exportPreset".into(), json!(""));
+        None
     } else {
         presets.get(picked).cloned().map(PresetPick::Apply)
     }
@@ -427,7 +428,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
             for (i, row) in rows.iter_mut().enumerate() {
                 let raster = row["format"].as_str().and_then(fileio::format).is_none_or(|f| f.raster);
                 let scale = row["scale"].as_str().unwrap_or("1x").to_string();
-                let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes).id_salt(("efs-scale", i)).enabled(raster).show(ui);
+                let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes)
+                    .tooltip(tl!("A factor (2x), a width (512w), a height (512h) or a resolution (300ppi)"))
+                    .id_salt(("efs-scale", i))
+                    .enabled(raster)
+                    .show(ui);
                 if let Some(s) = typed.edit.events.committed().filter(|s| **s != scale) {
                     // The suffix follows the size while it is the automatic one.
                     let auto = |text: &str| ScreenSize::parse(text).map(ScreenSize::suffix);
@@ -774,6 +779,20 @@ mod tests {
         answer_picker(&mut panel, picker, Some("#204060"), true);
         expected["gif"]["matte"] = json!("#204060");
         assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    /// The Scale of a format row sets the resolution, so Format Settings has no Resolution row beside it.
+    #[test]
+    fn format_settings_have_no_resolution_row() {
+        let mut panel = export_panel();
+        for format in ["png", "jpg", "tiff"] {
+            show_settings(&mut panel, format, &[]);
+            // The form names a choice row without its label's colon. A custom row's control keeps the colon.
+            assert!(panel.shows_role("Anti-aliasing", Role::COMBO_BOX), "{format}: its raster options show");
+            for name in ["Resolution:", "Resolution"] {
+                assert!(!panel.shows_role(name, Role::COMBO_BOX), "{format}: {name}");
+            }
+        }
     }
 
     /// Either word for no color shows as the row's own word for it, without a swatch.
