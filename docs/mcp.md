@@ -26039,7 +26039,14 @@ tone (the `shape` and `style` values are those of the live effect below, Euclide
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives. If the white strokes cannot be cut apart from the objects over them, the result
 includes the warning “The white strokes were halftoned with the art: they could not be cut apart from the objects over them”.
-`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings. Object › Vector Halftone's dialog
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
+Geometry effects count when they show in the art or, with `clip`, when they shape the outline. The outline takes in
+art at 0% opacity. With clipping off, that art counts only where its shape still changes what shows, as in a knockout
+group or a clipping path. If an effect
+that counts can't be applied in full for a reason listed under Expand Appearance, the command fails without changes
+with "Vector Halftone: a geometry effect could not be applied in full". With `keepOriginal`, the art keeps its effect,
+so the command makes the dots from what the canvas draws and the result includes the warning
+"the dots were made with a geometry effect that could not be applied in full". Object › Vector Halftone's dialog
 opens with the values of its last OK that applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
 included, until the app quits; Cancel and a failed OK keep the earlier values:
 

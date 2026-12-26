@@ -2162,6 +2162,16 @@ pub(crate) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
     clear_nonpainting_row_effects(n, true);
 }
 
+/// The art of `nodes`, objects of `d` drawn on their own, that shows ([`drop_hidden_art`]). In a page
+/// knockout group, art at 0% opacity still removes the art below it, so it stays.
+pub(crate) fn shown_art(d: &Document, nodes: &[Node]) -> Vec<Node> {
+    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || d.page_knockout).cloned().collect();
+    for n in &mut shown {
+        drop_hidden_art(n, d.page_knockout);
+    }
+    shown
+}
+
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
 /// evaluation that requires whole effects ([`effects::try_whole_effects`]) only in art that shows
 /// ([`drop_hidden_art`], which takes `keep_clear`). The other art is left out of the result then.

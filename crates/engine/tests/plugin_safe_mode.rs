@@ -530,6 +530,37 @@ fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
     assert!(page.pixel(65, 25)[3] > 128, "the image shows the triangle, which reaches past the rectangle");
 }
 
+/// In Safe Mode, Object › Vector Halftone refuses an object whose plug-in effect its dots would lose,
+/// and makes the dots of what the effect draws once Safe Mode is off.
+#[test]
+fn vector_halftone_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(50.0, 20.0), Point::new(20.0, 50.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.dots", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.dots"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({})).unwrap_err().to_string();
+    assert_eq!(err, "Vector Halftone: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    let out = s.execute("object.vectorHalftone", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the dots replace the object");
+    let dots = doc.node(vectorcraft_doc::NodeId(out["id"].as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+    assert!(dots.x1 < 60.0 && dots.y1 < 60.0, "the dots are of the triangle, not of the rectangle: {dots:?}");
+}
+
 /// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain
 /// instance in it when the instance's symbol art holds a plug-in effect.
 #[test]

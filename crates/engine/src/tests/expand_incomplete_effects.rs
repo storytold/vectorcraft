@@ -1,6 +1,6 @@
 //! A geometry effect that can't be applied in full keeps its object: Expand Appearance, Expand,
-//! Outline Stroke, Expand Envelope, Flatten Transparency, Rasterize and the legacy `.ai` writer report
-//! it instead of dropping the effect.
+//! Outline Stroke, Expand Envelope, Flatten Transparency, Rasterize, Vector Halftone and the legacy
+//! `.ai` writer report it instead of dropping the effect.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Effect, Node, NodeKind};
@@ -948,4 +948,125 @@ fn rasterize_covers_clear_art_with_an_incomplete_effect() {
     for clip in [json!({}), json!({"clipBounds": [125, 25, 135, 35]})] {
         assert_eq!(image(true, clip.clone()), image(false, clip.clone()), "{clip}");
     }
+}
+
+const HALFTONE: &str = "object.vectorHalftone";
+const HALFTONE_ERROR: &str = "Vector Halftone: a geometry effect could not be applied in full";
+
+/// Makes object `id` into dots, which then replace it.
+fn halftones(s: &mut Session, id: NodeId, params: Value, case: &str) {
+    select(s, &[id]);
+    let out = s.execute(HALFTONE, &params).unwrap();
+    assert!(out["dots"].as_u64().unwrap() > 0, "{case}: {out}");
+    assert!(s.doc().unwrap().doc.node(id).is_none(), "{case}: the dots replace the object");
+}
+
+/// Vector Halftone changes nothing when a path, compound path, group, type or symbol instance has an
+/// effect that fails, with mono and CMYK screens. The object becomes dots once the effect is hidden.
+#[test]
+fn vector_halftone_refuses_each_kind_of_object_with_an_incomplete_effect() {
+    for kind in ["path", "compound path", "group", "type", "symbol instance"] {
+        for mode in ["mono", "cmyk"] {
+            let case = format!("{kind}, {mode}");
+            let mut s = session();
+            let id = object(&mut s, kind);
+            add_effect(&mut s, id, missing_plugin());
+            select(&mut s, &[id]);
+            refuses(&mut s, HALFTONE, json!({"mode": mode}), HALFTONE_ERROR, &case);
+
+            edit(&mut s, id, |n| n.appearance.effects.last_mut().unwrap().visible = false);
+            halftones(&mut s, id, json!({"mode": mode}), &case);
+        }
+    }
+}
+
+/// An effect in the art that an object draws from elsewhere counts, and one of a hidden member does
+/// not. A member or fill at 0% opacity counts only with Clip to Art, whose outline takes in its shape.
+#[test]
+fn vector_halftone_refuses_an_incomplete_effect_in_the_art_of_an_object() {
+    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+    for (case, clip, refused) in [
+        ("member", false, true),
+        ("hidden member", false, false),
+        ("hidden member", true, false),
+        ("clear member", false, false),
+        ("clear member", true, true),
+        ("clear fill", false, false),
+        ("clear fill", true, true),
+        ("symbol", true, true),
+        ("pattern", true, true),
+        ("mask", true, true),
+    ] {
+        let mut s = session();
+        let (shown, inner) = (rect(&mut s, 20), rect(&mut s, 30));
+        let id = match case {
+            "clear fill" => {
+                let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                let row = FillLayer { opacity: 0.0, effects: vec![missing_plugin()], ..FillLayer::new(paint) };
+                edit(&mut s, shown, |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+                shown
+            }
+            "symbol" => {
+                add_effect(&mut s, inner, missing_plugin());
+                select(&mut s, &[inner]);
+                s.execute("symbol.new", &json!({"name": "Square"})).unwrap();
+                id_of(&s.execute("symbol.place", &json!({"name": "Square", "x": 100, "y": 100})).unwrap())
+            }
+            "pattern" => {
+                add_effect(&mut s, inner, missing_plugin());
+                s.execute("object.pattern.make", &json!({"ids": [inner.0], "name": "Tiles", "edit": false})).unwrap();
+                s.execute("paint.setFill", &json!({"ids": [shown.0], "swatch": "Tiles"})).unwrap();
+                shown
+            }
+            "mask" => {
+                add_effect(&mut s, inner, missing_plugin());
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, inner.0]})).unwrap();
+                shown
+            }
+            _ => {
+                select(&mut s, &[shown, inner]);
+                let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+                edit(&mut s, inner, |n| {
+                    n.appearance.effects.push(missing_plugin());
+                    n.visible = case != "hidden member";
+                    n.opacity = if case == "clear member" { 0.0 } else { 1.0 };
+                });
+                group
+            }
+        };
+        let (params, case) = (json!({"clip": clip}), format!("{case}, clip: {clip}"));
+        if refused {
+            select(&mut s, &[id]);
+            refuses(&mut s, HALFTONE, params, HALFTONE_ERROR, &case);
+        } else {
+            halftones(&mut s, id, params, &case);
+        }
+    }
+}
+
+/// With Keep Original the object stays with its effect, so its dots are made of what the canvas draws,
+/// with a warning.
+#[test]
+fn vector_halftone_beside_the_original_warns_of_an_incomplete_effect() {
+    let mut s = session();
+    // The group reaches from 20 to 70 and draws from 80 to 130, over the area of the selection.
+    let id = object(&mut s, "group");
+    let far = rect(&mut s, 160);
+    add_effect(&mut s, id, missing_plugin());
+    add_effect(&mut s, id, Effect { id: "distort.transform".into(), params: json!({"moveH": 60}), visible: true });
+    let before = node(&s, id);
+    select(&mut s, &[id, far]);
+    let out = s.execute(HALFTONE, &json!({"keepOriginal": true})).unwrap();
+    assert!(out["dots"].as_u64().unwrap() > 0, "{out}");
+    assert_eq!(out["warningDetails"], json!(["the dots were made with a geometry effect that could not be applied in full"]));
+    assert_eq!(node(&s, id), before);
+    // The canvas still applies the Transform effect after the one that is missing.
+    let dots = node(&s, id_of(&out)).geometric_bounds().unwrap();
+    assert!((75.0..85.0).contains(&dots.x0), "{dots:?}");
+
+    edit(&mut s, id, |n| n.appearance.effects[0].visible = false);
+    select(&mut s, &[id, far]);
+    let out = s.execute(HALFTONE, &json!({"keepOriginal": true})).unwrap();
+    assert_eq!(out.get("warning"), None, "{out}");
 }

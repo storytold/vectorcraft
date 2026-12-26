@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use craft_geom::kurbo::{ParamCurveExtrema, Vec2};
 use craft_geom::{BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Shape, SubPath};
-use vectorcraft_doc::live::with_placement_work;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::strokes::{DEEPEST, MOST_EVALUATED, Piece, drawn_art, is_plain_container, not_drawn, pieces};
+use super::strokes::{DEEPEST, MOST_EVALUATED, Piece, drawn_art_within, is_plain_container, not_drawn, pieces};
 
 /// The most strokes the outline takes in.
 const MOST_STROKES: usize = 4096;
@@ -149,14 +148,9 @@ impl Strokes<'_> {
     }
 
     /// `n` as the art it draws, taken from the budget of evaluated nodes.
+    /// Without evaluated art, the outline takes in no strokes of `n`.
     fn evaluated(&mut self, n: &Node) -> Option<Node> {
-        let doc = self.doc;
-        let made = with_placement_work(&mut self.evaluated_left, || {
-            let art = drawn_art(doc, n);
-            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
-            (art, nodes)
-        });
-        made.and_then(|(art, _)| art)
+        drawn_art_within(self.doc, n, &mut self.evaluated_left).flatten()
     }
 
     /// The strokes of `n`, a path or compound path.

@@ -1214,7 +1214,7 @@ const RASTERIZE_INCOMPLETE: &str = "Rasterize: a geometry effect could not be ap
 
 /// The image that replaces `nodes` ([`rasterize_art`]). Returns an error if a geometry effect needed
 /// for the pixels or clipping outline could not be applied in full. When one is found, a second drawing
-/// tells whether it counts: only of the art that shows ([`super::flatten::drop_hidden_art`]), with the
+/// tells whether it counts: only of the art that shows ([`super::flatten::shown_art`]), with the
 /// clipping outline of all of `nodes`. The image is always of `nodes`, as hidden art can place what
 /// shows, such as crop marks.
 fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str) -> Result<Rasterized> {
@@ -1223,11 +1223,7 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false)) {
         return image;
     }
-    // In a page knockout group, art at 0% opacity still removes the art below it.
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || doc.page_knockout).cloned().collect();
-    for n in &mut shown {
-        super::flatten::drop_hidden_art(n, doc.page_knockout);
-    }
+    let shown = super::flatten::shown_art(doc, &nodes);
     effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, false))
         .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
     rasterize_art(doc, nodes, p, cmd, true, false)
