@@ -2256,7 +2256,8 @@ impl<'p> Builder<'p> {
         }
         // Outside an alpha mask the swatch's art keeps its colours, also in a mask whose art is
         // recoloured: patterns in it can give their blend modes to the objects they paint.
-        let keeps_cells = std::mem::replace(&mut self.keeps_cells, white && self.keeps_cells);
+        let keeps_cells = self.keeps_cells;
+        self.keeps_cells &= white;
         let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
