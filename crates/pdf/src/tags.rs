@@ -11,6 +11,7 @@
 //! order, where the first of them painted stands.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
 use craft_geom::Point;
@@ -43,11 +44,10 @@ pub(crate) enum Tagging {
     On,
     /// Another pass of a type object uses its existing tag.
     Again(u32),
-    /// The first pass of a clipping group uses its reserved tags from this index on.
-    Reserved(u32),
-    /// Another pass of a group of type objects with tags from this index on.
-    /// Each one uses its existing tag, or is marked as a new one when it has none there.
-    AgainFrom(u32),
+    /// The first pass of a clipping group of type objects uses the tags reserved for them, by object.
+    Reserved(Arc<HashMap<NodeId, u32>>),
+    /// Another pass of such a group uses the same tags.
+    AgainFrom(Arc<HashMap<NodeId, u32>>),
     /// They stand in an inline graphic of the type object being drawn, and belong to it.
     Inside(Shown),
 }

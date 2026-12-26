@@ -1727,6 +1727,16 @@ fn a_marked_group_of_type_paints_as_its_members_do() {
     assert_eq!(shown(&paint.stroke), [(3, true), (4, true)]);
     assert_eq!(paint.background.unwrap().name, None, "the characters have the name");
 
+    // A path among the type paints its fill below the clipped art and its stroke above it.
+    let path = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default_art());
+    group.children_mut().unwrap().push(Arc::new(path));
+    let paint = group.clip_paint();
+    let looks = [&paint.fill, &paint.stroke].map(|part| {
+        let last = part.as_ref().unwrap().children().unwrap().last().unwrap();
+        (last.id.0, last.appearance.has_drawn_fill(), last.appearance.has_drawn_stroke())
+    });
+    assert_eq!(looks, [(8, true, false), (8, false, true)]);
+
     let mut plain = Node::group(NodeId(5), vec![Arc::new(Node::path(NodeId(7), Default::default(), Appearance::default_art()))]);
     plain.extras_mut().clip_pieces = true;
     assert!(!plain.clips_as_type(), "a group of pieces without type");

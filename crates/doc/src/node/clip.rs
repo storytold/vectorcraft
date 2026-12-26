@@ -612,7 +612,8 @@ fn backgrounds_of(n: &Node, plate: bool) -> Option<Node> {
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
 /// holds none. Type keeps its own fills or strokes ([`Node::clip_paint_on`] with `plate`). A hidden
-/// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke.
+/// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke. A
+/// member that shows a fill and a stroke has each in its own part.
 /// `paints` is set when one of the kept fills or strokes paints.
 fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
@@ -638,7 +639,16 @@ fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearanc
         return None;
     }
     *paints |= items.iter().any(shows);
-    Some(n.clone())
+    let drawn = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none(),
+    };
+    let both = [true, false].map(|fills| items.iter().any(|i| i.is_fill() == fills && drawn(i))) == [true, true];
+    Some(match (both, fill) {
+        (false, _) => n.clone(),
+        (true, true) => n.only_fills(),
+        (true, false) => n.only_strokes(),
+    })
 }
 
 /// What a clipping path paints ([`Node::clip_paint`]).

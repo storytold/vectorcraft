@@ -809,37 +809,41 @@ impl Exporter<'_> {
             let clips_as_type = clip.clips_as_type();
             let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
             let before = (self.tags.len(), nested(&self.tagging));
-            // Reserve the reading order before either pass marks any of the frames.
-            let reserved = if clips_as_type
-                && stroke.is_some()
-                && matches!(self.tagging, Tagging::On)
-                && matches!(clip.kind, NodeKind::Group { .. })
-                && let Ok(from) = u32::try_from(before.0)
-            {
-                clip.walk(&mut |frame| {
-                    if matches!(frame.kind, NodeKind::Text(_)) {
-                        self.tags.push(Tag { node: frame.id, actual: None });
-                    }
-                });
-                Some(std::mem::replace(&mut self.tagging, Tagging::Reserved(from)))
-            } else {
-                None
-            };
-            self.clip_part(s, fill, page, &mut shared);
-            if let Some(tagging) = reserved {
-                self.tagging = tagging;
+            let grouped = clips_as_type && matches!(clip.kind, NodeKind::Group { .. });
+            if grouped && stroke.is_some() && matches!(self.tagging, Tagging::On) {
+                let tags = self.reserve_tags(clip);
+                self.tagging = Tagging::Reserved(tags.clone());
+                self.clip_part(s, fill, page, &mut shared);
+                self.tagging = Tagging::On;
+                return Some((true, (stroke, shared, Some(StrokeTags::Reuse(Tagging::AgainFrom(tags))))));
             }
+            self.clip_part(s, fill, page, &mut shared);
             if clips_as_type {
                 let after = nested(&self.tagging);
                 if after > before.1 {
                     stroke_tagging = Some(StrokeTags::SkipNested(before.1..after));
                 } else if self.tags.len() > before.0 {
-                    let again = if matches!(clip.kind, NodeKind::Text(_)) { Tagging::Again } else { Tagging::AgainFrom };
-                    stroke_tagging = u32::try_from(before.0).ok().map(again).map(StrokeTags::Reuse);
+                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again).map(StrokeTags::Reuse);
                 }
             }
         }
         Some((true, (stroke, shared, stroke_tagging)))
+    }
+
+    /// Reserve a tag for each type object in `clip`, in their reading order, before a pass marks any
+    /// of them. A tag that no pass uses gets no element.
+    fn reserve_tags(&mut self, clip: &Node) -> Arc<HashMap<NodeId, u32>> {
+        let mut places = HashMap::new();
+        clip.walk(&mut |frame| {
+            if matches!(frame.kind, NodeKind::Text(_))
+                && !places.contains_key(&frame.id)
+                && let Ok(index) = u32::try_from(self.tags.len())
+            {
+                places.insert(frame.id, index);
+                self.tags.push(Tag { node: frame.id, actual: None });
+            }
+        });
+        Arc::new(places)
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.

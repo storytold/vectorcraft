@@ -271,9 +271,7 @@ impl Exporter<'_> {
         let again = match self.tagging {
             Tagging::Off => return None,
             Tagging::Again(index) => Some(index),
-            Tagging::Reserved(from) | Tagging::AgainFrom(from) => {
-                (from..).zip(self.tags.iter().skip(from as usize)).find(|(_, tag)| tag.node == n.id).map(|(index, _)| index)
-            }
+            Tagging::Reserved(ref tags) | Tagging::AgainFrom(ref tags) => tags.get(&n.id).copied(),
             Tagging::Inside(ref shown) if shown.skip_nested.contains(&n.id) => return Some(std::mem::take(&mut self.tagging)),
             Tagging::On | Tagging::Inside(_) => None,
         };
