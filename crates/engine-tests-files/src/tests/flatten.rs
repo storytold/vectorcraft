@@ -2562,6 +2562,100 @@ fn a_filled_clip_away_from_the_topmost_art_does_not_split_the_flat_art() {
     }
 }
 
+/// A clip group in which a clipping path at `clip`, with fill `color` or without paint, clips `art`.
+fn clip_group_of(d: &mut vectorcraft_doc::Document, clip: Rect, color: Option<&str>, art: Node) -> Arc<Node> {
+    use vectorcraft_doc::Appearance;
+
+    let paint = color.map_or_else(Appearance::default, |c| Appearance::basic(Paint::solid(Color::from_hex(c).unwrap()), Paint::None, 0.0));
+    let mut path = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(clip), paint);
+    path.set_clipping_path(true);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(path), Arc::new(art)]);
+    group.set_clips(true);
+    Arc::new(group)
+}
+
+/// See-through art on top, in a clip group whose clipping path reaches over a filled clip group beside
+/// it, does not cover that fill or the art in it when the art below both cannot give the flat art a
+/// place under the fill. That is the case when a clip group holds the art below, when a group with
+/// opacity does, and when the only place is above the fill. In the last case the flat art of the
+/// objects under a second filled clip group stays under the fill of that one. An isolated group
+/// gives the flat art a place under the fill and preserves the topmost art's Multiply blend with
+/// the art below.
+#[test]
+fn topmost_art_apart_from_a_filled_clip_does_not_cover_it() {
+    let _settings = settings_lock();
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    for (below, preserve_alpha) in [
+        ("clipped", false),
+        ("clipped", true),
+        ("see-through", false),
+        ("see-through", true),
+        ("isolated", true),
+        ("isolated", false),
+        ("unclipped", false),
+    ] {
+        let case = format!("art below {below}, preserveAlpha {preserve_alpha}");
+        let mut s = session();
+        let ids = s
+            .edit("Fixture", |d, _| {
+                let mut ids = vec![];
+                let mut art = |d: &mut vectorcraft_doc::Document, bounds: Rect, color: &str, opacity: f32| {
+                    let fill = Paint::solid(Color::from_hex(color).unwrap());
+                    let look = vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0);
+                    let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(bounds), look);
+                    n.opacity = opacity;
+                    ids.push(n.id.0);
+                    n
+                };
+                let blue = art(d, Rect::new(10.0, 20.0, 160.0, 100.0), "#0000ff", 1.0);
+                let blue = match below {
+                    "clipped" => clip_group_of(d, page, None, blue),
+                    "see-through" => {
+                        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+                        group.opacity = 0.5;
+                        Arc::new(group)
+                    }
+                    "isolated" => {
+                        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+                        group.isolate = true;
+                        Arc::new(group)
+                    }
+                    _ => Arc::new(blue),
+                };
+                let red = art(d, Rect::new(75.0, 20.0, 200.0, 100.0), "#ff0000", 0.5);
+                let mut all = vec![blue, clip_group_of(d, Rect::new(60.0, 30.0, 100.0, 90.0), Some("#ffe000"), red)];
+                if below == "unclipped" {
+                    all.push(Arc::new(art(d, Rect::new(15.0, 40.0, 45.0, 80.0), "#00c000", 0.5)));
+                    let red = art(d, page, "#ff0000", 0.5);
+                    all.push(clip_group_of(d, Rect::new(120.0, 30.0, 140.0, 90.0), Some("#00ffff"), red));
+                }
+                let mut violet = art(d, Rect::new(20.0, 30.0, 40.0, 90.0), "#8000ff", 0.5);
+                if below == "isolated" {
+                    violet.blend = BlendMode::Multiply;
+                }
+                all.push(clip_group_of(d, page, None, violet));
+                *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = all;
+                Ok(ids)
+            })
+            .unwrap();
+        let top = *ids.last().unwrap();
+        let before = picture(&s);
+
+        flatten(&mut s, json!({"ids": ids, "preserveAlpha": preserve_alpha}));
+        assert!(!exists(&s, top), "{case}: the topmost art was flattened");
+        let after = picture(&s);
+        // On the topmost art, the art below, the fill, the art over the fill, the art below again, the
+        // second fill's place, and the paper.
+        for x in [30.0, 50.0, 67.0, 85.0, 110.0, 130.0, 180.0] {
+            let (was, is) = (pixel(&before, Point::new(x, 60.0)), pixel(&after, Point::new(x, 60.0)));
+            for (a, b) in was.into_iter().zip(is) {
+                assert!(a.abs_diff(b) <= 8, "{case}, at {x}: {was:?} became {is:?}");
+            }
+        }
+        assert!(changed(&before, &after) < 0.01, "{case}: the picture changed");
+    }
+}
+
 /// A clipping layer whose clipping path has only a fill flattens under see-through art that is over the
 /// fill and over art of the layer when the layer has a Transform effect or a fill of its own. The flat
 /// art has the moved fill or the layer's fill in it.

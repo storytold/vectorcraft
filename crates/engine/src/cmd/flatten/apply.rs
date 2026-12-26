@@ -485,7 +485,7 @@ fn plan_keeping(
         // replaces only the objects inside them, over the others, which are flattened on their own.
         // What is left of the group can still hold art that keeps apart, so it is split until it does not.
         let (mut g, mut under) = (g, vec![]);
-        while let Some((inside, below)) = inside_and_under(src, roots, &reaches, &g)
+        while let Some((inside, below)) = inside_and_under(src, roots, &reaches, &g, &layered)
             .or_else(|| opaque_and_under(src, roots, &g, &layered, opaque_apart?).filter(|_| !crossed(&g)))
             .or_else(|| in_layer_and_under(src, roots, &g, &layered))
         {
@@ -1510,8 +1510,14 @@ fn layer_state(d: &Document, id: NodeId) -> (bool, bool, bool) {
 /// the clip groups and clipping layers of its topmost object ([`place_of`]): the objects inside
 /// them and the objects under them, or those over the fills of other clipping paths and the others
 /// ([`over_fills_and_apart`]). `None` when the group can leave them, or every object is inside them.
-/// `reaches`: where each of `roots` can paint.
-fn inside_and_under(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// `reaches` gives where each of `roots` can paint, and `layered` holds objects that keep their layer.
+fn inside_and_under(
+    src: &Document,
+    roots: &[NodeId],
+    reaches: &[Option<Rect>],
+    g: &[usize],
+    layered: &[NodeId],
+) -> Option<(Vec<usize>, Vec<usize>)> {
     if !clips_count() || g.len() < 2 {
         return None;
     }
@@ -1527,7 +1533,7 @@ fn inside_and_under(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], 
     if !inside(place_of(src, &ids)?) {
         return None;
     }
-    if let Some(split) = over_fills_and_apart(src, roots, reaches, g) {
+    if let Some(split) = over_fills_and_apart(src, roots, reaches, g, layered) {
         return Some(split);
     }
     let (inside, under): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| inside(roots[i]));
@@ -1536,9 +1542,16 @@ fn inside_and_under(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], 
 
 /// For group `g` (indices of `roots` of `src`, in paint order): the objects in clip groups and clipping
 /// layers that have a fill and don't hold every object, with the objects drawn over them or that fill,
-/// and the objects apart from those. The latter can go under the fills, and flatten together with the
-/// topmost object. `None` when that one is not among them, or no object is in such a group or layer.
-fn over_fills_and_apart(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// and the objects apart from those. The latter flatten together with the topmost object, in a place
+/// under the fills. `None` when the topmost object is not among them, they have no such place
+/// ([`fits_under`]), or no object is in such a group or layer.
+fn over_fills_and_apart(
+    src: &Document,
+    roots: &[NodeId],
+    reaches: &[Option<Rect>],
+    g: &[usize],
+    layered: &[NodeId],
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let all: Vec<Vec<NodeId>> = g.iter().map(|&i| clip_ancestors(src, roots[i])).collect();
     let common: Vec<NodeId> = all.last()?.iter().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
     let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
@@ -1564,7 +1577,29 @@ fn over_fills_and_apart(src: &Document, roots: &[NodeId], reaches: &[Option<Rect
             apart.push(i);
         }
     }
-    (!over.is_empty() && over.last() != g.last()).then_some((over, apart))
+    (!over.is_empty() && over.last() != g.last() && fits_under(src, roots, &over, &apart, layered)).then_some((over, apart))
+}
+
+/// Whether the flat art of objects `apart` goes under objects `over` (indices of `roots` of `src`, each
+/// in paint order): in the place of an object of `apart` outside a clip group or clipping layer of the
+/// topmost one ([`place_of`]), with none of `over` between the lowest object of `apart` and that place.
+/// The flat art would cover the fill around such an object. The objects of `apart` from that place up
+/// have the topmost one's kind of layer and share compositing ancestors. Isolation alone around a
+/// lower object is allowed if it is the place or does not read its backdrop, and none of `apart`
+/// is in `layered`.
+fn fits_under(src: &Document, roots: &[NodeId], over: &[usize], apart: &[usize], layered: &[NodeId]) -> bool {
+    let ids: Vec<NodeId> = apart.iter().map(|&i| roots[i]).collect();
+    let (Some(&top), Some(place)) = (ids.last(), place_of(src, &ids)) else { return false };
+    let Some(k) = ids.iter().position(|id| *id == place) else { return false };
+    let around = clip_ancestors(src, place);
+    let state = layer_state(src, top);
+    let keeps_layer = ids.iter().any(|id| layered.contains(id));
+    clip_ancestors(src, top).iter().any(|c| !around.contains(c))
+        && !over.iter().any(|i| (apart[0]..apart[k]).contains(i))
+        && ids[k..].iter().all(|&id| {
+            let allow_isolation = !keeps_layer && id != top && (id == place || !src.node(id).is_some_and(reads_backdrop));
+            layer_state(src, id) == state && !changed_around(src, top, id, false) && !changed_around(src, id, top, allow_isolation)
+        })
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
@@ -1587,8 +1622,16 @@ fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[N
 /// Whether a layer or group with opacity, a blend mode, isolation, an opacity mask or effects holds
 /// one of objects `a` and `b` of `src` without the other.
 fn changed_apart(src: &Document, a: NodeId, b: NodeId) -> bool {
-    let changes = |n: &&Node| !draws_as_is(n) || masked(n) || has_effects(n);
-    own_layers(src, a, Some(b)).iter().any(changes) || own_layers(src, b, Some(a)).iter().any(changes)
+    changed_around(src, a, b, false) || changed_around(src, b, a, false)
+}
+
+/// Whether a layer or group with opacity, a blend mode, an opacity mask, effects or, without
+/// `allow_isolation`, isolation holds object `id` of `src` without object `other`.
+fn changed_around(src: &Document, id: NodeId, other: NodeId, allow_isolation: bool) -> bool {
+    own_layers(src, id, Some(other)).into_iter().any(|n| {
+        let isolates = n.isolate && !allow_isolation;
+        n.opacity < 1.0 || n.blend != BlendMode::Normal || isolates || masked(n) || has_effects(n)
+    })
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`
