@@ -2,17 +2,13 @@
 //! the Properties panel, mixed values shown blank, Align Stroke for open paths and type (also
 //! while the Type tool edits it), and the weight presets.
 
-use craft::behavior::PartKey;
-use craft::ui::text::NumberField;
 use egui::Modifiers;
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::tests_appearance::{app_with_rect, run};
 use super::*;
-use crate::tests::panel_harness::{Panel, ROOM};
-
-type Show = fn(&mut VectorcraftApp, &mut Ui);
+use crate::tests::panel_harness::Panel;
 
 /// Changing the active type path stroke row refreshes cached mixed values without a document edit.
 #[test]
@@ -141,37 +137,6 @@ fn compact_stroke_miter_limit_only_applies_to_miter_joins() {
 }
 
 #[test]
-fn weights_and_dashes_show_in_the_stroke_unit_everywhere() {
-    let mut app = app_with_rect();
-    app.session.prefs.units_stroke = "millimeters".into();
-    // The Control bar spans the window.
-    let surfaces: [(Show, egui::Vec2); 3] = [(stroke::show, ROOM), (properties::show, ROOM), (crate::chrome::control_bar, egui::vec2(1600.0, 200.0))];
-    let panel = Panel::new(app, stroke::show);
-    for (show, room) in surfaces {
-        let mut p =
-            Panel::new(std::mem::replace(&mut *panel.app(), VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default())), show);
-        p.room(room).frame();
-        assert!(super::tests_units::reads(p.value("Weight"), vectorcraft_doc::Unit::Millimeters, 1.0), "{:?}", p.value("Weight"));
-        *panel.app() = std::mem::replace(&mut *p.app(), VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-    }
-}
-
-#[test]
-fn mixed_weights_show_blank() {
-    let mut app = app_with_rect();
-    let a = app.session.active().unwrap().selection.objects[0];
-    let b = run(&mut app, "shape.rectangle", json!({"x": 120, "y": 10, "width": 50, "height": 50}))["id"].as_u64().unwrap();
-    run(&mut app, "stroke.set", json!({"ids": [b], "weight": 3}));
-    run(&mut app, "select.set", json!({ "ids": [a.0, b] }));
-    let mut panel = Panel::new(app, stroke::show);
-    panel.frame();
-    assert_eq!(panel.value("Weight").unwrap_or_default(), "");
-    run(&mut panel.app(), "select.set", json!({ "ids": [b] }));
-    panel.frame();
-    assert_eq!(panel.value("Weight"), Some(vectorcraft_doc::Unit::Points.format(3.0)), "the cache follows the selection");
-}
-
-#[test]
 fn inside_and_outside_are_off_for_open_paths_and_on_for_type() {
     let mut panel = Panel::new(app_with_rect(), stroke::show);
     let align = |p: &Panel| current_stroke(&p.app()).unwrap().align;
@@ -251,94 +216,6 @@ fn the_stroke_panel_shows_the_live_paint_bucket_stroke_as_one_stroke() {
     let mixed = stroke_mixed(&app, &crate::testing::ui_context());
     assert_eq!(mixed, none_selected, "one stroke that Align Stroke applies to, as with nothing selected");
     assert_eq!(stroke::shown_weight(&app, current_stroke(&app).as_ref(), &mixed), Some(app.session.paint.stroke_width));
-}
-
-#[test]
-fn weight_presets_display_cleanly_in_their_native_unit() {
-    use vectorcraft_doc::Unit;
-    // Round-tripping a native-unit value through to_pt → from_pt → number() must give the same
-    // string the ladder was authored with: no "0.353 mm" surprises in the dropdown.
-    for (unit, want) in [
-        (Unit::Millimeters, ["0.1", "0.25", "0.35", "0.5", "0.75", "1", "30"].as_slice()),
-        (Unit::Centimeters, ["0.01", "0.05", "0.1", "0.5", "1", "5"].as_slice()),
-        (Unit::Pixels, ["1", "10", "20", "40"].as_slice()),
-        (Unit::Inches, ["0.0078", "0.0313", "0.375", "1", "5"].as_slice()),
-        (Unit::Points, ["0.25", "0.5", "1", "50", "100"].as_slice()),
-    ] {
-        let presets = stroke::weight_presets(unit);
-        let shown: Vec<String> = presets.iter().map(|pt| unit.number(*pt)).collect();
-        for w in want {
-            assert!(shown.iter().any(|s| s == w), "{unit:?} preset {w:?} missing from {shown:?}");
-        }
-    }
-    // Picas are exact pt weights (0p1 = 1 pt, 1p = 12 pt, 5p = 60 pt).
-    let pc = stroke::weight_presets(Unit::Picas);
-    assert!([1.0, 12.0, 60.0].iter().all(|w| pc.contains(w)), "{pc:?}");
-    // Units no stroke is measured in keep the pt ladder, in points.
-    assert_eq!(stroke::weight_presets(Unit::Meters), stroke::weight_presets(Unit::Points));
-}
-
-/// A click on the weight's step arrow in `show`'s surface, drawn in `room`: the stroke's weight afterwards.
-fn step(app: VectorcraftApp, show: Show, room: egui::Vec2, part: PartKey) -> f64 {
-    let mut panel = Panel::new(app, show);
-    panel.room(room).frame();
-    panel.click_part("Weight", part, Modifiers::NONE);
-
-    panel.app().session.shown_stroke().unwrap().width
-}
-
-/// The weight spinner in the Stroke panel, the Control bar and the Properties panel steps from a
-/// weight between the presets to the next preset: 0.52 pt went down to 0 pt.
-#[test]
-fn every_weight_spinner_steps_to_the_next_preset() {
-    // The Control bar spans the window.
-    let bar = egui::vec2(1600.0, 200.0);
-    let surfaces: [(&str, Show, egui::Vec2); 3] =
-        [("Stroke panel", stroke::show, ROOM), ("Control bar", crate::chrome::control_bar, bar), ("Properties panel", properties::show, ROOM)];
-    for (surface, show, room) in surfaces {
-        for (part, after) in [(NumberField::STEP_DOWN, 0.5), (NumberField::STEP_UP, 0.75)] {
-            let mut app = app_with_rect();
-            run(&mut app, "stroke.set", json!({"weight": 0.52}));
-            assert_eq!(step(app, show, room, part), after, "{surface}, {}", part.name());
-        }
-    }
-}
-
-/// A weight the field shows with a preset's text has reached that preset: one click down on the
-/// spinner from 2.004 pt, shown as `0.167 p` like the 2 pt preset, goes on to 1 pt.
-#[test]
-fn a_spinner_step_from_a_weight_shown_as_a_preset_moves_past_it() {
-    let mut app = app_with_rect();
-    app.session.prefs.units_stroke = "picas".into();
-    run(&mut app, "stroke.set", json!({"weight": 2.004}));
-    assert_eq!(step(app, stroke::show, ROOM, NumberField::STEP_DOWN), 1.0);
-}
-
-/// With objects of different weights selected the Weight field is blank, and its spinner steps
-/// from 0.25 pt (#5349): up gives 0.5 pt and down gives 0 pt, for all of them, whatever the
-/// Units > Stroke.
-#[test]
-fn the_spinner_of_a_blank_weight_steps_from_a_quarter_point() {
-    for (unit, part, after) in [
-        ("points", NumberField::STEP_UP, 0.5),
-        ("points", NumberField::STEP_DOWN, 0.0),
-        ("millimeters", NumberField::STEP_UP, 0.5),
-        ("millimeters", NumberField::STEP_DOWN, 0.0),
-    ] {
-        let mut app = app_with_rect();
-        app.session.prefs.units_stroke = unit.into();
-        let a = app.session.active().unwrap().selection.objects[0];
-        let b = run(&mut app, "shape.rectangle", json!({"x": 120, "y": 10, "width": 50, "height": 50}))["id"].as_u64().unwrap();
-        run(&mut app, "stroke.set", json!({"ids": [b], "weight": 3}));
-        run(&mut app, "select.set", json!({ "ids": [a.0, b] }));
-        let mut panel = Panel::new(app, stroke::show);
-        panel.frame();
-        panel.click_part("Weight", part, Modifiers::NONE);
-        for id in [a.0, b] {
-            run(&mut panel.app(), "select.set", json!({ "ids": [id] }));
-            assert_eq!(panel.app().session.shown_stroke().unwrap().width, after, "object {id}, {}, {unit}", part.name());
-        }
-    }
 }
 
 #[test]

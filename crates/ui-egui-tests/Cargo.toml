@@ -1,0 +1,51 @@
+[package]
+name = "vectorcraft-ui-egui-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft interface tests that use only the interface's public API"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+# The crate holds only tests, so everything it links is a dev-dependency.
+[dev-dependencies]
+# The features of these crates are the ones vectorcraft-ui-egui's own tests build with.
+vectorcraft-ui-egui = { workspace = true, features = ["default", "testing"] }
+craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-tools = { workspace = true, features = ["testing"] }
+
+vectorcraft-color = { workspace = true }
+vectorcraft-effects = { workspace = true }
+vectorcraft-engine = { workspace = true }
+vectorcraft-format = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-testkit = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+egui = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+toml = "1"
+wat = { workspace = true }
+
+[package.metadata.craft]
+reads = [
+    "crates/plugins/tests/fixtures/desaturate.wasm",
+    "crates/ui-egui/src/tests/support",
+    "packaging/macos/nightly-lib.sh",
+    "packaging/macos/nightly_plist.py",
+]

@@ -193,6 +193,7 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

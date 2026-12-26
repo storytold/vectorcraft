@@ -49,6 +49,7 @@ LARGE_CRATES = frozenset({
     "vectorcraft_engine_tests_files",
     "vectorcraft_engine_tests_session",
     "vectorcraft_ui_egui",
+    "vectorcraft_ui_egui_tests",
 })
 LOCK_NAME = ".rustc-wrapper.lock"
 

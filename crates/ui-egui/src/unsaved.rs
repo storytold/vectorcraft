@@ -38,7 +38,9 @@ const WAITS: &str = "closeWaits";
 /// How long the recovery copies made before the app closes wait for one being written in the background, and how long
 /// Quit Without Waiting gives a font being installed or removed until it is written to the font store
 /// ([`background::wait_awaited_within`]).
-const COPY_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+fn copy_wait() -> std::time::Duration {
+    std::time::Duration::from_millis(if crate::under_test() { 100 } else { 2000 })
+}
 
 /// The prompt of a close that waits: Continue in Background hides it and the close still follows,
 /// Quit Without Waiting quits now, and Cancel gives up the close.
@@ -530,7 +532,7 @@ fn quit_unseen(app: &mut VectorcraftApp) {
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
     } else {
         copy_changes(app);
-        background::wait_awaited_within(app, COPY_WAIT);
+        background::wait_awaited_within(app, copy_wait());
     }
     app.close_waits.quit_now = true;
     app.ui.status = "quit".into();
@@ -538,9 +540,9 @@ fn quit_unseen(app: &mut VectorcraftApp) {
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
 /// question about them. A copy still being written in the background may never end: they wait for it
-/// for [`COPY_WAIT`] at most.
+/// for [`copy_wait`] at most.
 fn copy_changes(app: &mut VectorcraftApp) {
-    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, COPY_WAIT) {
+    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait()) {
         log::warn!("vectorcraft: no recovery copies before quitting: {e}");
     }
 }
@@ -654,7 +656,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         return ask(app, i, then, by);
     }
     if then == Then::QuitNow {
-        background::wait_awaited_within(app, COPY_WAIT);
+        background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
         app.ui.status = "quit".into();
@@ -963,9 +965,7 @@ mod tests {
     use crate::tests_picks::{Picker, poll, scripted};
     use vectorcraft_engine::Session;
 
-    fn app() -> VectorcraftApp {
-        VectorcraftApp::new(Session::new(), crate::Services::default())
-    }
+    include!("tests/support/unsaved/tests.rs");
 
     /// The window's first frame, then a file service whose picks the test answers and a writer that
     /// records the paths written.
@@ -980,13 +980,6 @@ mod tests {
         picker.answer_saved("out.vectorcraft", None);
         poll(app, ctx);
         pump(app, ctx);
-    }
-
-    fn new_doc(app: &mut VectorcraftApp, dirty: bool) {
-        app.run("file.new", json!({ "width": 100, "height": 100 })).unwrap();
-        if dirty {
-            app.run("shape.rectangle", json!({ "x": 0, "y": 0, "width": 10, "height": 10 })).unwrap();
-        }
     }
 
     fn docs(app: &VectorcraftApp) -> usize {
@@ -1177,25 +1170,6 @@ mod tests {
         assert_eq!(app.run("file.close", json!({})).unwrap(), Value::Null);
         assert_eq!(docs(&app), 1);
         assert!(!question_open(&app));
-    }
-
-    /// Closing and quitting start on Save: the first focus is not on the answer that throws the changes away.
-    #[test]
-    fn the_question_starts_on_save() {
-        use crate::tests::panel_harness::Panel;
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        for command in ["file.close", "app.quit"] {
-            let mut app = app();
-            new_doc(&mut app, true);
-            let mut panel = Panel::new(app, crate::tests_picks::dialogs);
-            panel.room(egui::vec2(800.0, 600.0));
-            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({ "pending": KIND }), "{command}");
-            for _ in 0..3 {
-                panel.frame();
-            }
-            assert!(panel.shows("Don't Save") && panel.shows("Cancel"), "{command}");
-            assert!(panel.focused("Save"), "{command}: Save has the focus first");
-        }
     }
 
     #[test]
