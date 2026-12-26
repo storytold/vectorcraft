@@ -1613,7 +1613,7 @@ fn shown_over(cmaps: &str, hex: &str) -> crate::Imported {
 fn cmaps_over_predefined_cmaps_keep_their_characters() {
     let own = "1 begincidchar <42> 3722 endcidchar";
     type Case = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
-    let cases: [Case; 15] = [
+    let cases: [Case; _] = [
         // One-byte and two-byte codes, and B as CID 3722 of Adobe-Japan1 (本).
         ("90msp-RKSJ-H", own, "93fa4142", "日A本", &[]),
         // Without a mapping of its own.
