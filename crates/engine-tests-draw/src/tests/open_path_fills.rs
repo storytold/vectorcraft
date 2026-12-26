@@ -1278,7 +1278,7 @@ fn the_same_art_expands_with_the_setting_off() {
             s
         };
         let s = expanded(false);
-        assert_eq!(images(&s), usize::from(what != "a group with Offset Path"), "{what}: the images");
+        assert_eq!(images(&s), usize::from(*what != "a group with Offset Path"), "{what}: the images");
         doc(&s).walk(|n| assert!(n.appearance.effects.is_empty(), "{what}: {:?}", n.appearance.effects));
         assert!(doc(&s).layers == doc(&expanded(true)).layers, "{what}: the setting was on before");
     }
