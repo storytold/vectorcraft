@@ -48,6 +48,7 @@ mod mask_type;
 mod plan;
 mod slots;
 mod symbol_type;
+mod symbols_left_out;
 
 #[cfg(test)]
 pub(crate) use build::READ_AFRESH;
