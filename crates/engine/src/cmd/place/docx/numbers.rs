@@ -343,8 +343,8 @@ pub(super) struct Numbers {
     from: u32,
     /// One doesn't follow the one before it.
     broken: bool,
-    /// The style of the first one in place of a format VectorCraft doesn't have.
-    replaced: Option<NumberStyle>,
+    /// The styles written in place of formats VectorCraft doesn't have, each one once.
+    replaced: Vec<NumberStyle>,
     /// The page of one that restarts on each page can hold an earlier one.
     paged: bool,
 }
@@ -358,7 +358,9 @@ impl Numbers {
         let number = before.map_or(u32::from(rule.start), |(last, _)| last.saturating_add(1));
         self.broken |= self.last.is_some_and(|last| last != (number.saturating_sub(1), rule.style));
         self.paged |= rule.paged && same_page;
-        self.replaced = self.replaced.or(rule.replaced.then_some(rule.style));
+        if rule.replaced && !self.replaced.contains(&rule.style) {
+            self.replaced.push(rule.style);
+        }
         (self.last, self.section, self.from) = (Some((number, rule.style)), rule.section, rule.from);
         let written = rule.style.format(number);
         self.first.get_or_insert_with(|| written.clone());
@@ -377,8 +379,9 @@ impl Numbers {
         if self.last.is_none() {
             return out;
         }
-        if let Some(style) = self.replaced {
-            let numbers = [1, 2, 3].map(|n| style.format(n)).join(", ");
+        if !self.replaced.is_empty() {
+            let numbers: Vec<_> = self.replaced.iter().map(|style| [1, 2, 3].map(|n| style.format(n)).join(", ")).collect();
+            let numbers = numbers.join(" or ");
             out.push(format!("the Word document's {notes} in a number format VectorCraft doesn't have were numbered {numbers}"));
         }
         if self.paged {

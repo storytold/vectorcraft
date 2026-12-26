@@ -128,6 +128,20 @@ fn notes_have_the_number_format_of_the_document() {
     }
 }
 
+/// The warning about formats VectorCraft doesn't have names each kind of number that sections have in
+/// place of them once.
+#[test]
+fn the_warning_names_the_numbers_of_every_section() {
+    let letters = r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:numFmt w:val="custom"/></mc:Choice><mc:Fallback><w:numFmt w:val="upperLetter"/></mc:Fallback></mc:AlternateContent>"#;
+    let letters = numbered("footnote", letters);
+    let digits = section(&footnotes("chicago", "", ""), &refers("Two", 2));
+    let body = [section(&letters, &refers("One", 1)), digits, paragraph(&refers("Three", 3)), last(&letters)].concat();
+    let (text, warnings) = placed(&body, "");
+    assert_eq!(text, "OneA\nTwo2\nThreeC\nA N1\n2 N2\nC N3");
+    let replaced = "the Word document's footnotes in a number format VectorCraft doesn't have were numbered A, B, C or 1, 2, 3";
+    assert_eq!(warnings, [moved("footnotes", ""), replaced.to_string()]);
+}
+
 /// A section's properties take the place of the document's one by one, for the text up to the
 /// paragraph that holds them. The starting number is that of the first note after a restart.
 #[test]

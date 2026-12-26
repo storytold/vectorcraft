@@ -19855,7 +19855,8 @@ the document. A starting number is that of the document's first note and of the 
 are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
 Numbers in the formats `bullet`, `bahtText`, `dollarText` and `decimalHalfWidth` are 1, 2, 3 for footnotes and endnotes
 alike, without a warning. Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
-(`mc:Fallback`, of the innermost block that has a format VectorCraft has), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section that starts
+(`mc:Fallback`, of the innermost block that has a format VectorCraft has), or else are 1, 2, 3 or i, ii, iii, and the
+warning names each kind of number written in this way once; numbers that restart on each page restart at each section that starts
 on a new page (not at one of the type `continuous` or `nextColumn`), and are named when an earlier note could be on the
 same page; and when the document's settings are there but can't be read, the numbers are those of a document without
 them. A starting number of 0 is 1, and one that isn't a whole number from 0 to 65,535 counts as left out: that of a
