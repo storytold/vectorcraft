@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_REPEATS;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
+use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeGradientMode};
 pub(crate) use vectorcraft_engine_art::unplaced;
 use vectorcraft_tools::params::color_json;
@@ -999,23 +1000,53 @@ fn applies_swatch(p: &Value) -> bool {
     super::paint::names_swatch(p)
 }
 
-/// `paint` as applied to an object with `bounds`: a gradient given an `aspect` but no vector is
-/// placed on the bounds so the aspect sticks, and a gradient swatch fits the object (keeping its
-/// aspect) instead of the art it was saved from.
+/// The angle at which gradient swatch `g` fits an object: its `angle`, or the direction of its
+/// vector when the two differ (a gradient turned with its art).
+fn swatch_fit_angle(g: &GradientPaint) -> f64 {
+    let Some(geom) = g.geom else { return g.angle };
+    if matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour) {
+        return g.angle;
+    }
+    let vector = geom.end - geom.start;
+    if !vector.x.is_finite() || !vector.y.is_finite() || (vector.x == 0.0 && vector.y == 0.0) {
+        return g.angle;
+    }
+    let angle = geom.angle_deg();
+    let delta = (angle - g.angle % 360.0).abs().rem_euclid(360.0);
+    if delta.min(360.0 - delta) > 1e-6 { angle } else { g.angle }
+}
+
+/// Fit a gradient with an `aspect` and no vector to the object's bounds. A gradient swatch fits
+/// those bounds and keeps its vector direction, aspect, and focal point's relative position in
+/// the ellipse.
 pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Paint {
     let Paint::Gradient(g) = paint else { return paint.clone() };
+    let swatch = applies_swatch(p);
     let aspect = match g.geom {
-        Some(geom) if applies_swatch(p) => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
+        Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
         // Freeform points given with the paint stay where they were put.
-        _ if g.freeform.is_some() && !applies_swatch(p) => return paint.clone(),
+        _ if g.freeform.is_some() && !swatch => return paint.clone(),
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
-    let fitted = unplaced(paint);
-    match aspect {
+    let mut fitted = unplaced(paint);
+    if swatch && let Paint::Gradient(gradient) = &mut fitted {
+        gradient.angle = swatch_fit_angle(g);
+    }
+    let mut fitted = match aspect {
         Some(a) => apply_gradient_edit(&fitted, &json!({ "aspect": a }), bounds).unwrap_or(fitted),
         None => fitted,
+    };
+    if swatch
+        && let (Some(before), Some(bounds), Paint::Gradient(gradient)) = (g.geom, bounds, &mut fitted)
+        && before.focal.is_some()
+    {
+        gradient.pin(bounds);
+        if let Some(geom) = &mut gradient.geom {
+            geom.keep_focal_from(&before);
+        }
     }
+    fitted
 }
 
 /// Apply the gradient edits in `p` to `paint` (pure; unit-tested).
@@ -1717,11 +1748,30 @@ pub(crate) fn item_paint_bounds(n: &Node, index: Option<usize>, fill: bool) -> O
     if fill { Some(b) } else { n.appearance.stroke_at(index).map(|st| st.paint_bounds(b)) }
 }
 
+/// An error when the pattern `p` names with `pattern` cannot be placed on a type run whose text space
+/// `xf` maps to the document: [`place_run_paint`] would give it a matrix that cannot be undone, which
+/// paints nothing.
+pub(crate) fn check_run_pattern(paint: &Paint, p: &Value, xf: Affine) -> Result<()> {
+    match (paint, invert(xf)) {
+        (Paint::Pattern { xf: at, .. }, Some(inv)) if super::paint::names_pattern(p) && !super::paint::can_be_undone(inv * *at) => {
+            Err(bad("paint", "`patternMatrix` is out of range in the type's own space"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `paint` as applied to a type run whose text space `xf` maps to the document: a vector given in
 /// document coordinates moves into text space, and an aspect without a vector places the gradient
-/// on the run's `bounds` (text space).
+/// on the run's `bounds` (text space). A pattern that `p` names with `pattern` is placed in document
+/// coordinates too, and moves into text space.
 pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect) -> Paint {
     let mut out = place_paint(paint, p, Some(bounds));
+    if let Paint::Pattern { xf: at, .. } = &mut out
+        && super::paint::names_pattern(p)
+        && let Some(inv) = invert(xf)
+    {
+        *at = inv * *at;
+    }
     if let (Paint::Gradient(src), Paint::Gradient(g)) = (paint, &mut out)
         && (src.geom.is_some() || src.freeform.is_some())
         && !applies_swatch(p)
@@ -1733,9 +1783,10 @@ pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect
     out
 }
 
-/// The inverse of `a`, if it has one.
+/// The inverse of `a`, unless it flattens what it maps ([`flattens`]): also of a very small scale,
+/// such as that of type scaled down to a ten-millionth.
 fn invert(a: Affine) -> Option<Affine> {
-    (a.determinant().abs() > 1e-12).then(|| a.inverse())
+    (!flattens(a)).then(|| a.inverse()).filter(|inv| inv.is_finite())
 }
 
 /// What `paint.setGradientGeom` sets, in document coordinates (None: kept).

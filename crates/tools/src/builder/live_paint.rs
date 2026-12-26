@@ -1,7 +1,7 @@
 use super::cache::RegionCache;
 use super::lookup::{
     connected_edges, connected_edges_through, edges, face_at, faces, flood_faces, is_live_paint, leaf_shapes, live_paint_at_where, lp_stroke_paint,
-    node_outline, visible_edge_near_where, visible_edges_along, visible_face_at,
+    node_outline, same_lp_paint, visible_edge_near_where, visible_edges_along, visible_face_at,
 };
 use super::map::{BuilderMap, HIGHLIGHT_RED, sorted_roots};
 use super::{
@@ -584,8 +584,9 @@ impl LivePaintBucketTool {
                 let group_edges: std::collections::HashSet<NodeId> = edges(group).iter().map(|x| x.id).collect();
                 let mut seen = std::collections::HashSet::from([e.id]);
                 let mut through: Vec<NodeId> = vec![];
+                let same = |before: &Paint| same_lp_paint(before, &like);
                 for id in self.presses.len().checked_sub(2).and_then(|i| self.presses.get(i..)).into_iter().flatten().flatten().flat_map(|q| {
-                    q.part.filter(|_| q.before == like).into_iter().chain(q.dragged.iter().filter(|(_, before)| *before == like).map(|(id, _)| *id))
+                    q.part.filter(|_| same(&q.before)).into_iter().chain(q.dragged.iter().filter(|(_, before)| same(before)).map(|(id, _)| *id))
                 }) {
                     if through.len() < 4096 && group_edges.contains(&id) && seen.insert(id) {
                         through.push(id);
@@ -1087,16 +1088,21 @@ impl LivePaintSelectionTool {
     /// ([`LivePaintSelectionTool::part_at`]), that face and every other face of its group that is
     /// not hidden and has its fill; on the edge a click picks, that edge and every other edge of its
     /// group that is not hidden and draws with the stroke paint it draws with ([`lp_stroke_paint`]).
+    /// [`same_lp_paint`] compares the paints.
     /// The part under the pointer comes first. Empty where a click selects no face or edge.
     fn same_paint_at(&self, cx: &ToolContext, p: Point) -> Vec<NodeId> {
         let Some((gid, part, edge)) = self.part_at(cx, p) else { return vec![] };
         let Some(group) = cx.doc.node(gid) else { return vec![] };
         let others: Vec<NodeId> = if edge {
             let like = lp_stroke_paint(part);
-            edges(group).into_iter().filter(|e| e.visible && e.id != part.id && lp_stroke_paint(e) == like).map(|e| e.id).collect()
+            edges(group).into_iter().filter(|e| e.visible && e.id != part.id && same_lp_paint(&lp_stroke_paint(e), &like)).map(|e| e.id).collect()
         } else {
             let like = part.appearance.fill_paint();
-            faces(group).into_iter().filter(|f| f.visible && f.id != part.id && f.appearance.fill_paint() == like).map(|f| f.id).collect()
+            faces(group)
+                .into_iter()
+                .filter(|f| f.visible && f.id != part.id && same_lp_paint(&f.appearance.fill_paint(), &like))
+                .map(|f| f.id)
+                .collect()
         };
         std::iter::once(part.id).chain(others).collect()
     }

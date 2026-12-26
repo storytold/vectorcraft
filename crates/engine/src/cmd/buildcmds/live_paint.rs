@@ -836,8 +836,10 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope == LpScope::SamePaint, "\"samePaint\"")?;
     let path = path_param(p, C, pt, scope)?;
+    crate::cmd::paint::check_tint(p, C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
     let paint = paint_from(s, p)?.unwrap_or_else(|| s.paint.fill.clone());
+    let bucket = Bucket { fill: true, paint: &paint, params: p, width: 0.0 };
     let group = object_param(p, "group", C)?;
     let roots = if group.is_none() { root_ids(s, p)? } else { vec![] };
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
@@ -860,7 +862,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
                     Some(m) => m.clone(),
                     None => d.node(fid).ok_or(EngineError::NoNode(fid))?.appearance.fill_paint(),
                 };
-                targets.extend(b::faces(n).into_iter().filter(|f| f.visible && f.appearance.fill_paint() == like).map(|f| f.id));
+                targets.extend(b::faces(n).into_iter().filter(|f| f.visible && b::same_lp_paint(&f.appearance.fill_paint(), &like)).map(|f| f.id));
             }
         }
         if let Some(chunks) = &path {
@@ -917,15 +919,12 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             let count = targets.len();
             // Faces that already have only the fill the bucket would leave ([`bucket_keeps`]) stay as
             // they are: when every face does, nothing changes and no undo step is recorded.
-            let unpainted: Vec<NodeId> =
-                targets.into_iter().filter(|t| d.node(*t).is_none_or(|f| !bucket_keeps(&f.appearance, true, &paint, 0.0))).collect();
-            if unpainted.is_empty() {
+            let painted = bucket.painted(d, targets)?;
+            if painted.is_empty() {
                 return Ok(json!({ "group": gid.0, "face": fid.0, "count": count }));
             }
             s.edit("Live Paint Bucket", |d, _| {
-                for target in unpainted {
-                    bucket_paint(&mut d.node_mut(target).ok_or(EngineError::NoNode(target))?.appearance, true, &paint, 0.0);
-                }
+                set_painted(d, painted)?;
                 Ok((gid, fid, count))
             })?
         }
@@ -933,9 +932,8 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             let gid = make_live(d, sel, &roots)?.0;
             let (fid, targets) = targets_in(d, gid)?;
             let count = targets.len();
-            for target in targets {
-                bucket_paint(&mut d.node_mut(target).ok_or(EngineError::NoNode(target))?.appearance, true, &paint, 0.0);
-            }
+            let painted = bucket.painted(d, targets)?;
+            set_painted(d, painted)?;
             Ok((gid, fid, count))
         })?,
     };
@@ -947,12 +945,18 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "livePaint.strokeEdge";
     let pt = point_param(p, "point").filter(|q| finite(*q)).ok_or_else(|| bad(C, "missing point [x,y]"))?;
     let g = object_param(p, "group", C)?.ok_or_else(|| bad(C, "missing group"))?;
+    crate::cmd::paint::check_tint(p, C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
-    let paint = paint_from(s, p)?.unwrap_or_else(|| s.paint.stroke.clone());
+    let given = paint_from(s, p)?;
+    if crate::cmd::paint::gives_dither(given.as_ref(), p) {
+        return Err(bad(C, "`dither` applies to gradient fills"));
+    }
+    let paint = given.unwrap_or_else(|| s.paint.stroke.clone());
     let width = number_or(p, "width", s.paint.stroke_width.max(0.0), C)?;
     if !(0.0..=1000.0).contains(&width) {
         return Err(bad(C, "width out of range"));
     }
+    let bucket = Bucket { fill: false, paint: &paint, params: p, width };
     let tol = number_or(p, "tolerance", 4.0, C)?.clamp(0.0, 1000.0);
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope != LpScope::One, "\"connected\" or \"samePaint\"")?;
@@ -968,7 +972,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let isolation = s.doc()?.isolation;
-    let (eid, count, changed) = {
+    let (eid, count, painted) = {
         let d = &s.doc()?.doc;
         let n = d.node(g).filter(|n| is_live_paint(n)).ok_or_else(|| bad(C, format!("{g} is not a Live Paint group")))?;
         // Each id in `through` is an edge of the group, given once.
@@ -996,28 +1000,78 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect(),
             LpScope::Connected => b::connected_edges_through(n, eid, &like, &through),
             LpScope::SamePaint => std::iter::once(eid)
-                .chain(b::edges(n).into_iter().filter(|e| e.visible && e.id != eid && b::lp_stroke_paint(e) == like).map(|e| e.id))
+                .chain(b::edges(n).into_iter().filter(|e| e.visible && e.id != eid && b::same_lp_paint(&b::lp_stroke_paint(e), &like)).map(|e| e.id))
                 .collect(),
         };
         targets.retain(|id| vectorcraft_tools::in_isolation(d, isolation, *id));
         let count = targets.len();
         // An edge that already has only the stroke the bucket would leave ([`bucket_keeps`]) stays
         // as it is; when every edge does, nothing changes and no undo step is recorded.
-        let changed: Vec<NodeId> =
-            targets.into_iter().filter(|t| d.node(*t).is_none_or(|e| !bucket_keeps(&e.appearance, false, &paint, width))).collect();
-        (eid, count, changed)
+        (eid, count, bucket.painted(d, targets)?)
     };
-    if changed.is_empty() {
+    if painted.is_empty() {
         return Ok(json!({ "group": g.0, "edge": eid.0, "count": count }));
     }
-    s.edit("Live Paint Bucket", |d, _| {
-        for target in &changed {
-            bucket_paint(&mut d.node_mut(*target).ok_or(EngineError::NoNode(*target))?.appearance, false, &paint, width);
-        }
-        Ok(())
-    })?;
+    s.edit("Live Paint Bucket", |d, _| set_painted(d, painted))?;
     s.remember_paint(&paint);
     Ok(json!({ "group": g.0, "edge": eid.0, "count": count }))
+}
+
+/// What `livePaint.fill` or `livePaint.strokeEdge` paints each face or edge it reaches with.
+struct Bucket<'a> {
+    /// Paints fills (`livePaint.fill`), else strokes.
+    fill: bool,
+    /// The paint before it is placed on a face or an edge.
+    paint: &'a super::Paint,
+    /// The params of the command, which say how the paint is placed.
+    params: &'a Value,
+    /// The width of the strokes.
+    width: f64,
+}
+
+impl Bucket<'_> {
+    /// The paint for face or edge `n`, placed as `paint.setFill` and `paint.setStroke` place it: a
+    /// gradient on the box of `n` (an edge's grown by the new stroke's width), and a pattern swatch
+    /// with the placement of the pattern it replaces, the one of [`bucket_row`].
+    fn placed_on(&self, n: &Node) -> super::Paint {
+        let old = bucket_row(&n.appearance, self.fill).and_then(|i| n.appearance.items.get(i)).map(AppearanceItem::paint);
+        let paint = crate::cmd::paint::keep_pattern_xf(self.paint, self.params, old);
+        if !matches!(paint, super::Paint::Gradient(_)) {
+            return paint;
+        }
+        let grown = |b| if self.fill { b } else { vectorcraft_doc::appearance::stroke_paint_bounds(b, self.width) };
+        crate::cmd::gradient::place_paint(&paint, self.params, n.geometric_bounds().map(grown))
+    }
+
+    /// The faces or edges among `targets` that the bucket changes, each with its new appearance.
+    fn painted(&self, d: &Document, targets: impl IntoIterator<Item = NodeId>) -> Result<Vec<(NodeId, Appearance)>> {
+        let mut painted = vec![];
+        for id in targets {
+            let n = d.node(id).ok_or(EngineError::NoNode(id))?;
+            let paint = self.placed_on(n);
+            if !bucket_keeps(&n.appearance, self.fill, &paint, self.width) {
+                let mut a = (*n.appearance).clone();
+                bucket_paint(&mut a, self.fill, &paint, self.width);
+                painted.push((id, a));
+            }
+        }
+        Ok(painted)
+    }
+}
+
+/// Give each object of `painted` the appearance [`Bucket::painted`] made for it.
+fn set_painted(d: &mut Document, painted: Vec<(NodeId, Appearance)>) -> Result<()> {
+    for (id, a) in painted {
+        d.node_mut(id).ok_or(EngineError::NoNode(id))?.appearance = a.into();
+    }
+    Ok(())
+}
+
+/// The index of the fill (`fill`) or stroke row of appearance `a` that the Live Paint Bucket makes its
+/// new row from: the topmost row of that kind that is shown, or the topmost one when all are hidden.
+fn bucket_row(a: &Appearance, fill: bool) -> Option<usize> {
+    let of_kind = |i: &AppearanceItem| i.is_fill() == fill;
+    a.items.iter().rposition(|i| of_kind(i) && i.visible()).or_else(|| a.items.iter().rposition(of_kind))
 }
 
 /// Whether the Live Paint Bucket leaves appearance `a` as it is when it paints its fills (`fill`)
@@ -1045,10 +1099,9 @@ fn bucket_keeps(a: &Appearance, fill: bool, paint: &super::Paint, width: f64) ->
 /// Paint the fills (`fill`) or strokes of appearance `a` with `paint` (a stroke at `width`), as the
 /// Live Paint Bucket does: every row of that kind is replaced by one row, shown, fully opaque and
 /// blending normally, in the place of the topmost row of that kind. The new row keeps the other
-/// settings (a stroke's dashes, caps and arrowheads, a row's effects) of the topmost row of that
-/// kind that is shown, or of the topmost one when every row is hidden. Rows of the other kind stay
-/// as they are. With no row of that kind, a fill is added below the strokes and a stroke above the
-/// fills.
+/// settings (a stroke's dashes, caps and arrowheads, a row's effects) of the row [`bucket_row`]
+/// gives. Rows of the other kind stay as they are. With no row of that kind, a fill is added below
+/// the strokes and a stroke above the fills.
 fn bucket_paint(a: &mut Appearance, fill: bool, paint: &super::Paint, width: f64) {
     let of_kind = |i: &AppearanceItem| i.is_fill() == fill;
     let Some(top) = a.items.iter().rposition(of_kind) else {
@@ -1059,8 +1112,7 @@ fn bucket_paint(a: &mut Appearance, fill: bool, paint: &super::Paint, width: f64
         }
         return;
     };
-    let base = a.items.iter().rposition(|i| of_kind(i) && i.visible()).unwrap_or(top);
-    let Some(mut row) = a.items.get(base).cloned() else { return };
+    let Some(mut row) = bucket_row(a, fill).and_then(|i| a.items.get(i)).cloned() else { return };
     match &mut row {
         AppearanceItem::Fill(f) => {
             f.paint = paint.clone();
