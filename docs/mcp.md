@@ -23425,8 +23425,9 @@ of neighboring exact matches intact. With a positive `tolerance`, united letters
 when their paint and placement allow it.
 The type replaces the whole shape, with its fill, opacity and blend mode, in one undo step. `type.retypeFonts` and
 `type.retypeScan` compare such letters whatever the shape's paint is. Letters that lie closer
-than the font sets them become one object each. The 64 shapes, 2,048 cuts and 2,048 pieces that a command has for letters that
-touch hold for the letters of images and of outlines together, the images first. A command looks for united letters in
+than the font sets them become one object each. The limits on letters that touch (64 parts to cut, 2,048 cuts and 2,048
+pieces) hold for the letters of images and of outlines together, the images first. In an outline, each separate piece of ink
+that needs cuts is one of the 64 parts, so 33 outlines with two such pieces each go past the limit. A command looks for united letters in
 outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
 limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
 These rules are VectorCraft's own.
