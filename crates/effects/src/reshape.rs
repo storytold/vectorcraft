@@ -2503,7 +2503,8 @@ fn outline_text_art<E>(
     }
     let (below, above) = n.appearance.split_contents();
     let boundary = strokes.as_ref().map(|(_, all)| all).filter(|path| *path != &all);
-    let glyphs = |items| outlined_type_rows(n.id, items, &all, boundary, (bounds, t.xf), &reserve);
+    let outlined = outlines_stroke(&n.appearance.effects);
+    let glyphs = |items| outlined_type_rows(n.id, items, &all, boundary, (bounds, t.xf), outlined, &reserve);
     let below = glyphs(below)?;
     let below_count = below.len();
     children.splice(..0, below);
@@ -2550,7 +2551,8 @@ fn outline_text_art<E>(
     Ok(Some(g))
 }
 
-/// Outline a run with its original fill and, when needed, a separate stroke boundary.
+/// Outline a run with its original fill and, when needed, a separate stroke boundary. The fill then
+/// keeps the stroke as a [`hidden_stroke`] for an Outline Stroke effect on it.
 fn outlined_run<E>(
     n: &Node,
     (glyphs, boundary): (&kurbo::BezPath, Option<&kurbo::BezPath>),
@@ -2565,7 +2567,11 @@ fn outlined_run<E>(
         if stroke.is_none() && piece.appearance.items.iter().any(|i| !i.is_fill()) {
             reserve(1)?;
             stroke = Some(piece.only_strokes());
-            piece.appearance.items.retain(AppearanceItem::is_fill);
+            if outlines_stroke(&n.appearance.effects) || outlines_stroke(&rows.fill) {
+                hide_stroke_items(&mut piece.appearance.items);
+            } else {
+                piece.appearance.items.retain(AppearanceItem::is_fill);
+            }
         }
         if let NodeKind::Path { path, .. } = &mut piece.kind {
             *path = PathData::from_bezpath(glyphs).transformed(xf);
@@ -2590,13 +2596,16 @@ fn outlined_run<E>(
     Ok((piece, stroke))
 }
 
-/// Keep consecutive rows on the same geometry together in paint order.
+/// Keep consecutive rows on the same geometry together in paint order. Fills on a path apart from the
+/// strokes keep the top stroke of `items` as a [`hidden_stroke`] for an Outline Stroke effect, one of
+/// their own or, when `outlined`, one of the type.
 fn outlined_type_rows<E>(
     id: NodeId,
     items: &[AppearanceItem],
     glyphs: &kurbo::BezPath,
     boundary: Option<&kurbo::BezPath>,
     (bounds, xf): (Rect, Affine),
+    outlined: bool,
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<Vec<Arc<Node>>, E> {
     if glyphs.elements().is_empty() {
@@ -2605,6 +2614,7 @@ fn outlined_type_rows<E>(
     let mut pieces = vec![];
     let mut rows = items;
     let separate = boundary.is_some();
+    let top_stroke = || items.iter().rev().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(hidden_stroke(s)) } else { None });
     while let Some(first) = rows.first() {
         let count = if separate { rows.iter().take_while(|i| i.is_fill() == first.is_fill()).count() } else { rows.len() };
         let (batch, rest) = rows.split_at(count);
@@ -2615,6 +2625,9 @@ fn outlined_type_rows<E>(
         reserve(1)?;
         let path = if first.is_fill() { glyphs } else { boundary.unwrap_or(glyphs) };
         let mut ap = Appearance { items: batch.to_vec(), ..Default::default() };
+        if separate && first.is_fill() && (outlined || batch.iter().any(|i| outlines_stroke(i.effects()))) {
+            ap.items.extend(top_stroke());
+        }
         ap.pin_gradients(xf.transform_rect_bbox(bounds));
         let mut piece = Node::path(id, PathData::from_bezpath(path).transformed(xf), ap);
         keep_source(&mut piece, None, !paints_a_fill(batch));

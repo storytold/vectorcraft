@@ -204,6 +204,46 @@ fn type_row_raster_effects_stroke_the_boundary_of_overlapping_glyph_contours() {
     }
 }
 
+/// An Outline Stroke without a width of its own takes that of the 6 pt stroke beside the fill it is on,
+/// also where the glyph's overlapping contours give the fill and the stroke paths of their own.
+#[test]
+fn an_outline_stroke_on_type_with_a_row_shadow_takes_the_width_of_the_stroke() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let effect = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let outline = || effect("path.outlineStroke", serde_json::json!({}));
+    let shadow =
+        || effect("stylize.dropShadow", serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let fill = |paint: Paint, effects| AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects, ..vectorcraft_doc::FillLayer::new(paint) });
+    // A stroke at 0% opacity leaves the outlined fill in view.
+    let clear = || {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 6.0);
+        stroke.opacity = 0.0;
+        AppearanceItem::Stroke(stroke)
+    };
+    let family = || CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::None, ..Default::default() };
+    let characters = CharStyle { fill: red.clone(), stroke: Paint::solid(Color::BLACK), stroke_width: 6.0, ..family() };
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    // The outer edge of the left stem is at x 49.6, and the crossbar's end in the stem at x 60.4: a
+    // 1 pt outline covers neither pixel.
+    for (what, style, items, own, x) in [
+        ("an effect on the fill", family(), vec![fill(red.clone(), vec![outline(), shadow()]), clear()], vec![], 47),
+        ("an effect on the type", family(), vec![fill(red, vec![shadow()]), clear()], vec![outline()], 47),
+        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], 58),
+    ] {
+        let (mut doc, id) = text_doc("H", style, items);
+        let look = &mut doc.node_mut(id).unwrap().appearance;
+        look.effects = own;
+        // The type's own fills and strokes are below its characters.
+        let rows = look.items.len();
+        look.set_contents_at(rows);
+        let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let image = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert_eq!(image.pixel(x, 108), [255, 0, 0, 255], "{what}");
+    }
+}
+
 #[test]
 fn round_joined_character_strokes_have_no_miter_spikes() {
     // The glyph alone, then stroked 16 pt: a round join reaches at most half the weight past it,
