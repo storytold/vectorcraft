@@ -7,11 +7,11 @@ use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::drop_costly_wraps;
+use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps};
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    Applied, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
@@ -532,6 +532,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
+    let mut applied = Applied::default();
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
@@ -539,7 +540,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(mut planned) = planned {
             group_flattened_layers(d, &mut planned, &o)?;
-            apply(d, sel, planned, &o, placed, unread)?
+            apply(d, sel, planned, &o, placed, &mut applied)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -548,7 +549,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, &mut applied)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -566,9 +567,10 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
-        drop_costly_wraps(&before, d, &out.0);
+        applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
         Ok(out)
     })?;
+    *unread = applied.unread;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {
         crate::cmd::patterncmds::report_linked_sampled_symbols(&mut out, &linked);
@@ -577,6 +579,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         }
     }
     warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
+    warnings.extend(applied.wrap_dropped.then(|| WRAPS_DROPPED.to_owned()));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
