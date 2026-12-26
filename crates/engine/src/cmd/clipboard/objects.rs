@@ -180,6 +180,7 @@ pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Opt
     // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
     let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
     let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 

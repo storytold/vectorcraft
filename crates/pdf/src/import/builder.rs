@@ -112,6 +112,7 @@ impl<'p> Builder<'p> {
             fits_art: false,
             glyphs: KeptGlyphs::default(),
             type3_run: None,
+            type3_sizes: Default::default(),
             text: None,
             text_glyphs: vec![],
             parked: vec![],
@@ -655,7 +656,7 @@ impl<'p> Builder<'p> {
                 let m = self.fresh_mask(m.clone());
                 let node = match <[Arc<Node>; 1]>::try_from(art) {
                     Ok([one]) if one.extras().mask.is_none() => {
-                        fold_stop_opacity(&one, &m).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
+                        self.stop_opacity(&one, &m).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
                     }
                     Ok([one]) => {
                         let mut g = Node::group(self.id(), vec![one]);
@@ -671,6 +672,17 @@ impl<'p> Builder<'p> {
                 self.emit(Arc::new(node), None);
             }
         }
+    }
+
+    /// `one` drawn through `mask`, when the mask is only the opacity of its gradient's stops
+    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it.
+    fn stop_opacity(&self, one: &Node, mask: &OpacityMask) -> Option<Node> {
+        // The clips still open cut `one` too.
+        let clips = self.stack.iter().rev().filter_map(|f| match &f.kind {
+            FrameKind::Clip(clip) => Some(&**clip),
+            _ => None,
+        });
+        fold_stop_opacity(one, mask).filter(|_| super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page, &self.page_boxes))
     }
 
     /// A clip path node.
@@ -717,7 +729,7 @@ impl<'p> Builder<'p> {
         }
         let Some(m) = mask else { return only };
         let m = self.fresh_mask(m);
-        fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))))
+        self.stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))))
     }
 
     pub(super) fn pop_frame(&mut self) {
@@ -2182,7 +2194,7 @@ impl<'p> Builder<'p> {
         if (0.005..=0.995).contains(&outside) {
             let fill =
                 Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
-            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let area = PathData::from_bezpath(&self.seen.to_path(0.1));
             let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
             m.art = Arc::new(Node::group(self.id(), children));
         }
@@ -2217,7 +2229,10 @@ impl<'p> Builder<'p> {
     /// of the object it paints. When the object can take a blend mode (`lifts`), it gets the one that all
     /// of the cell has ([`shared_cell_blend`]), and the swatch's art has none. Else that is Normal.
     fn tiling(&mut self, t: &TilingPattern<'_>, stroke: bool, lifts: bool) -> Option<(Paint, BlendMode)> {
-        let key = (t.cache_key(), stroke);
+        // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
+        // outside the mask keep the colours.
+        let white = self.white_images;
+        let key = (t.cache_key(), stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let enlarged = self.enlarged;
@@ -2239,9 +2254,10 @@ impl<'p> Builder<'p> {
             self.sized |= made.size.is_some();
             return Some((Paint::Pattern { pattern: made.name.clone(), xf }, made.object_blend()));
         }
-        // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
-        // colours there: its images are read as they are.
-        let outer = (std::mem::take(&mut self.white_images), std::mem::take(&mut self.keeps_cells));
+        // Outside an alpha mask the swatch's art keeps its colours, also in a mask whose art is
+        // recoloured: patterns in it can give their blend modes to the objects they paint.
+        let keeps_cells = self.keeps_cells;
+        self.keeps_cells &= white;
         let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
@@ -2254,11 +2270,14 @@ impl<'p> Builder<'p> {
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
         self.seen = seen;
-        (self.white_images, self.keeps_cells) = outer;
+        self.keeps_cells = keeps_cells;
         self.enlarged = enlarged;
         let size = self.sized.then_some(shown);
         self.sized |= sized_around;
         let mut art = art?;
+        if white {
+            art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
+        }
         let sig = paints(&art);
         let blend = shared_cell_blend(&art, t.bbox, tile);
         let lifted = lifts && blend != BlendMode::Normal;
@@ -2583,7 +2602,7 @@ impl<'p> Builder<'p> {
             let mut filled = Node::path(self.id(), PathData::from_bezpath(area), look);
             filled.blend = blend;
             // A gradient that doesn't extend past its ends paints only between them.
-            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box())) {
+            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box(), false)) {
                 Some(band) => {
                     let clip = self.clip_node(&band, FillRule::EvenOdd);
                     clipped(clip, filled, self.id())
@@ -2600,14 +2619,7 @@ impl<'p> Builder<'p> {
     /// Mesh shadings filling `region` (document space): gradient meshes, clipped to the region
     /// when they reach past it, or always (`clip`: a stroke's outline, which a mesh can lie
     /// within the box of without filling it).
-    pub(super) fn draw_meshes(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) {
-        if let Some(art) = self.mesh_art(meshes, region, opacity, clip) {
-            self.push_node(art);
-        }
-    }
-
-    /// The object [`Self::draw_meshes`] adds; `None` without meshes.
-    fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
+    pub(super) fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
         let nodes: Vec<Arc<Node>> = meshes.into_iter().map(|m| Arc::new(Node::new(self.id(), NodeKind::Mesh(m)))).collect();
         let art = bounds(&nodes)?;
         let mut content = match <[Arc<Node>; 1]>::try_from(nodes) {
@@ -2620,6 +2632,32 @@ impl<'p> Builder<'p> {
             content = clipped(clip, content, self.id());
         }
         Some(content)
+    }
+
+    /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
+    /// its ends, over `under`, the same shape in the shading's background, and both clipped to
+    /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
+    /// with `under` (left out of both) applies to them together.
+    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+        let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
+            Some(path) => {
+                let clip = b.clip_node(path, rule);
+                clipped(clip, n, b.id())
+            }
+            None => n,
+        };
+        let art = art.map(|art| wrap(self, band, FillRule::EvenOdd, art));
+        let node = match (under, art) {
+            (Some((under, opacity)), art) => {
+                let mut both = Node::group(self.id(), std::iter::once(under).chain(art).map(Arc::new).collect());
+                both.opacity = opacity;
+                both
+            }
+            (None, Some(art)) => art,
+            (None, None) => return,
+        };
+        let node = wrap(self, boxed, FillRule::NonZero, node);
+        self.push_node(node);
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
@@ -2760,6 +2798,12 @@ impl<'p> Builder<'p> {
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         let info = self.type3_font_name(font_key);
         if info.face.as_ref().is_some_and(|f| is_colour_face(f)) {
+            return false;
+        }
+        // Invisible text shows no letters to match: a scan's text layer can draw a plain box for each.
+        let size = if paint.is_some() { self.type3_sizes.size(font_key, &info, at.size) } else { at.size };
+        let at = Placement { size, ..at };
+        if !(at.size > 0.01 && at.size < 1e5) {
             return false;
         }
         let (paint, opacity) = match paint {

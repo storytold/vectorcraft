@@ -36,7 +36,7 @@ pub(super) const PLACEMENTS: usize = 4096;
 /// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    measured(symbols, |m| m.object(n))
+    crate::brush_fx::without_points(|| measured(symbols, |m| m.object(n)))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
@@ -148,9 +148,9 @@ pub fn solid_hides_brushes(doc: &Document, n: &Node) -> bool {
 
 /// Whether the art that the 3D effect of `n` of `doc` builds holds a brushed stroke, one beside a fill
 /// or stroke with the effect. `None` when the effect builds no art, and, without trying to build it, when
-/// nothing in `n` can have a brush ([`can_hold_brush`]).
+/// nothing in `n` can have a brush ([`can_hold_brush`]) or a Vector Bevel draws `n` with its brushes.
 pub fn solid_keeps_brushes(doc: &Document, n: &Node) -> Option<bool> {
-    if !effects::exports_three_d(n) || !can_hold_brush(n) {
+    if !effects::exports_three_d(n) || effects::has_vector_bevel(n) || !can_hold_brush(n) {
         return None;
     }
     let art = effects::three_d_bounds_art_in(Some(doc), n)?;
@@ -295,9 +295,10 @@ impl BrushedStrokes<'_> {
     }
 
     /// The strokes of `n` in the art of its 3D effect. False when it has none, or one that builds
-    /// nothing: the effect then draws nothing of its own.
+    /// nothing: the effect then draws nothing of its own. Also false with a Vector Bevel, which draws the
+    /// strokes of `n` on its path.
     fn three_d(&mut self, n: &Node, place: Place, source: Option<&Node>, paints: bool) -> bool {
-        if !effects::has_revolve(n) && !effects::has_solid(n) {
+        if effects::has_vector_bevel(n) || (!effects::has_revolve(n) && !effects::has_solid(n)) {
             return false;
         }
         let Some(art) = effects::three_d_bounds_art_in(Some(self.doc), n) else { return false };

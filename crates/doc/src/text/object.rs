@@ -64,9 +64,11 @@ impl TextObject {
     /// Bakes the object's scale ([`style_scale`]) into character attributes, the lengths of its
     /// paragraphs and its area or path options, and removes that scale from `xf`, so panels show
     /// document-point sizes without a separate transform factor.
+    /// Whole-point advances keep the width they are drawn at ([`Self::whole_width`]).
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
-    /// keep the size they are drawn at.
+    /// keep the size they are drawn at. Type with characters that no Horizontal Scale draws as the
+    /// stretch does (`CharStyle::takes_stretch`) keeps an uneven stretch in `xf`.
     ///
     /// Vertical type keeps any stretch in `xf`: across the column it makes letters that lie on their
     /// side taller and characters that stand upright wider, so no one Horizontal Scale gives both.
@@ -100,6 +102,11 @@ impl TextObject {
         let Some(mut scale) = self.style_scale() else { return Ok(false) };
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let (mut sx, sy) = (a.hypot(b), c.hypot(d));
+        // Characters a Horizontal Scale would draw another way keep a stretch on the object.
+        if !self.proxy_styles().all(CharStyle::takes_stretch) {
+            scale.horizontal = 1.0;
+            sx = sy;
+        }
         if sx <= 1e-12 || sy <= 1e-12 {
             return Ok(false);
         }
@@ -147,6 +154,7 @@ impl TextObject {
             }
             baked.push(style);
         }
+        let breaks_as_in_file = self.source_lines_in_use().is_some();
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
             if let Some(inline) = &mut run.inline {
@@ -155,6 +163,9 @@ impl TextObject {
         }
         let across = scale.points * scale.horizontal;
         let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
+        if let Some(width) = self.whole_widths().map(|unit| unit * along).filter(|w| *w > 0.0) {
+            self.whole_width = width.min(crate::MAX_COORD);
+        }
         // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
         // goes to one, as new type of its size has it.
         let tabs = self.runs.iter().any(|run| run.text.contains('\t'));
@@ -178,11 +189,33 @@ impl TextObject {
             TextKind::OnPath { path, .. } => path.transform(grow),
             TextKind::Point => {}
         }
+        // The type and its frame grew together: its lines are the same.
+        if breaks_as_in_file && let Some(inputs) = self.line_break_inputs() {
+            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
         self.cached_bounds = None;
         self.cached_baselines.clear();
         self.cached_ink = None;
         self.cached_fit = None;
         Ok(true)
+    }
+
+    /// With System Layout on or Fractional Widths off, what each advance is a multiple of
+    /// ([`Self::whole_width`]; a value that isn't a positive number counts as 1 pt). None: advances
+    /// are fractions of a point.
+    pub fn whole_widths(&self) -> Option<f64> {
+        let unit = self.whole_width;
+        (self.system_layout || !self.fractional_widths).then_some(if unit.is_finite() && unit > 0.0 { unit } else { 1.0 })
+    }
+
+    /// Turns System Layout and Fractional Widths on or off. Type that gets whole-point advances or
+    /// no longer has them forgets [`Self::whole_width`]: they are whole points when it gets them.
+    pub fn set_whole_widths(&mut self, system_layout: bool, fractional_widths: bool) {
+        let had = self.whole_widths().is_some();
+        (self.system_layout, self.fractional_widths) = (system_layout, fractional_widths);
+        if !(had && self.whole_widths().is_some()) {
+            self.whole_width = 1.0;
+        }
     }
 
     pub fn point(origin: Point, text: &str, style: CharStyle) -> Self {
@@ -206,8 +239,10 @@ impl TextObject {
             anti_alias: TypeAntiAlias::Sharp,
             system_layout: false,
             fractional_widths: true,
+            whole_width: 1.0,
             list_count: 0,
             file_fonts: None,
+            source_lines: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             cached_bounds: None,
@@ -845,7 +880,8 @@ impl TextObject {
     }
     /// Keeps every run's size, leading, baseline shift and scales in range
     /// ([`CharStyle::keep_dimensions_in_range`]) and every paragraph's indents, spacing and tab
-    /// stops ([`ParaStyle::keep_spacing_in_range`]).
+    /// stops ([`ParaStyle::keep_spacing_in_range`]). The width of whole-point advances
+    /// ([`Self::whole_width`]) is kept to [`crate::MAX_COORD`], and one that isn't positive becomes 1.
     pub fn keep_type_values_in_range(&mut self) {
         for r in &mut self.runs {
             r.style.keep_dimensions_in_range();
@@ -853,6 +889,7 @@ impl TextObject {
         for p in self.para_styles_mut() {
             p.keep_spacing_in_range();
         }
+        self.whole_width = if self.whole_width > 0.0 { self.whole_width.min(crate::MAX_COORD) } else { 1.0 };
     }
 }
 

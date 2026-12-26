@@ -804,6 +804,8 @@ fn a_layered_pdf_names_a_reshaped_brush_only_on_the_page_that_shows_it() {
     assert_eq!(fallback_warnings(&s.execute("document.serialize", &pdf).unwrap()).len(), 1);
 }
 
+/// In a PDF that writes hidden layers, type in a layer whose Pathfinder effect leaves out a hidden sublayer is
+/// named only when the page shows the type, also when the hidden sublayer is on the page.
 #[test]
 fn a_layered_pdf_names_pathfinder_type_only_on_the_page_that_shows_it() {
     let mut s = Session::new();
@@ -1313,6 +1315,41 @@ fn a_solid_names_no_type_or_image_of_the_inline_graphics_in_it() {
             let warnings = preview_fallback(&mut s, json!({}));
             assert_eq!(warnings.len(), named, "{kind}, solid: {solid}: {warnings:?}");
             assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [named; 2], "{kind}, solid: {solid}");
+        }
+    }
+}
+
+/// A Vector Bevel after a 3D effect draws the object with its brushes and inline graphics, so their type
+/// is named.
+#[test]
+fn a_vector_bevel_after_a_3d_effect_names_the_type_that_the_solid_leaves_out() {
+    for kind in ["path", "group", "inline graphic"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let id = if kind == "inline graphic" {
+            let label = type_in(&mut s, 0.0, 15.0, "Nonexistent Sans Probe");
+            let instance = s.execute("symbol.new", &json!({"name": "Graphic", "ids": [label]})).unwrap()["id"].clone();
+            s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+            let text = plain_type(&mut s, "H", 60.0);
+            s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Graphic"})).unwrap();
+            text
+        } else {
+            scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+            let path = brushed_rectangle(&mut s, "Words");
+            match kind {
+                "group" => NodeId(s.execute("object.group", &json!({"ids": [path.0]})).unwrap()["id"].as_u64().unwrap()),
+                _ => path,
+            }
+        };
+        for (effect, params, named) in [("threeD.extrude", json!({"depth": 20}), 0), ("stylize.vectorBevel", json!({}), 1)] {
+            s.edit("Add an effect", |d, _| {
+                let effect = vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true };
+                d.node_mut(id).unwrap().appearance.effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), named, "{kind}, {effect}: {warnings:?}");
         }
     }
 }

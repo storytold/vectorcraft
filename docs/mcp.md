@@ -1652,7 +1652,8 @@ match) and adds `diffPath` to the reply. As in a PNG export, linked images and p
 from their files rather than from the previews saved for them, the artboard's background color is drawn behind
 its art, the temporary layer of symbol or opacity mask editing is left out, and pure CMYK black is drawn as the
 `blackOutput` preference sets it. The reply's `warnings` are a
-PNG export's, in the same order: type on the artboard that doesn't fit its frame, an embedded image that
+PNG export's, in the same order: type on the artboard that doesn't fit its frame, type that runs over the artboard's edge (with the
+`warnTypeOverArtboardEdge` preference on), an embedded image that
 couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked
 file that can't be read (its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
 write root. The command does not change the document, and it is not available in the web app.
@@ -2788,7 +2789,10 @@ undo step; with Global Edit on, the other members keep their colors), `swatch.un
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
 its ink or a linked image shows its preview because its file has not been read, and a swatch while a stroke uses a
 brush whose art is painted with it, a hidden piece of a Shaper group has it, an effect's settings or a stored fold
-line role name it, or a used tint or gradient swatch links to it), `swatch.merge {names}` (the first is kept;
+line role name it, or a used tint or gradient swatch links to it), `swatch.makeGradient {names, name?}` (creates a
+linear gradient swatch with evenly spaced stops from two or more distinct, non-reserved solid-colour swatches in order
+— duplicates are dropped keeping first occurrence and `[None]`/`[Registration]` are rejected — preserving global/spot
+links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept;
 gradient stops linked to the others drop their process plates), `swatch.ungroup {name}`,
 `swatch.renameGroup {group, name}` (Color Group Options: renames the group alone in one undo step; the name is
 trimmed, and a name that is empty or that another color group or a swatch has is an error; the group's own
@@ -3747,7 +3751,9 @@ What a PDF holds comes in as editable art: soft masks become opacity masks (an a
 the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
 art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
-their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
+their stop opacity; one on a path stops where the shading doesn't extend (over the background color of a shading
+pattern) and at its box.
+Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
 available font without a glyph for some of its type is listed there as for editing data, and
@@ -11204,7 +11210,10 @@ characters' fill and stroke with the style's fills and strokes; off, the charact
 it (Alt-drag). `appearance.duplicateItem {index, to?}` / `{indices}` and `appearance.removeItem {index | indices}`
 act on several fills/strokes at once, and `appearance.showAllHidden` makes every hidden fill, stroke and effect
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
-(`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question.
+(`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question. OK of
+such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it when what the dialog read in its
+objects is no longer what the confirmed drawing has, and so is `ui.dialog.confirm` of Edit on the question (control
+protocol, Effect dialogs).
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
@@ -17510,7 +17519,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   a row with no art to select, or a Shift-click whose range holds only such rows, leaves them where the click before in the
   panel, or a Tab into the rows since, put them. See The Layers panel › Keys after a click.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
-  single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
+  single path, image, mesh or placed file, a live blend (its keys, #6618) or a repeat (its source art, #5054) (not type,
+  envelopes or symbol instances); off, it no longer does.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
   `includeClipGroups` param of `object.ungroup` (Object › Ungroup, Cmd/Ctrl+Shift+G), inverted. Ungroup acts only on the
   outermost selected objects: an object selected inside a selected group is not taken apart on its own. When Ungroup
@@ -19154,6 +19164,11 @@ images beyond that limit, and native samples beyond the allocation allowance use
 its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
 active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
 for `document.open` below.
+In Last Document State, a merged image with supported printing spot channels keeps its named plates as one
+image even with `layers: true`. If the file contains layers, Open and Place warn that they used the merged image.
+Selecting a layer comp uses its editable layers and warns if printing spot channels are left out.
+When Embed rereads a linked image from its saved preview, its reply can include `warnings` about content left out
+of the file, such as damaged spot channels.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
 Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.
@@ -22712,8 +22727,8 @@ that sets no other character attribute (no stroke, kerning, rotation, OpenType f
 Asian setting or language other than the default English: USA), whose paragraphs set nothing but their alignment
 and line breaking (no indents, spacing, tabs, bullets or numbers, Auto Leading, word or letter spacing, Standard
 composer, and no Mojikumi other than the default in type with Chinese, Japanese or Korean characters) and run left to right (set, or from their first strong
-character), and that has no inline graphics, ruby, System Layout, Optical Margin Alignment, effects, appearance of its
-own or opacity mask as a type layer; other type, area type and type on a path stay pixels. Without `maxEditability`, a
+character), and that has no inline graphics, ruby, System Layout, whole-point advances that Scale Text Attributes keeps
+at another width than 1 pt, Optical Margin Alignment, effects, appearance of its own or opacity mask as a type layer; other type, area type and type on a path stay pixels. Without `maxEditability`, a
 layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
 between them. Objects that blend with the art below them are layers of their own there too. A layer holding blending that
 PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one
@@ -22744,6 +22759,12 @@ flattened picture every PSD file carries: Bitmap, Grayscale, Duotone, Indexed, R
 and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
 A document with transparency keeps it. `file.place {path}` links the file like any image (`links.update` reads it
 again when it changes).
+
+An opaque 8-bit RGB, CMYK or grayscale PSD or PSB with supported printing spot channels keeps the named plates.
+The process base of an RGB file converts through its embedded RGB profile when usable. White pixels stay clear.
+For a CMYK file, the plates keep their ink amounts and source profile together. Place and Embed warn when the
+CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the
+document's CMYK space when no CMYK printer profile is selected.
 
 A Multichannel file, at 8 or 16 bits per channel, opens and places as an opaque RGB image: its spot channels printed
 over white in channel order, each in its color, over the ones before it as its
@@ -22810,7 +22831,7 @@ and each layer's settings for them from the `cmls` item of its `shmd` block, as 
 
 - `document.open` takes `layerComp` with its layers (`layers`, default true); `file.place` takes it with
   `layers: true`, and `file.place.info` takes it too. Without `layerComp`, the layers come in as the file stores
-  them.
+  them, unless Open or Place keeps a merged image to preserve its printing spot channels.
 - A comp can record visibility, position and appearance for each layer. Visibility shows or hides the layer.
   A layer's offset moves its pixels and mask from their stored positions. A group's offset moves only its mask.
   Each child uses its own offset, if recorded. Appearance sets opacity, fill opacity, blend mode and knockout.
@@ -22904,6 +22925,9 @@ imports one image, and Import Hidden Layers brings hidden layers in. `document.o
 adjustment layers, layers with a knockout option, and layers that hold transparent pixels in some blend modes with
 the layers below them. `document.open` applies only Invert, Threshold and Posterize adjustments, applies only
 shallow knockouts inside groups, and otherwise merges a layer by its blend mode alone, as the rules below say.
+
+When Last Document State carries supported printing spot channels, Open keeps the merged image and its plates.
+Selecting a layer comp uses editable layers and warns if printing spot channels are left out.
 
 The rest are VectorCraft's own rules:
 
@@ -23174,7 +23198,8 @@ not such a keyword. The Print dialog sends the keyword of the Size chosen when t
 Windows, the dialog lists the sizes the printer's driver gives, with a custom size at the size of the paper the printer's preferences
 choose. It keeps its own sizes when the driver does not answer within 10 seconds of being asked. While an earlier lookup of another
 printer is still running, the driver is asked up to 15 seconds later, and the 10 seconds start when that lookup ends, or 15 seconds
-after the driver was asked if that is sooner. A printer whose PPD is not on this machine (a driverless or
+after the driver was asked if that is sooner. On macOS, Size also lists the paper sizes saved under Manage Custom Sizes, by name, and the dialog sends the one chosen as CUPS's custom size (`Custom.144x216`, in points). With a PPD chosen that has page sizes, the dialog offers the PPD's sizes instead.
+A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
 socket and `IPP_PORT` sets a port other than 631, lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
@@ -23655,6 +23680,17 @@ PDF, EPS and SVG exports also say once when type that they draw has too much rub
 readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths and of the frames and paths
 of type, opacity masks and placed documents, also when an effect turns the art into an image. The symbols, patterns and
 brushes that a placed document draws from its own file count too.
+
+With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
+pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
+the type whose glyphs run over the edge of an artboard they are drawn on, where the part past the edge isn't drawn. The
+type is measured as drawn: its own effects applied (a 3D effect as its solid), where the group, envelope, blend or
+Repeat around it draws it, each run with its own stroke, and without its painted frame (of each copy) or the runs that
+paint nothing. A PDF with printer's marks measures against the bleed box, where it clips the art. WMF and CMX write the
+art past the edge too and give no such warning. Type wholly off every artboard, cut only by its own clipping path or an
+opacity mask that clips (each glyph against it), or cut away by a compound shape or Pathfinder effect, is left out of
+it. With the preference off, no type is
+measured.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"fit":"shrinkText","fitMinPercent":60}}}
@@ -26568,10 +26604,12 @@ parameters, keeping the ones not named, and `pointer_gesture` draws with it. Wha
 named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
 (headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
-no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
+no file, and an import opens no document). A filter or an exporter whose manifest asks for a heavy budget (`budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
-from a request. `plugin.run`
-runs it where it is called, so the call may take minutes; `notifications/cancelled` stops it.
+from a request. A heavy filter runs for minutes rather than a minute: `plugin.run`
+runs it where it is called, so the call may take minutes; `notifications/cancelled` stops it. A heavy exporter's
+export gets 100 G instructions plus 4,000 per byte, within the export's 300 s
+([plug-ins](plugins.md#heavy-exporters)).
 The preference `pluginInstructionBudget` (`normal`, the default, or `large`; `prefs.set` refuses any other value)
 sets the instructions every object filter run gets: Large gives a light filter 250 M instructions instead of 50 M,
 plus 4,000 per input byte either way, with its 60 s time budget unchanged; a heavy filter keeps its own budget with
@@ -30467,6 +30505,27 @@ that length.
 {"name":"run_command","arguments":{"command":"addon.units.convert","params":{"value":2.5,"unit":"in"}}}
 {"name":"run_command","arguments":{"command":"addon.units.selectionSize","params":{}}}
 ```
+
+## Action Studio
+
+The Action Studio panel records eligible journaled commands run on the active document (including direct `command.batch` runs, excluding PDF passwords, `text.editRange`, `object.setLiveShape`, `path.appendAnchor`, `path.curvature`, `path.curvatureEdit`, `path.split`, selection commands, `file.new`, `edit.undo`, `edit.redo`, `print.setup`, `file.print`, `paint.toggleActive`, and `*.options` / `*.objectOptions` / `*.settings`) into a per-document list of entries and groups. Recording starts paused unless the `actionStudioAutoRecord` preference (**Record on Start**) is enabled.
+
+- `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit` and `recordingPaused`.
+- `actionStudio.rename {id, name}` → `{id, name}`: rename an entry or group (trimmed, non-empty).
+- `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`: `history` protects from automatic history-limit eviction; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits.
+- `actionStudio.setPauseType {id, paused?}` → `{id, paused}`: pause or resume recording commands of an entry's command type. If multiple entries of the same command type are paused, every pause flag for that type must be cleared (or run `actionStudio.clearPauseTypes`) before recording resumes for that type.
+- `actionStudio.clearPauseTypes {}` → `{cleared: true}`: resume recording every command type.
+- `actionStudio.delete {id}` → `{deleted}`: delete an entry or group (refuses items protected by `full` lock).
+- `actionStudio.clear {}` → `{cleared: true}`: clear the list, keeping items protected by `full` lock.
+- `actionStudio.move {id, parent?, index}` → `{moved}`: reorder an entry or group (into a group with `parent`, or top level when omitted).
+- `actionStudio.group {id, target}` → `{group}`: drop entry `id` onto `target` to create or join a group.
+- `actionStudio.setCollapsed {id, collapsed?}` → `{id, collapsed}`: collapse or expand a group.
+- `actionStudio.play {id}`: replay the entry or group as one batch (one undo step, never recorded back into Action Studio; refused inside `command.batch`).
+- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations and SVG filter origins are converted to/from object-relative `originRel`, and explicit effect `ids`/`id` are stripped so playback targets the current selection).
+- `actionStudio.setRecording {paused?}` → `{recordingPaused}`: pause or resume recording.
+- `actionStudio.setLimit {limit}` → `{limit}`: set the history limit (`0..=100000`).
+- `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F9`, `F10`, `F11`, `F12`; default shortcuts `F1`..=`F8` are rejected).
+- `actionStudio.setParams {id, params}` → `{id}`: replace an entry's stored params in place (PDF passwords and `full`-locked entries are refused).
 
 ## Save location errors
 
