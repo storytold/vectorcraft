@@ -109,8 +109,8 @@ pub(super) fn max_kept_length() -> usize {
 }
 
 /// The step name an import of more than one page reports through
-/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`, before the visibility scan,
-/// before each remaining page, and after the last page.
+/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`. The last page is reported
+/// after all readings finish; a second reading holds the count one page short of completion.
 pub const PAGE_STEP: &str = "pdf page";
 
 thread_local! {
@@ -479,8 +479,7 @@ fn read_opened(
     loop {
         reading = match reading {
             Reading::Done(report) => return Ok(*report),
-            // The first reading has reported every page.
-            Reading::Again(fonts) => cancel::quiet(|| read_pages(bytes, opts, reader, original, Some(fonts)))?,
+            Reading::Again(fonts) => read_pages(bytes, opts, reader, original, Some(fonts))?,
         };
     }
 }
@@ -508,6 +507,9 @@ fn read_pages(
         *n = n.saturating_add(1);
     }
     let picked = crate::pages::picked(opts, original.pages().len())?;
+    let total = picked.len();
+    let offset = if fonts.is_some() { total.saturating_sub(1) } else { 0 };
+    report_page(offset, total)?;
     let mut ocgs = Ocgs::read(original);
     let route = opts.layers && !ocgs.list.is_empty();
     let (turned_on, all_on, notes) = reopen_with_groups_on(bytes, opts, reader, original, &picked, &mut ocgs, route)?;
@@ -561,7 +563,7 @@ fn read_pages(
     b.shared_pages = picked.len() > 1;
     b.fits_art = opts.crop == CropTo::Bounding;
     for (i, &number) in picked.iter().enumerate() {
-        report_page_start(i, picked.len())?;
+        report_page_start(if i == 0 { 0 } else { offset.max(i) }, total)?;
         let Some(page) = pages.get(number) else { continue };
         // The chosen box sits at (x, 0); the page draws round it.
         let (init, frame) = crate::pages::frame(page, opts.crop);
@@ -711,7 +713,13 @@ fn read_pages(
             }
         }
     }
-    report_page(picked.len(), picked.len())?;
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_PAGE_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    #[cfg(test)]
+    tests::ASSEMBLES_PAGES.set(true);
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
@@ -797,10 +805,12 @@ fn read_pages(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    let native = crate::editing::editing_in(pdf);
+    report_page(total, total)?;
     Ok(Reading::Done(Box::new(ImportReport {
         document: doc,
         warnings,
-        native: crate::editing::editing_in(pdf),
+        native,
         only_text,
         bounding_source,
         graphic_style_trim_transform,
@@ -878,7 +888,7 @@ fn reopen_with_groups_on(
     ocgs: &mut Ocgs,
     route: bool,
 ) -> Result<(Option<craft::pdf::syntax::Pdf>, bool, Vec<String>), PdfError> {
-    report_page(0, picked.len())?;
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     // An update can recover hidden layers when every visibility change can be routed to
     // a document layer. Keep the original configuration when reopening would change other art.
     let hide = route && ocgs.skips_any();
@@ -1051,6 +1061,9 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token after the pages are read, before their layers and text are assembled.
+        pub(super) static CANCEL_PAGE_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        pub(super) static ASSEMBLES_PAGES: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
@@ -1111,11 +1124,19 @@ mod tests {
         let result = cancel::scope(&token, None, || {
             import_on_deep_stack(|| {
                 let report = read(&bytes, &ImportOptions::default()).unwrap();
+                assert!(ASSEMBLES_PAGES.get());
                 token.cancel();
                 Ok(report)
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_PAGE_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
     }
 
     /// Type is measured on the import's own thread in the composite fonts lent where the import

@@ -11,7 +11,7 @@ use vectorcraft_doc::{Document, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{matra_font, source_sans_gid};
 
-use crate::tests::actual_text::{custom_pdf, stream};
+use crate::tests::actual_text::{custom_pdf_pages, stream};
 use crate::tests::live_text::{renamed, texts};
 use crate::*;
 
@@ -44,6 +44,10 @@ fn page(lines: &[&str]) -> Vec<u8> {
 
 /// A page with the same font and optional art after the text. Extra objects start at 10.
 fn page_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>) -> Vec<u8> {
+    pages_with_art(lines, art, resources, extra, 1)
+}
+
+fn pages_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>, pages: usize) -> Vec<u8> {
     let program = renamed(&matra_font().expect("the test font builds"), &[("Matratest", "Carrytest")]);
     let utf16 = |text: &str| text.encode_utf16().map(|unit| format!("{unit:04X}")).collect::<String>();
     let rows: Vec<String> = GLYPHS.iter().map(|&(letter, text)| format!("<{:04X}> <{}>", gid(letter), utf16(text))).collect();
@@ -66,7 +70,7 @@ fn page_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>
     let program = stream(&format!("/Length1 {}", program.len()), &program);
     let mut objects = vec![descendant.into_bytes(), descriptor.into(), program, stream("", map.as_bytes())];
     objects.extend(extra);
-    custom_pdf(&content, font, resources, &objects)
+    custom_pdf_pages(&content, font, resources, &objects, pages)
 }
 
 /// `bytes` opened with its text as type, and how many times its pages were read.
@@ -218,4 +222,69 @@ fn a_line_stays_outlines_when_shadings_take_more_than_half_the_budget() {
     assert_eq!(readings, 1);
     assert!(texts(&report.document).is_empty());
     assert_eq!(outlined(&report.document), 1);
+}
+
+/// Repeated forms share the page's scan allowance across readings.
+#[test]
+fn repeated_forms_leave_the_line_outlined_when_a_second_scan_exceeds_the_allowance() {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::import_scan::TEST_FORM_CONTENT_LIMIT.set(None);
+        }
+    }
+    crate::import_scan::TEST_FORM_CONTENT_LIMIT.set(Some(4096));
+    let _restore = Restore;
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>", &vec![b' '; 1024]);
+    let bytes = page_with_art(&["aa"], "/X Do /X Do /X Do", "/XObject << /X 10 0 R >>", vec![form]);
+    let before = form_content_of(&bytes);
+    let before_readings = imports_of(&bytes);
+    let report = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    let readings = imports_of(&bytes) - before_readings;
+    let used = form_content_of(&bytes) - before;
+    assert!(used > 4096 / 2 && used <= 4096, "{used} bytes");
+    assert_eq!(readings, 1);
+    assert!(texts(&report.document).is_empty());
+    assert_eq!(outlined(&report.document), 1);
+}
+
+/// Progress covers both readings and cancellation stops either one at its page boundary.
+#[test]
+fn progress_covers_both_readings_of_the_pages() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+
+    let bytes = pages_with_art(&["aa"], "", "", vec![], 3);
+    for stop in [None, Some(1), Some(4)] {
+        let token = CancelToken::new();
+        let seen = Rc::new(RefCell::new(vec![]));
+        let sink: ProgressSink = {
+            let (seen, token) = (seen.clone(), token.clone());
+            Rc::new(move |done, total, what| {
+                assert_eq!(what, PAGE_STEP);
+                seen.borrow_mut().push((done, total));
+                if Some(seen.borrow().len() - 1) == stop {
+                    token.cancel();
+                }
+            })
+        };
+        let before = imports_of(&bytes);
+        let opts = ImportOptions { text_as: TextAs::Text, ..Default::default() };
+        let result = cancel::scope(&token, Some(sink), || import_with_report(&bytes, &opts));
+        let seen = seen.borrow();
+        assert!(seen.iter().all(|&(_, total)| total == 3), "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0].0 * w[1].1 <= w[1].0 * w[0].1), "{seen:?}");
+        if let Some(stop) = stop {
+            assert_eq!(result.unwrap_err(), PdfError::Cancelled);
+            assert_eq!(seen.len(), stop + 1);
+            assert_eq!(seen.last(), Some(&(if stop < 3 { stop as u64 } else { 2 }, 3)));
+            assert_eq!(imports_of(&bytes) - before, if stop < 3 { 1 } else { 2 });
+        } else {
+            assert_eq!(result.unwrap().document.artboards.len(), 3);
+            assert_eq!(imports_of(&bytes) - before, 2);
+            assert_eq!(seen.last(), Some(&(3, 3)));
+            assert!(seen[..seen.len() - 1].iter().all(|&(done, total)| done < total));
+        }
+    }
 }

@@ -172,6 +172,7 @@ impl<'p> Builder<'p> {
             image_masks: HashSet::new(),
             stencil_masks: HashSet::new(),
             scan: Scan::default(),
+            scans_repeatable: true,
             tag_at: 0,
             paint_at: 0,
             aligned: true,
@@ -195,7 +196,8 @@ impl<'p> Builder<'p> {
 
     /// Whether repeating the work this reading spent fits within the import's budgets.
     pub(super) fn can_read_again(&self) -> bool {
-        self.function_budget.can_read_again()
+        self.scans_repeatable
+            && self.function_budget.can_read_again()
             && self.mapped_images.can_read_again()
             && self.transfers_left >= crate::import_transfer::MAX_READS.div_ceil(2)
             && self.clip_anchors_left >= MAX_CLIP_COPY_ANCHORS.div_ceil(2)
@@ -287,6 +289,7 @@ impl<'p> Builder<'p> {
     }
 
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
+        self.scans_repeatable &= scan.form_content <= crate::import_scan::form_content_limit() / 2;
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.open_groups = Default::default();
