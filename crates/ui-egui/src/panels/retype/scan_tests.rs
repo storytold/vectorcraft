@@ -38,6 +38,85 @@ fn exit_ends_the_mode_and_shows_the_favorites_listed() {
     assert!(panel.app().ui.retype.favorites_only);
 }
 
+/// A search can end at its limits with installed fonts it did not fully compare, with fonts found or without.
+#[test]
+fn installed_fonts_not_fully_compared_are_counted_until_a_complete_search() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 900.0));
+    let no_match = "No font matches the selected shapes.";
+    let (one, three) = ("1 installed font was not fully compared.", "3 installed fonts were not fully compared.");
+    let matched = json!([{
+        "areas": [[10, 10, 60, 40]],
+        "shapes": 2,
+        "members": [0, 1],
+        "fonts": [{"family": "Inter", "style": "Regular", "matched": 2}],
+    }]);
+    // After a search in Japanese no similar fonts are looked for, so the announcements are of this search alone.
+    let search = |panel: &mut Panel, groups: &Value, skipped: u64| {
+        let r = json!({"groups": groups, "shapes": 2, "truncated": false, "installed": {"read": 5, "skipped": skipped}});
+        super::found(&mut panel.app(), &json!({"script": "japanese"}), &r);
+        panel.frame();
+        list(&mut panel.app())["installedSkipped"].clone()
+    };
+
+    assert_eq!(search(&mut panel, &json!([]), 3), json!(3));
+    assert!(panel.shows(no_match) && panel.shows(three));
+    assert_eq!(panel.take_said(), ["No word picked", three], "assistive technology hears it when the search ends");
+    assert_eq!(search(&mut panel, &matched, 1), json!(1));
+    assert!(panel.shows(one) && !panel.shows(three) && !panel.shows(no_match));
+    assert_eq!(panel.take_said(), ["Word area 1 of 1, Inter Regular", one]);
+    // A complete search says nothing of it.
+    assert_eq!(search(&mut panel, &json!([]), 0), json!(0));
+    assert!(panel.shows(no_match) && !panel.shows(one) && !panel.shows(three));
+    assert_eq!(panel.take_said(), ["No word picked"]);
+
+    assert_eq!(search(&mut panel, &matched, 3), json!(3));
+    assert!(panel.shows(three));
+    assert_eq!(panel.app().run("retype.reset", json!({})).unwrap()["installedSkipped"], json!(0));
+    panel.frame();
+    assert!(!panel.shows(three), "a reset clears it with the list");
+}
+
+/// A marquee has a search of its own; a word picked after it lists what the search of the selection found.
+#[test]
+fn a_word_picked_after_a_marquee_has_the_count_of_the_first_search() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    select_words(&mut app);
+    let mut panel = Panel::new(app, show);
+    let search = |panel: &mut Panel, p: &Value, skipped: u64| {
+        let mut app = panel.app();
+        let mut r = app.session.execute("type.retypeScan", p).unwrap();
+        assert!(r["installed"]["skipped"].is_u64(), "{r}");
+        r["installed"]["skipped"] = json!(skipped);
+        super::found(&mut app, p, &r);
+        list(&mut app)["installedSkipped"].clone()
+    };
+    let pick = |panel: &mut Panel, at: [f64; 2]| {
+        let r = panel.app().run("retype.pick", json!({ "at": at })).unwrap();
+        panel.frame();
+        (r["installedSkipped"].clone(), panel.take_said())
+    };
+    let two = "2 installed fonts were not fully compared.";
+
+    assert_eq!(search(&mut panel, &json!({"count": 96, "installed": false}), 2), json!(2));
+    let words = state(&mut panel.app());
+    let marquee = json!({"count": 96, "installed": false, "area": [30, 60, 200, 120]});
+    assert_eq!(search(&mut panel, &marquee, 0), json!(0));
+    panel.frame();
+    panel.take_said();
+
+    let (skipped, said) = pick(&mut panel, middle(&words, 1, 0));
+    assert_eq!(skipped, json!(2));
+    assert_eq!(said.iter().filter(|text| *text == two).count(), 1, "{said:?}");
+    // Another word of the same search has the same count, which is not said again.
+    let (skipped, said) = pick(&mut panel, middle(&words, 0, 0));
+    assert_eq!(skipped, json!(2));
+    assert!(said.iter().any(|text| text.starts_with("Word area ")) && !said.iter().any(|text| text == two), "{said:?}");
+}
+
 #[test]
 fn the_mode_ends_when_its_words_or_its_tool_change() {
     type Change = (&'static str, fn(&mut VectorcraftApp));
