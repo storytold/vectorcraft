@@ -176,9 +176,11 @@
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
 //!   bent pieces as the drawn look, where the image draws with them as that look; the image itself
 //!   follows with its pixels, or as a placed file with its link.
-//!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
-//!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
-//!   lines. The styles are written in a non-printing block after the symbols
+//!   Type on the layers, or in a symbol's art outside its opacity masks, with fills, strokes or live
+//!   effects of its own, or linked to a graphic style, is written the same way: its outlines as the
+//!   drawn look, then its text object on `%_` lines. On a large canvas only type on the layers has
+//!   an art style, its strokes and effects at the canvas's scale. The styles are written in a
+//!   non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
@@ -239,7 +241,7 @@
 //! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
 //! as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
+//! that is on type in perspective, a graph, an envelope, an opacity mask or an instance written as its symbol's art, a thread with
 //! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
@@ -286,7 +288,7 @@
 //! large or too small, opacity masks on layers and opacity masks nested too deep, and, on
 //! objects written without an art style, live effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
-//! art style and brush on a large canvas, are left out; art past
+//! art style (but those of type on the layers) and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -544,12 +546,13 @@ fn export_held_inner(
     o.version.check_artboards(doc)?;
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
-    // The objects that may keep their effects in an art style, as they are before baking (not on
-    // a large canvas, whose scale the styles' strokes and effects would need; there only the styles
-    // of type's paints are written: swatch links, which hold no lengths, and patterns, whose
-    // matrices come from the document at the canvas's scale).
+    // The objects that may keep their effects in an art style, as they are before baking. On a large
+    // canvas only the type on the layers (`large_type`) does, at the canvas's scale, beside the
+    // styles of type's paints: swatch links, which hold no lengths, and patterns, whose matrices
+    // come from the document at that scale.
     let applied_groups = writer::applied_groups(doc);
     let mut styled = writer::styled_objects(doc);
+    let mut large_type = if scale == 1.0 { writer::StyledMap::new() } else { writer::styled_layer_type(doc) };
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
@@ -565,7 +568,7 @@ fn export_held_inner(
         let mask_images = if scale == 1.0 {
             bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
         } else {
-            BTreeMap::new()
+            bake_styled_masks(doc, std::iter::once(&mut large_type))
         };
         (mask_images, baked(doc))
     });
@@ -576,7 +579,7 @@ fn export_held_inner(
     let mut unbaked = Cow::Borrowed(doc);
     if let Some((_, copies)) = &apart {
         use read_symbols::Tree;
-        let on_layers = styled.values_mut().map(|n| (Tree::Layers, n));
+        let on_layers = styled.values_mut().chain(large_type.values_mut()).map(|n| (Tree::Layers, n));
         let in_symbols = symbol_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
         let in_patterns = pattern_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Pattern(name), n)));
         let kept = on_layers.chain(in_symbols).chain(in_patterns);
@@ -597,6 +600,11 @@ fn export_held_inner(
             unmark_design_copies(n);
         }
         crate::import::scale_document(&mut d, 1.0 / scale, true);
+        // The type's strokes and effects before baking, by the same scale as on the layers.
+        for n in large_type.values_mut() {
+            unmark_design_copies(n);
+            crate::import::scale_object(Arc::make_mut(n), 1.0 / scale);
+        }
         // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
         // are scaled here.
         for s in d.symbols.iter_mut() {
@@ -648,8 +656,12 @@ fn export_held_inner(
         w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
-    } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
-        w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+    } else {
+        // The type on the layers is among the objects in `styled`.
+        if styled.len() > large_type.len() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
+            w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+        }
+        w.styled = large_type;
     }
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
