@@ -1237,7 +1237,9 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
-                if moved && (own_paint || offset.is_none()) {
+                // Exports crop the members of a painted group one by one unless an image holds them all.
+                let crop_members = self.makes_image.is_some() && self.own && !self.in_effect;
+                if moved && (offset.is_none() || (own_paint && !crop_members)) {
                     match (hidden_clip, children.first()) {
                         (Some(c), _) => self.clip_fonts(c),
                         (None, Some(c)) if *clip => self.template_clip_fonts(c, false, None),

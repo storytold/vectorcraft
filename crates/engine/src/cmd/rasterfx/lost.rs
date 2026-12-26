@@ -182,6 +182,46 @@ mod tests {
     const TINY: Which = Which::Pixel { cmyk: false, filters: false };
 
     #[test]
+    fn painted_group_members_outside_the_exported_artboard_are_not_noted() {
+        for appearance in [Appearance::default_art(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut second = doc.artboards[0].clone();
+            second.id += 1;
+            second.rect = Rect::new(200.0, 0.0, 300.0, 100.0);
+            doc.artboards.push(second);
+            let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
+            let member = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            let mut missing = blurred_missing_image(&mut doc);
+            if let NodeKind::Image(image) = &mut missing.kind {
+                image.xf = Affine::translate((210.0, 10.0));
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member), Arc::new(missing)]);
+            group.appearance = appearance.into();
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            for whole_image in [false, true] {
+                if whole_image {
+                    doc.node_mut(id).unwrap().appearance.effects.push(radial());
+                }
+                for which in [TINY, Which::Pixel { cmyk: false, filters: true }, Which::All] {
+                    let lost = LostImages {
+                        any: true,
+                        which: Some(which),
+                        by_object: vec![(id, DecodeFailures::default())],
+                        staged_images: vec![],
+                    };
+                    for board in 0..2 {
+                        let mut warnings = vec![];
+                        lost.note_over(&doc, Some(&[doc.artboards[board].rect]), HiddenArtwork::Omitted, false, &mut warnings);
+                        let expected = if whole_image || board == 1 { vec![UNDECODED] } else { vec![] };
+                        assert_eq!(warnings, expected, "board {board}, whole image: {whole_image}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_image_under_a_raster_effect_in_an_omitted_mask_is_not_noted() {
         let mut doc = Document::new(100.0, 100.0);
         let masked = masked_rectangle(&mut doc);
