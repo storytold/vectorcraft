@@ -1115,18 +1115,17 @@ impl<'a> Reader<'a> {
                 None
             }
             Some(ap) if is_reshaped_image(object, &ap) || is_warped_path(object, &ap) => {
-                let image = matches!(object.kind, NodeKind::Image(_));
-                let moved = ap.effects.iter().any(|e| e.id == "distort.transform");
-                let whole = !image || (!(moved && self.alpha_masked.contains(&object.id)) && crate::import::ai::image_look::can_compare(&ap, look));
-                let alike = whole && self.envelope_checks > 0 && {
+                let bare = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
+                let alike = bare.filter(|_| self.envelope_checks > 0).is_some_and(|bare| {
                     self.envelope_checks -= 1;
-                    let bare = if image { crate::import::ai::image_look::without_raster_effects(object, &ap) } else { without_mask(object, &ap) };
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
                     let shown = !hidden && !in_mask && object.visible && look.visible;
                     let on: &[Rect] = if shown { &pages } else { &[] };
-                    look_alike(&bare, &bare.appearance, look, None, ids, states, hidden, layer, &shared, on, &mut self.envelope_spent)
-                };
+                    within_shares(object, &mut self.envelope_spent, |spent| {
+                        look_alike(&bare, &bare.appearance, look, None, ids, states, hidden, layer, &shared, on, spent)
+                    })
+                });
                 alike.then_some(ap)
             }
             Some(ap) if centered || aligns_dashes(&ap) || (makes_copies(object, &ap) && put_back.is_none()) => {
@@ -1946,6 +1945,31 @@ fn without_mask(object: &Node, appearance: &Appearance) -> Node {
         n.extras_mut().mask = None;
     }
     n
+}
+
+/// What of `object`, a [reshaped image](is_reshaped_image) or a [warped path](is_warped_path) with
+/// `appearance`, is compared with `look`, its drawn look: it without what the look doesn't hold. `None`
+/// for an image that keeps its look, as one whose own alpha channel became its opacity mask
+/// (`alpha_masked`) does with Transforms.
+fn compared_art(object: &Node, appearance: &Appearance, look: &Node, alpha_masked: bool) -> Option<Node> {
+    use crate::import::ai::image_look;
+    if !matches!(object.kind, NodeKind::Image(_)) {
+        return Some(without_mask(object, appearance));
+    }
+    let moved = appearance.effects.iter().any(|e| e.id == "distort.transform");
+    let whole = !(moved && alpha_masked) && image_look::can_compare(appearance, look);
+    whole.then(|| image_look::without_raster_effects(object, appearance))
+}
+
+/// `compare`, given the shares of the pages that `object`, compared with its drawn look, may use: what
+/// `spent` leaves, and for a path or compound path its own shares too
+/// ([`crate::import::ai::envelope::Spent::for_path`]).
+fn within_shares(
+    object: &Node,
+    spent: &mut crate::import::ai::envelope::Spent,
+    compare: impl FnOnce(&mut crate::import::ai::envelope::Spent) -> bool,
+) -> bool {
+    if matches!(object.kind, NodeKind::Image(_)) { compare(spent) } else { spent.for_path(compare) }
 }
 
 /// Can VectorCraft draw `object` with `appearance`, whatever the widths of its strokes are, a little apart

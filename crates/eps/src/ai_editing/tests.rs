@@ -18933,15 +18933,21 @@ fn a_path_with_a_warp_on_each_row_takes_one_check() {
 }
 
 /// Paths written as their drawn look wherever they draw (for a gradient that their Warp moves, for a
-/// freeform gradient, in art cut to a clipping object that isn't a path, or as clipping paths), however
-/// many there are, take no check from type with a Warp.
+/// freeform gradient, for a fill or a stroke that overprints, in art cut to a clipping object that isn't a
+/// path, or as clipping paths), however many there are, take no check from type with a Warp.
 #[test]
 fn warped_paths_never_written_live_leave_the_checks_to_type() {
+    let overprinting = |i: AppearanceItem| match i {
+        AppearanceItem::Fill(f) => with_effect(AppearanceItem::Fill(FillLayer { overprint: true, ..f }), arc()),
+        AppearanceItem::Stroke(s) => with_effect(AppearanceItem::Stroke(StrokeLayer { overprint: true, ..s }), arc()),
+    };
     let bent_stroke = || with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc());
     let freeform = || graded_fill(Gradient { kind: GradientKind::Freeform, ..sunset() });
     let cases = [
         ("a gradient that the Warp moves", false, vec![with_effect(graded_fill(sunset()), arc())]),
         ("a freeform gradient under a stroke with a Warp", false, vec![freeform(), bent_stroke()]),
+        ("an overprinting fill", false, vec![overprinting(AppearanceItem::Fill(FillLayer::new(solid(SKY))))]),
+        ("an overprinting stroke", false, vec![overprinting(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)))]),
         ("cut to a group", true, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())]),
         ("clipping paths", false, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())]),
     ];

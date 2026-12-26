@@ -970,18 +970,26 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
 /// ([`super::Structure::restyled`]).
 const TYPE_SHARES: (f64, f64) = (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
 
+/// The shares of a page that the paths and compound paths under a Warp always have together, as
+/// [`TYPE_SHARES`] are the type's: an eighth of what the page check allows. A save can't tell how much
+/// of the page the objects before a path spent, so it counts on no more than this beside them
+/// ([`WarpedTypeSave::new`]).
+const PATH_SHARES: (f64, f64) = (MAX_DIFFERENCE / 8.0, MAX_SOLID_DIFFERENCE / 8.0);
+
 /// The differences from their drawn art that the live envelopes, the warped type and, in opacity masks,
 /// the type with dashes aligned to corners and the objects checked against their drawn looks
 /// ([`WarpedType::masked`]) of one import may add up to on each page the art may be
 /// compared with, as shares of that page drawn as the page check draws it: half of what that check
-/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to three quarters where the shares kept
-/// for warped type are taken ([`TYPE_SHARES`]), so they never make the file open from its PDF part
-/// instead. Each page has its own share.
+/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to seven eighths where the shares kept
+/// for warped type and warped paths are taken ([`TYPE_SHARES`], [`PATH_SHARES`]), so they never make the
+/// file open from its PDF part instead. Each page has its own share.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Spent {
     /// Each page with the shares of it spent so far: of pixels that differ at all, and of those
     /// whose neighbors all differ too.
     pub(super) pages: Vec<(Rect, f64, f64)>,
+    /// What the paths under a Warp spent of those shares ([`Self::for_path`]).
+    pub(super) paths: Vec<(Rect, f64, f64)>,
     /// How many comparisons with pages have been made ([`MAX_PAGE_COMPARISONS`]).
     pub(super) compared: usize,
 }
@@ -998,6 +1006,32 @@ impl Spent {
             Some(spent) => *spent = (page, any, solid),
             None => self.pages.push((page, any, solid)),
         }
+    }
+
+    /// Does `compare` find that a path or compound path under a Warp draws as its drawn look, with what
+    /// is left of each page or, where that is more, of the paths' own [`PATH_SHARES`] of it? `compare`
+    /// is given the shares to add to, as [`warped_alike`] takes them.
+    pub(super) fn for_path(&mut self, compare: impl FnOnce(&mut Self) -> bool) -> bool {
+        let mut own = Self { pages: std::mem::take(&mut self.paths), ..Self::default() };
+        let mut beside = self.clone();
+        for (page, any, solid) in &mut beside.pages {
+            let (own_any, own_solid) = own.on(*page);
+            *any = any.min(MAX_DIFFERENCE / 2.0 - (PATH_SHARES.0 - own_any).max(0.0));
+            *solid = solid.min(MAX_SOLID_DIFFERENCE / 2.0 - (PATH_SHARES.1 - own_solid).max(0.0));
+        }
+        let before = beside.clone();
+        let alike = compare(&mut beside);
+        self.compared = beside.compared;
+        if alike {
+            for &(page, any, solid) in &beside.pages {
+                let (was, own_was, all_was) = (before.on(page), own.on(page), self.on(page));
+                let (any, solid) = (any - was.0, solid - was.1);
+                own.set(page, own_was.0 + any, own_was.1 + solid);
+                self.set(page, all_was.0 + any, all_was.1 + solid);
+            }
+        }
+        self.paths = own.pages;
+        alike
     }
 
     /// Leave type under a Warp at least [`TYPE_SHARES`] of every page.
@@ -1037,6 +1071,11 @@ pub struct WarpedTypeSave {
     brushes: Brushes,
 }
 
+/// What the paths of a save had of the pages before one was written ([`WarpedTypeSave::path_written`]);
+/// `None` when that path took nothing.
+#[derive(Debug)]
+pub struct PathShares(Option<Spent>);
+
 impl WarpedTypeSave {
     /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
     /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it
@@ -1044,7 +1083,8 @@ impl WarpedTypeSave {
     /// Warp. For each of both, a check and a comparison with every page it is on are kept from the
     /// type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
     /// [`WarpedType::settle_with`]. The paths have half of what the comparisons may differ by on a
-    /// page, or half of that on one that one of `others` is on, and the comparisons `others` leave.
+    /// page, or [`PATH_SHARES`] of one that one of `others` is on, whatever those differ by, and the
+    /// comparisons `others` leave.
     pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
         let mut pages: Vec<Rect> = vec![];
         for page in boxes {
@@ -1067,8 +1107,8 @@ impl WarpedTypeSave {
             own.compared = own.compared.saturating_add(before);
             if warped > 0 {
                 // A path draws alike while the page's share stays at half of the limit.
-                let kept = if before > 0 { 3.0 / 8.0 } else { 1.0 / 4.0 };
-                own.set(page, MAX_DIFFERENCE * kept, MAX_SOLID_DIFFERENCE * kept);
+                let shares = if before > 0 { PATH_SHARES } else { (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0) };
+                own.set(page, MAX_DIFFERENCE / 2.0 - shares.0, MAX_SOLID_DIFFERENCE / 2.0 - shares.1);
             }
         }
         spent.keep_type_shares();
@@ -1083,9 +1123,18 @@ impl WarpedTypeSave {
         }
     }
 
-    /// The path last compared was written live.
-    pub fn path_written(&mut self) {
-        if let Some(spent) = self.tried_path.take() {
+    /// The path last compared is written live, with the objects of its opacity mask next. What the paths
+    /// had before it is for [`Self::path_taken_back`].
+    pub fn path_written(&mut self) -> PathShares {
+        let before = self.tried_path.take().map(|spent| std::mem::replace(&mut self.paths, spent));
+        PathShares(before)
+    }
+
+    /// The path that [`Self::path_written`] gave `before` for isn't in the file after all, nor is its
+    /// opacity mask: the paths after it have what it and the paths in the mask took. The comparisons
+    /// made still count against [`MAX_PAGE_COMPARISONS`].
+    pub fn path_taken_back(&mut self, before: PathShares) {
+        if let Some(spent) = before.0 {
             self.paths = spent;
         }
     }
@@ -2583,6 +2632,46 @@ mod tests {
         let off = Rect::new(500.0, 500.0, 600.0, 600.0);
         assert!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[off], &mut spent));
         assert_eq!(spent.compared, MAX_PAGE_COMPARISONS);
+    }
+
+    /// A path that a save writes live beside an envelope, whatever the envelope differs by, opens live
+    /// after objects that spent nearly all of what the comparisons may differ by on the page, or all of
+    /// it. An image or envelope doesn't, and the paths together have no more than their share.
+    #[test]
+    fn warped_paths_have_a_share_of_the_page_that_the_objects_before_them_leave() {
+        let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let doc = Document::new(200.0, 100.0);
+        let live = square_node(1, Some(1.0));
+        let drawn = |up: f64| {
+            let shape = kurbo::Shape::to_path(&Rect::new(10.0, 10.0 + up, 50.0, 50.0 + up), 0.1);
+            let kind = NodeKind::Path { path: PathData::from_bezpath(&shape), rule: Default::default(), live: None, clipping: false, guide: false };
+            Node { kind, ..square_node(2, Some(1.0)) }
+        };
+        // The look is drawn a little lower, so far that a save writes one such path and not a second.
+        let saves_one = |look: &Node| {
+            let mut save = WarpedTypeSave::new([page], &[None], &[None]);
+            save.path_opens_live(&doc, &live, look, true) && {
+                save.path_written();
+                !save.path_opens_live(&doc, &live, look, true)
+            }
+        };
+        let look = (1..60).map(|i| drawn(f64::from(i) * 0.05)).find(saves_one).expect("a look that takes most of the share");
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
+        let alike = |spent: &mut Spent| warped_alike(&live, &look, None, NodeId(999), &shared, &[page], spent);
+        for share in [0.48, 0.5] {
+            let mut spent = Spent { pages: vec![(page, MAX_DIFFERENCE * share, MAX_SOLID_DIFFERENCE * share)], ..Default::default() };
+            assert!(!alike(&mut spent), "{share}: an envelope has no room");
+            assert!(spent.for_path(alike), "{share}: a path has its own");
+            assert_eq!(spent.compared, 2, "{share}");
+            assert!(spent.on(page).0 > MAX_DIFFERENCE * share, "{share}: {spent:?}");
+            let after = spent.pages.clone();
+            assert!(!spent.for_path(alike), "{share}: a second path is past the paths' share");
+            assert_eq!(spent.pages, after, "{share}");
+            assert!(spent.on(page).0 <= MAX_DIFFERENCE * 0.625 + 1e-9, "{share}: {spent:?}");
+        }
+        // With the page to themselves, paths have all of what the comparisons may differ by.
+        let mut spent = Spent::default();
+        assert!(spent.for_path(alike) && spent.for_path(alike));
     }
 
     /// "AVA" at 40 points, at (10, 60).

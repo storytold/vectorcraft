@@ -16541,8 +16541,11 @@ fn a_save_keeps_the_checks_of_warped_paths_from_type() {
     let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
     assert!(save.path_opens_live(&doc, &path, &look, true));
     assert!(save.path_opens_live(&doc, &path, &look, true));
-    save.path_written();
+    let before = save.path_written();
     assert!(!save.path_opens_live(&doc, &path, &look, true));
+    // The path isn't in the file after all: the next one has its room.
+    save.path_taken_back(before);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
     // The comparisons of envelopes on eight pages away from the path's ten count too: 2,040 of them
     // leave too few, 2,032 leave enough.
     let away = || (0..8).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));

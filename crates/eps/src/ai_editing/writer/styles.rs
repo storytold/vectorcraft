@@ -1978,7 +1978,7 @@ impl Writer<'_> {
     /// for one file ([`crate::import::WarpedTypeSave`], [`Writer::checks_left`]); a Warp that doesn't
     /// show isn't compared.
     fn path_reads(&mut self, n: &Node, orig: &Node) -> bool {
-        if !warped_path(orig) || !gradient_stays(n, orig) {
+        if !warped_path(orig) || !self.rows_written(orig) || !gradient_stays(n, orig) {
             return false;
         }
         if !compared_path(orig) {
@@ -1994,6 +1994,16 @@ impl Writer<'_> {
         let live = save.path_opens_live(doc, orig, n, shown);
         self.warped_type = Some(save);
         live
+    }
+
+    /// Can an art style hold the fills and strokes that paint of `n`, a [`warped_path`], shown or hidden:
+    /// has none of them an overprint, dashes that the data can't hold or a width profile that its version
+    /// is older than ([`Self::fill_filter`], [`Self::stroke_filter`])?
+    fn rows_written(&self, n: &Node) -> bool {
+        n.appearance.items.iter().filter(|i| !i.paint().is_none()).all(|i| match i {
+            AppearanceItem::Fill(f) => !f.overprint,
+            AppearanceItem::Stroke(s) => !s.overprint && ai_ops::dash_fits(s) && (s.profile.is_none() || self.version.holds(15)),
+        })
     }
 
     /// Find what the comparisons of the file's paths with a Warp may use ([`Self::warped_type_save`])
@@ -2060,10 +2070,12 @@ impl Writer<'_> {
         let as_tile = |name: &str| self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Tile);
         let kept = self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && as_tile(name));
         let definitions = self.symbol_styled.values().chain(kept.map(|(_, objects)| objects)).flat_map(HashMap::values);
-        // A path whose gradient a Warp moves is written as its drawn look and takes no check.
+        // A path whose gradient a Warp moves, or with a fill or stroke that no style holds, is written as
+        // its drawn look and takes no check.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
                 && warped_path(n)
+                && self.rows_written(n)
                 && (!super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
                     || vectorcraft_effects::bake_type_appearance(None, n).is_none_or(|look| gradient_stays(&look, n)))
         };
@@ -2276,13 +2288,14 @@ impl Writer<'_> {
             // A path's check is taken before the objects with a Warp in its opacity mask take theirs.
             let check = usize::from(compared_path(orig));
             self.checks_left = self.checks_left.saturating_sub(check);
-            if let Some(save) = self.warped_type.as_mut().filter(|_| check > 0) {
-                save.path_written();
-            }
+            let shares = self.warped_type.as_mut().filter(|_| check > 0).map(crate::import::WarpedTypeSave::path_written);
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
             let styling = self.styled_object(&look, orig, &name, None, copies_left);
             if styling != Styling::Written {
                 self.checks_left += check;
+                if let (Some(save), Some(shares)) = (self.warped_type.as_mut(), shares) {
+                    save.path_taken_back(shares);
+                }
                 self.style_taken_back(mark, &told);
             }
             if styling == Styling::Cut {
@@ -3560,6 +3573,47 @@ mod tests {
         w.checks_left = 1;
         assert!(w.object_style(&at(220.0), &orig).is_none());
         assert_eq!(w.checks_left, 1);
+    }
+
+    /// A path with a Warp that the object limit leaves out gives back what it took of the page: the
+    /// path after it, which draws as far from its look, is still written live.
+    #[test]
+    fn a_warped_path_without_room_gives_its_share_of_the_page_back() {
+        let doc = Document::new(200.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+        // A square, with `more` small ones in it that draw nothing else, moved down by `down`.
+        let path = |id: u64, more: usize, down: f64| {
+            let mut outline = Rect::new(20.0, 20.0 + down, 60.0, 60.0 + down).to_path(0.1);
+            for _ in 0..more {
+                outline.extend(Rect::new(35.0, 35.0 + down, 45.0, 45.0 + down).to_path(0.1));
+            }
+            let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            ap.effects.push(vectorcraft_effects::new_effect("warp.arc", &serde_json::json!({"bend": 20.0})).unwrap());
+            Node::path(NodeId(id), craft_geom::PathData::from_bezpath(&outline), ap)
+        };
+        let drawn = |id: u64, more: usize, down: f64| {
+            let mut look = vectorcraft_effects::bake_appearance(None, &path(id, more, down)).unwrap();
+            look.id = NodeId(id);
+            look
+        };
+        let save = || crate::import::WarpedTypeSave::new([page], &[None], &[None]);
+        // The look is drawn a little lower, so far that one such path is written and not a second.
+        let takes_most = |down: &f64| {
+            let (orig, look, mut save) = (path(8, 0, 0.0), drawn(8, 0, *down), save());
+            save.path_opens_live(&doc, &orig, &look, true) && {
+                save.path_written();
+                !save.path_opens_live(&doc, &orig, &look, true)
+            }
+        };
+        let down = (1..60).map(|i| f64::from(i) * 0.05).find(takes_most).expect("a look that takes most of the share");
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        w.warped_type = Some(save());
+        w.max_objects = 8;
+        assert!(w.with_style(&drawn(7, 20, down), &path(7, 20, 0.0)), "left out");
+        assert_eq!((w.styles.used(), w.warnings.len()), (0, 1), "{:?}", w.warnings);
+        assert!(w.with_style(&drawn(8, 0, down), &path(8, 0, 0.0)), "{:?}", w.warnings);
+        assert_eq!((w.styles.used(), w.warnings.len()), (1, 1), "{:?}", w.warnings);
+        assert!(!w.warnings.iter().any(|s| s == WARPED_PATHS), "{:?}", w.warnings);
     }
 
     /// Art taken out gives back the image data counted for the images with Transforms in it, except
