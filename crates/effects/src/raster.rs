@@ -631,7 +631,7 @@ pub fn has_raster_effects(n: &Node) -> bool {
 /// white or an SVG filter that can create pixels ([`effects_paint_without_input`]). The outline
 /// of the object is taken to have an area.
 pub fn paints_without_input(effects: &[Effect]) -> bool {
-    paints_without_input_with(effects, true, can_create_pixels)
+    paints_without_input_with(effects, true, true, can_create_pixels)
 }
 
 /// Do the effects of `item` itself, whether it is visible or not, leave pixels where its paint gives
@@ -639,7 +639,7 @@ pub fn paints_without_input(effects: &[Effect]) -> bool {
 /// Clipping Mask to clip to.
 pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
-    paints_without_input_with(item.effects(), !weightless, can_create_pixels)
+    paints_without_input_with(item.effects(), !weightless, item.can_place_image(), can_create_pixels)
 }
 
 /// Do the opacity and blend mode of `item` act on its paint alone, under pixels that its effects
@@ -648,16 +648,17 @@ pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
 pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
     let reads = |e: &Effect| (weightless || e.id == crate::RASTERIZE) && can_create_pixels(e);
-    paints_without_input_with(item.effects(), !weightless, reads)
+    paints_without_input_with(item.effects(), !weightless, item.can_place_image(), reads)
 }
 
 /// [`effects_paint_without_input`] where a Transform effect places the image of the effects before it
 /// as [`rasterize_stage`] and [`placed_image_end`] read the list: only Transform effects after the
-/// last visible effect that is neither a raster effect nor a Transform effect do.
-fn paints_without_input_with(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
+/// last visible effect that is neither a raster effect nor a Transform effect do, and none without
+/// `places` ([`AppearanceItem::can_place_image`]).
+fn paints_without_input_with(effects: &[Effect], area: bool, places: bool, reads: impl Fn(&Effect) -> bool) -> bool {
     let start = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id) && e.id != "distort.transform").map_or(0, |i| i + 1);
     let rest = effects[start..].as_ptr_range();
-    effects_paint_without_input(effects, area, reads, |e| rest.contains(&std::ptr::from_ref(e)) && may_place_image(e))
+    effects_paint_without_input(effects, area, reads, |e| places && rest.contains(&std::ptr::from_ref(e)) && may_place_image(e))
 }
 
 /// Whether a Transform effect can place an image when the object's id is unknown. With Random on,

@@ -89,7 +89,18 @@ impl AppearanceItem {
     /// The effect evaluator validates the filter XML and checks the actual movement and copies.
     pub fn paints_without_input(&self) -> bool {
         let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        self.visible() && !self.paint().is_none() && effects_leave_pixels(self.effects(), !weightless)
+        if !self.visible() || self.paint().is_none() {
+            return false;
+        }
+        let places = self.can_place_image();
+        effects_paint_without_input(self.effects(), !weightless, may_create_pixels, |e| places && moves_objects(e))
+    }
+    /// Whether a Transform effect of this fill or stroke can place the image of a Rasterize effect
+    /// before it. It cannot on a stroke with a visible Feather, Inner Glow or Rasterize with Create
+    /// Clipping Mask, which cut to the outline of what the stroke paints.
+    pub fn can_place_image(&self) -> bool {
+        let cuts = |e: &Effect| e.clips_to_outline() || (e.visible && matches!(e.id.as_str(), "stylize.feather" | "stylize.innerGlow"));
+        self.is_fill() || !self.effects().iter().any(cuts)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -110,7 +121,12 @@ impl AppearanceItem {
 /// SVG filter by its tags ([`may_create_pixels`]), and a Transform effect with Transform Objects on
 /// as one that places the image.
 pub(crate) fn effects_leave_pixels(effects: &[Effect], area: bool) -> bool {
-    effects_paint_without_input(effects, area, may_create_pixels, |e| crate::random_transform::flag(&e.params, "objects", true))
+    effects_paint_without_input(effects, area, may_create_pixels, moves_objects)
+}
+
+/// Whether Transform effect `e` has Transform Objects on.
+fn moves_objects(e: &Effect) -> bool {
+    crate::random_transform::flag(&e.params, "objects", true)
 }
 
 /// The elements of an SVG filter that only work on what they read: clear input stays clear.

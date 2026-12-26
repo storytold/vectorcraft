@@ -330,6 +330,34 @@ fn the_object_shadow_pass_omits_plain_paint_below_the_characters() {
     assert_eq!(red, 0, "ordinary paint is absent from the shadow pass");
 }
 
+/// Shadows alone hold that of a stroke of no weight below the characters whose Rasterize on white
+/// draws, and not those of the fills over it. A clear Rasterize draws nothing to cast one, so the
+/// shadow of the fill over it is the lowest.
+#[test]
+fn the_object_shadow_pass_holds_the_shadow_of_a_white_image_on_a_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    // The blue pixels that the shadow of the stroke, at the right, and that of the fill, below, leave.
+    let shadows = |background: &str, fill: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless_stroke(background);
+        row.effects_mut().push(shadow(20.0, 0.0));
+        let mut n = type_with(&mut d, TextKind::Point, Some(row), true);
+        n.appearance.items.push(red_fill(fill));
+        n.appearance.set_contents_at(2);
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let opts = RenderOptions { shadows_only: true, background: Some([255; 4]), ..Default::default() };
+        let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+        let (over, under) = img.pixels.split_at(img.pixels.len() / 2);
+        [over, under].map(|half| half.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(80) && p[2] > p[1].saturating_add(80)).count())
+    };
+    let [plain, white, clear] = with_fonts_unchanged(|| {
+        [shadows("white", vec![]), shadows("white", vec![shadow(0.0, 80.0)]), shadows("transparent", vec![shadow(0.0, 80.0)])]
+    });
+    assert!(plain[0] > 100, "the shadow of the white image paints: {plain:?}");
+    assert_eq!(white, plain, "the shadow of the fill over it is left out");
+    assert!(clear[0] == 0 && clear[1] > 100, "the shadow of the fill alone: {clear:?}");
+}
+
 /// The view holds the shadow and leaves the characters past its left edge.
 #[test]
 fn a_shadow_on_types_own_fill_is_drawn_when_only_it_is_in_view() {

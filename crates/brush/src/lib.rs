@@ -2197,9 +2197,11 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     // Visibility belongs to the replacement so showing it later also shows the editable base.
     base.visible = true;
     // Hidden paint still belongs to the editable base, even though it does not affect paint order.
+    // So does a stroke of no weight whose effects draw, such as a Rasterize on white.
+    let draws = |s: &StrokeLayer| s.width > 0.0 || AppearanceItem::Stroke(StrokeLayer { visible: true, ..s.clone() }).paints_without_input();
     let has_paint = base.appearance.items.iter().any(|i| match i {
         AppearanceItem::Fill(f) => !f.paint.is_none(),
-        AppearanceItem::Stroke(s) => !s.paint.is_none() && s.width > 0.0,
+        AppearanceItem::Stroke(s) => !s.paint.is_none() && draws(s),
     });
     if has_paint {
         base.id = NodeId(0);

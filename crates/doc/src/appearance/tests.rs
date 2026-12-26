@@ -199,6 +199,30 @@ fn rasterize_effects_after_a_transform_count_apart() {
     assert!(!fill.paints_without_input());
 }
 
+/// Feather and Inner Glow on a stroke cut to what it paints, so a Transform effect there places no
+/// image and all the Rasterize effects share one limit. On a fill, or hidden, they do not.
+#[test]
+fn rasterize_effects_of_a_stroke_cut_to_its_paint_share_one_limit() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for id in ["stylize.feather", "stylize.innerGlow"] {
+        let mut effects = vec![
+            effect("rasterize", serde_json::json!({"background": "white"})),
+            effect("distort.transform", serde_json::json!({"moveH": 10})),
+            effect(id, serde_json::json!({})),
+        ];
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), MAX_RASTERIZE));
+        let black = || Paint::solid(Color::BLACK);
+        let fill = AppearanceItem::Fill(FillLayer { effects: effects.clone(), ..FillLayer::new(black()) });
+        assert!(fill.paints_without_input(), "{id} on a fill");
+        for width in [0.0, 2.0] {
+            let mut stroke = AppearanceItem::Stroke(StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(black(), width) });
+            assert!(!stroke.paints_without_input(), "{id} on a {width} pt stroke");
+            stroke.effects_mut()[2].visible = false;
+            assert!(stroke.paints_without_input(), "{id}, hidden, on a {width} pt stroke");
+        }
+    }
+}
+
 #[test]
 fn set_creates_missing() {
     let mut a = Appearance::default();

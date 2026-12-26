@@ -413,12 +413,16 @@ fn a_white_rasterize_on_a_stroke_of_no_weight_of_a_container_is_written_to_pdf()
         add(&mut d, n);
 
         let red = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60).count();
-        let canvas = render(&d);
-        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
-        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
-        assert_eq!(red(&canvas), 0, "{holder}: the white image covers the art");
-        assert_eq!(red(&written), 0, "{holder}: the image is written over the art");
-        assert!(mean_diff(&canvas, &written) < 0.02, "{holder}");
+        // On transparency, a file without the image has no white pixels.
+        let clear = |d: &Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, false);
+        let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p.iter().all(|v| *v > 240)).count();
+        let pdf = vectorcraft_pdf::import(&crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap()).unwrap();
+        for (what, d) in [("the canvas", &d), ("the file", &pdf)] {
+            let img = clear(d);
+            assert_eq!(red(&img), 0, "{holder}, {what}: the white image covers the art");
+            assert!(white(&img) > 9000, "{holder}, {what}: {} opaque white pixels", white(&img));
+        }
+        assert!(mean_diff(&render(&d), &render(&pdf)) < 0.02, "{holder}");
     }
 }
 
