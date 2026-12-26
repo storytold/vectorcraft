@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock, Weak};
 use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
-use crate::symbols::SymbolNames;
+use crate::symbols::{SharedArt, SymbolNames};
 use crate::{Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
@@ -146,7 +146,7 @@ impl Document {
     /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
     /// and measurements across text objects.
     pub fn inline_bounds(&self) -> InlineBounds<'_> {
-        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default() }
+        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default(), shared: RefCell::default() }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
@@ -280,6 +280,8 @@ pub struct InlineBounds<'a> {
     doc: &'a Document,
     cycles: OnceCell<Cycles>,
     measured: Measured,
+    /// What [`Self::measure_within`] has measured of the art that the inline graphics show.
+    shared: RefCell<SharedArt>,
 }
 
 impl InlineBounds<'_> {
@@ -292,6 +294,34 @@ impl InlineBounds<'_> {
             // Give each name the same placement budget as a standalone bounds query.
             self.doc.symbol_art_bounds_in(name, &self.doc.symbol_boxes().with_names(names))
         })
+    }
+
+    /// Measures the inline graphics of `t` that [`Self::resolve`] has yet to measure, copying at most
+    /// `room` objects of symbol art to do it. Returns how many objects that took, with those read to
+    /// find how deep symbols nest, or `None` when it takes more. The bounds that needed more are
+    /// not kept. The art that several graphics show is read, measured and counted once, except art
+    /// that holds instances of symbols with 9-slice guides. The check for symbols that show
+    /// themselves, which is made once while the symbols stay as they are and reads all of them, is
+    /// not counted.
+    pub fn measure_within(&self, t: &TextObject, room: u64) -> Option<u64> {
+        let mut spent = 0;
+        for name in t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| a.symbol.as_str()) {
+            if self.measured.0.borrow().contains_key(name) {
+                continue;
+            }
+            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
+            if cyclic.contains(name) {
+                continue;
+            }
+            let left = room - spent;
+            let boxes = self.doc.symbol_boxes().with_names(names).with_shared(self.shared.take()).copying_at_most(left);
+            let bounds = self.doc.symbol_art_bounds_in(name, &boxes);
+            // Boxes that needed more hold estimates, which are not shared.
+            spent += boxes.spent_of(left)?;
+            self.shared.replace(boxes.into_shared());
+            self.measured.0.borrow_mut().insert(name.to_owned(), bounds);
+        }
+        Some(spent)
     }
 
     /// Borrow `t` if its inline bounds are current. Otherwise return a resolved copy.
@@ -610,6 +640,119 @@ mod tests {
         CYCLE_CHECKS.set(0);
         assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
         assert_eq!(CYCLE_CHECKS.get(), 1);
+    }
+
+    /// The check for symbols that show themselves reads every symbol, so type without inline graphics
+    /// is measured without it, and type with them runs it once for all the type that is measured.
+    #[test]
+    fn measuring_type_without_inline_graphics_does_not_check_cycles() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = crate::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), crate::Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art: Arc::new(art) });
+        let plain = TextObject::point(craft_geom::Point::ZERO, "Type", crate::CharStyle::default());
+        let mut showing = plain.clone();
+        showing.runs.push(TextRun::inline(crate::InlineArt::new("Inline"), crate::CharStyle::default()));
+        let bounds = doc.inline_bounds();
+        CYCLE_CHECKS.set(0);
+        assert_eq!(bounds.measure_within(&plain, 0), Some(0));
+        assert_eq!(CYCLE_CHECKS.get(), 0, "no inline graphic to measure");
+        assert_eq!(bounds.measure_within(&showing, 100_000), Some(0));
+        assert_eq!(bounds.measure_within(&showing, 100_000), Some(0));
+        assert_eq!(CYCLE_CHECKS.get(), 1);
+        let resolved = bounds.resolve(&showing).runs[1].inline.as_ref().and_then(|a| a.bounds);
+        assert!(resolved.is_some());
+        assert_eq!(resolved, doc.inline_art_bounds("Inline"));
+    }
+
+    /// The art that inline graphics copy to be measured is counted before it is copied: through
+    /// instances that scale it, 9-slice guides, and type in the graphic's own art. It is counted once
+    /// for each symbol, and nothing is counted for an instance that only moves its art or for a
+    /// symbol that shows itself.
+    #[test]
+    fn measuring_inline_graphics_stops_at_the_room_for_copies() {
+        let showing = |symbols: &[&str]| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", crate::CharStyle::default());
+            t.runs.extend(symbols.iter().map(|s| TextRun::inline(crate::InlineArt::new(*s), crate::CharStyle::default())));
+            t
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let add = |doc: &mut Document, name: &str, kind: NodeKind| {
+            let art = Node::new(doc.alloc_id(), kind);
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        };
+        // 9-slice guides cut a gradient into cells.
+        let gradient = crate::color::Paint::Gradient(Box::new(crate::color::GradientPaint::new(crate::color::Gradient::default())));
+        let shaded = crate::Appearance::basic(gradient, crate::color::Paint::None, 0.0);
+        let square = Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), shaded));
+        let guide = Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 0.0, angle: 0.0, artboard: None }));
+        add(&mut doc, "Bulk", NodeKind::Group { children: vec![square.clone(); 100], clip: false });
+        add(&mut doc, "Guides", NodeKind::Group { children: [vec![guide; 99], vec![square]].concat(), clip: false });
+        add(&mut doc, "Scaled guides", NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::scale(2.0) });
+        let bulk = |xf| NodeKind::SymbolInstance { symbol: "Bulk".into(), xf };
+        add(&mut doc, "Scaled strokes", bulk(Affine::IDENTITY));
+        for s in doc.symbols.iter_mut().filter(|s| s.name == "Scaled strokes") {
+            Arc::make_mut(&mut s.art).scale_art_strokes(2.0);
+        }
+        add(&mut doc, "Moved", bulk(Affine::translate((5.0, 0.0))));
+        add(&mut doc, "Moved again", bulk(Affine::translate((0.0, 5.0))));
+        add(&mut doc, "Scaled", bulk(Affine::scale(2.0)));
+        add(&mut doc, "Nested", NodeKind::Text(Box::new(showing(&["Scaled"]))));
+        add(&mut doc, "Nested strokes", NodeKind::Text(Box::new(showing(&["Scaled strokes"]))));
+        add(&mut doc, "Painted", bulk(Affine::scale(2.0)));
+        for s in doc.symbols.iter_mut().filter(|s| s.name == "Painted") {
+            let fill = crate::color::Paint::solid(crate::color::Color::BLACK);
+            Arc::make_mut(&mut s.art).extras_mut().symbol_overrides =
+                vec![crate::SymbolOverride { path: vec![3], fill: Some(fill), ..Default::default() }];
+        }
+        add(&mut doc, "Nested paint", NodeKind::Text(Box::new(showing(&["Painted"]))));
+        add(&mut doc, "Loop", NodeKind::Text(Box::new(showing(&["Loop"]))));
+        doc.resolve_inline_art();
+        let spent = |doc: &Document, symbols: &[&str]| doc.inline_bounds().measure_within(&showing(symbols), 100_000).unwrap();
+        assert_eq!(spent(&doc, &["Bulk"]), 0);
+        assert_eq!(spent(&doc, &["Loop", "Missing"]), 0);
+        let (moved, scaled) = (spent(&doc, &["Moved"]), spent(&doc, &["Scaled"]));
+        // Each symbol's group holds 100 objects, and ruler guides count as the others do.
+        for name in ["Scaled", "Scaled strokes", "Scaled guides"] {
+            let copied = spent(&doc, &[name]);
+            assert!(copied >= moved + 101, "{name}: {copied} when moving the art takes {moved}");
+        }
+        let strokes = spent(&doc, &["Scaled strokes"]);
+        assert!(strokes >= moved + 202, "the art is copied to scale its strokes and again to place it: {strokes}");
+        assert_eq!(spent(&doc, &["Scaled", "Scaled"]), scaled);
+        assert_eq!(spent(&doc, &["Moved", "Moved again"]), moved, "the art that both show is counted once");
+        let boxes_for = |symbols: &[&str]| {
+            let before = crate::art_boxes_measured();
+            spent(&doc, symbols);
+            crate::art_boxes_measured() - before
+        };
+        assert_eq!(boxes_for(&["Moved", "Moved again"]), boxes_for(&["Moved"]), "and measured once");
+        // The instance and the 101 objects it shows are read once and copied once, and the root of
+        // the art it shows once more.
+        let nested = spent(&doc, &["Nested"]);
+        assert!(nested >= 205, "the graphic in the graphic's type is copied: {nested}");
+        let nested_strokes = spent(&doc, &["Nested strokes"]);
+        assert!(nested_strokes >= nested + 100, "all of its art is copied to scale its strokes: {nested_strokes}");
+        let nested_paint = spent(&doc, &["Nested paint"]);
+        assert!(nested_paint > nested && nested_paint < nested + 100, "only the painted object is copied again: {nested_paint}");
+        let bounds = doc.inline_bounds();
+        assert_eq!(bounds.measure_within(&showing(&["Scaled"]), scaled - 1), None);
+        assert_eq!(bounds.measure_within(&showing(&["Scaled"]), scaled), Some(scaled));
+        assert_eq!(bounds.measure_within(&showing(&["Scaled"]), 0), Some(0), "the bounds are kept");
+        let resolved = bounds.resolve(&showing(&["Scaled"])).runs[1].inline.as_ref().and_then(|a| a.bounds);
+        assert_eq!(resolved, doc.inline_art_bounds("Scaled"));
+        doc.set_symbol_nine_slice("Bulk", Some(crate::SymbolNineSlice::default()));
+        let most = doc.symbol_slice_map("Bulk", Affine::scale(2.0)).unwrap().most_placed(&doc.symbols[0].art, &doc);
+        assert!(most > 101, "the guides cut the art into more pieces: {most}");
+        let sliced = spent(&doc, &["Scaled"]);
+        assert!(sliced >= moved + most, "{sliced} for {most} pieces");
+        // Past the room, the instances still to be measured do not go through the art they show.
+        let instance = Arc::new(Node::new(doc.alloc_id(), bulk(Affine::scale(2.0))));
+        add(&mut doc, "Many", NodeKind::Group { children: vec![instance; 100], clip: false });
+        let room = 3 * most;
+        let boxes = doc.symbol_boxes().copying_at_most(room);
+        doc.symbol_art_bounds_in("Many", &boxes);
+        assert_eq!(boxes.spent_of(room), None);
+        assert!(boxes.art_measured() < 20, "{} measures of symbol art", boxes.art_measured());
     }
 
     /// The nodes visited since the last call.
