@@ -549,7 +549,16 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
+        // Give comparison art a fresh filter file budget and restore the original afterward.
+        let held = self.symbols.contains_key(sym).then(|| {
+            let held = self.files.held_by_objects();
+            self.files.set_held_by_objects(0);
+            held
+        });
         let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        if let Some(held) = held {
+            self.files.set_held_by_objects(held);
+        }
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,

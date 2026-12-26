@@ -1678,6 +1678,19 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     let (d, w) = open_in(&dir, &format!("{unused}{}", filtered_by_image(fe, 1)));
     assert_eq!(kept_filters(&d).len(), 1);
     assert!(w.is_empty(), "{w:?}");
+
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(most + 2);
+    let body = format!(
+        r##"<defs><filter id="f">{fe}<feComposite in2="SourceGraphic" operator="in"/></filter>
+        <symbol id="tile" overflow="visible"><rect width="50" height="50" filter="url(#f)"/></symbol></defs>{uses}"##
+    );
+    let (d, w) = open_in(&dir, &body);
+    assert!(w.is_empty(), "{w:?}");
+    let [symbol] = &d.symbols[..] else { panic!("one symbol is kept") };
+    let mut filters = 0;
+    symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+    assert_eq!(filters, 1);
+    assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
 }
 
 /// A file that a filter links to and can't hold (it can't be read, isn't a raster image, or is too large)
