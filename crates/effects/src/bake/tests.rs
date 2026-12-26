@@ -48,6 +48,8 @@ fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
             shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         );
+        // Only a fill or stroke that is alone gives its transparency to the object.
+        n.appearance.items.truncate(1);
         let fill = n.appearance.fill_mut().unwrap();
         (fill.opacity, fill.blend, fill.darkened) = (0.5, BlendMode::Multiply, darkened);
         if rasterize {
