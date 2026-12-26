@@ -369,7 +369,7 @@ mod tests {
         let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
         file.recs[17] = list(vec![17, 27]);
         file.recs.extend([list(vec![20]), group(24), list(vec![25]), group(26), list(vec![3]), group(28)]);
-        let Rec::Props(holder) = &mut file.recs[20] else { unreachable!() };
+        let Rec::Props(holder) = &mut file.recs[20] else { panic!("record 21 holds no properties") };
         holder[0].num = 29;
 
         // The extra group around holder 21's art puts the tile's path past the limit.
