@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::budget::value;
 use super::colors::is_color;
 use super::scan::find_any;
 use super::{DEFAULT_FONT_SIZE, text, variables};
@@ -775,16 +776,9 @@ impl Styles {
                 best.insert(name.to_string(), (key, value.to_string()));
             }
         };
-        // The selectors of a rule share one block, which counts with the most specific of those that match.
-        let mut blocks: Vec<(&Decls, (u32, u32, u32))> = vec![];
-        for r in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)).filter(|r| r.selector.matches(n)) {
-            match blocks.last_mut() {
-                Some((block, specificity)) if Rc::ptr_eq(block, &r.decls) => *specificity = r.selector.specificity.max(*specificity),
-                _ => blocks.push((&r.decls, r.selector.specificity)),
-            }
-        }
+        // A block counts with the most specific of its selectors that match.
         let (mut order, mut important) = (0, HashSet::new());
-        for (block, specificity) in blocks {
+        for (block, specificity) in self.matching_blocks(n, Ord::max) {
             for (k, v, imp) in counted(block.iter()) {
                 // One with a `var()` is taken out of its rule.
                 if self.unsplit_fonts && *imp && !variables::has_reference(v) && !v.starts_with(UNSPLIT_FONT) {
@@ -817,6 +811,57 @@ impl Styles {
     pub(super) fn over_important(&self, n: XNode) -> HashSet<String> {
         self.declared(n);
         self.over_important.borrow().get(&n.id()).cloned().unwrap_or_default()
+    }
+
+    /// The blocks of the rules that match `n`, in source order. The selectors of a rule share one block,
+    /// whose specificity is what `of` picks of those of the ones that match.
+    fn matching_blocks(&self, n: XNode, of: impl Fn((u32, u32, u32), (u32, u32, u32)) -> (u32, u32, u32)) -> Vec<(&Decls, (u32, u32, u32))> {
+        let mut blocks: Vec<(&Decls, (u32, u32, u32))> = vec![];
+        for r in self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)).filter(|r| r.selector.matches(n)) {
+            match blocks.last_mut() {
+                Some((block, specificity)) if Rc::ptr_eq(block, &r.decls) => *specificity = of(r.selector.specificity, *specificity),
+                _ => blocks.push((&r.decls, r.selector.specificity)),
+            }
+        }
+        blocks
+    }
+
+    /// The value usvg takes for property `name` of `n`, other than from a shorthand, from rules and its
+    /// `style` attribute. Where CSS has the last of the `!important` declarations win, usvg keeps the first
+    /// it reads: it reads the rules from the least specific on, and the `style` after them. A name in
+    /// capitals in the `style` is another property to it.
+    pub(super) fn declared_in_usvg(&self, n: XNode, name: &str) -> Option<String> {
+        if !self.declared(n).contains_key(name) {
+            return None;
+        }
+        let find = |block: &Decls, flag: bool| {
+            let mut named = block.iter().filter(|(k, _, important)| *important == flag && k == name).map(|(_, v, _)| v.clone());
+            if flag { named.next() } else { named.next_back() }
+        };
+        let in_rules = |blocks: Vec<(&Decls, (u32, u32, u32))>, flag: bool| -> Vec<_> {
+            blocks.into_iter().filter_map(|(block, specificity)| Some((specificity, find(block, flag)?))).collect()
+        };
+        if let Some((_, first)) = in_rules(self.matching_blocks(n, Ord::min), true).into_iter().min_by_key(|(specificity, _)| *specificity) {
+            return Some(first);
+        }
+        let mut last = None;
+        for d in simplecss::DeclarationTokenizer::from(style(n).unwrap_or_default()).filter(|d| d.name == name) {
+            last = Some(d.value.to_string());
+            if d.important {
+                return last;
+            }
+        }
+        last.or_else(|| in_rules(self.matching_blocks(n, Ord::max), false).into_iter().max_by_key(|(specificity, _)| *specificity).map(|(_, v)| v))
+    }
+
+    /// The `display` usvg reads for `n`: `none`, `inherit` or, for any other, `inline`. White space around
+    /// the value of the attribute makes it another.
+    pub(super) fn display_in_usvg(&self, n: XNode) -> &'static str {
+        match self.declared_in_usvg(n, "display").as_deref().or_else(|| value(n, "display")) {
+            Some("none") => "none",
+            Some("inherit") => "inherit",
+            _ => "inline",
+        }
     }
 
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the
@@ -904,9 +949,10 @@ impl Styles {
         out
     }
 
-    /// A property specified on this element (rules and `style` beat the presentation attribute).
+    /// A property specified on this element (rules and `style` beat the presentation attribute, which is
+    /// none in a namespace usvg doesn't read).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
-        self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+        self.declared(n).get(name).cloned().or_else(|| value(n, name).map(|v| v.trim().to_string()))
     }
 
     /// What `read` makes of a property specified on this element ([`Self::own`]). The value is not
