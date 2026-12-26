@@ -22,6 +22,8 @@ mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;
 pub use lights::{Light, Lights, MAX_LIGHTS};
+mod environment;
+pub use environment::{Environment, EnvironmentLevel, EnvironmentSource};
 mod material;
 pub use material::{Highlight, Material};
 mod caps;
@@ -113,6 +115,10 @@ pub struct Revolve {
     /// The surface's Roughness and Metallic. [`Material::DEFAULT`] shades as before they existed;
     /// any other material adds its specular light ([`Highlight`]).
     pub material: Material,
+    /// The surroundings the surface reflects, scaled by [`Revolve::ambient`]. With
+    /// [`Environment::DEFAULT`] a surface of [`Material::DEFAULT`] reflects nothing; any other
+    /// environment is reflected by every material.
+    pub environment: Environment,
     /// Interpolate profile normals using vector gradients. Enabled by default.
     pub smooth_shading: bool,
     /// Close circular endpoint rings of open profiles (sectors on a partial sweep), and the two
@@ -157,6 +163,7 @@ impl Default for Revolve {
             ambient: 0.25,
             shade: true,
             material: Material::DEFAULT,
+            environment: Environment::DEFAULT,
             smooth_shading: true,
             cap_ends: true,
             fill_rule: FillRule::NonZero,
@@ -330,6 +337,13 @@ impl Revolve {
                 softness: o.light_softness,
             }],
         }
+    }
+
+    /// Whether the surface shades with its material and environment, which needs RGB shading for its
+    /// highlight ([`Highlight`]) and a metal's tint: Shading is on, and the material is not
+    /// [`Material::DEFAULT`] or an environment other than [`Environment::DEFAULT`] gives light.
+    pub fn shades_material(&self) -> bool {
+        material::shades(self)
     }
 
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.

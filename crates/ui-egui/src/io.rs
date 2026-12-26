@@ -25,6 +25,8 @@ pub(crate) use export::{
     EXPORT_SELECTION, export_files, export_files_then, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
     save_command_output_named, selection_path, take_selection,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use open::open_unasked;
 pub(crate) use open::{EXPORT_PRESETS, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,

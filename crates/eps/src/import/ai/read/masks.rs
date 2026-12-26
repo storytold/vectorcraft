@@ -3,7 +3,8 @@
 //! after it), `MB`. The objects of each layer the mask covers become one clipping group in that
 //! layer, its clipping path a copy of the mask's.
 
-use super::types::{Frame, Kind, MAX_NODES};
+use super::containers::TypePaint;
+use super::types::{Frame, GState, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
 use vectorcraft_color::Paint;
@@ -21,6 +22,8 @@ pub(super) struct MultiMask {
     linked: bool,
     /// What each copy of the mask adds to the objects read ([`copy_weight`]).
     weight: usize,
+    /// The strokes of a mask that is type, alone or with paths, which each layer has a copy of over its masked objects.
+    strokes: Vec<Node>,
     /// How many frames were open when the masked objects started in the frame they go in; 0
     /// outside the layers, until a layer starts.
     depth: usize,
@@ -44,11 +47,11 @@ fn painted_stops(a: &Appearance) -> usize {
 /// of `n` holds ([`copy_weight`]), without the gradient stops in the fills and strokes of `n` and its subpaths. Those don't
 /// count where `n` itself is read either, and the writer of the editing data counts a clipping path's fill without them.
 /// The stops in the art of its opacity mask count. The object tags of `n` itself don't, for the fill doesn't take them; those
-/// of its subpaths, which the fill's subpaths keep, do.
-pub(super) fn fill_weight(n: &Node) -> usize {
+/// of its subpaths, which the fill's subpaths keep, do. `beside`: as in [`copy_weight`].
+pub(super) fn fill_weight(n: &Node, beside: &dyn Fn(NodeId) -> usize) -> usize {
     let mut own = held_extras(n);
     n.walk(&mut |p| own = own.saturating_add(painted_stops(&p.appearance)));
-    copy_weight(n, 1).saturating_sub(own)
+    copy_weight(n, 1, beside).saturating_sub(own)
 }
 
 /// What a copy of `art` holds: its objects and those of their opacity masks, what each holds of its own ([`held`]: the points
@@ -56,8 +59,9 @@ pub(super) fn fill_weight(n: &Node) -> usize {
 /// [`held`] counts, its characters, paragraph styles and tab stops. The stops of gradients in fills and strokes, type's and
 /// its frames' included, count too: a copy unlinks its paints from their swatches ([`Reader::reid`]), which copies them. The
 /// story of linked type is laid out again through its `areas` frames in every copy: its characters count once for each. So
-/// does the opacity mask that its frames share, whose art is read once.
-pub(super) fn copy_weight(art: &Node, areas: usize) -> usize {
+/// does the opacity mask that its frames share, whose art is read once. For each object, what `beside` says the reader keeps
+/// beside it and copies with it counts too.
+pub(super) fn copy_weight(art: &Node, areas: usize, beside: &dyn Fn(NodeId) -> usize) -> usize {
     let mut weight = 0usize;
     let mut masks: std::collections::HashMap<*const Node, usize> = Default::default();
     art.walk(&mut |n| {
@@ -72,8 +76,8 @@ pub(super) fn copy_weight(art: &Node, areas: usize) -> usize {
             _ => 0,
         }
         .saturating_add(painted_stops(&n.appearance));
-        let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1)));
-        weight = weight.saturating_add(1).saturating_add(held(n)).saturating_add(story).saturating_add(masked);
+        let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1, beside)));
+        weight = [1, held(n), story, beside(n.id), masked].into_iter().fold(weight, usize::saturating_add);
     });
     weight
 }
@@ -136,7 +140,7 @@ impl Reader<'_> {
         }
         self.end_path_quietly();
         let (start, clips) = self.frames.last().map_or((0, 0), masked_from);
-        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, depth: self.frames.len(), start, clips });
+        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, strokes: Vec::new(), depth: self.frames.len(), start, clips });
         Ok(())
     }
 
@@ -185,28 +189,47 @@ impl Reader<'_> {
         }
         let linked = thread.is_some();
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
-        // among them, and the copies of the mask in each layer it covers have no fill.
-        if let Some(fill) = self.fill_apart(&mut mask)? {
-            let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
-            f.children.insert(at, fill);
-            for i in &mut clips {
-                if *i >= at {
-                    *i += 1;
-                }
-            }
+        // among them, and the copies of the mask in each layer it covers have no fill. So do the fills of a mask that is
+        // type, alone or with paths, which paints nothing itself. The frames of its area type are under all the masked
+        // objects, which start after them.
+        let paint = self.mask_type_paint(&mut mask)?;
+        let mut fills: Vec<Node> = self.fill_apart(&mut mask)?.into_iter().collect();
+        fills.extend(paint.under);
+        let behind = paint.behind.len();
+        let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
+        for i in &mut clips {
+            *i += if *i >= at { behind + fills.len() } else { behind };
         }
-        if let Some(f) = self.frames.last_mut() {
-            f.clips.append(&mut clips);
-        }
+        f.children.splice(at..at, fills);
+        f.children.splice(start..start, paint.behind);
+        f.clips.append(&mut clips);
         let areas = if linked { mask.children().map_or(1, Vec::len) } else { 1 };
-        let weight = copy_weight(&mask, areas);
+        let weight = paint.over.iter().fold(self.copy_weight(&mask, areas), |sum, n| sum.saturating_add(self.copy_weight(n, 1)));
         if let Some(m) = self.multi_mask.as_mut() {
             m.linked = linked;
+            m.start = start + behind;
             m.weight = weight;
+            m.strokes = paint.over;
             m.mask = Some(mask);
         }
         self.after_object = false;
         Ok(())
+    }
+
+    /// What the multi-layer mask `mask` paints where it is type, alone or with paths, as objects apart from it. Nothing for
+    /// any other mask. An error past the limit of objects.
+    fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
+        let mut paint = self.type_paint_of(mask)?;
+        if matches!(mask.kind, NodeKind::Text(_)) {
+            let gs = GState { hidden: !mask.visible, locked: mask.locked, ..self.gs.clone() };
+            let hidden = self.hidden_ids.contains(&mask.id);
+            let own = self.own_states.get(&mask.id).copied();
+            self.take_type_paint(Some(mask), None, &mut paint, &gs, hidden)?;
+            if let Some(own) = own {
+                self.own_states.extend(paint.behind.iter().chain(&paint.under).chain(&paint.over).map(|n| (n.id, own)));
+            }
+        }
+        Ok(paint)
     }
 
     /// `MB`: the masked objects end.
@@ -291,10 +314,11 @@ impl Reader<'_> {
         if !kids.is_empty() {
             self.count_copies(weight.saturating_add(1))?;
             // The copy is made once its weight is known to fit.
-            let Some(mask) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
+            let Some(read) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
                 return Err("a multi-layer mask's operators are out of order".into());
             };
-            let mask = self.mask_copy(mask);
+            let mask = self.mask_copy(read.clone());
+            self.copy_slots(&read, &mask);
             if linked && let Some(frames) = mask.children() {
                 let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
                 if let [first, ..] = thread.as_slice() {
@@ -304,8 +328,14 @@ impl Reader<'_> {
             }
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
+            let strokes = self.multi_mask.as_ref().map(|m| m.strokes.clone()).unwrap_or_default();
+            let copies: Vec<Node> = strokes.iter().map(|n| self.mask_copy(n.clone())).collect();
+            for (read, copy) in strokes.iter().zip(&copies) {
+                self.copy_slots(read, copy);
+            }
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
+                f.children.extend(copies);
             }
             self.warn(PER_LAYER);
         }
@@ -346,6 +376,11 @@ mod tests {
     use vectorcraft_color::{Color, Gradient, GradientPaint};
     use vectorcraft_doc::live::{GradientMesh, MeshPoint};
     use vectorcraft_doc::{OpacityMask, TextObject};
+
+    /// [`super::copy_weight`] of art with nothing kept beside it.
+    fn copy_weight(art: &Node, areas: usize) -> usize {
+        super::copy_weight(art, areas, &|_| 0)
+    }
 
     /// A gradient mesh of six points.
     fn mesh(id: u64) -> Node {

@@ -30,7 +30,7 @@ fn settled(app: &mut VectorcraftApp, view: &CanvasView, ids: &[NodeId]) -> Vec<A
     (0..100)
         .find_map(|_| {
             marks_of(app, view);
-            let (inputs, before) = (app.canvas.hidden_chars.inputs.clone(), kept_hidden(app, ids));
+            let (inputs, before) = (app.canvas.hidden_chars.inputs, kept_hidden(app, ids));
             marks_of(app, view);
             let after = kept_hidden(app, ids);
             (app.canvas.hidden_chars.inputs == inputs && before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b))).then_some(after)
@@ -52,7 +52,7 @@ fn hidden_characters_lay_out_only_type_that_changed() {
             let ids = [text(&mut app, 20, 40, "a b\nc d"), text(&mut app, 20, 160, "e f")];
             app.ui.view.hidden_chars = true;
             let before = settled(&mut app, &view(), &ids);
-            let inputs = app.canvas.hidden_chars.inputs.clone();
+            let inputs = app.canvas.hidden_chars.inputs;
             app.session.execute("text.setText", &json!({"id": ids[1].0, "text": "e f g"})).unwrap();
             marks_of(&mut app, &view());
             let edited = app.canvas.hidden_chars.inputs == inputs;
@@ -65,9 +65,35 @@ fn hidden_characters_lay_out_only_type_that_changed() {
     assert!(Arc::ptr_eq(&before[0], &after[0]), "the object not edited is not laid out again");
     assert!(!Arc::ptr_eq(&before[1], &after[1]), "the edited object is");
     assert!(zoom.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)), "a zoom lays out no type");
-    app.canvas.hidden_chars.inputs = (u64::MAX, String::new());
+    app.canvas.hidden_chars.inputs ^= 1;
     marks_of(&mut app, &view());
     assert!(kept_hidden(&app, &ids).iter().zip(&after).all(|(a, b)| !Arc::ptr_eq(a, b)), "other fonts lay all type out again");
+}
+
+/// A change of the Language packs lays the hidden characters of every type object out again. Other
+/// tests change the fonts and the hyphenation exceptions, which do the same, so the change is tried
+/// again until both stay the same around it.
+#[test]
+fn hidden_characters_are_laid_out_again_when_the_language_packs_change() {
+    use vectorcraft_text::{FontDb, hyphen::change_language_packs, hyphenation_exceptions, layout_inputs};
+    let others = || (FontDb::global().generation(), hyphenation_exceptions());
+    let mut app = app();
+    let ids = [text(&mut app, 20, 40, "a b"), text(&mut app, 20, 160, "e f")];
+    app.ui.view.hidden_chars = true;
+    let (before, after) = (0..100)
+        .find_map(|_| {
+            let was = others();
+            let before = settled(&mut app, &view(), &ids);
+            let settled_now = app.canvas.hidden_chars.inputs == layout_inputs();
+            change_language_packs(|| ());
+            marks_of(&mut app, &view());
+            let after = kept_hidden(&app, &ids);
+            (settled_now && others() == was).then_some((before, after))
+        })
+        .expect("the fonts settle");
+    for (i, (before, after)) in before.iter().zip(&after).enumerate() {
+        assert!(!Arc::ptr_eq(before, after), "object {i} is laid out again");
+    }
 }
 
 /// Type partly or wholly in a turned view is placed; type wholly outside it is neither placed nor kept.
@@ -207,7 +233,7 @@ fn windows_of_one_document_keep_the_marks_of_the_type_each_shows() {
             (&memos.hidden_chars, &memos.spelling)
         };
         let laid = hidden.marks.iter().map(|(id, (_, marks))| (*id, marks.clone(), spelling.lines[id].1.clone())).collect();
-        (laid, (hidden.inputs.clone(), spelling.inputs.clone()))
+        (laid, (hidden.inputs, spelling.inputs.clone()))
     };
     let pass = |app: &mut VectorcraftApp| {
         for (win, view) in &shown {
@@ -719,6 +745,81 @@ fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
     std::fs::write(&path, ppd(900)).unwrap();
     assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
     std::fs::remove_file(path).unwrap();
+}
+
+/// With Clip to Artboard off, the auto slices on the canvas hold the brush art, as `slice.list` gives
+/// them. The brush art is not measured again for a selection change or during an interaction: the
+/// layout then uses a reach planted in the memo. An edit outside an interaction measures it again.
+#[test]
+fn auto_slices_hold_brush_art_measured_once_for_each_document() {
+    let mut app = app();
+    let mut run = |id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50}));
+    run("brush.apply", json!({"name": "Charcoal"}));
+    run("object.slice.create", json!({"x": 110, "y": 110, "width": 10, "height": 10}));
+    run("object.slice.clipToArtboard", json!({"on": false}));
+    let list = run("slice.list", json!({}))["slices"].as_array().unwrap().clone();
+    let shown = |app: &mut VectorcraftApp| {
+        marks_of(app, &view());
+        app.canvas.slices.as_ref().unwrap().1.clone()
+    };
+    let plain = app.session.active().unwrap().doc.slice_layout();
+    let kept = shown(&mut app);
+    assert_ne!(*kept, plain, "the brush art reaches past the stroke");
+    let listed: Vec<_> = list.iter().map(|v| ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap())).collect();
+    let on_canvas: Vec<_> = kept.iter().map(|a| [a.rect.x0, a.rect.y0, a.rect.width(), a.rect.height()]).collect();
+    assert_eq!(on_canvas, listed);
+
+    // Changes the document as a step of a drag does, without moving the art.
+    let step = |app: &mut VectorcraftApp| {
+        let st = app.session.active_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title.push('x');
+        st.revision += 1;
+    };
+    let right = |layout: &[vectorcraft_doc::SliceArea]| layout.iter().map(|a| a.rect.x1).fold(f64::MIN, f64::max);
+    app.session.begin_interaction("Move").unwrap();
+    step(&mut app);
+    assert_eq!(*shown(&mut app), *kept, "the layout stays when an interaction starts");
+    app.canvas.slice_reach.as_mut().unwrap().reach = Some(Rect::new(0.0, 0.0, 999.0, 200.0));
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), 999.0, "a step of an interaction does not measure");
+    app.session.commit_interaction().unwrap();
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), right(&kept), "an edit measures again");
+}
+
+/// The reach of the slices is kept for one document and one set of inputs, and an interaction in
+/// another document does not use it.
+#[test]
+fn the_reach_of_the_slices_is_kept_for_its_document_and_inputs() {
+    let app = app();
+    let doc = app.session.active().unwrap().doc.clone();
+    let planted = Rect::new(0.0, 0.0, 999.0, 200.0);
+    let inputs = [1, 2, 3, 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&doc), inputs, art: None, reach: Some(planted) });
+    assert_eq!(slice_reach(&mut kept, 7, &doc, inputs, false), Some(planted), "the same document and inputs");
+    assert_eq!(slice_reach(&mut kept, 8, &doc, inputs, true), None, "an interaction in another document uses none of it");
+    assert_eq!(kept.as_ref().unwrap().reach, Some(planted));
+    assert_eq!(slice_reach(&mut kept, 7, &doc, [1, 2, 3, 5], false), None, "a file read since: an empty document reaches nowhere");
+    let kept = kept.unwrap();
+    assert_eq!((kept.reach, kept.inputs), (None, [1, 2, 3, 5]));
+}
+
+/// During an interaction the auto slices follow the art, as far past it as the brush art reached
+/// before: art dragged inward leaves no slice where it was.
+#[test]
+fn the_reach_of_the_slices_follows_a_drag() {
+    let mut app = app();
+    app.session.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let art = before.art_bounds().unwrap();
+    let inputs = [0; 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&before), inputs, art: Some(art), reach: Some(art.inflate(10.0, 10.0)) });
+    app.session.execute("object.move", &json!({"dx": -300, "dy": 0})).unwrap();
+    let after = app.session.active().unwrap().doc.clone();
+    let reach = slice_reach(&mut kept, 7, &after, inputs, true).unwrap();
+    let wanted = art.inflate(10.0, 10.0) - craft_geom::Vec2::new(300.0, 0.0);
+    assert!((reach.x0 - wanted.x0).abs() < 1e-6 && (reach.x1 - wanted.x1).abs() < 1e-6, "{reach:?}, not {wanted:?}");
 }
 
 /// Targeting a sliced layer shows the layer's slice as selected, not the slice of an object in it.

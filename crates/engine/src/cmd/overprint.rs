@@ -12,6 +12,7 @@ use vectorcraft_doc::{Document, ImageMap, Node, NodeId, NodeKind};
 
 use super::appearance::{ItemTarget, item_target};
 use super::edit::selected_roots;
+use super::graph::RowWrites;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, ids_param, number_or, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -21,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint",
             [],
             None,
-            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs → {changed: objects}",
+            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. A graph keeps the overprint of a series' marks, its axis lines and its labels when it is drawn again → {changed: objects}",
             has_doc,
             set_overprint
         ),
@@ -210,12 +211,28 @@ pub(super) fn overprint_jobs(s: &Session, p: &Value, cmd: &str, keys: [&str; 2])
     Ok(aims(s, p, cmd, kinds.iter().map(|k| k.0), true)?.into_iter().zip(kinds.iter().map(|k| k.1)).collect())
 }
 
-/// Apply `jobs` to `d`, adding the objects changed to `changed`.
-pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str, changed: &mut BTreeSet<NodeId>) -> Result<()> {
+/// Apply `jobs` to `d`, adding the objects changed to `changed`, and store the overprint they wrote on the graphs whose
+/// series marks, lines and labels are among the targets, so that it is there when a graph is drawn again. Returns whether
+/// what a graph keeps changed, which it also does when a mark already showed the overprint and its graph kept another.
+pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str, changed: &mut BTreeSet<NodeId>) -> Result<bool> {
+    let mut kept = false;
     for ((fill, targets), on) in jobs {
+        // The objects whose topmost visible row of the kind the job wrote, with the index of that row. A row without paint
+        // is left out: every path a graph draws has a fill and a stroke row, and one that draws nothing does not say how
+        // the rest of its series overprints.
+        let mut written = Vec::new();
+        // The type whose characters the job wrote.
+        let mut characters = Vec::new();
         for (id, item) in targets {
             let Some(n) = d.node_mut(*id) else { continue };
             let index = item.resolve(&n.appearance, *fill, cmd)?;
+            let items = &n.appearance.items;
+            let top = items.iter().rposition(|it| it.is_fill() == *fill && it.visible());
+            let top = top.filter(|top| items.get(*top).is_some_and(|it| !it.paint().is_none()));
+            written.extend(top.filter(|top| index.is_none_or(|i| i == *top)).map(|top| (*id, top)));
+            if index.is_none() && matches!(n.kind, NodeKind::Text(_)) {
+                characters.push(*id);
+            }
             for f in flags_mut(n, *fill, index) {
                 if *f != *on {
                     *f = *on;
@@ -227,8 +244,48 @@ pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str
                 changed.insert(*id);
             }
         }
+        kept |= keep_on_graphs(d, *fill, *on, &written, &characters);
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// Store on their graphs the fill's (`fill`) or stroke's overprint that an edit wrote: on the series marks, graph lines
+/// and graph labels of `written` (each with its topmost visible row of that kind), as that row shows it, and `on` on the
+/// graph labels among `characters`, whose characters took it. The rest of each row stays as the graph keeps it, also
+/// where a mark, line or label shows another one until the graph is drawn again. The frontmost mark of a series and the
+/// frontmost line of a kind set what the graph keeps. Returns whether what a graph keeps changed.
+fn keep_on_graphs(d: &mut Document, fill: bool, on: bool, written: &[(NodeId, usize)], characters: &[NodeId]) -> bool {
+    let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    let marks: Vec<(NodeId, bool)> = super::appearance::series_children_in_paint_order(d, &ids).into_iter().map(|id| (id, fill)).collect();
+    let series = super::graph::capture_series_overprint(d, &marks);
+    let overprint = RowWrites { overprint: true, ..RowWrites::NONE };
+    let (on_fill, on_stroke) = if fill { (overprint, RowWrites::NONE) } else { (RowWrites::NONE, overprint) };
+    let lines = super::graph::capture_line_row_writes(d, written, on_fill, on_stroke);
+    let labels: Vec<(NodeId, bool)> = ids.into_iter().map(|id| (id, fill)).collect();
+    let rows = super::graph::capture_label_overprint(d, &labels);
+    let text = !characters.is_empty()
+        && super::graph::capture_label_styles(d, characters, &|st| {
+            *(if fill { &mut st.overprint_fill } else { &mut st.overprint_stroke }) = on;
+        });
+    series || lines || rows || text
+}
+
+/// Run `run` on `d` over `roots`, an edit that sets the overprint of fills and strokes by their paint (it returns how many
+/// objects it changed), then store on their graphs the overprint it changed on the series marks, graph lines and graph
+/// labels among `roots` and inside them. Only a fill or stroke that shows the paint its graph keeps counts: one that still
+/// shows an older paint would give its overprint to a paint the edit did not look at.
+pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: impl FnOnce(&mut Document) -> usize) -> usize {
+    let marks = super::graph::series_marks_in(d, roots);
+    let labels = super::graph::labels_in(d, roots);
+    let before = (!marks.is_empty() || !labels.is_empty()).then(|| d.clone());
+    let n = run(d);
+    if let Some(before) = before.filter(|_| n > 0) {
+        let marks = super::appearance::series_children_in_paint_order(d, &marks);
+        let rows = super::graph::rows_showing_series_paint(d, super::appearance::top_overprint_changed(&before, d, &marks));
+        super::graph::capture_series_overprint(d, &rows);
+        super::graph::capture_label_overprint_changes(before, d, &labels);
+    }
+    n
 }
 
 fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
@@ -237,12 +294,12 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
     if jobs.is_empty() {
         return Err(bad(C, "give `fill` and/or `stroke`"));
     }
-    let changed = edit_counted(s, "Overprint", |d| {
-        let mut changed = BTreeSet::new();
-        apply_overprint(d, &jobs, C, &mut changed)?;
-        Ok(changed.len())
+    let mut changed = BTreeSet::new();
+    edit_counted(s, "Overprint", |d| {
+        let kept = apply_overprint(d, &jobs, C, &mut changed)?;
+        Ok(changed.len() + usize::from(kept))
     })?;
-    Ok(json!({ "changed": changed }))
+    Ok(json!({ "changed": changed.len() }))
 }
 
 fn attributes(s: &Session, p: &Value) -> Result<AttributesInfo> {
@@ -300,7 +357,7 @@ pub(crate) fn overprint_black(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let changed = edit_counted(s, "Overprint Black", |d| {
         let spots = d.spot_names();
-        Ok(ids.iter().map(|id| d.node_mut(*id).map_or(0, |n| overprint_black_tree(n, &op, &spots))).sum())
+        Ok(keeping_graph_overprint(d, &ids, |d| ids.iter().map(|id| d.node_mut(*id).map_or(0, |n| overprint_black_tree(n, &op, &spots))).sum()))
     })?;
     Ok(json!({ "changed": changed }))
 }
