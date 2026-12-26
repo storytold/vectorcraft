@@ -21557,6 +21557,30 @@ fn paths_with_their_own_art_scale_are_read_back_with_it() {
     assert!(matches!(n.kind, NodeKind::Group { .. }) && warned, "{n:#?}");
 }
 
+/// Art brush strokes with a flip and a width that reads as the brush's own are written as art.
+/// They leave the reader's checks available for a later stroke whose width reads back as its own.
+#[test]
+fn paths_whose_settings_arent_read_back_leave_the_checks_to_others() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let mut doc = Document::new(100.0, 200.0);
+    let art = ArtBrush { art: brush_art_node(), colorization: Colorization::None, ..ArtBrush::default() };
+    let brush = Brush { name: "Ribbon".into(), kind: BrushKind::Art(art) };
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+    let refused = serde_json::json!({"width": 100.05, "flip_along": true});
+    let own = serde_json::json!({"width": 150.0});
+    let most = crate::import::MAX_BRUSH_CHECKS;
+    for (i, options) in std::iter::repeat_n(&refused, most).chain(std::iter::once(&own)).enumerate() {
+        let y = 20.0 + 0.5 * i as f64;
+        brushed(&mut doc, &brush.name, (20.0, y), (60.0, y), 1.0);
+        let line = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().last_mut().unwrap();
+        Arc::make_mut(line).appearance.stroke_mut().unwrap().brush_options = options.as_object().unwrap().clone();
+    }
+    let (strokes, _) = brushed_strokes(&read_back(&doc));
+    assert_eq!(strokes.len(), 1);
+    assert_eq!(strokes[0].brush.as_deref(), Some(brush.name.as_str()));
+    assert_eq!(serde_json::Value::Object(strokes[0].brush_options.clone()), own);
+}
+
 /// A path with brush settings of its own and an opacity mask comes back with both.
 #[test]
 fn a_path_with_its_own_brush_settings_and_a_mask_comes_back_with_both() {

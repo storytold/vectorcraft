@@ -606,7 +606,8 @@ impl Writer<'_> {
 
     /// Does the reader read the brushed strokes of style text `text` with their brushes on them, at
     /// the strokes' settings, on object `n` of `parts` subpaths
-    /// ([`crate::import::BrushesRead::style_reads`])?
+    /// ([`crate::import::BrushesRead::style_reads`])? Settings that differ take none of the
+    /// reader's budget.
     pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize, n: &Node) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
@@ -623,7 +624,7 @@ impl Writer<'_> {
             .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
             .filter(|s| s.brush.is_some() && !s.paint.is_none())
             .collect();
-        read.style_reads(parsed, parts, n).is_some_and(|own| {
+        let reads = read.style_reads(parsed, parts, n, |own| {
             // A style lists the top stroke first, and the reader its strokes from the bottom up.
             own.len() == strokes.len()
                 && own.iter().zip(&strokes).all(|(own, st)| {
@@ -636,7 +637,8 @@ impl Writer<'_> {
                         _ => false,
                     }
                 })
-        })
+        });
+        reads.is_some()
     }
 
     /// The brushes' art in a non-printing block, then the brush manager's order and the brushes in

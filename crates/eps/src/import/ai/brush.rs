@@ -1655,18 +1655,24 @@ impl BrushesRead {
         self.compared = self.compared.min(compared);
     }
 
-    /// The brush settings of its own that the reader gives each stroke of art style `parsed`
-    /// ([`crate::import::parse_art_style`]) that names a brush ([`own_settings`]), in the style's
-    /// order, on `object`, a path or compound path of `parts` subpaths with the style's fills and
-    /// strokes. `None` when it doesn't read one of them with its brush on it: a style the reader
-    /// doesn't read, or that names a brush no object gives, or an Art brush, or a stroke the reader
-    /// checks ([`drawn_apart`]), in a style with effects. Nor does it read one in Tints and Shades once
-    /// the paths asked about before it have spent the reader's comparisons ([`shades_compare`]), nor
-    /// one it checks once they have spent its checks ([`ChecksLeft`]), or with random settings, or too
-    /// thin for a check to see ([`super::envelope::compares`]), or whose brush pieces change no
-    /// comparison pixels when there is other paint. Asked once for each path written, and
+    /// Check whether the reader gives each brushed stroke of art style `parsed` its brush and
+    /// settings on `object`, a path or compound path of `parts` subpaths with the style's fills and
+    /// strokes. `accepts` sees the settings the reader gives the strokes ([`own_settings`]), in
+    /// style order, and can refuse them before any budget is spent. Returns `None` if `accepts`
+    /// refuses, the style can't be read, or a brush is missing. A style with effects also fails for
+    /// an Art brush or for a stroke that needs a check ([`drawn_apart`]). A stroke in Tints and Shades
+    /// needs comparison budget ([`shades_compare`]). A stroke that needs a check also fails if the
+    /// check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to compare
+    /// ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when there
+    /// is other paint. Asked once for each path written, and
     /// again for one taken out and written once more ([`Self::compare_back`]).
-    pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize, object: &Node) -> Option<Vec<Map<String, Value>>> {
+    pub(crate) fn style_reads(
+        &mut self,
+        parsed: &crate::import::ParsedStyle,
+        parts: usize,
+        object: &Node,
+        accepts: impl FnOnce(&[Map<String, Value>]) -> bool,
+    ) -> Option<()> {
         use super::style::StyleItem;
         let st = &parsed.style;
         if !st.plain {
@@ -1687,6 +1693,9 @@ impl BrushesRead {
                 random |= c.modes().iter().zip(c.variation).any(|(m, by)| *m == Variation::Random && by != 0.0);
             }
             read.push(own);
+        }
+        if !accepts(&read) {
+            return None;
         }
         // The random values follow from where the path is, and the reader moves the art to its first
         // artboard's corner: it would check the path at other values than its look has.
@@ -1723,7 +1732,7 @@ impl BrushesRead {
         }
         self.compared += compared;
         self.checks = checks;
-        Some(read)
+        Some(())
     }
 
     /// The brush a stroke that names `name` is drawn with.
