@@ -1,9 +1,9 @@
 //! Stroke geometry in PDF export: arrowheads and the trimmed line are written as the one clean
 //! outline that `vectorcraft_effects::stroke::for_writer` makes, which takes the stroke opacity once.
 
-use craft_geom::{Point, Rect, Shape, shapes};
+use craft_geom::{PathData, Point, Rect, Shape, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, LineCap, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_effects::stroke::{OUTLINE_TOL, line_outline, stroke_pieces};
 
 use crate::*;
@@ -84,4 +84,37 @@ fn line_and_head_are_one_path_with_the_stroke_opacity() {
     });
     let [path] = paths[..] else { panic!("the line and its head are one path: {paths:?}") };
     assert!((group_opacity * path - 0.5).abs() < 0.01, "group {group_opacity}, path {path}");
+}
+
+/// PDF's stroke operator paints a subpath that never leaves its first point only with round caps
+/// (ISO 32000-1, 8.5.3.2), and the PDF writer leaves out a path without a width or a height. A
+/// stroke that would lose such a dot is written as its filled outline, which is what the canvas
+/// paints; one that keeps its dots stays a stroke.
+#[test]
+fn a_stroke_that_would_lose_a_dot_is_written_as_its_outline() {
+    let at = Point::new(30.0, 40.0);
+    let still = |closed| SubPath::polyline(&[at, at], closed);
+    let line = || SubPath::polyline(&[Point::new(60.0, 40.0), Point::new(80.0, 40.0)], false);
+    let (round, square) = (LineCap::Round, LineCap::Square);
+    for (what, subpaths, cap, outlined) in [
+        ("two anchors", vec![still(false)], round, true),
+        ("two anchors, square", vec![still(false)], square, true),
+        ("a closed point", vec![still(true)], round, true),
+        ("one closed anchor", vec![SubPath::polyline(&[at], true)], round, true),
+        ("a square dot next to a line", vec![still(false), line()], square, true),
+        ("a round dot next to a line", vec![still(false), line()], round, false),
+        ("a line", vec![line()], round, false),
+    ] {
+        let st = StrokeLayer { cap, ..StrokeLayer::new(Paint::solid(Color::BLACK), 12.0) };
+        let (mut d, n) = line_doc(st.clone());
+        let path = PathData { subpaths };
+        let want = line_outline(&path.to_bezpath(), &st, st.width, OUTLINE_TOL).bounding_box();
+        let NodeKind::Path { path: drawn, .. } = &mut d.node_mut(n.id).unwrap().kind else { panic!("the line") };
+        *drawn = path;
+        let (fills, strokes) = painted_boxes(&d);
+        assert_eq!((fills.len(), strokes.len()), if outlined { (1, 0) } else { (0, 1) }, "{what}: {fills:?} {strokes:?}");
+        if outlined {
+            assert!(close(fills[0], want), "{what}: {:?}, not {want:?}", fills[0]);
+        }
+    }
 }

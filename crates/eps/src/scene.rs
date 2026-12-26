@@ -1393,6 +1393,7 @@ impl<'a> Scene<'a> {
             }
             _ => false,
         };
+        let w = w.with_dots(bp, st, false);
         match &w.shape {
             WrittenShape::Stroke { width } => {
                 let on = self.overprint_on(overprint);
