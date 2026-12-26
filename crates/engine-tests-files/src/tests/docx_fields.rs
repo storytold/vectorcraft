@@ -138,6 +138,10 @@ fn a_field_begins_in_a_cell_that_is_left_out() {
     // With one end for it and the outer of two fields around the cell.
     let two = [words("a"), begin(), begin()].concat();
     assert_left_out(&two, &left, &after, ("a", "result after"));
+    // Two fields in the cell: the first end after it is that of the field around the cell.
+    let after = [words("code"), result("result"), words(" after"), field("end"), words(" more")].concat();
+    assert_left_out(&read, &paragraph(&begin().repeat(2)), &after, ("a", "result after more"));
+    let after = [words("code"), result("result"), words(" after")].concat();
     // Before and after a table in the cell, which has a deleted row of its own.
     let inner = table(&[row(r#"<w:del w:id="2" w:author="A"/>"#, &[("", &paragraph(&words("old")))])]);
     let around = [paragraph(&begin()), inner, paragraph(&begin())].concat();

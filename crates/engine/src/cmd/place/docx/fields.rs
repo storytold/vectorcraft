@@ -155,26 +155,31 @@ fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
 
 /// The fields to forget after the row or cell that is left out in which they begin: each one that has the
 /// end of a field that begins in no such place, and would have none. That one gets the first such end after
-/// its `begin`, so the fields after it stay whole.
+/// its `begin`, so the fields after it stay whole, and those that begin between it and the one that had the
+/// end are forgotten too.
 fn to_forget(steps: &[Step<'_>]) -> Vec<usize> {
     let (open, mut ended) = pair(steps, &[]);
-    let (mut forgotten, mut without_end) = (vec![], vec![]);
-    // Those that end after the field and that no field in it took, the first one last.
-    let mut after = vec![];
-    for field in open.iter().rev() {
-        if field.left_out.is_some() {
-            without_end.push(field.step);
-            continue;
-        }
+    // The fields that may be forgotten, in the order they begin.
+    let mut left_out: Vec<usize> = ended.iter().copied().chain(open.iter().filter(|f| f.left_out.is_some()).map(|f| f.step)).collect();
+    left_out.sort_unstable();
+    // The fields that get an end back, the last one first, each with the field that had it; and those that
+    // end after the field and had the end of none in it, the first one last.
+    let (mut recovered, mut after) = (vec![], vec![]);
+    for field in open.iter().rev().filter(|f| f.left_out.is_none()) {
         after.extend(ended.drain(field.ended..).rev());
-        if let Some(step) = after.pop() {
-            // The end is that of the fields between the two, too.
-            forgotten.push(step);
-            forgotten.append(&mut without_end);
+        if let Some(had) = after.pop() {
+            recovered.push((field.step, had));
         }
     }
-    forgotten.sort_unstable();
-    forgotten
+    // The last field that had the end of one that begins before the field looked at.
+    let mut reach = 0;
+    left_out.retain(|&step| {
+        while let Some((_, had)) = recovered.pop_if(|(begin, _)| *begin < step) {
+            reach = reach.max(had);
+        }
+        step <= reach
+    });
+    left_out
 }
 
 /// The fields of the story being read.
