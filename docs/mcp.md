@@ -13516,6 +13516,23 @@ group they are in. These are VectorCraft's own rules.
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
 
+`object.pathfinder.trap` and the `pathfinder.trap` effect trap solid colors, gradients and patterns. A gradient counts
+as the average of its colors along the shared edge, so the whole edge between two objects traps one way. A trap that
+spreads a gradient is painted with the same gradient at the place it has in the object, its stops at `tintReduction`
+percent; one that repeats and ends at the edge goes on with its last color. When such a gradient would need more than 16,384 stops for that along
+the edge, or its edge lies more than 10,000 rings from its middle, the command gives an error and the live effect draws
+no traps. A pattern spreads into the color or
+gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
+`trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
+`reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
+edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
+amounts: a spot color still traps next to a process color that looks the same. Two objects painted
+with one gradient at one place make none either, because the trap would have the colors that are there already. A conic
+gradient whose start ray runs along the edge is read on that ray. Objects without a fill or filled with
+Registration, with a gradient that has a Registration stop or only transparent stops, or with a freeform or contour
+gradient make no traps, but the filled ones still hide the art below them. A gradient that has faded out at an edge
+makes none there. These are VectorCraft's own rules.
+
 `pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
 their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
 and blend mode. `pathfinder.crop` crops to the topmost shape of the front member. When that shape is from type, it crops

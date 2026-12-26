@@ -1832,8 +1832,7 @@ fn pathfinder_pieces(
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
-                    let fill = top_painting_fill(&l.appearance).map_or(Paint::None, |i| i.paint().clone());
-                    Some((l.id, crate::trap::TrapSource { path, rule, fill }))
+                    Some((l.id, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
                 })
                 .unzip();
             let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
