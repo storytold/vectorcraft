@@ -292,3 +292,61 @@ fn type_read_for_opening_has_the_layout_of_a_font_database_with_no_plans() {
     });
     assert_eq!(seen, 5);
 }
+
+/// A linked picture that shows its PDF part's copy, whose file comes back at the path the `.ai` file
+/// keeps, is output from that file without updating links: with the file's own clipping path, size
+/// and plates (those of a DCS file, in the file or in files of their own), and its spot color among
+/// the swatches.
+#[test]
+fn a_link_that_shows_the_pdf_parts_copy_is_output_from_its_file_once_that_is_back() {
+    use crate::tests::dcs::{plate_eps, two_plates};
+    use vectorcraft_testkit::ai;
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%BlackPlate: pic.K\n%%EndComments\nshowpage\n";
+    let in_one = [("photo.eps", two_plates())];
+    let in_files = [
+        ("pic.C", plate_eps([0, 255, 255, 255]).into_bytes()),
+        ("pic.K", plate_eps([255, 255, 255, 0]).into_bytes()),
+        ("photo.eps", main.as_bytes().to_vec()),
+    ];
+    // The last path is written another way than the one its file is found at, as `C:/…` is on Windows.
+    for (files, stored, clipped, spot) in
+        [(&in_one[..], "photo.eps", true, true), (&in_files[..], "photo.eps", false, false), (&in_one[..], "./photo.eps", true, true)]
+    {
+        let dir = Folder::new("page-copy-output");
+        let at = format!("{}/{stored}", dir.0.to_string_lossy().replace('\\', "/"));
+        let place = format!(
+            "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({at})`\n%%IncludeFile:{at}\n\
+             %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
+        );
+        let samples = "0f".repeat(38 * 150);
+        let page = format!("q 60 0 0 30 20 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q");
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, &ai::ai(ai::editing_data(200.0, 100.0, &ai::layer("Art", &place)).as_bytes(), &page));
+        let mut s = session();
+        open(&mut s, &doc_path);
+        let doc = &s.doc().unwrap().doc;
+        let mut keys = vec![];
+        doc.visit_images(|_, im| keys.push(im.key.clone()));
+        let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+        assert!(vectorcraft_eps::is_page_picture(key) && doc.images[key].is_proxy(), "{key}");
+
+        for (name, bytes) in files {
+            write(&dir.file(name), bytes);
+        }
+        let (full, warnings) = cmd::links::full_linked_images(doc, doc, Default::default());
+        assert!(warnings.is_empty(), "{at}: {warnings:?}");
+        assert!(!full.images[key].is_proxy() && full.images[key].separated().is_some(), "the file's plates");
+        let (mut found, mut clips) = (vec![], 0);
+        full.visit_images(|_, im| {
+            let link = im.link.as_ref().unwrap();
+            found.push((im.width, im.height, link.size, link.hash.clone()));
+        });
+        full.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+        let photo = &files.iter().find(|(name, _)| *name == "photo.eps").unwrap().1;
+        let hash = vectorcraft_doc::links::hash_bytes(photo);
+        assert_eq!(found, [(2, 2, Some(photo.len() as u64), Some(hash))], "the file's pixels and link details");
+        assert_eq!(clips, usize::from(clipped), "the file's clipping path");
+        assert_eq!(full.swatches.iter().any(|w| w.name == "PANTONE 185 C"), spot);
+        assert!(doc.images[key].is_proxy(), "the document keeps the copy until links are updated");
+    }
+}

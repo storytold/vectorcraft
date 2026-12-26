@@ -86,8 +86,9 @@ pub use read::{
     parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
-    Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
+    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
+    read_in, symbols, variables,
 };
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane};
@@ -95,7 +96,7 @@ pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
+pub(crate) use read::{clip_by_type, is_look_slot, linked_content_key, settle_label_styles, with_parts};
 pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
 
 #[cfg(test)]

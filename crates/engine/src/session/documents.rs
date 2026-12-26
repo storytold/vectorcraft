@@ -217,6 +217,7 @@ impl Session {
             weight_given_back: None,
             explicit_undo_group: None,
             batch_stash: None,
+            rotate_pivot_rel: None,
             closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,
@@ -700,6 +701,16 @@ impl Session {
         if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
             warnings.push(warning.into());
         }
+        // With the fonts and wrap shapes settled, type that keeps its file's lines can tell which
+        // composer finds them, for when an edit lays it out again.
+        let mut from_file = |t: &TextObject| t.source_lines.is_some();
+        for tree in text_trees_mut(doc) {
+            each_text_where(tree, &mut from_file, &mut |t| {
+                if vectorcraft_text::take_source_composer(vectorcraft_text::FontDb::global(), t) {
+                    cmd::typecmd::refresh_bounds_for_first_frame(t);
+                }
+            });
+        }
         warnings
     }
 
@@ -1001,6 +1012,7 @@ impl Session {
         let mut st = DocState::new(doc, path);
         st.history.limit = self.prefs.history_states as usize;
         st.opened_as_tab = self.prefs.open_documents_as_tabs;
+        std::sync::Arc::make_mut(&mut st.action_studio).recording_paused = !self.prefs.action_studio_auto_record;
         self.docs.push(st);
         let i = self.docs.len() - 1;
         self.active = Some(i);
@@ -1052,6 +1064,9 @@ impl Session {
         let old = &self.docs[index];
         let mut st = DocState::new(doc, old.path.clone());
         st.history.limit = old.history.limit;
+        let live = std::sync::Arc::make_mut(&mut st.action_studio);
+        live.limit = old.action_studio.limit;
+        live.recording_paused = old.action_studio.recording_paused;
         // Same open document (caches keyed by uid stay valid); a new revision redraws it.
         st.uid = old.uid;
         st.activated = old.activated;

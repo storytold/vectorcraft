@@ -17,8 +17,12 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
-use vectorcraft_color::cms::{IccProfile, Intent, Lab, ProfileKind, lab::lab_to_srgb};
+use vectorcraft_color::{
+    Color,
+    cms::{self, IccProfile, Intent, Lab, PROCESS_PLATES, ProfileKind, lab::lab_to_srgb},
+};
 use vectorcraft_doc::cmyk::{TooLarge, copied, reserved, zeroed};
+use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +613,7 @@ pub(super) fn unpack_bits(mut src: &[u8], dst: &mut [u8]) {
 /// The first `channels` channels of the image data (after its compression method), each as
 /// `height` rows of `row` bytes, one after the other. An error when there isn't enough memory for
 /// them.
-fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize) -> Result<Vec<u8>, String> {
+fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Result<Vec<u8>, String> {
     let (rows, all) = (h.height as usize, h.channels);
     let mut r = Reader::new(data);
     let method = r.u16()?;
@@ -625,13 +629,34 @@ fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize) -> Res
             let counts = counts.chunks_exact(size).map(|c| c.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
             let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
             for (dst, n) in out.chunks_exact_mut(row).zip(counts) {
-                unpack_bits(r.take(n)?, dst);
+                let src = r.take(n)?;
+                if strict {
+                    craft_psd::compression::packbits::decode_to_slice(src, dst).map_err(|e| e.to_string())?;
+                } else {
+                    unpack_bits(src, dst);
+                }
             }
             Ok(out)
         }
         2 | 3 => inflate(r.rest(), wanted, method == 3, h.depth, row),
         m => Err(format!("the PSD file's image data uses an unknown compression ({m})")),
     }
+}
+
+/// Verify PackBits color rows before accepting a merged image in place of readable layers.
+/// Other compression modes already reject missing color bytes in the regular merged read.
+pub(super) fn check_merged_packbits(bytes: &[u8], max_alloc: u64) -> Result<(), String> {
+    let mut r = Reader::new(bytes);
+    let h = header(&mut r)?;
+    if r.rest().starts_with(&1u16.to_be_bytes()) {
+        let channels = h.mode.colors() + usize::from(h.channels > h.mode.colors() && merged_alpha(&h));
+        let row = row_bytes(h.width as usize, h.depth);
+        if (channels as u64 * row as u64).saturating_mul(u64::from(h.height)) > max_alloc {
+            return Err("the merged PSD color data is too large to read".into());
+        }
+        channel_data(r.rest(), &h, channels, row, true)?;
+    }
+    Ok(())
 }
 
 /// `wanted` bytes of zipped image data, rows of `row` bytes; with `predicted`, each row stores the
@@ -864,10 +889,13 @@ fn print(inks: &[Ink], v: impl Fn(usize) -> f32) -> [f32; 3] {
 /// The ICC profile (image resource 1039) of a document, when it is a profile of CMYK colors of at
 /// most 16 MiB.
 pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
+    if h.mode != Mode::Cmyk {
+        return None;
+    }
     resources(h.resources, false)
         .find(|(id, _, _)| *id == 1039)
         .map(|(_, _, data)| data)
-        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
+        .filter(|data| data.len() <= vectorcraft_doc::cmyk::MAX_ICC && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
 }
 
 /// The ICC profile (image resource 1039) of a document, as stored and as read, when it is a
@@ -960,7 +988,7 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
         return Ok(None);
     }
     let count = pixels as usize;
-    let data = channel_data(r.rest(), &h, 4, row_bytes(h.width as usize, h.depth))?;
+    let data = channel_data(r.rest(), &h, 4, row_bytes(h.width as usize, h.depth), false)?;
     let mut out = reserved(samples as usize).map_err(|e| e.to_string())?;
     for i in 0..count {
         for channel in 0..4 {
@@ -977,6 +1005,274 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     let mut image = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, sample, out).map_err(|e| e.to_string())?;
     image.icc = icc.map(<[u8]>::to_vec);
     Ok(Some(image))
+}
+
+/// The names and display colors of the named printing channels. DisplayInfo (1077, or legacy
+/// 1007) distinguishes spot inks (kind 2) from saved selections. Names use resource 1045 (UTF-16)
+/// or 1006 (a series of Pascal strings, without the padding of the enclosing resource block).
+/// Both resources list saved alpha and spot names. Only the merged image holds these samples,
+/// after its color channels.
+fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> {
+    if h.mode == Mode::Multichannel {
+        return Ok(Vec::new());
+    }
+    use craft_psd::channel_resources::{DisplayInfo, display_info};
+    let colors = h.mode.colors();
+    let extras = h.channels - colors;
+    if extras == 0 {
+        return Ok(vec![]);
+    }
+    let (data, versioned) = if let Some(display) = resource(h.resources, 1077)? {
+        let body = display.strip_prefix(&1u32.to_be_bytes()).ok_or(UNKNOWN_DISPLAY_INFO)?;
+        // Some writers include the legacy padding in the versioned records.
+        let documented_counts = [extras, extras.saturating_sub(usize::from(merged_alpha(h)))];
+        if documented_counts.iter().any(|&n| body.len() == n * 14) && !documented_counts.iter().any(|&n| body.len() == n * 13) {
+            (body, false)
+        } else {
+            (display, true)
+        }
+    } else if let Some(display) = resource(h.resources, 1007)? {
+        (display, false)
+    } else {
+        return Ok(vec![]);
+    };
+    let records = display_info(data, versioned);
+    let (header_len, stride) = if versioned { (4, 13) } else { (0, 14) };
+    if data.len() != header_len + records.len() * stride {
+        return Err("the PSD spot channel display information is incomplete".into());
+    }
+    if !display_info(data, versioned).any(|record| record.kind == 2) {
+        return Ok(vec![]);
+    }
+    let first = if records.len() == extras {
+        colors
+    } else if records.len() + 1 == extras && merged_alpha(h) {
+        colors + 1
+    } else {
+        return Err("the PSD spot channel metadata does not match the merged image".into());
+    };
+    let unicode = resource(h.resources, 1045)?;
+    let mut unicode_names = craft_psd::unicode_names::records(unicode.unwrap_or_default());
+    let legacy = if unicode.is_none() { resource(h.resources, 1006)? } else { None };
+    let mut legacy_names = Reader::new(legacy.unwrap_or_default());
+    let mut result = vec![];
+    for (i, DisplayInfo { space, components: values, kind, .. }) in records.enumerate() {
+        let name = if unicode.is_some() {
+            let text = unicode_names.next().ok_or(TRUNCATED)?;
+            if kind != 2 {
+                continue;
+            }
+            // A UTF-8 name of at most MAX_NAME bytes cannot need more UTF-16 units.
+            if text.len() > (MAX_NAME + 1) * 2 {
+                return Err("a PSD spot channel name is too long".into());
+            }
+            String::from_utf16_lossy(&text.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect::<Vec<_>>())
+                .trim_end_matches('\0')
+                .to_string()
+        } else {
+            let n = usize::from(legacy_names.u8()?);
+            let data = legacy_names.take(n)?;
+            if kind != 2 {
+                continue;
+            }
+            match std::str::from_utf8(data) {
+                Ok(name) => name.to_string(),
+                Err(_) => data.iter().map(|&b| craft_codepage::windows_byte(craft_codepage::MAC_ROMAN_CODE_PAGE, b)).collect(),
+            }
+        };
+        let [a, b, c, d] = values.map(|v| f32::from(v) / 65535.0);
+        let color = match space {
+            0 => Color::rgb(a, b, c),
+            1 => {
+                let [r, g, b] = vectorcraft_color::hsb_to_rgb([a * 360.0, b, c]);
+                Color::rgb(r, g, b)
+            }
+            2 => Color::cmyk(1.0 - a, 1.0 - b, 1.0 - c, 1.0 - d),
+            7 => Color::Lab { l: f32::from(values[0]) / 100.0, a: f32::from(values[1] as i16) / 100.0, b: f32::from(values[2] as i16) / 100.0 },
+            8 => Color::Gray { k: 1.0 - (f32::from(values[0]) / 10000.0).clamp(0.0, 1.0) },
+            _ => return Err(format!("the PSD spot ink `{name}` uses an unsupported display color space ({space})")),
+        };
+        result.push((first + i, name, color));
+    }
+    let mut used = std::collections::HashSet::new();
+    for (_, name, _) in &result {
+        if name.len() > MAX_NAME || (!name.is_empty() && !used.insert(name.clone())) {
+            return Err("the PSD spot channel names are too long or repeated".into());
+        }
+    }
+    for (index, name, _) in &mut result {
+        let base = match name.as_str() {
+            "" => format!("Spot Color {}", *index - first + 1),
+            n if PROCESS_PLATES.contains(&n) || matches!(n, "[None]" | vectorcraft_color::swatch::REGISTRATION) => format!("{n} Spot"),
+            _ => continue,
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{base} {suffix}");
+            suffix += 1;
+        }
+        *name = candidate;
+    }
+    Ok(result)
+}
+
+pub(super) struct SpotImage<'a> {
+    pub plates: Separated,
+    pub icc: Option<&'a [u8]>,
+    pub profile_note: Option<&'static str>,
+}
+
+pub(super) fn has_spots(bytes: &[u8]) -> Result<bool, String> {
+    let mut reader = Reader::new(bytes);
+    Ok(!spot_channels(&header(&mut reader)?)?.is_empty())
+}
+
+pub fn uses_cmyk_context(bytes: &[u8]) -> bool {
+    let mut reader = Reader::new(bytes);
+    header(&mut reader).is_ok_and(|h| h.mode == Mode::Cmyk)
+}
+
+#[derive(Debug)]
+pub enum SpotError {
+    Unavailable(String),
+    Damaged(String),
+}
+
+pub const PSD_SPOTS_LEFT_OUT: &str = "PSD spot channels were left out";
+pub const PSD_UNKNOWN_CHANNELS: &str =
+    "The PSD's extra channels could not be identified because its channel display information uses an unsupported version";
+const UNKNOWN_DISPLAY_INFO: &str = "unrecognized PSD channel display information";
+
+impl SpotError {
+    pub fn note(&self) -> String {
+        let detail = match self {
+            Self::Unavailable(detail) | Self::Damaged(detail) => detail,
+        };
+        if detail == UNKNOWN_DISPLAY_INFO {
+            return PSD_UNKNOWN_CHANNELS.into();
+        }
+        format!("{PSD_SPOTS_LEFT_OUT}: {detail}")
+    }
+}
+
+/// The process and spot plates of an 8-bit opaque RGB, grayscale or CMYK PSD or PSB. Keep spot
+/// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
+pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
+    let mut r = Reader::new(bytes);
+    let h = header(&mut r).map_err(SpotError::Unavailable)?;
+    // Multichannel has no process base. Its inks use the separate composite reader.
+    if h.mode == Mode::Multichannel {
+        return Ok(None);
+    }
+    let spots = spot_channels(&h).map_err(SpotError::Unavailable)?;
+    let Some((last, _, _)) = spots.last() else {
+        return Ok(None);
+    };
+    if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk) || merged_alpha(&h) {
+        return Err(SpotError::Unavailable("these PSD spot channels require an opaque 8-bit RGB, CMYK or grayscale image".into()));
+    }
+    let read = last + 1;
+    let pixels = u64::from(h.width) * u64::from(h.height);
+    let plates = spots.len() + PROCESS_PLATES.len();
+    let icc = cmyk_profile(&h);
+    if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
+        return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
+    }
+    let raw = channel_data(r.rest(), &h, read, h.width as usize, true).map_err(SpotError::Damaged)?;
+    let mut planes = raw.chunks_exact(pixels as usize);
+    let intent = cms::Intent::RelativeColorimetric;
+    let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
+    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_cmyk_icc(profile).ok());
+    let usable = same_profile || embedded.is_some();
+    // With an unusable source profile, interpret both the unchanged base ink numbers and the
+    // spot equivalents in the document's CMYK space, as for an untagged file.
+    let rgb_profile = if h.mode == Mode::Rgb { samples_profile(&h).map(|(_, profile)| profile) } else { None };
+    let profile_note = match h.mode {
+        Mode::Cmyk if !usable && !matches!(resource(h.resources, 1039), Ok(None)) => {
+            Some("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space")
+        }
+        Mode::Rgb if rgb_profile.is_none() && !matches!(resource(h.resources, 1039), Ok(None)) => {
+            Some("the PSD's embedded RGB profile could not be used: its colors are interpreted as sRGB")
+        }
+        _ => None,
+    };
+    let icc = icc.filter(|_| usable);
+    let mut equivalents = Vec::new();
+    let mut inks = Vec::with_capacity(4 + spots.len());
+    for name in PROCESS_PLATES {
+        let data = zeroed(pixels as usize).map_err(|e| SpotError::Unavailable(e.to_string()))?;
+        inks.push(InkPlate { name: name.into(), cmyk: [0.0; 4], data });
+    }
+    match h.mode {
+        Mode::Cmyk => {
+            for (plate, plane) in inks.iter_mut().zip(planes.by_ref()) {
+                for (amount, &sample) in plate.data.iter_mut().zip(plane) {
+                    *amount = 255 - sample;
+                }
+            }
+        }
+        Mode::Gray => {
+            let gray = planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?;
+            for (amount, &sample) in inks[3].data.iter_mut().zip(gray) {
+                *amount = 255 - sample;
+            }
+        }
+        _ => {
+            let mut plane = || planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()));
+            let [red, green, blue] = [plane()?, plane()?, plane()?];
+            if red.iter().chain(green).chain(blue).any(|&v| v != 255) {
+                let convert = |rgb: [f32; 3]| {
+                    let srgb = rgb_profile.as_ref().and_then(|profile| profile.to_srgb(&rgb, intent)).unwrap_or(rgb);
+                    cms.srgb_to_cmyk(srgb, intent)
+                };
+                let cmy = cms::ProofLut::build(|rgb| {
+                    let [c, m, y, _] = convert(rgb);
+                    [c, m, y]
+                });
+                let black = cms::ProofLut::build(|rgb| [convert(rgb)[3], 0.0, 0.0]);
+                for (i, (&r, (&g, &b))) in red.iter().zip(green.iter().zip(blue)).enumerate() {
+                    // White represents clear paper even when a profile maps its white point to a tint.
+                    if [r, g, b] == [255; 3] {
+                        continue;
+                    }
+                    let rgb = [r, g, b].map(|v| f32::from(v) / 255.0);
+                    let [c, m, y] = cmy.apply(rgb);
+                    let [k, ..] = black.apply(rgb);
+                    for (plate, amount) in inks.iter_mut().zip([c, m, y, k]) {
+                        plate.data[i] = byte(amount);
+                    }
+                }
+            }
+        }
+    }
+    let planes = raw.chunks_exact(pixels as usize).collect::<Vec<_>>();
+    inks.retain(|p| p.data.iter().any(|&v| v != 0));
+    for (index, name, color) in spots {
+        let plane = planes.get(index).ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?;
+        let mut data = copied(plane).map_err(|e| SpotError::Unavailable(e.to_string()))?;
+        for amount in &mut data {
+            *amount = 255 - *amount;
+        }
+        let cmyk = if let Some(space) = &embedded {
+            let own = match color {
+                Color::Cmyk { .. } => space.to_cmyk(&color, intent),
+                _ => cms.inks_in(space, &color, intent),
+            };
+            equivalents.push((name.clone(), own));
+            // The swatch is defined in the document's space.
+            if matches!(color, Color::Cmyk { .. }) { space.inks_in(cms, &color, intent) } else { cms.to_cmyk(&color, intent) }
+        } else {
+            let own = cms.to_cmyk(&color, intent);
+            if same_profile {
+                equivalents.push((name.clone(), own));
+            }
+            own
+        };
+        inks.push(InkPlate { name, cmyk, data });
+    }
+    let plates = Separated::new(h.width, h.height, inks).ok_or_else(|| SpotError::Unavailable("the PSD spot plates can't be kept".into()))?;
+    Ok(Some(SpotImage { plates: plates.with_psd_equivalents(equivalents), icc, profile_note }))
 }
 
 /// A Photoshop document's merged image as straight RGBA. For Multichannel, its [`inks`] print
@@ -998,7 +1294,7 @@ pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3])
     if need > max_alloc {
         return Err(too_large());
     }
-    let data = channel_data(r.rest(), &h, channels, row)?;
+    let data = channel_data(r.rest(), &h, channels, row, false)?;
     let rgba = zeroed(w * rows * 4).map_err(|_| too_large())?;
     let mut out = image::RgbaImage::from_raw(h.width, h.height, rgba).ok_or_else(too_large)?;
     let linear = h.depth == 32;

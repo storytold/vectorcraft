@@ -38,6 +38,7 @@
 pub mod addons;
 mod adjust;
 mod bake;
+mod brush_box;
 mod clip;
 pub mod contour;
 mod distort;
@@ -47,6 +48,7 @@ mod lighting;
 mod lighting_presets;
 mod live;
 mod marks;
+mod offset;
 pub mod pixel;
 mod placed;
 mod placement;
@@ -64,6 +66,7 @@ mod type_combine;
 mod type_overlap;
 mod type_reach;
 mod util;
+pub mod vector_bevel;
 mod warp;
 
 #[cfg(test)]
@@ -86,6 +89,7 @@ pub use bake::{
     holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
+pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
     expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent,
@@ -112,6 +116,7 @@ pub use live::{
     expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
+pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
@@ -171,6 +176,7 @@ pub use type_reach::{
     stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
 pub use util::flag;
+pub use vector_bevel::{VECTOR_BEVEL, has_vector_bevel, vector_bevel_art};
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
