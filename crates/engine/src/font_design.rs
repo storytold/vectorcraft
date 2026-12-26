@@ -350,7 +350,12 @@ pub(crate) const MAX_PAIRS: usize = 10920;
 pub const MAX_MAPPED_GLYPHS: usize = 65_000;
 pub(crate) const GLYPH_LIMIT_ERROR: &str = "Map between 1 and 65,000 glyphs.";
 
-pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, String> {
+pub(crate) fn parse_pairs(input: &str) -> Result<Vec<(char, char, i16)>, String> {
+    parse_pairs_up_to(input, MAX_PAIRS, "Use at most 10,920 kerning pairs.")
+}
+
+/// The pairs of `input`; `too_many` is the error for more than `most` of them.
+pub(crate) fn parse_pairs_up_to(mut input: &str, most: usize, too_many: &str) -> Result<Vec<(char, char, i16)>, String> {
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     let mut pairs = Vec::new();
     while !input.trim_start().is_empty() {
@@ -366,8 +371,8 @@ pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, Str
             None => (chars.as_str(), ""),
         };
         pairs.push((a, b, amount.trim().parse().map_err(|_| invalid)?));
-        if pairs.len() > MAX_PAIRS {
-            return Err("Use at most 10,920 kerning pairs.".into());
+        if pairs.len() > most {
+            return Err(too_many.into());
         }
         input = rest;
     }

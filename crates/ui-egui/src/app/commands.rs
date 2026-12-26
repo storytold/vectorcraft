@@ -27,7 +27,7 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
+/// template, library item and Revert replies list import and color-policy warnings, and so do the replies of
 /// the commands that embed linked images and replace embedded ones. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
@@ -43,6 +43,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newProfiles.applyDefaults"
             | "file.revert"
             | "library.editGraphic"
+            | "library.editText"
             | "links.embed"
             | "links.replaceEmbedded"
             | "links.update"
@@ -57,8 +58,8 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     (!warnings.is_empty()).then_some(warnings)
 }
 
-/// The warning that asks for a new selection after a font refresh ended the Type edit.
-const FONT_RESELECTION: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+/// The warning that asks for a new selection after a layout refresh ended the Type edit.
+const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
@@ -174,7 +175,7 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
 fn a_batch_status_keeps_a_later_font_reselection_warning() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "text.rescanFonts"},
@@ -214,7 +215,7 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
 fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "object.expand"},
