@@ -187,6 +187,12 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
     })
 }
 
+/// Whether a Photoshop document stores its merged image as 8- or 16-bit RGB samples or in a palette
+/// of RGB colors, with no ICC profile that can be used for them ([`rgb_profile`]).
+pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
+    header(&mut Reader::new(bytes)).is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && rgb_profile(&h).is_none())
+}
+
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
 /// ResolutionInfo resource (1005).
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
