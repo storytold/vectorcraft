@@ -206,7 +206,7 @@ impl<'a> Reader<'a> {
             default_char_style: self.default_char_style.clone(),
             ..Reader::default()
         };
-        text.block(body, 0);
+        text.read_story(body);
         text.text_boxes();
         // What is read up to a limit doesn't tell what is after it.
         if text.full {
@@ -236,7 +236,7 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
-                self.block(text, 0);
+                self.read_story(text);
                 self.end_story();
                 self.text_boxes();
             }
@@ -406,6 +406,8 @@ mod tests {
             hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
             hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
             format!("<w:p>{}{}{}{}</w:p>", field("begin"), field("separate"), run(""), field("end")),
+            // The text of a field without an end is placed.
+            format!("<w:p>{}{}</w:p>", field("begin"), run("")),
             boxed("", &format!("<w:p>{}</w:p>", run(""))),
             forms(&format!("<w:pict><w:txbxContent><w:p>{}</w:p></w:txbxContent></w:pict>", run(""))),
         ] {
