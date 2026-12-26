@@ -110,7 +110,8 @@ pub(crate) struct Interp<'a> {
     /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
     /// ([`super::obj::live_bytes`]).
     live_before: usize,
-    /// The names the scanner made that the program can keep ([`Interp::count_name`]).
+    /// The names the scanner made that the program can keep ([`Interp::count_name`]), and those of the
+    /// inks of its color spaces ([`Interp::hold_name`]).
     names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
     pub program_file: Rc<RefCell<Stream>>,
@@ -203,7 +204,7 @@ pub(crate) struct Interp<'a> {
     /// One of VectorCraft's own writers wrote the program. It writes `Interpolate false` for the
     /// document's pixelated images and nothing for the others, so an image without the entry is
     /// smoothed, as it was in the document.
-    pub own_file: bool,
+    pub own_writer: bool,
     /// Procedures that are read-only: those `bind` went into inside another procedure, and those
     /// given to `readonly`, `executeonly` or `noaccess`. `bind` leaves them alone (PLRM 3rd ed.,
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
@@ -416,7 +417,7 @@ impl<'a> Interp<'a> {
             saved: vec![],
             out,
             illustrator: false,
-            own_file: false,
+            own_writer: false,
             readonly: HashSet::new(),
             own_strings,
         }
@@ -719,7 +720,7 @@ impl<'a> Interp<'a> {
     /// Count one operation, and check what the program holds by then: the entries and elements made
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
     /// [`Self::alloc`].
-    fn tick(&mut self) -> Res {
+    pub(super) fn tick(&mut self) -> Res {
         if self.holds_too_much() {
             // Names the program dropped can still count. A program near the limit can sweep them
             // over and over, so the work is charged.
@@ -732,8 +733,13 @@ impl<'a> Interp<'a> {
         self.spend(1)
     }
 
+    /// The memory (bytes) of what the program holds now.
+    fn held(&self) -> usize {
+        super::obj::live_bytes().saturating_sub(self.live_before)
+    }
+
     fn holds_too_much(&self) -> bool {
-        super::obj::live_bytes().saturating_sub(self.live_before) > max_live()
+        self.held() > if self.sparing { max_live() / 2 } else { max_live() }
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -792,7 +798,9 @@ impl<'a> Interp<'a> {
     /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
     /// what it may use?
     pub fn affords(&self, cost: (usize, u64)) -> bool {
-        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2
+            && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+            && self.held() <= max_live() / 2
     }
 
     /// Count the half of the operations that work the program can do without may take as used, so it
@@ -1032,8 +1040,13 @@ impl<'a> Interp<'a> {
     /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
     /// once an image left out has used up the memory, while the program goes on.
     pub fn count_name(&mut self, name: &Rc<str>) -> Res {
-        self.names_scanned.add(name);
+        self.hold_name(name);
         self.spend_bytes(name.len())
+    }
+
+    /// Count the text of `name` in what the program holds, once, for as long as anything has it.
+    pub fn hold_name(&mut self, name: &Rc<str>) {
+        self.names_scanned.add(name);
     }
 
     /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.

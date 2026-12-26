@@ -350,6 +350,12 @@ pub(crate) fn postscript_word(name: &str) -> bool {
     (1..=127).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b))
 }
 
+/// The operations that finding a font by a name of `bytes` bytes counts for its length: none for a
+/// PostScript name's.
+fn long_name(bytes: usize) -> u64 {
+    if bytes > MAX_FONT_NAME { bytes as u64 } else { 0 }
+}
+
 impl Interp<'_> {
     pub fn text_op(&mut self, op: Op) -> Res {
         use Op::*;
@@ -809,10 +815,9 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
-        // Finding the font is counted as laying out type in it is (`set_text_in`), and this
-        // dictionary against the memory (the encoding is counted above).
-        self.spend(300)?;
-        self.spend_bytes(text.len())?;
+        // Finding the font is counted again, as `char_strings` counts it, and this dictionary against
+        // the memory (the encoding is counted above).
+        self.spend(300 + long_name(text.len()))?;
         // The names in it are copies of the font's.
         self.alloc(text.len().saturating_mul(8).saturating_add(1024))?;
         d.insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
@@ -828,8 +833,9 @@ impl Interp<'_> {
     /// has a glyph for, each with an empty string. Each font has a dictionary of its own, as a
     /// program can change it.
     fn char_strings(&mut self, name: &str) -> Res<DictRef> {
-        // Finding the font costs about what it does when type is laid out in it (`set_text_in`).
-        self.spend(300)?;
+        // Finding the font costs about what it does when type is laid out in it (`set_text_in`), and
+        // finding the family and the style in its name reads each byte many times.
+        self.spend(300 + long_name(name.len()))?;
         let (family, style, version, _) = document_font_kept(name, None, None);
         let face = vectorcraft_text::FontDb::global().face_version(&family, &style, version.as_deref());
         let names = GlyphNames::of(name);
