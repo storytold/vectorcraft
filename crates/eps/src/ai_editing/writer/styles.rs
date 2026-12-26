@@ -1417,10 +1417,8 @@ impl Writer<'_> {
             if self.has_room(twice.objects) && self.payload_bytes.saturating_add(twice.bytes) <= super::images::max_image_data() {
                 return true;
             }
-            if self.room_without_shapes(twice) {
-                let whole = twice.plus(self.mask_room(orig));
-                self.image_effects_short += usize::from(self.room_without_shapes(whole) && self.style_holds(n, orig));
-            }
+            // Its opacity mask may have no room then ([`Self::image_effects_tried`]).
+            self.image_effects_short += usize::from(self.room_without_shapes(twice) && self.style_holds(n, orig));
             return false;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
@@ -1436,24 +1434,6 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(!map_changes);
         self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
-    }
-
-    /// The room that the art of `orig`'s opacity mask takes, at least: that of its images, which are
-    /// embedded there even when they are linked, and of those in the opacity masks of its objects.
-    fn mask_room(&mut self, orig: &Node) -> ImageRoom {
-        let (doc, mut room) = (self.doc, ImageRoom::default());
-        if let Some(mask) = &orig.extras().mask {
-            self.hidden += 1;
-            mask.art.walk(&mut |m| {
-                if let NodeKind::Image(im) = &m.kind {
-                    let bytes = self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0);
-                    room = room.plus(ImageRoom { objects: 1, bytes });
-                }
-                room = room.plus(self.mask_room(m));
-            });
-            self.hidden -= 1;
-        }
-        room
     }
 
     /// Whether `orig`, a [`raster_effects_image`] (`n` as baking left it), has an art style that holds
@@ -1889,13 +1869,11 @@ impl Writer<'_> {
         }
         self.images_fit = images_fit;
         let mut cut = self.art_left_out_since(charges);
-        let mut unmasked = false;
         if !cut {
             self.lent_bound = lent.map(|names| (orig.id, names));
             self.dictionary(orig);
             // Its opacity mask is left out when its art has no room.
             cut = self.art_left_out_since(charges);
-            unmasked = cut;
         }
         // An image with effects had room beside its drawn look ([`Self::check_left`]): what its opacity
         // mask holds went past the limit, and there may be room for the mask without the effects.
@@ -1917,11 +1895,7 @@ impl Writer<'_> {
             }
             return Styling::Written;
         }
-        let crowded = cut && raster_effects_image(orig) && {
-            // A mask left out took all of its art with it.
-            let missing = if unmasked { self.mask_room(orig) } else { self.missing_since(charges) };
-            self.room_without_shapes(missing)
-        };
+        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(self.missing_since(charges));
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
