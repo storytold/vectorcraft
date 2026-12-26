@@ -275,11 +275,11 @@ impl LegacyText {
 
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
-    /// path to paint, and type on a path has the first one. A fill or stroke can't have a knockout shape setting of its
-    /// own, so a frame with another one shows differently. Where no characters show, the text object has the opacity,
-    /// blending mode and knockout shape of its first painted frame that isn't at 0%, else of its first painted one.
-    /// Characters painted at 0% then lose their fill and stroke, as they would show with the frame's transparency; with
-    /// no such frame they keep them, and the text object is at 0%.
+    /// path to paint, and type on a path has the first one. Where no characters are painted, the text object has the
+    /// opacity, blending mode and knockout shape of its first painted frame that isn't at 0%, else of its first painted
+    /// one. Where all that are painted are at 0%, it has those of its first painted frame that isn't, and the characters
+    /// lose their fill and stroke, as they would show with the frame's transparency. With no such frame, characters at 0%
+    /// keep their fill and stroke, and the text object keeps their transparency.
     fn keep_frame_transparency(&mut self) -> bool {
         let most = match self.kind {
             0 => 0,
@@ -302,8 +302,7 @@ impl LegacyText {
         let look = (self.gs.opacity, self.gs.blend, false, self.gs.knockout_shape);
         let mut differs = false;
         for p in self.paths.iter_mut().filter(|p| p.path.is_some()).take(most) {
-            let shape_differs = p.knockout_shape != look.3;
-            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, look) || shape_differs);
+            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, p.knockout_shape, look));
         }
         differs
     }

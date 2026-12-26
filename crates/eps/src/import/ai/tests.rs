@@ -3235,6 +3235,16 @@ fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     let both = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
     assert_eq!((both.0, both.1), (half, vec![plain]));
     assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
+    // Nor for a knockout shape setting of its own, also at 0%, where another blending mode alone doesn't show.
+    for (frame, state, noted) in [
+        ("0 1 0 0 1 Xy", "0 1", true),
+        ("1 0.25 0 0 1 Xy", "0 1", true),
+        ("1 0 0 0 1 Xy", "0 0", true),
+        ("1 0 0 0 0 Xy", "0 0", false),
+    ] {
+        let r = read(&format!("{}{}", framed_text(0, 0.0, &format!("{frame}\n{RED}"), "f"), after(state)));
+        assert_eq!(r.2.iter().any(|w| w.contains("transparency of its own")), noted, "{frame} {state}: {:?}", r.2);
+    }
     // In an opacity mask it has the note where the mask is enabled.
     let mask = mask_dictionary(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
     let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
@@ -10345,6 +10355,13 @@ fn legacy_area_type_keeps_the_transparency_its_frame_is_painted_with() {
         assert!(t.runs.iter().all(|r| r.style.fill.is_none() == unpainted && r.style.stroke.is_none()), "{frame} {paint}: {:?}", t.runs);
         assert!(t.type_path_paint.iter().flat_map(|a| &a.items).all(|i| (i.opacity(), i.blend()) == plain), "{frame} {paint}");
         assert_eq!(r.warnings, Vec::<String>::new(), "{frame} {paint}");
+    }
+    // Beside a frame at 0% too, the type keeps its own. Another blending mode of the frame's doesn't show there, but another
+    // knockout shape setting does: at 0% it says whether the frame removes what is below it in a knockout group.
+    for (frame, noted) in [("1 0 0 0 0 Xy", false), ("0 0 0 0 1 Xy", true)] {
+        let r = legacy_read(&area(zero, "f", zero).replacen("0 0 0 0 0 Xy", frame, 1));
+        assert_eq!(transparencies(&r.doc), [(true, 0.0, BlendMode::Normal, false)], "{frame}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("transparency of its own")), noted, "{frame}: {:?}", r.warnings);
     }
     // The fill can't have a knockout shape setting of its own.
     let knocks = area(half, "f", half).replacen("0 0.5 0 0 0 Xy", "0 0.5 0 0 1 Xy", 1);

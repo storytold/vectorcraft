@@ -3072,7 +3072,7 @@ impl PaintedSlots {
         let NodeKind::Path { path, .. } = frame.kind else { return };
         let mut paint = (*frame.appearance).clone();
         let look = self.looks.get(&slot.id).copied().unwrap_or_else(|| look_of(slot));
-        self.differs |= own && keep_frame_transparency(&mut paint, (frame.opacity, frame.blend), look);
+        self.differs |= own && keep_frame_transparency(&mut paint, (frame.opacity, frame.blend), frame.knockout_shape, look);
         let mut text = TextObject::point(Point::ZERO, "", Default::default());
         text.kind = TextKind::Area { frame: path };
         text.type_path_paint = Some(Box::new(paint));
@@ -3116,9 +3116,12 @@ impl PaintedSlots {
 
 /// Put the opacity and blending mode `own` that the frame or path of some type was painted with on its fill and stroke,
 /// `paint`, where the type's transparency is `look` → whether the frame shows differently for it ([`FRAME_TRANSPARENCY`]).
-pub(super) fn keep_frame_transparency(paint: &mut Appearance, own: (f32, BlendMode), look: PartState) -> bool {
-    if own == (look.0, look.1) {
-        return false;
+/// A fill or stroke can't have the knockout shape setting `shape` that the frame was painted with, so another one than the
+/// type's shows differently, also at 0%: in a knockout group, art at 0% whose opacity doesn't define its knockout shape
+/// still removes what is below it. At 0% a blending mode makes no difference.
+pub(super) fn keep_frame_transparency(paint: &mut Appearance, own: (f32, BlendMode), shape: bool, look: PartState) -> bool {
+    if own == (look.0, look.1) || (own.0 <= 0.0 && look.0 <= 0.0) {
+        return shape != look.3;
     }
     // A fill and a stroke that are see-through one by one show each other where they overlap, and in a
     // text object that is see-through as a whole they can't be less so.
@@ -3130,7 +3133,7 @@ pub(super) fn keep_frame_transparency(paint: &mut Appearance, own: (f32, BlendMo
         };
         (*opacity, *blend) = (*opacity * own.0, own.1);
     }
-    !opaque || paint.items.len() > 1
+    !opaque || shape != look.3 || paint.items.len() > 1
 }
 
 /// `n` with `mask` as the art of its opacity mask, where there is one, and each of `children` in the

@@ -225,7 +225,8 @@ impl<'a> Reader<'a> {
                     && matches!(frame.kind, NodeKind::Path { clipping: false, guide: false, .. })
                     && frame.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) =>
             {
-                Some((frame.clone(), (frame.opacity, frame.blend) != (text.gs.opacity, text.gs.blend)))
+                let around = (text.gs.opacity, text.gs.blend, text.gs.knockout_shape);
+                Some((frame.clone(), (frame.opacity, frame.blend, frame.knockout_shape) != around))
             }
             _ => None,
         };
