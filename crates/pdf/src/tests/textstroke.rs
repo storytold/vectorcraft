@@ -1408,29 +1408,29 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     }
 }
 
-/// Overlapping glyphs of one span with opaque fills and see-through strokes stay type with their
+/// Overlapping letters of a span with opaque fills and see-through strokes stay type with their
 /// replacement text when text knockout is off, and a warning tells that their strokes are over all their
 /// fills. They come in as outlines when a fill is see-through too, and when a stroke stays on the line
-/// because the strokes have more than eight opacities. Glyphs that overlap one of an earlier span start
-/// another line over its stroke, so they stay type without a warning.
+/// because the strokes have more than eight opacities. A span or a letter after a span that its stroke
+/// reaches is type of its own over it, as in the file, with no warning.
 #[test]
 fn overlapping_spans_whose_strokes_alone_are_see_through_stay_type_with_a_warning() {
-    let show = |x: usize| format!("1 0 0 1 {x} 80 Tm (A) Tj ");
-    let in_a_span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown}EMC ");
-    let span = |x: usize| in_a_span("A", &show(x));
-    let ten: String = (1..=10).map(|i| format!("/G{i} gs {}", show(5 + 15 * i))).collect();
+    let letter = |x: usize| format!("1 0 0 1 {x} 80 Tm (A) Tj ");
+    let span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown}EMC ");
+    let ten: String = (1..=10).map(|i| format!("/G{i} gs {}", letter(5 + 15 * i))).collect();
     let states: String = (1..=10).map(|i| format!("/G{i} << /CA 0.{i:02} /TK false >> ")).collect();
-    let touching = in_a_span("AA", &(show(20) + &show(35)));
+    let (touching, apart) = (letter(20) + &letter(35), letter(20) + &letter(90));
+    let (two, beside) = (span("A", &letter(20)) + &span("A", &letter(35)), span("A", &letter(20)) + &letter(35));
     let strokes = "/G << /ca 1 /CA 0.5 /TK false >>";
     let see_through = "/G << /ca 0.5 /CA 0.25 /TK false >>";
     for (states, shown, stays, warning) in [
-        (strokes, format!("/G gs {touching}"), true, Some("replacement text")),
-        (strokes, format!("/G gs {}", span(20) + &span(90)), true, None),
-        (see_through, format!("/G gs {touching}"), false, Some(OVERLAPPING_GLYPHS_NOTE)),
-        (states.as_str(), in_a_span(&"A".repeat(10), &ten), false, Some(OVERLAPPING_GLYPHS_NOTE)),
-        (strokes, format!("/G gs {}", span(20) + &span(35)), true, None),
-        (see_through, format!("/G gs {}", span(20) + &span(35)), true, None),
-        (strokes, format!("/G gs {}", span(20) + &show(35)), true, None),
+        (strokes, format!("/G gs {}", span("AA", &touching)), true, Some("replacement text")),
+        (strokes, format!("/G gs {}", span("AA", &apart)), true, None),
+        (strokes, format!("/G gs {two}"), true, None),
+        (strokes, format!("/G gs {beside}"), true, None),
+        (see_through, format!("/G gs {two}"), true, None),
+        (see_through, format!("/G gs {}", span("AA", &touching)), false, Some(OVERLAPPING_GLYPHS_NOTE)),
+        (states.as_str(), span(&"A".repeat(10), &ten), false, Some(OVERLAPPING_GLYPHS_NOTE)),
     ] {
         let report = report_with_states(states, &format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET"));
         let mut letters = 0;

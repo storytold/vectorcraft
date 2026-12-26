@@ -852,7 +852,7 @@ struct StrokeLayers {
 }
 
 impl LineStrokes {
-    /// The opacity of each of the strokes; none when no stroke came off the line.
+    /// The opacity of each line of strokes.
     pub fn opacities(&self) -> Vec<f32> {
         self.lines.iter().map(|(_, line)| line.opacity).collect()
     }
