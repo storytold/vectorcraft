@@ -13959,10 +13959,17 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
-In a layer at the top of the document whose Isolate Blending or Knockout Group can change how its art looks, the
-objects that overlap count as one object, with the `id` of the layer. All its art counts as one object when it has a
-clipping mask. An object that overlaps no other there keeps its own `id`. The art of a top layer at 0% opacity is not
-counted.
+Two kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
+One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The other is a layer with an
+effect that only reshapes its art, such as Transform. Overlapping objects in such a layer form a set. If the layer has
+a clipping mask, an effect, or a gradient or pattern in a fill or stroke of its own, all its art forms one set.
+A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
+It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
+A set uses the layer's `id`. An object that is alone in its set keeps its own `id`. The `id` of a layer can occur
+more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
+only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
+the options also change overprints of its own. The art of a top layer at 0% opacity is not counted, because EPS export
+and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
 for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template

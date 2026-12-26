@@ -226,7 +226,7 @@ fn whole_document<'a>(doc: &'a Document, o: &FlattenOptions) -> (Targets, HashMa
 /// object. Hidden and locked ones, clipping paths and layers at 0% opacity are left out.
 fn document_targets(d: &Document) -> Targets {
     let mut roots = vec![];
-    // The art of a layer at 0% opacity does not draw, and no output flattens it.
+    // The art of a layer at 0% opacity does not draw, and EPS and print output do not flatten it.
     for l in d.layers.iter().filter(|l| l.opacity > 0.0) {
         if !l.is_template() && composites(l) && paints(d, l) {
             roots.push(l.id);

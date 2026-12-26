@@ -492,6 +492,27 @@ fn a_preview_counts_an_isolated_layer_that_reaches_a_locked_artboard() {
     assert_eq!(previewed(&mut s, "allAffected", json!({})), [layer.0]);
 }
 
+/// The Flattener Preview counts all the art of a top layer with a Transform effect as one object when an
+/// object in it is see-through, also an opaque object apart from that one, with the art below that they
+/// reach, as a flattened document shows them. Without the effect it counts the see-through object alone.
+#[test]
+fn a_preview_counts_the_art_of_a_layer_with_a_transform_effect_as_one_object() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let green = rect(&mut s, 130.0, 20.0, 40.0, 40.0, "#20a040");
+    let red = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    let blue = rect(&mut s, 120.0, 20.0, 40.0, 40.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [red], "opacity": 50}));
+    let layer = move_to_layer_above(&mut s, &[red, blue]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [red], "without the effect");
+    run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 5}}));
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [green, layer.0]);
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap().unwrap();
+    let kept = [green, red, blue].map(|id| flat.node(NodeId(id)).is_some());
+    assert_eq!(kept, [false, false, false], "what a flattened document keeps");
+}
+
 /// The Flattener Preview gives the id of a sublayer with a fill and a random effect of its own that stands
 /// apart in an isolated top layer.
 #[test]
