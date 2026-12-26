@@ -536,8 +536,8 @@ private editing data. VectorCraft:
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
   object doesn't come in as one text object. A path or compound path with Warps on the object or on its fills and
-  strokes is compared the same way, within the same limit: it opens with them live, or as the saved art. Warped type in an opacity mask is compared the same way, within the
-  same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
+  strokes is compared the same way, within the same limit: it opens with them live, or as the saved art. Warped type
+  in an opacity mask is compared the same way, within the same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
   clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
   an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
   width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,

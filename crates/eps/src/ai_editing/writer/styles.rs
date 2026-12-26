@@ -2008,9 +2008,9 @@ impl Writer<'_> {
 
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
     /// ([`Self::with_style`]): those of a graph written as a graph, clipping objects and those in art cut
-    /// to a clipping object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
-    /// id. Art of opacity masks is not looked at. `designs`: what the graphs may still draw of the
-    /// file's graph designs ([`Self::writes_graph`]).
+    /// to a clipping object that isn't a path. `within`: `n` is in such art. A path that baking made a
+    /// group keeps its id. Art of opacity masks is not looked at. `designs`: what the graphs may still
+    /// draw of the file's graph designs ([`Self::writes_graph`]).
     fn drawn_without_style(&self, n: &Node, within: bool, designs: &mut crate::ai_graph::Designs<'_>, out: &mut HashSet<NodeId>) {
         if within {
             out.insert(n.id);
