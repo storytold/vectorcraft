@@ -887,6 +887,30 @@ fn kept_tiles_draw_what_a_new_renderer_draws() {
     }
 }
 
+/// A pattern placed a whole number of periods away is drawn as one placed at the origin, also where
+/// that is farther than the painter's `f32` tells one pixel from the next.
+#[test]
+fn a_pattern_placed_far_away_is_drawn_as_one_placed_near() {
+    let draw = |tt: TileType, at: Vec2, zoom: f64| {
+        let mut d = doc_with_pattern(tt);
+        let id = d.children(Some(d.layers[0].id)).unwrap()[0].id;
+        let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::translate(at) };
+        d.node_mut(id).unwrap().appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        frame(&mut Renderer::new(), &d, zoom)
+    };
+    // The brick's period is 20 × 40.
+    for tt in [TileType::Grid, TileType::BrickByRow { offset: 0.5 }] {
+        for zoom in [1.0, 2.0] {
+            let near = draw(tt, Vec2::ZERO, zoom);
+            let px = zoom as u32;
+            assert!(is_red(near.pixel(5 * px, 5 * px)) && is_white(near.pixel(15 * px, 15 * px)), "{tt:?} at {zoom}");
+            for at in [Vec2::new(2e9, 0.0), Vec2::new(-2e6, 3e9), Vec2::new(20.0, -40.0)] {
+                assert!(draw(tt, at, zoom).pixels == near.pixels, "{tt:?} moved by {at:?} at {zoom}");
+            }
+        }
+    }
+}
+
 #[test]
 fn kept_tiles_stay_within_the_budget() {
     // The rectangle's tile is 20 pixels a side per 100% of zoom, and the square's tile is 5

@@ -321,7 +321,8 @@ fn cached_character_strokes_draw_what_uncached_ones_draw() {
 
 /// A mitered character stroke can paint past its type's visual bounds. The bounds that culling and
 /// offscreen images use leave room for it in symbols, live objects and clip groups, as they do for
-/// the type itself. Bounds of the drawn art, and type that stays in its box, get no such room.
+/// the type itself. Bounds of the drawn art hold the spikes drawn without that room, and type that
+/// stays in its box gets none.
 #[test]
 fn cull_bounds_leave_room_for_the_miters_of_type_inside_other_objects() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -366,6 +367,9 @@ fn cull_bounds_leave_room_for_the_miters_of_type_inside_other_objects() {
         let visual = first.visual_bounds_with(&symbols).unwrap();
         let room = visual.x0 - crate::fx::cull_bounds(&symbols, &first).unwrap().x0;
         assert_eq!(room > 30.0, spikes, "the type's own bounds leave {room} pt past the stroke's half weight");
+        let letters = crate::effects::outline_text(&first).unwrap().visual_bounds().unwrap();
+        let past = visual.x0 - letters.x0;
+        assert_eq!(past > 1.0, spikes, "the letters {letters:?} pass the left of the visual bounds {visual:?} by {past} pt");
         for (name, n) in &objects {
             let visual = n.visual_bounds_with(&symbols).unwrap();
             let culled = crate::fx::cull_bounds(&symbols, n).unwrap();
@@ -375,11 +379,253 @@ fn cull_bounds_leave_room_for_the_miters_of_type_inside_other_objects() {
             } else if matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Group { .. } | NodeKind::Envelope { .. }) {
                 assert_eq!(culled, visual, "{name}: type that stays in its box adds no room");
             }
-            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-                assert_eq!(crate::bounds::drawn_bounds_with(&symbols, n), Some(visual), "{name}: the drawn art is measured without the room");
+            let drawn = crate::bounds::drawn_bounds_with(&symbols, n).unwrap();
+            if spikes {
+                // The copies and steps of a live object draw the spikes on any side of its box.
+                let live = vectorcraft_doc::live::is_live(n);
+                let held = if live { visual.inflate(past, past) } else { visual.union(letters) };
+                assert!(drawn.inflate(1e-6, 1e-6).contains_rect(held), "{name}: {drawn:?} holds the spikes {past} pt past {visual:?}");
+            }
+            if matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Group { .. }) {
+                if spikes {
+                    assert!(drawn.x0 > culled.x0 + 20.0, "{name}: the drawn art {drawn:?} is measured without the room of {culled:?}");
+                } else {
+                    assert_eq!(drawn, visual, "{name}: type that stays in its box adds nothing to the drawn art");
+                }
             }
         }
     }
+}
+
+/// `t` on a 400×400 page, with the bounds and the ink of its layout kept.
+fn laid_out(mut t: TextObject) -> (Document, Node) {
+    let (laid, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+    (t.cached_bounds, t.cached_ink) = (Some(laid.bounds), Some((laid.bounds, ink)));
+    let mut d = Document::new(400.0, 400.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    (d, n)
+}
+
+/// The box Rasterize takes for type holds the miter spikes and the moved underline and strikethrough
+/// bars that the renderer draws, and ends at them. A bevel join and bars inside the type's lines leave
+/// the box as it is.
+#[test]
+fn the_drawn_box_of_type_ends_at_the_spikes_and_bars_it_draws() {
+    let _fonts = fonts_steady();
+    let at_100 = |join| CharStyle { size: 100.0, ..stroked(join) };
+    let at_40 = CharStyle { size: 40.0, ..Default::default() };
+    let cases = [
+        ("a miter join", "V", at_100(LineJoin::Miter), true),
+        ("a bevel join", "V", at_100(LineJoin::Bevel), false),
+        ("an underline", "nnn", CharStyle { underline: true, ..at_40.clone() }, false),
+        ("a lowered underline", "nnn", CharStyle { underline: true, baseline_shift: -80.0, ..at_40.clone() }, true),
+        ("a raised strikethrough", ".", CharStyle { strikethrough: true, baseline_shift: 80.0, ..at_40 }, true),
+    ];
+    for (what, text, style, past) in cases {
+        let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), text, style));
+        let (visual, drawn) = (n.visual_bounds().unwrap(), crate::drawn_bounds(&d, &n).unwrap());
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let img = Renderer::new().render(&d, 400, 400, Affine::IDENTITY, &opts);
+        let (mut x, mut y) = ((400, 0), (400, 0));
+        for (px, py) in (0..400).flat_map(|py| (0..400).map(move |px| (px, py))).filter(|(px, py)| dark(&img, *px, *py)) {
+            (x, y) = ((x.0.min(px), x.1.max(px + 1)), (y.0.min(py), y.1.max(py + 1)));
+        }
+        let ink = Rect::new(f64::from(x.0), f64::from(y.0), f64::from(x.1), f64::from(y.1));
+        assert!(ink.width() > 1.0 && drawn.inflate(1.0, 1.0).contains_rect(ink), "{what}: {drawn:?} holds the drawn pixels {ink:?}");
+        if !past {
+            assert_eq!(drawn, visual, "{what}: the type stays in its box");
+            continue;
+        }
+        let sides = [
+            ("left", visual.x0 - drawn.x0, ink.x0 - drawn.x0),
+            ("top", visual.y0 - drawn.y0, ink.y0 - drawn.y0),
+            ("right", drawn.x1 - visual.x1, drawn.x1 - ink.x1),
+            ("bottom", drawn.y1 - visual.y1, drawn.y1 - ink.y1),
+        ];
+        assert!(sides.iter().any(|(_, past, _)| *past > 1.0), "{what}: {drawn:?} grows past {visual:?}");
+        for (side, _, spare) in sides.into_iter().filter(|(_, past, _)| *past > 1e-6) {
+            assert!(spare < 2.0, "{what}, {side}: {drawn:?} ends {spare} pt past the drawn pixels {ink:?}");
+        }
+    }
+}
+
+/// Mitered type in an area, on a path, turned and scaled unevenly, and type with a stroke of its own
+/// over its characters' strokes, is measured by its outlines, alone and in a group, a clip group and
+/// a symbol instance.
+#[test]
+fn the_drawn_box_of_placed_type_holds_its_spikes() {
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let _fonts = fonts_steady();
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let kind = |kind: TextKind, xf: Affine| TextObject { kind, xf, ..TextObject::point(Point::ZERO, "V", style.clone()) };
+    let area = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 60.0).to_path(0.1)) };
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((100.0, 0.0));
+    let on_path = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    let place = Affine::translate((150.0, 150.0));
+    let cases = [
+        ("area type", kind(area, place), 0.0),
+        ("type on a path", kind(on_path, place), 0.0),
+        ("turned type", kind(TextKind::Point, place * Affine::rotate(std::f64::consts::FRAC_PI_2)), 0.0),
+        ("unevenly scaled type", kind(TextKind::Point, place * Affine::scale_non_uniform(2.0, 1.0)), 0.0),
+        // Its miter limit reaches no farther than the half weight of the characters' strokes.
+        ("type with a stroke of its own", kind(TextKind::Point, place), 0.2),
+    ];
+    for (what, t, own) in cases {
+        let (mut d, mut n) = laid_out(t);
+        if own > 0.0 {
+            *n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), own);
+        }
+        let letters = crate::effects::outline_text(&n).unwrap().visual_bounds().unwrap();
+        let visual = n.visual_bounds().unwrap();
+        assert!(!visual.inflate(0.5, 0.5).contains_rect(letters), "{what}: the spikes {letters:?} pass {visual:?}");
+        let text = Arc::new(n);
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+        let group = Node::group(d.alloc_id(), vec![text.clone()]);
+        let mut clip = Node::group(d.alloc_id(), vec![text.clone(), text.clone()]);
+        clip.set_clips(true);
+        let want = visual.union(letters);
+        for (holder, n) in [("alone", &*text), ("in a group", &group), ("in a clip group", &clip), ("in a symbol", &instance)] {
+            let drawn = crate::drawn_bounds(&d, n).unwrap();
+            assert!(drawn.inflate(1e-6, 1e-6).contains_rect(want), "{what} {holder}: {drawn:?} holds {want:?}");
+            assert!(want.inflate(1e-6, 1e-6).contains_rect(drawn), "{what} {holder}: {drawn:?} is no larger than {want:?}");
+        }
+    }
+}
+
+/// Type in a group that is a clipping path clips by its glyphs and paints none of its strokes, so the
+/// drawn box of the clip group has no room for their miter spikes.
+#[test]
+fn the_drawn_box_of_a_clip_leaves_out_the_strokes_of_type_in_a_clipping_group() {
+    let _fonts = fonts_steady();
+    let style = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
+    let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), "V", style));
+    let shape = Node::group(d.alloc_id(), vec![Arc::new(n.clone())]);
+    let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 350.0)), Default::default());
+    let clip = |d: &mut Document, by: Node| {
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(by), Arc::new(art.clone())]);
+        clip.set_clips(true);
+        (clip.visual_bounds().unwrap(), crate::drawn_bounds(d, &clip).unwrap())
+    };
+    let (visual, drawn) = clip(&mut d, n);
+    assert!(drawn.x0 < visual.x0 - 1.0, "clipping type paints its strokes: {drawn:?} passes {visual:?}");
+    let (visual, drawn) = clip(&mut d, shape);
+    assert_eq!(drawn, visual, "type in a clipping group");
+    // Round letters have no spikes, and the clip does not paint the weight of their stroke either.
+    let style = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
+    let round = laid_out(TextObject::point(Point::new(120.0, 220.0), "O", style)).1;
+    let shape = Node::group(d.alloc_id(), vec![Arc::new(round)]);
+    let (visual, drawn) = clip(&mut d, shape);
+    assert_eq!(drawn, visual, "round type in a clipping group");
+}
+
+/// A compound shape in symbol art draws its area without the character strokes of the type in it, so an
+/// instance's drawn box has no room for their miter spikes, also when the shape holds an instance.
+/// A lowered underline is part of the area, and so are the strokes of type that the instance stretches,
+/// so the box holds them.
+#[test]
+fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_shape() {
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    let _fonts = fonts_steady();
+    let instance_of = |d: &mut Document, name: &str, xf: Affine| {
+        let id = d.alloc_id();
+        Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })
+    };
+    let mitered = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
+    let underlined = CharStyle { size: 40.0, underline: true, baseline_shift: -80.0, ..Default::default() };
+    for (text, style, spikes) in [("V", mitered, true), ("nnn", underlined, false)] {
+        for nested in [false, true] {
+            let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), text, style.clone()));
+            let letters = crate::effects::outline_text(&n).unwrap().visual_bounds().unwrap();
+            let visual = n.visual_bounds().unwrap();
+            assert!(!visual.inflate(1.0, 1.0).contains_rect(letters), "{text}: {letters:?} passes the type's box {visual:?}");
+            let c = visual.center();
+            let square = Rect::new(c.x - 5.0, c.y - 5.0, c.x + 5.0, c.y + 5.0);
+            let mut member = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), Appearance::default_art());
+            if nested {
+                d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(member) });
+                member = instance_of(&mut d, "Square", Affine::IDENTITY);
+            }
+            let mut shape = Node::group(d.alloc_id(), vec![Arc::new(n), Arc::new(member)]);
+            shape.extras_mut().compound_shape = true;
+            *shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
+            let stretch = Affine::scale_non_uniform(2.0, 1.0);
+            for (placed, xf) in [("in place", Affine::IDENTITY), ("stretched", stretch)] {
+                let what = format!("{text} {placed}, with an instance in the shape {nested}");
+                let instance = instance_of(&mut d, "Shape", xf);
+                let drawn = crate::drawn_bounds(&d, &instance).unwrap();
+                let letters = xf.transform_rect_bbox(letters);
+                if spikes && xf == Affine::IDENTITY {
+                    assert!(drawn.x0 > letters.x0 + 1.0 && drawn.x1 < letters.x1 - 1.0, "{what}: {drawn:?} ends inside the spikes {letters:?}");
+                } else {
+                    assert!(drawn.inflate(0.1, 0.1).contains_rect(letters), "{what}: {drawn:?} holds {letters:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Measuring type that stays in its box lays nothing out, however long the type is and whether or not
+/// it is underlined, also in a group and a symbol instance. Mitered type is laid out as many times for
+/// a long text as for a short one.
+#[test]
+fn measuring_type_that_stays_in_its_box_lays_nothing_out() {
+    use crate::tests_fontchange::with_fonts_unchanged;
+    use vectorcraft_doc::Symbol;
+    use vectorcraft_text::test_fonts::layouts_on_this_thread;
+
+    let _fonts = fonts_steady();
+    let mitered = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let underlined = CharStyle { underline: true, ..Default::default() };
+    // How many layouts measuring `words` words of `style` takes alone, in a group and in a symbol.
+    let layouts = |style: &CharStyle, words: usize| {
+        let (mut d, n) = laid_out(TextObject::point(Point::new(10.0, 20.0), &vec!["Vary"; words].join(" "), style.clone()));
+        let text = Arc::new(n);
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+        let group = Node::group(d.alloc_id(), vec![text.clone()]);
+        [&*text, &group, &instance].map(|n| {
+            with_fonts_unchanged(|| {
+                let before = layouts_on_this_thread();
+                assert!(crate::drawn_bounds(&d, n).is_some(), "the type is measured");
+                layouts_on_this_thread() - before
+            })
+        })
+    };
+    for (what, style) in [("plain", CharStyle::default()), ("underlined", underlined)] {
+        for words in [2, 400] {
+            assert_eq!(layouts(&style, words), [0, 0, 0], "{what} type of {words} words");
+        }
+    }
+    let short = layouts(&mitered, 2);
+    assert!(short.iter().all(|n| *n > 0) && short.len() == 3, "mitered type is outlined: {short:?}");
+    assert_eq!(layouts(&mitered, 400), short, "mitered type of 400 words");
+}
+
+/// The image of a live Rasterize on a group of mitered type covers the spikes, so its white background
+/// is behind them.
+#[test]
+fn a_live_rasterize_holds_the_spikes_of_the_type_in_it() {
+    let _fonts = fonts_steady();
+    let style = CharStyle { size: 100.0, ..stroked(LineJoin::Miter) };
+    let (mut d, n) = laid_out(TextObject::point(Point::new(120.0, 220.0), "V", style));
+    let drawn = crate::drawn_bounds(&d, &n).unwrap();
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    let params = serde_json::json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let img = Renderer::new().render(&d, 400, 400, Affine::IDENTITY, &opts);
+    let (x, y) = ((drawn.x0 + 1.5) as u32, drawn.center().y as u32);
+    assert_eq!(img.pixel(x, y)[3], 255, "the image's white background reaches the spikes at ({x}, {y})");
 }
 
 /// Symbol cull bounds hold the miters of type in preserved 9-slice corners and dynamic overrides.

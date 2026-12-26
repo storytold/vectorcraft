@@ -294,16 +294,18 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     let chord = craft::keymap::Chord::new(Mods::CMD, craft::keymap::Key::Comma);
-    let bound = || {
-        craft::ui::runtime::commands::keymap(ctx)
-            .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
-    };
     if pressed
-        && !bound()
+        && !is_shortcut(ctx, chord)
         && let Err(e) = app.run("edit.preferences", json!({}))
     {
         app.status(e);
     }
+}
+
+/// Whether a command's shortcut has `chord` wherever the focus is, in the shortcut set in use.
+pub(crate) fn is_shortcut(ctx: &egui::Context, chord: craft::keymap::Chord) -> bool {
+    craft::ui::runtime::commands::keymap(ctx)
+        .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
