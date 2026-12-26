@@ -368,6 +368,14 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
+- `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
+  sources and the catalogs, without building the interface. It also reads the words and menu paths written in
+  `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
+  no row for it, for example after the English text of a row is respelled or a language is added. A feature that adds
+  English text only does not fail it: the step reads the lists that `LISTS` in `xtask/src/test_lint/catalog_rows.rs`
+  names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
+  written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
+  palette results that share a name, or a banner message that is not the argument of a `bad` call.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
@@ -524,8 +532,15 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 
 - `value-skip`: a test returns when a value it computed does not fit, and only a comment says why. No log shows the comment, so the test passes without checking anything on a build with other fonts. Build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return. The output of a test that passes shows only with `cargo test -- --nocapture`, so use `expect` when the check has to run. The rule does not report a condition that asks for a file, a font, the environment or the platform, a condition that calls a function rather than a closure of the test, or a test that changes the permissions of a file.
 - `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
+- `exact-rounding`: a test leaves no room for rounding between two results that are calculated in different ways. It reports an assertion on `a.contains_rect(b)`, or an `assert_eq!` of `a.union(b)` with `a`, when both boxes are measured from art (`geometric_bounds()`, `visual_bounds()`, `cull_bounds(…)` and the others in `xtask/src/test_lint/exact_rounding.rs`), and an `assert_eq!` of a value that the test reads with a `lerp` between two others. Write `a.inflate(1e-9, 1e-9).contains_rect(b)`, or assert that the difference is small. The rule does not report boxes on the screen, a box made of numbers, `!a.contains_rect(b)`, a `lerp` at 0 or 1, or a `lerp` compared with numbers. When the two results are exact, write `// test-lint: allow exact-rounding <reason>` above the assertion.
 - `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
 - `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
+
+### Moves a test does not see
+
+After `s.execute("object.move", …)`, `assert_same_box(box_on_plane(&s, id), drawn_box(&s, id), "moved")` reads both sides from the moved object. They also agree when the command moves nothing. The lint also fails on a hit of `unseen-move`, which reports an `object.move` or `perspective.move` with `"ids"` when it is the last command of a test and every check after it compares two reads of one object. Also compare with a value from before the command, or with the place in numbers.
+
+The rule does not report a test in which any check after the command holds a value from before it, a number, a constant, a text, a calculation, a comparison (`left(&s, id) < top(&s, id)`) or a condition that the rule cannot read, or compares the object with another one, or one part of it (`anchors(&s, id)[0]`) with another part. It reads two tuples or arrays entry by entry. It does not find a move with no check after it, one with another command between it and the check, one that a helper runs, or commands that change a size or move an anchor. When a move that does nothing would be fine, write `// test-lint: allow unseen-move <reason>` above the command.
 
 ### Elements counted in SVG
 
@@ -537,11 +552,23 @@ The rule does not report a test that expects a count of the tag to equal another
 
 Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, skip that check: they ignore a key that their code does not read, and can still read or refuse one that the text leaves out, as `swatch.edit` refuses `swatch` beside `paint`. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
 
-The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`, and through a function that panics on a refusal and comes from an `include!` or from an import by name out of another crate of the workspace (`use vectorcraft_testkit::fixtures::exec`). The `json!` can be the value of a local that is not `mut`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, or a command whose text leaves its keys open.
 
-`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+For `effect.apply` and `appearance.addEffect`, the rule also checks the keys of `params` against the effect that `effect` (or `id`) names: `s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"position": "front"}}))` is refused, because the effect does not take `position`. The keys that an effect takes are the ones in the `{…}` of its params text and in its defaults, both read from its declaration in `crates/effects/src`. An effect whose id, text or defaults are not written there as literals or constants is not checked, and neither is a plug-in's.
+
+Apart from the functions that it takes from an `include!` or an import, the rule reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param` and of `unknown-command`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
 
 The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
+### Commands that do not exist
+
+`s.execute("object.setStrokeWidth", &json!({"width": 0})).ok()` does nothing, because no command has that id: the test passes without the step. With `unwrap()` it fails. The lint also fails on a hit of `unknown-command`, which reports the id. Use the id that a `cmd!(…)` in `crates/engine/src` declares, with the parameters that its text lists, and check the result: `s.execute("stroke.set", &json!({"weight": 0})).unwrap()`. In a test of the refusal, check the error with `unwrap_err()`.
+
+The rule reads the runs that `unlisted-param` reads, and the ones whose error the code drops: `.ok();`, `.unwrap_or_default();`, `let _ = …;`, `_ = …;` and `drop(…);`, also on a call of a function that gives the error to its caller. The id is a literal, also in a local or in an argument that a function of the file gives to `execute`. In the tests of `crates/ui-egui` the rule also reads `app.run("file.save", …)`. That id can also be a command of the app: one that `crates/mcp/src/ui_catalog.rs` lists (`cargo xtask ui-commands` writes that file), or one in `UNLISTED` of `xtask/src/test_lint/unknown_command.rs`.
+
+The rule does not report a run that the test expects to be refused, a run whose result the test reads, a `replay`, the ids of installed plug-ins (`plugin.<plugin>.<command>`), or in `app.run` the ids that panels put together (`ui.<panel>.<command>`, such as `ui.swatches.…`). To run such an id on purpose, write `// test-lint: allow unknown-command <reason>` on the line above it. `cargo xtask command-params` reports each hit of the workspace, because a renamed command can break a test that the change does not touch.
 
 ### Waits and memory bounds
 
@@ -586,6 +613,12 @@ The lint also fails on a hit of these three rules:
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+
+### Two borrows of one cell
+
+A guard that no local holds, such as the `RefMut` of `panel.app()`, lives to the end of its statement. In `assert_eq!((text_at(&panel.app(), into), undo_steps(&panel.app())), wanted)` the second `app()` panics with `RefCell already mutably borrowed` each time the test runs, and with a `Mutex` the test hangs. It compiles, so only a run of the test shows it. The lint also fails on a hit of `double-borrow`, which reports the second of two guards of the same value (`app()`, `borrow_mut()`, `borrow()`, `lock()`, `write()`, `read()`) when at least one of them is exclusive and the first is still held. That can be in one statement, in the block of a `match`, an `if let`, a `while let` or a `for` that takes the first guard in its head, or in the block after `let app = panel.app();`. Bind the guard once and use it for both: `let app = panel.app();` in a block of its own, or `drop(app)` before the next one.
+
+The rule does not report a guard that is gone by then: one in the condition of an `if` or an `assert!`, on the other side of `&&` or `||`, or in a block or a closure that has ended. It does not report a second guard in a closure that runs later, two fields of a struct literal, the arguments of a macro that it does not know, or a guard that a helper takes for itself.
 
 ### Maximums of an empty list
 
@@ -652,7 +685,7 @@ The rule does not report an assertion about the name of the entry, a list that t
 
 Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]` both write 34. Git merges them without a conflict, and the merged list has 35 rows and does not compile. The lint also fails on a hit of `counted-rows`, which reports a `let`, `const` or `static` in test code whose array type has a number as its length, when 8 or more rows of the list start on lines of their own. Let the compiler count the rows of a local: `let changes: [(&str, Change); _] = [ … ]`. A constant cannot have `_` there, so make it a slice: `const CHANGES: &[(&str, Change)] = &[ … ]`.
 
-The rule does not report a list of numbers and characters, such as a matrix or the bytes of a file, a length that is a constant, or a list whose length an assertion compares with the same number (`assert_eq!(CASES.len(), 12)`). When the number of rows is fixed for another reason, write `// test-lint: allow counted-rows <reason>` above the declaration. The rule does not read code that ships, where the same merge can happen.
+The rule does not report a list of numbers and characters, such as a matrix or the bytes of a file, a length that is a constant, or a list whose length an assertion compares with the same number (`assert_eq!(CASES.len(), 12)`). An assertion about another list of the same name, such as `Other::CASES.len()`, does not count. A file that only a `#[cfg(test)] mod cases;` loads is test code. When the number of rows is fixed for another reason, write `// test-lint: allow counted-rows <reason>` above the declaration. The rule does not read code that ships, where the same merge can happen.
 
 ### Searches repeated in a loop
 
@@ -690,6 +723,28 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
   engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
+  `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
+  `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that
+  only reads goes in `crates/eps-read`.
+- The readers of image files and foreign drawings (PSD, JPEG 2000, JPEG XL, HEIF, AVIF, PCX, TGA,
+  Pixar, `.pcraft`, CorelDRAW, FreeHand and Affinity) are in `crates/import`, and a test that needs
+  no session goes beside its reader there. The engine's own tests that open or place such a file stay
+  in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
+  `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
+- The library tests of `vectorcraft-ui-egui` that use only its public items are in
+  `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
+  window of its own, the panel harness, scripted file pickers, key frames and painted text) is in
+  `crates/ui-egui/src/testing.rs` and `crates/ui-egui/src/testing/`, behind the feature `testing`,
+  which only dev-dependencies turn on, so no shipped app has it; `cargo xtask layers` fails when
+  anything else does.
+  Add a new test there when it needs only public items. A test that names a private item or field, or
+  something that exists only in the interface's own test build, stays in `crates/ui-egui`; do not make
+  an item public for a test. Helpers that tests of both crates use are in
+  `crates/ui-egui/src/tests/support`. Inside the interface, code that runs otherwise in a test asks
+  `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
+  has the test crate. After a change to the interface, run both:
+  `cargo nextest run -p vectorcraft-ui-egui -p vectorcraft-ui-egui-tests`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
@@ -699,7 +754,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
   `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
-  directory (`open_relative_path.rs`) and every command run with junk parameters
+  directory (`open_relative_path.rs`), the allocator (`reader_growth`, which counts bytes) and every
+  command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
   do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
@@ -785,6 +841,24 @@ Untrusted input has property tests that must never panic:
 CI runs a few dozen cases each. Before touching an importer, run a deeper search, e.g.
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
+
+### Time and memory in proportion to the file
+
+`crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
+long lists, many small records, one long value, nested groups, long names, one shape used many times.
+
+- The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times
+  the parts asks for more than 8 times the memory, or holds more at once than its case allows.
+- `cargo xtask reader-growth [<words in a case's name>]` compares the memory the same way at larger
+  sizes, and the times too, in release mode with a process for each read. It fails when four times the
+  parts take more than 8 times as long. A case whose largest file is read in less than 100 ms is marked
+  as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
+  every week.
+
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
+and run the command with the case's name. When the reader refuses larger files at a limit of its own,
+the row names words of that error with `.refused(…)`; the command fails on any other refusal. A file
+some of whose parts a command skips, by its own result, counts as refused.
 
 ## Bidirectional type
 

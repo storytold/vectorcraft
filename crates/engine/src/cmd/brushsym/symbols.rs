@@ -659,6 +659,7 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
     let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
+    art.keep_connector_routes();
     let mask = &inst.extras().mask;
     let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
     if inst.isolate
