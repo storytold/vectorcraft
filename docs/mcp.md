@@ -25039,8 +25039,10 @@ closest of those ahead. For `type.retype`, a font's hits count in an image when 
 letters there or matches the image's only letter. Retype loads fonts among the first 32 that cover a qualifying hit
 that no earlier font covers. `type.retypeFonts` takes a font that
 matches one letter, and loads the first 32 while its list has room. While the search reads, the best fonts found so far
-are kept in up to 256 MiB of files, and the ones after those are left out. The letters take 8,000,000,000 comparisons of
-outline points at most. A face with a sample cut short by the allowance counts in both `installed.read` and
+are kept in up to 256 MiB of files, and the ones after those are left out. Comparing the sampled letters takes
+8,000,000,000 comparisons of outline points at most. Fitting the remaining letters to the fonts that the sample finds
+has an allowance of its own, 2,000,000,000 comparisons. Fonts that only outlined shapes find are compared with the letters
+within the near-match limits of `type.retype`. A face with a sample cut short by the allowance counts in both `installed.read` and
 `installed.skipped`. Faces left out entirely count as skipped. Fitting the remaining letters skips completed sample
 comparisons, including misses. A face the sample finds counts only once in `installed.skipped` if letters remain
 unchecked after fitting. If fitting checks all its remaining letters, the face no longer counts as skipped. The face
@@ -25049,8 +25051,9 @@ A font compared with outlined shapes and with letters has its glyphs drawn for e
 When there are sampled letters and the remaining glyph or comparison budget prevents comparing a face with them, a face
 compared with shapes alone counts once in both `installed.read` and `installed.skipped`. `type.retype` does not search
 for the one letter left over of an image that holds several, which is more often two touching letters or a mark than a
-letter of another font. A letter that the loaded fonts match as a combining mark alone is searched for. A `tolerance` of
-0 matches no traced letter. These rules are VectorCraft's own.
+letter of another font. A letter that the loaded fonts match as a combining mark alone is searched for. With a
+`tolerance` of 0, no installed font is searched for a traced letter, and the letter matches only a loaded glyph that it
+fits exactly. These rules are VectorCraft's own.
 
 The fonts a search loads stay loaded for the rest of the session, also when Retype then finds nothing to set, and later
 searches in every open document compare them ahead of the other loaded fonts. A request that is canceled (an MCP

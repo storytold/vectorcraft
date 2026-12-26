@@ -824,6 +824,8 @@ struct Traced {
 /// Traced image letters, matching fonts, and installed-font search counts for one command.
 pub struct RetypeFound {
     traced: Option<Traced>,
+    /// The command the search was made for ([`RetypeSearch`]'s).
+    command: &'static str,
     doc: u64,
     /// The script the search was limited to ([`RetypeSearch`]'s).
     script: Option<Script>,
@@ -831,10 +833,11 @@ pub struct RetypeFound {
 }
 
 impl RetypeFound {
-    /// Hand its traced pieces and fonts to the next `type.retype` or `type.retypeFonts`, which compares the faces found as
-    /// its own search of the installed fonts would, in the document and for the script the search
-    /// was made for. Any such command takes it; one in another document or for another script
-    /// drops the fonts and searches as if nothing was handed in.
+    /// Hand its traced pieces and fonts to the next `type.retype`, `type.retypeFonts` or `type.retypeScan`, which compares
+    /// the faces found as its own search of the installed fonts would, in the document and for the script the
+    /// search was made for. Any such command takes it. One in another document or for another script drops the
+    /// fonts and searches as if nothing was handed in, and so do `type.retype` with what a search for the other
+    /// two found, and those with what a search for `type.retype` found.
     pub fn hand_in(self, s: &mut Session) {
         s.retype_hand_off = Some(self);
     }
@@ -852,12 +855,15 @@ impl RetypeFound {
 }
 
 /// What a search limited to `script` (none for every one) found for the active document of `s`,
-/// handed in for this command ([`RetypeFound`]). A search for another script read other fonts, so
-/// its result is not used. It is taken whatever the document and script, so it is used once.
-pub(super) fn handed(s: &mut Session, script: Option<Script>) -> Option<Installed> {
+/// handed in for `command` ([`RetypeFound`]). A search for another script read other fonts, and
+/// `type.retype` searches only for the letters no loaded font matches, at its own tolerance, while the
+/// commands that list fonts search for all of them: such a result is not used. It is taken whatever it was
+/// made for, so it is used once.
+pub(super) fn handed(s: &mut Session, command: &str, script: Option<Script>) -> Option<Installed> {
     let found = s.retype_hand_off.take()?;
     let doc = s.doc().ok()?.uid;
-    (found.doc == doc && found.script == script).then_some(found.installed)
+    let converts = |command: &str| command == "type.retype";
+    (converts(found.command) == converts(command) && found.doc == doc && found.script == script).then_some(found.installed)
 }
 
 /// Take traced shapes only for the same content, selection and threshold. A later command
@@ -1022,7 +1028,7 @@ impl RetypeSearch {
             })
             .transpose()?;
         if self.images.as_ref().is_some_and(|work| !work.installed) {
-            return Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed: Installed::default() });
+            return Ok(RetypeFound { traced, command: self.command, doc: self.doc, script: self.script, installed: Installed::default() });
         }
         let picked = self.faces.get(db, self.script);
         let installed = if self.command != "type.retype" {
@@ -1102,7 +1108,7 @@ impl RetypeSearch {
             found.scanned = scanned;
             found
         };
-        Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed })
+        Ok(RetypeFound { traced, command: self.command, doc: self.doc, script: self.script, installed })
     }
 }
 

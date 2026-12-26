@@ -2348,7 +2348,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     let search_installed = installed::wanted(C, p)?;
     let roots = selected_roots(s)?;
     let traced = installed::traced(s, &roots, threshold);
-    let handed = installed::handed(s, None).filter(|found| traced.is_none() || found.letter_tolerance == image_tolerance);
+    let handed = installed::handed(s, C, None).filter(|found| traced.is_none() || found.letter_tolerance == image_tolerance);
     let db = FontDb::global();
     let system_layout = s.doc()?.doc.setup.system_layout;
     let (lines, unmatched, letters_unmatched, not_read, truncated, installed) = {

@@ -849,10 +849,11 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     let uid = s.doc().unwrap().uid;
-    let handed = |doc| {
+    let handed_for = |command, doc| {
         let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
-        super::RetypeFound { traced: None, doc, script: None, installed }
+        super::RetypeFound { traced: None, command, doc, script: None, installed }
     };
+    let handed = |doc| handed_for("type.retypeFonts", doc);
     // Taken instead of a search of the installed fonts, also with installed false.
     handed(uid).hand_in(&mut s);
     let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
@@ -865,8 +866,13 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
     assert_eq!(r["installed"], json!({"read": 0, "skipped": 0}), "{r}");
     assert!(s.retype_hand_off.is_none(), "taken");
-    // Retype takes it too, whether or not a loaded font matches the rectangle.
-    handed(uid).hand_in(&mut s);
+    // Another command's is dropped: Retype searches only for the letters that no loaded font matches.
+    handed_for("type.retype", uid).hand_in(&mut s);
+    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!(r["installed"], json!({"read": 0, "skipped": 0}), "{r}");
+    assert!(s.retype_hand_off.is_none(), "taken");
+    // Retype takes its own too, whether or not a loaded font matches the rectangle.
+    handed_for("type.retype", uid).hand_in(&mut s);
     let _ = s.execute("type.retype", &json!({"installed": false}));
     assert!(s.retype_hand_off.is_none());
 }
@@ -882,20 +888,20 @@ fn what_a_search_for_another_script_found_is_not_used() {
     let doc = s.doc().unwrap().uid;
     let scripts = [(None, "all"), (Some(Script::Roman), "roman"), (Some(Script::Japanese), "japanese")];
     for (searched, _) in scripts {
-        let hand_in = |s: &mut Session| {
+        let hand_in = |s: &mut Session, command| {
             let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
-            super::RetypeFound { traced: None, doc, script: searched, installed }.hand_in(s);
+            super::RetypeFound { traced: None, command, doc, script: searched, installed }.hand_in(s);
         };
         for (wanted, name) in scripts {
-            hand_in(&mut s);
+            hand_in(&mut s, "type.retypeFonts");
             let r = s.execute("type.retypeFonts", &json!({"installed": false, "script": name})).unwrap();
             let expected = if searched == wanted { json!({"read": 7, "skipped": 3}) } else { json!({"read": 0, "skipped": 0}) };
             assert_eq!(r["installed"], expected, "{searched:?} handed to {name}");
             assert!(s.retype_hand_off.is_none(), "{searched:?} handed to {name}: taken");
         }
         // type.retype compares every script.
-        hand_in(&mut s);
-        assert_eq!(super::handed(&mut s, None).is_some(), searched.is_none(), "{searched:?}");
+        hand_in(&mut s, "type.retype");
+        assert_eq!(super::handed(&mut s, "type.retype", None).is_some(), searched.is_none(), "{searched:?}");
     }
 }
 
@@ -1317,7 +1323,7 @@ fn what_is_handed_in_and_not_taken_can_be_dropped() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let doc = s.doc().unwrap().uid;
-    super::RetypeFound { traced: None, doc, script: None, installed: super::Installed::default() }.hand_in(&mut s);
+    super::RetypeFound { traced: None, command: "type.retype", doc, script: None, installed: super::Installed::default() }.hand_in(&mut s);
     assert!(s.retype_hand_off.is_some());
     super::RetypeFound::drop_handed(&mut s);
     assert!(s.retype_hand_off.is_none());
@@ -1887,7 +1893,7 @@ fn a_different_trace_area_searches_installed_fonts_again() {
     original.hand_in(&mut s);
 
     assert!(super::traced_in(&mut s, &roots, 128, Some(*last)).is_none());
-    let handed = super::handed(&mut s, None);
+    let handed = super::handed(&mut s, "type.retypeScan", None);
     assert!(handed.is_none(), "a different trace area discards the font search too");
     let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), Some(*last)).unwrap();
     let (shapes, letters) = super::super::fonts::rank_paths(&pieces);

@@ -365,7 +365,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
     let traced = super::installed::traced(s, &roots, threshold);
-    let handed = super::installed::handed(s, script);
+    let handed = super::installed::handed(s, C, script);
     let d = &s.doc()?.doc;
     let (pieces, truncated) = match traced {
         Some((pieces, truncated, _)) => (pieces, truncated),
