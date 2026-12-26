@@ -1241,11 +1241,16 @@ const KEYED: &[(&str, &[&str])] = &[
 
 /// The labels of the tools' options, as their dialogs write them or, for the Width tool, as its Control bar switch is
 /// named: (tool id, labels). Their results show the options as a double-click on the tool does ([`opening`]).
-const TOOL_OPTIONS: &[(&str, &[&str])] =
-    &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]), ("width", &["Start Arrow"])];
+const TOOL_OPTIONS: &[(&str, &[&str])] = &[
+    (vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]),
+    ("arc", &["Ease Arc Ends Toward the Chord"]),
+    ("ellipse", &["Keep Ellipses with Other Anchor Counts Live"]),
+    ("paintbrush", &["Paintbrush Click Draws a Dot"]),
+    ("width", &["Start Arrow"]),
+];
 
-/// The tools' options that are preferences and have no row in the Preferences window: (tool id, label in
-/// [`TOOL_OPTIONS`], key). Each has a result while settings are not listed too ([`tool_preferences`]).
+/// The tools' options in the Control bar that are preferences and have no row in the Preferences window: (tool id, label
+/// in [`TOOL_OPTIONS`], key). Each has a result while settings are not listed too ([`tool_preferences`]).
 const TOOL_PREFERENCES: &[(&str, &str, &str)] = &[("width", "Start Arrow", "widthToolStartArrow")];
 
 /// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
@@ -1499,9 +1504,15 @@ impl<'a> Settings<'a> {
     /// Adds each of `labels` as a setting of the options of `tool` ([`TOOL_OPTIONS`]).
     fn add_tool(&mut self, tool: &str, labels: &[&'static str]) {
         let lang = self.lang;
-        let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
+        let title = || {
+            if crate::dialogs::shapes::OPTION_TOOLS.contains(&tool) {
+                crate::dialogs::shapes::options_title(tool)
+            } else {
+                crate::dialogs::tool_options::title(tool)
+            }
+        };
         let names = labels.iter().copied().map(|label| in_both(lang, label));
-        self.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+        self.add(&format!("tool:{tool}"), Some((in_language(Lang::EN, title), in_language(lang, title))), DIALOG_ORDER, names);
     }
 
     /// The results of the settings found. Where two windows would give results the same label, as Object › Rasterize and

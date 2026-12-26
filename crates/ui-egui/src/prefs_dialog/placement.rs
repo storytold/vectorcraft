@@ -43,15 +43,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Increments", &["keyboardIncrement", "constrainAngle", "cornerRadius", "pasteOffset"]),
             section(
                 "Drawing and Editing Paths",
-                &[
-                    "disableAutoAddDelete",
-                    "interpolateControlPoints",
-                    "deleteKeepsPathsJoined",
-                    "doubleClickAddsAnchorPoints",
-                    "easeArcEnds",
-                    "keepEllipseAnchorsLive",
-                    "paintbrushClickDrawsDot",
-                ],
+                &["disableAutoAddDelete", "interpolateControlPoints", "deleteKeepsPathsJoined", "doubleClickAddsAnchorPoints"],
             ),
             section(
                 "Objects and Transform",

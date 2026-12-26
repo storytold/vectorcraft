@@ -212,7 +212,8 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
-    /// Whether the search field holds text: the pages then list the preferences whose control is elsewhere ([`moved`]).
+    /// Whether the search field held text when the running pass began: the pages then list the preferences whose control
+    /// is elsewhere ([`moved`]) and those kept in the tools' own options ([`model::MOVED`]).
     searching: bool,
     /// The preference whose panel or dialog a search result opens, once the running pass has given the page state back.
     leave_for: Option<&'static moved::Moved>,
@@ -706,6 +707,19 @@ pub(crate) fn inspect_options(app: &VectorcraftApp) -> Option<Value> {
 /// The id of the options dialog a row opened over the window; `None` when none is open.
 pub(crate) fn options_id(app: &VectorcraftApp) -> Option<DialogId> {
     app.prefs.as_ref()?.options_id()
+}
+
+/// Whether the options dialog open over the window has a Reset to run; `None` when none is open.
+pub(crate) fn can_reset_options(app: &VectorcraftApp) -> Option<bool> {
+    let w = app.prefs.as_ref()?;
+    Some(w.nested.can_reset_by_id(w.options_id()?))
+}
+
+/// Resets the options dialog open over the window. `None` when none is open, `Some(false)` when it has nothing to reset.
+pub(crate) fn reset_options(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<bool> {
+    let w = app.prefs.as_mut()?;
+    let id = w.options_id()?;
+    Some(w.nested.reset_by_id(ctx, id))
 }
 
 /// Whether an options dialog is still over Preferences, including while its accepted OK closes it.
