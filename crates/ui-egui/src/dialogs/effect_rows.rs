@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 
 use craft::behavior::{EditEvent, Mixed};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::pickers::Select;
@@ -19,6 +20,7 @@ use egui::{Rect, Stroke, pos2};
 use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
+use super::tool_options::set_reference;
 use super::transform_each::{self, ScaleLink};
 use super::{duotone, effect_adjust, form};
 
@@ -77,6 +79,11 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
             transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
         })
         .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
+        // The row's own key holds no value.
+        .on_set(|fields, key, value| match key {
+            TRANSFORM_ROW => Err(FieldRefusal::Unknown.message(key)),
+            _ => transform_each::set_group_number(fields, key, value),
+        })
         .full_width(),
         Param::section(lbl!("Options")),
         Param::new("objects", lbl!("Transform Objects"), ParamKind::bool(true)),
@@ -86,7 +93,7 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),
-        Param::custom("__reference", lbl!("Reference Point"), |ui, fields, _| transform_each::reference_point(ui, fields)).companions(["reference"]),
+        Param::custom("reference", lbl!("Reference Point"), |ui, fields, _| transform_each::reference_point(ui, fields)).on_set(set_reference),
     ]
 }
 
@@ -372,7 +379,16 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         }
         row.output
     })
-    .companions(["centerX", "centerY"]);
+    .companions(["centerX", "centerY"])
+    // The row's own key holds no value.
+    .on_set(|fields, key, value| {
+        if key == BLUR_CENTER_ROW {
+            return Err(FieldRefusal::Unknown.message(key));
+        }
+        let share = value.as_f64().filter(|share| (0.0..=1.0).contains(share)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+        fields.set(key, share);
+        Ok(())
+    });
     let rows = generic(cx, fields).into_iter().filter(|p| !matches!(p.key.as_str(), "centerX" | "centerY"));
     rows.chain([center]).collect()
 }
@@ -737,6 +753,19 @@ mod tests {
 
     fn center(fields: &Value) -> (Value, Value) {
         (fields["centerX"].clone(), fields["centerY"].clone())
+    }
+
+    #[test]
+    fn the_blur_center_takes_only_a_share_from_0_to_1() {
+        let (panel, dialog, _) = open(RADIAL_BLUR);
+        let original = center(&json_fields(&panel.app(), dialog));
+        for value in [json!(1.5), json!(-0.01), json!("0.5"), Value::Null] {
+            let r = crate::testing::control_reply(&mut panel.app(), "ui.dialog.set", json!({"field": "centerX", "value": value}));
+            assert_eq!(r["error"], format!("`centerX` can't take {value}"), "{r}");
+        }
+        assert_eq!(center(&json_fields(&panel.app(), dialog)), original);
+        set(&panel.app(), dialog, "centerX", json!(1.0));
+        assert_eq!(center(&json_fields(&panel.app(), dialog)).0.as_f64(), Some(1.0));
     }
 
     #[test]

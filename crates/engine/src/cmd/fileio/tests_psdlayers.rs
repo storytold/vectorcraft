@@ -1899,7 +1899,7 @@ fn an_adjustment_layer_over_transparent_pixels_changes_what_is_below_the_group()
 /// a pass-through group still changes what is below the group, and a shallow knockout hidden that
 /// way merges nothing, so the adjustment layers below it stay kept. A layer's mask hides all of it
 /// when it hides each of its pixels that isn't fully transparent, and a group's when it hides each
-/// such pixel of the group's layers, whatever the mask's value elsewhere; a layer hidden that way
+/// such pixel of the group's visible layers, whatever the mask's value elsewhere; a layer hidden that way
 /// hides the layers clipped to it too. The layers in a pass-through group hidden that way don't
 /// count as drawing below an adjustment layer above the group.
 #[test]
@@ -1994,6 +1994,20 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
         group("Folder", b"pass"),
         dodge(),
     ];
+    // The same mask over a group whose only pixel outside it is of a hidden layer and one clipped to
+    // that: neither draws.
+    let hidden_in_group = [
+        under(),
+        group_end(),
+        group_end(),
+        half_photo(),
+        L { hidden: true, ..photo() },
+        L { clipped: true, ..layer("Red", [0, 0, 1, 2], [200, 0, 0, 255]) },
+        corner(group("Inner", b"norm")),
+        adjustment("Invert", b"nvrt", &[]),
+        group("Folder", b"pass"),
+        dodge(),
+    ];
     // A layer its mask hides, with a layer clipped to it.
     let clipped_base = [
         under(),
@@ -2015,6 +2029,7 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
         ("layer covered where it draws", &corner_layer[..], inverted),
         ("group covered where it draws", &corner_group[..], inverted),
         ("group drawn outside its mask", &drawn_group[..], [[10, 20, 30, 255], [155, 155, 155, 255]]),
+        ("hidden layer outside a group's mask", &hidden_in_group[..], inverted),
         ("clipped base", &clipped_base[..], inverted),
     ];
     let rows = |layers: &[L]| {
@@ -2024,6 +2039,146 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
     let got: Vec<_> = cases.iter().map(|(what, layers, _)| (*what, rows(layers))).collect();
     let want: Vec<_> = cases.iter().map(|(what, _, want)| (*what, want.to_vec())).collect();
     assert_eq!(got, want);
+}
+
+/// `layers` in `levels` groups, one inside the other, each with a layer mask that shows only column
+/// 1, below Invert in a pass-through group over an opaque layer. A layer in a mode VectorCraft lacks
+/// on top merges it all.
+fn in_masked_groups(levels: usize, layers: impl IntoIterator<Item = L>) -> Vec<L> {
+    let mut all = vec![layer("Under", [0, 0, 1, 3], [10, 20, 30, 255])];
+    all.extend(std::iter::repeat_n(group_end(), levels + 1));
+    all.extend(layers);
+    let masked = L { mask: Some(([0, 1, 1, 2], 0, 0, vec![255])), ..group("Masked", b"norm") };
+    all.extend(std::iter::repeat_n(masked, levels));
+    all.push(adjustment("Invert", b"nvrt", &[]));
+    all.push(group("Folder", b"pass"));
+    all.push(L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 3], [0, 0, 0, 255]) });
+    all
+}
+
+/// Finding out whether the masks of nested groups hide their layers decodes each layer's
+/// transparency once, not once for each group around it, and still finds the one pixel that shows.
+#[test]
+fn nested_masked_groups_decode_each_transparency_once() {
+    const LEVELS: usize = 5;
+    let photo = || layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]);
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..photo() };
+    let inside = [holed(), holed(), holed(), photo()];
+    let asked = inside.len();
+    psdlayers::LOOK_DECODES.set(0);
+    let (s, r) = open(&file(3, 1, &in_masked_groups(LEVELS, inside), 8, false, false), json!({}));
+    let decodes = psdlayers::LOOK_DECODES.get();
+    // The layers in the groups, and at most the two outside them.
+    assert!((asked..=asked + 2).contains(&decodes), "{decodes} decodes: {r}");
+    let under = [10, 20, 30, 255];
+    assert_eq!(row_of(&s, &s.doc().unwrap().doc.layers[0]), [under, [155, 155, 155, 255], under], "{r}");
+}
+
+/// What is decoded to find out whether a group's mask hides its layers has an allowance for the
+/// whole import. Past it nothing more is decoded for that, the layers are taken to draw, and a
+/// warning says so.
+#[test]
+fn decoding_to_find_what_a_group_mask_hides_is_limited() {
+    let photo = || layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]);
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..photo() };
+    let inside = [holed(), holed(), holed(), holed(), photo()];
+    let count = inside.len();
+    let f = file(3, 1, &in_masked_groups(1, inside), 8, false, false);
+    // Each transparency takes 3 bytes: 8 bytes are room for two at most.
+    for (allowance, decoded, warned) in [(u64::MAX, count..=count + 2, false), (8, 1..=2, true)] {
+        psdlayers::LOOK_DECODES.set(0);
+        psdlayers::LOOK_ALLOWANCE.set(allowance);
+        let imported = psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]);
+        psdlayers::LOOK_ALLOWANCE.set(u64::MAX);
+        let decodes = psdlayers::LOOK_DECODES.get();
+        assert!(decoded.contains(&decodes), "{allowance}: {decodes} decodes");
+        let (doc, warnings) = imported.unwrap().unwrap();
+        assert!(!doc.layers.is_empty(), "{allowance}");
+        assert_eq!(warnings.iter().any(|w| w == psdlayers::UNCHECKED_WARNING), warned, "{allowance}: {warnings:?}");
+    }
+}
+
+/// Whether a group's mask hides its layers is asked for the group and again for the adjustment
+/// layers kept below it: a mask whose data is cut short is read for that once, as an intact one is.
+#[test]
+fn a_damaged_group_mask_is_read_once_to_find_what_it_hides() {
+    let layers = in_masked_groups(1, [layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255])]);
+    let cut_short = |l: &L| L { mask: l.mask.clone().map(|(rect, default, flags, _)| (rect, default, flags, vec![])), ..l.clone() };
+    for layers in [layers.clone(), layers.iter().map(cut_short).collect()] {
+        psdlayers::LOOK_MASKS.set(0);
+        // A damaged mask may leave the file without layers: only the reads matter here.
+        let _ = psdlayers::import(&file(3, 1, &layers, 8, false, false), false, 1 << 20, |c| [c[0], c[1], c[2]]);
+        assert_eq!(psdlayers::LOOK_MASKS.get(), 1);
+    }
+}
+
+/// An import that is canceled stops with an error before it decodes a layer.
+#[test]
+fn a_canceled_layer_import_decodes_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let f = file(3, 1, &in_masked_groups(1, [layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255])]), 8, false, false);
+    let token = CancelToken::new();
+    token.cancel();
+    psdlayers::LOOK_DECODES.set(0);
+    let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err().as_deref(), Some("cancelled"));
+    assert_eq!(psdlayers::LOOK_DECODES.get(), 0);
+
+    // An opaque CMYK layer, which nothing asks about before it is drawn.
+    let opaque = L { inks: Some([191, 127, 63, 223]), ..layer("Opaque", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    let f = cmyk_file(1, 1, &[opaque], 8, &[]);
+    psdlayers::ALPHA_DECODES.set(0);
+    let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err().as_deref(), Some("cancelled"));
+    assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
+}
+
+/// A transparency is read to find what a group mask hides only when it fits the memory allowed
+/// together with the bits made from it.
+#[test]
+fn the_bits_of_the_shown_pixels_count_against_the_memory_allowed() {
+    let mut layers = in_masked_groups(1, [layer("Photo", [0, 0, 1, 100], [100, 100, 100, 255])]);
+    // One pixel each, so that both fit where the wide layer doesn't.
+    for l in layers.iter_mut().filter(|l| ["Under", "Dodge"].contains(&l.name)) {
+        *l = L { blend: l.blend, ..layer(l.name, [0, 0, 1, 1], [10, 20, 30, 255]) };
+    }
+    let f = file(100, 1, &layers, 8, false, false);
+    let reads = |allowed: u64| {
+        psdlayers::LOOK_DECODES.set(0);
+        // The wide layer is too large to draw either way: only the reads matter here.
+        let _ = psdlayers::import(&f, false, allowed, |c| [c[0], c[1], c[2]]);
+        psdlayers::LOOK_DECODES.get()
+    };
+    // The wide layer has 100 bytes of transparency and up to 14 of bits.
+    assert_eq!(reads(114), reads(113) + 1);
+}
+
+/// Two sets of pixels meet where both have one, whichever columns of the canvas they start at and
+/// whether either has all of its place.
+#[test]
+fn shown_pixels_meet_where_both_have_one() {
+    let rows = |pattern: &'static [&'static str]| move |x: usize, y: usize| pattern[y].as_bytes()[x] == b'#';
+    let (ring, dot): (&[&str], &[&str]) = (&["###########", "#.........#", "###########"], &["...", ".#.", "..."]);
+    let block: &[&str] = &["##", "##"];
+    let read = |pattern: &'static [&'static str], left: i64, top: i64| {
+        let place = [left, top, left + pattern[0].len() as i64, top + pattern.len() as i64];
+        psdlayers::Shown::read(place, rows(pattern)).unwrap()
+    };
+    let has = |pattern: &'static [&'static str], x: i64, y: i64| {
+        let (w, h) = (pattern[0].len() as i64, pattern.len() as i64);
+        (0..w).contains(&x) && (0..h).contains(&y) && rows(pattern)(x as usize, y as usize)
+    };
+    for other in [dot, block, ring] {
+        for (left, top) in (-13..=13).flat_map(|left| (-3..=3).map(move |top| (left, top))) {
+            let expected = (0..3).any(|y| (0..11).any(|x| has(ring, x, y) && has(other, x - left, y - top)));
+            // The same offset from a canvas column that is a multiple of eight, and from one that isn't.
+            for at in [-8, 5] {
+                let (a, b) = (read(ring, at, 0), read(other, at + left, top));
+                assert_eq!((a.meets(&b), b.meets(&a)), (expected, expected), "{other:?} at {left}, {top} from {at}");
+            }
+        }
+    }
+    assert!(!read(&["..", ".."], 0, 0).meets(&psdlayers::Shown::solid([0, 0, 2, 2])));
 }
 
 /// Damaged Invert, Threshold and Posterize layers, masked and clipped, open without a panic.
@@ -2380,6 +2535,52 @@ fn rgb_layers_carry_the_embedded_profile() {
         assert_eq!((stored, px.get_pixel(0, 0).0), (None, [200, 200, 200, 255]), "{what}: the mask");
         let (s, r) = place(&f, json!({"layers": true}));
         check(&s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+    }
+}
+
+/// An RGB profile assigned as a file without one opens goes to the images of its layers, whose color
+/// numbers stay. The image of a layer mask holds amounts of coverage and carries none, as it does
+/// in a file with a profile.
+#[test]
+fn an_assigned_profile_leaves_the_layer_masks_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 2, 2], [200, 40, 90, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let (s, r) = open(&file(4, 4, &[masked], 8, false, false), json!({"profileChoice": "assign", "assignProfile": wide}));
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "rgb", "choice": "assign"}), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the layer carries the assigned profile");
+    assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "the layer's numbers");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+    assert!(stored.is_none(), "the mask carries no profile");
+    assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "the mask's coverage");
+}
+
+/// A layer whose image has the very pixels of its mask shares one stored image with it. The assigned
+/// profile goes to the layer's alone, and the mask keeps the stored one.
+#[test]
+fn an_assigned_profile_leaves_a_mask_with_the_pixels_of_its_layer_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 1, 1], [128, 128, 128, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let f = file(4, 4, &[masked], 8, false, false);
+    let (s, _) = open(&f, json!({"profileChoice": "leave"}));
+    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "the layer and its mask share an image");
+    let (s, _) = open(&f, json!({"profileChoice": "assign", "assignProfile": wide}));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.images.len(), 2, "one image for the layer and one for the mask");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let own = d.layers[0].children().unwrap()[0].clone();
+    for (what, node, want) in [("layer", &*own, Some(&icc[..])), ("mask", &*mask.art, None)] {
+        let (stored, px) = tagged_png(cmyk_blob(d, node));
+        assert!(stored.as_deref() == want, "{what}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "{what}: the numbers");
     }
 }
 
@@ -2969,6 +3170,99 @@ fn a_transparent_cmyk_layer_decodes_its_transparency_once() {
     assert_eq!(pixels_of(&s, &image).1.get_pixel(1, 1).0[3], 128);
 }
 
+/// The answer about the profile a layered CMYK file doesn't have stays when the working CMYK space
+/// changes before the file opens. Left without a profile, the layers whose inks became RGB are decoded
+/// again through the new space. Given one, they show through that one, as its other layers do.
+#[test]
+fn an_answered_cmyk_file_decodes_its_transparent_layers_through_the_space_it_opens_in() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let under = |cmyk: &str| {
+        let settings = cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    let faded = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
+    let opened = |cmyk: &str| {
+        let (s, r) = cms::with_active(under(cmyk), || open(&f, json!({})));
+        let st = s.doc().unwrap();
+        (faded(&st.doc), r["warnings"].clone(), st.is_dirty())
+    };
+    let (generic, device, coated) = (opened(cms::GENERIC_CMYK), opened(cms::DEVICE_CMYK), opened(cms::FOGRA51_CMYK));
+    assert!(generic.0 != device.0 && generic.0 != coated.0 && device.0 != coated.0, "each space gives the inks other colors");
+    for (choice, first, last) in [(ProfileChoice::Leave, &generic, &coated), (ProfileChoice::Assign(cms::DEVICE_CMYK.into()), &device, &device)] {
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), || {
+            let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+            assert!(read.ask().is_some(), "{choice:?}: the file has no profile");
+            read.answer(choice.clone()).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        assert!(faded(read.document()) == first.0, "{choice:?}: as answered");
+        cms::with_active(under(cms::FOGRA51_CMYK), || {
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "{choice:?}: done");
+            assert!(faded(read.document()) == last.0, "{choice:?}: after the working space changed");
+            // The other answer would put its profile in use for the whole process.
+            if choice == ProfileChoice::Leave {
+                let mut s = Session::new();
+                let r = open_read(&mut s, read).unwrap();
+                assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "cmyk", "choice": "leave"}));
+                assert_eq!((&r["warnings"], s.doc().unwrap().is_dirty()), (&last.1, last.2), "as opened under the new space");
+            }
+        });
+    }
+}
+
+/// A profile that an answer assigns and that is removed before the file opens leaves the layers whose
+/// inks became RGB in the colors they were last decoded in, with one warning, and the file opens.
+#[test]
+fn an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed") {
+        return;
+    }
+    const ASSIGNED: &str = "Test CMYK Assigned Then Removed";
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    // The opaque layer keeps its inks, which the profile question is about.
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let pixels = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
+    let set = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() }).unwrap();
+    // Removed once the layer was decoded through it, or before that.
+    for decoded in [true, false] {
+        cms::register_icc(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap(), Some(ASSIGNED.into())).unwrap();
+        set(cms::GENERIC_CMYK);
+        let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+        let generic = pixels(read.document());
+        assert!(read.ask().is_some(), "the file has no profile");
+        read.answer(ProfileChoice::Assign(ASSIGNED.into())).unwrap();
+        if decoded {
+            read.finish_read().unwrap();
+        }
+        let last = pixels(read.document());
+        assert_eq!(last != generic, decoded, "through the assigned profile once decoded again");
+        assert!(cms::unregister_icc(ASSIGNED));
+        set(cms::DEVICE_CMYK);
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "decoded: {decoded}: it isn't tried again");
+        assert!(pixels(read.document()) == last, "decoded: {decoded}: the colors it was last decoded in");
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "decoded: {decoded}: {r}");
+    }
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {
@@ -3232,6 +3526,65 @@ fn place(f: &[u8], p: Value) -> (Session, crate::cmd::Result<Value>) {
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let r = s.execute("file.place", &merge(json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(f), "at": [50, 50]}), p));
     (s, r)
+}
+
+/// The layers of a CMYK file whose inks became RGB, placed as objects, have the pixels of a place under
+/// the CMYK space in force when they are placed, also when the file was read under another. An opaque
+/// layer keeps its inks. When a second read gives the merged image instead of the layers, the layers of
+/// the first one are placed in the colors they have, and the reply says so once.
+#[test]
+fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force") {
+        return;
+    }
+    /// A file with other bytes once it was read.
+    struct Rewritten(Vec<u8>, Vec<u8>, AtomicBool);
+    impl AsRef<[u8]> for Rewritten {
+        fn as_ref(&self) -> &[u8] {
+            if self.2.swap(true, Ordering::Relaxed) { &self.1 } else { &self.0 }
+        }
+    }
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let use_cmyk = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap();
+    let images = |s: &Session, r: &Value| {
+        let group = placed(s, r);
+        let layers: Vec<_> = group.children().unwrap().iter().map(|l| cmyk_blob(&s.doc().unwrap().doc, l).clone()).collect();
+        assert_eq!(layers.iter().map(vectorcraft_doc::ImageBlob::is_cmyk).collect::<Vec<_>>(), [true, false], "{r}");
+        layers.into_iter().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>()
+    };
+    let at_once = |cmyk: &str| {
+        use_cmyk(cmyk);
+        let (s, r) = place(&f, json!({"layers": true}));
+        images(&s, &r.unwrap())
+    };
+    let (generic, device) = (at_once(cms::GENERIC_CMYK), at_once(cms::DEVICE_CMYK));
+    assert!(generic[0] == device[0] && generic[1] != device[1], "the spaces give the faded layer other colors");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "at": [50, 50], "layers": true});
+    use_cmyk(cms::GENERIC_CMYK);
+    let read = s.prepare_place(&p).unwrap().read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == device, "decoded again");
+
+    let merged = cmyk_file(2, 2, &[], 8, &[]);
+    let (s, r) = place(&merged, json!({"layers": true}));
+    assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Image(_)), "a file without layers gives its merged image");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    use_cmyk(cms::GENERIC_CMYK);
+    let job = s.prepare_place(&json!({"path": "layers.psd", "at": [50, 50], "layers": true})).unwrap();
+    let read = job.with_bytes(std::sync::Arc::new(Rewritten(f, merged, AtomicBool::new(false)))).read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == generic, "the layers of the first read");
+    let kept = r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count();
+    assert_eq!(kept, 1, "{r}");
 }
 
 /// The one object `file.place` placed.

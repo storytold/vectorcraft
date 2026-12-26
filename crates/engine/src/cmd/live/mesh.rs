@@ -729,6 +729,7 @@ fn cap_interior(seg: PathSeg, half: f64, square: bool) -> Option<f64> {
         // Move along the edge while staying strictly inside the cap before probing its sides.
         if t == 0.0 || t == 1.0 {
             let mut inner = 0.5;
+            #[allow(clippy::while_float, reason = "each pass halves the way to `t` (0 or 1), which it reaches within 1,100 passes")]
             while inner != t {
                 if norm(seg.eval(inner)) < half {
                     return Some(inner);

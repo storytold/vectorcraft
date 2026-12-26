@@ -1365,9 +1365,9 @@ pub(crate) fn copied_with_notes(cut: bool, n: usize, first: &str) -> String {
     crate::i18n::msg_n(n as u64, one, other, &[("first", first)])
 }
 
-/// The status bar's line after a paste of vector art whose read has `n` notes (parts of it left out
-/// or simplified), the first of them `first`.
-fn pasted_with_notes(n: usize, first: &str) -> String {
+/// The status bar's line after a paste with `n` notes, such as parts of the read art left out or
+/// simplified, the first of them `first`.
+pub(crate) fn pasted_with_notes(n: usize, first: &str) -> String {
     crate::i18n::msg_n(n as u64, "Pasted with {n} note: {first}", "Pasted with {n} notes: {first}", &[("first", first)])
 }
 
@@ -2040,8 +2040,12 @@ impl VectorcraftApp {
     pub(crate) fn adopt_art(&mut self, art: ArtPaste, center: Option<[f64; 2]>) -> Result<(), String> {
         let ArtPaste { read, stand_in } = art;
         let failed = |e: String| format!("Couldn't paste from the clipboard: {e}");
-        let read = read.map_err(failed)?;
+        let mut read = read.map_err(failed)?;
         let (picture_instead, notes) = (stand_in && read.is_picture(), read.warnings().to_vec());
+        if picture_instead {
+            // The paste's own warnings would replace the message that this is a picture.
+            read.keep_notes_out_of_pastes();
+        }
         self.session.import_art_read(*read, &json!({ "center": center })).map_err(|e| failed(e.to_string()))?;
         self.loaded_from_system();
         if picture_instead {
