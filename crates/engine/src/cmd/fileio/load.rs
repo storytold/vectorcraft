@@ -256,6 +256,8 @@ pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format,
 pub const EDITING_STALE: &str = "this file was changed in another app after it was saved with its editing data: it opened as plain artwork";
 /// Why a file carrying editing data opened as plain artwork: the data can't be read.
 pub const EDITING_DAMAGED: &str = "this file's editing data can't be read: it opened as plain artwork";
+/// The start of the warning that an SVG's variable data was left out; what is wrong with it follows.
+const VARIABLE_DATA_UNREAD: &str = "the file's variable data wasn't read";
 
 /// Preserve Editing, for every format that carries the native document: that document when the
 /// file around it is unchanged (`editing`: whether it is, and how to get the document's bytes) and
@@ -1516,7 +1518,7 @@ fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSiz
     let mut read = import_svg_finding(text, folder, &ids, sizing)?;
     match library {
         Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
-        Some(Err(error)) => read.warnings.push(format!("the file's variable data wasn't read: {error}")),
+        Some(Err(error)) => read.warnings.push(format!("{VARIABLE_DATA_UNREAD}: {error}")),
         None => {}
     }
     Ok(read)
@@ -3416,14 +3418,23 @@ fn is_loss(note: &str) -> bool {
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
 /// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
-/// content the import left out or changed.
-fn is_loss_of(format: &str, note: &str) -> bool {
+/// content the import left out or changed. SVG import tells which of its warnings do.
+pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
     is_loss(note)
-        || matches!(format, "cdr" | "cdt" | "cmx")
-        || (format == "eps"
-            && (matches!(note, EDITING_DAMAGED | EDITING_STALE)
-                || note.starts_with("this file's PostScript couldn't be read")
-                || note.starts_with("the file was read up to an error")))
+        || match format {
+            "cdr" | "cdt" | "cmx" => true,
+            "eps" => {
+                matches!(note, EDITING_DAMAGED | EDITING_STALE)
+                    || note.starts_with("this file's PostScript couldn't be read")
+                    || note.starts_with("the file was read up to an error")
+            }
+            "svg" | "svgz" => {
+                matches!(note, EDITING_DAMAGED | EDITING_STALE)
+                    || note.starts_with(VARIABLE_DATA_UNREAD)
+                    || vectorcraft_svg::is_loss(note)
+            }
+            _ => false,
+        }
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

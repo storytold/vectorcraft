@@ -14360,6 +14360,13 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
 
+After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
+linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
+`acknowledgeLoss: true`, and the desktop app asks first. A warning that a text came in as several objects needs no
+`acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
+a document opened from another file with such a warning keeps the first file's protection instead.
+
 ## SVG interactivity
 
 The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
