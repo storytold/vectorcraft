@@ -201,11 +201,15 @@ impl Writer<'_> {
     /// Place the stained art through the live symbol's guide box. The placed objects are charged before
     /// any of them is baked, and stay charged when baking leaves fewer or the art is left out. The
     /// objects that baking adds to unbaked art are charged after it, those of type baked in place among
-    /// them.
+    /// them. If that charge fails, later instances of the same symbol that need baking in place are
+    /// skipped before placement or charging.
     fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<(Arc<Node>, StyledMap)> {
         let live = self.placing_doc(symbol);
         let map = live.symbol_slice_map(symbol, xf);
         let (stained, type_objects, unbaked) = self.instance_source(n, symbol, source, map.is_some());
+        if unbaked && self.over_budget_baked_symbols.contains(symbol) {
+            return None;
+        }
         let count = |art: &Node| if map.is_some() { art.count_with_masks() as u64 } else { art.count() as u64 };
         let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, live)).saturating_add(type_objects);
         let (placed, charged) = charge_symbol_art(&mut self.symbol_nodes, most, || {
@@ -216,7 +220,7 @@ impl Writer<'_> {
                 art.transform(xf, false);
                 art
             };
-            let charged = count(&art).saturating_add(if unbaked { 0 } else { type_objects });
+            let charged = count(&art).saturating_add(type_objects);
             ((art, charged), charged)
         })?;
         let mut art = if unbaked {
@@ -230,8 +234,11 @@ impl Writer<'_> {
         art.name = None;
         let (art, lent) = self.placed_type(art, on_layers);
         if unbaked {
-            let added = (art.count_with_masks() as u64).saturating_sub(charged);
-            charge_symbol_art(&mut self.symbol_nodes, added, || ((), added))?;
+            let added = count(&art).saturating_sub(charged);
+            if charge_symbol_art(&mut self.symbol_nodes, added, || ((), added)).is_none() {
+                self.over_budget_baked_symbols.insert(symbol.to_owned());
+                return None;
+            }
         }
         Some((art, lent))
     }
@@ -384,7 +391,7 @@ impl Placing<'_> {
 mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, LayerColor, MAX_SYMBOL_NODES, SymbolNineSlice};
+    use vectorcraft_doc::{Appearance, LayerColor, MAX_SYMBOL_NODES, OpacityMask, SymbolNineSlice, SymbolOverride};
 
     use super::*;
 
@@ -458,8 +465,21 @@ mod tests {
         }
     }
 
+    /// When a Pathfinder effect joins placed objects, the instance fits with room for exactly the
+    /// objects it placed.
+    #[test]
+    fn placed_art_that_effects_shrink_fits_with_room_for_exactly_the_placed_objects() {
+        let boxes: Vec<Rect> = (0..40).map(f64::from).map(|i| Rect::new(i, i, 100.0 - i, 100.0 - i)).collect();
+        let mut doc = badge(&boxes, fx("pathfinder.add", serde_json::json!({})));
+        let (one, xf) = wide_instance(&mut doc);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.symbol_nodes = MAX_SYMBOL_NODES - 41;
+        w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).expect("room for the group and its 40 squares");
+        assert_eq!(w.symbol_nodes, MAX_SYMBOL_NODES);
+    }
+
     /// Art that has room as it is placed, and not with the pieces that a Pathfinder effect cuts it into, is
-    /// left out, and what was placed stays charged.
+    /// left out, and what was placed stays charged. A second attempt leaves the budget unchanged.
     #[test]
     fn art_that_effects_grow_past_the_symbol_limit_is_left_out_and_charged() {
         let bars = (0..12).map(|i| f64::from(i) * 10.0);
@@ -467,11 +487,48 @@ mod tests {
         let mut doc = badge(&boxes, fx("pathfinder.divide", serde_json::json!({})));
         let (one, xf) = wide_instance(&mut doc);
         let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
-        // Room for the 250 objects that the 25 placed ones may be written as, and not for the 432 pieces.
+        // Placement needs room for 25 objects. The pieces from baking exceed the remaining budget.
         let start = MAX_SYMBOL_NODES - 300;
         w.symbol_nodes = start;
         assert!(w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).is_none());
         assert_eq!(w.symbol_nodes, start + 25);
+        assert!(w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).is_none());
+        assert_eq!(w.symbol_nodes, start + 25);
+    }
+
+    /// An override that causes an unsliced instance to bake in place charges for placed and added
+    /// objects outside opacity masks.
+    #[test]
+    fn unsliced_instance_with_an_override_leaves_mask_art_out_of_the_symbol_budget() {
+        let mut doc = Document::new(300.0, 300.0);
+        let boxes = [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(5.0, 0.0, 15.0, 10.0)];
+        let members = boxes.iter().map(|b| Arc::new(square(&mut doc, *b))).collect();
+        let mut divided = Node::group(doc.alloc_id(), members);
+        divided.appearance.effects = vec![fx("pathfinder.divide", serde_json::json!({}))];
+
+        let bounds = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let mut masked = square(&mut doc, bounds);
+        let mut mask = square(&mut doc, bounds);
+        mask.appearance.set_fill(Paint::solid(Color::WHITE));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let masked = Arc::new(masked);
+
+        // The baked stand-in has three pieces where the override's path crosses the two-member group.
+        let pieces = (0..3).map(|i| f64::from(i) * 5.0).map(|x| Arc::new(square(&mut doc, Rect::new(x, 0.0, x + 5.0, 10.0)))).collect();
+        let baked_divided = Arc::new(Node::group(divided.id, pieces));
+        let live = Node::group(doc.alloc_id(), vec![Arc::new(divided), masked.clone()]);
+        let source = Arc::new(Node::group(live.id, vec![baked_divided, masked]));
+        doc.symbols.push(Symbol { dynamic: true, name: "Badge".into(), art: Arc::new(live) });
+        let (mut one, xf) = wide_instance(&mut doc);
+        one.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        assert!(doc.symbol_slice_map("Badge", xf).is_none());
+        let mut placed = w.unbaked_instance_art(&one, "Badge", &source, false).expect("the override targets the art before baking");
+        placed.transform(xf, false);
+        let (art, _) = w.place_expanded_instance(&one, "Badge", xf, &source, true).expect("room for the instance");
+        assert!(art.count() > placed.count());
+        assert_eq!(art.count_with_masks(), art.count() + 1);
+        assert_eq!(w.symbol_nodes, placed.count().max(art.count()) as u64);
     }
 
     /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an

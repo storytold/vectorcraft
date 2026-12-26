@@ -621,6 +621,8 @@ pub(super) struct Writer<'a> {
     /// The symbols of the live document and its placed files before baking, collected once per writer.
     /// Swapped into the scratch document while baking placed art.
     live_symbols: Option<Vec<Symbol>>,
+    /// Names of symbols whose art grew past the symbol budget when baked where an instance placed it.
+    over_budget_baked_symbols: HashSet<String>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -855,6 +857,7 @@ impl<'a> Writer<'a> {
             uncopied_type: HashSet::new(),
             scratch: None,
             live_symbols: None,
+            over_budget_baked_symbols: HashSet::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),

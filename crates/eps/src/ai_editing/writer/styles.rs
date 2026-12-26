@@ -1857,14 +1857,14 @@ impl Writer<'_> {
     /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
     /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
     /// the canvas draws it. An instance cut by 9-slice guides (`sliced`) can have the type in each of its
-    /// nine cells. The third value tells that the art is the whole art before baking
-    /// ([`Self::unbaked_instance_art`]), which [`Self::baked_where_placed`] bakes where the instance puts
-    /// it.
+    /// nine cells. When the third value is `true`, this returns the whole art before baking
+    /// ([`Self::unbaked_instance_art`]) and zero for the second value. The writer charges the objects
+    /// that [`Self::baked_where_placed`] adds after baking.
     pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
         let cells = if sliced { 9 } else { 1 };
         let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
         match self.unbaked_instance_art(n, symbol, &art, sliced) {
-            Some(live) => (live, (art.count() as u64).saturating_add(baked).saturating_mul(cells), true),
+            Some(live) => (live, 0, true),
             None => (vectorcraft_brush::instance_art(&art, n), baked.saturating_mul(cells), false),
         }
     }
