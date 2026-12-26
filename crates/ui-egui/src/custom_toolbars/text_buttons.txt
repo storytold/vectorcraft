@@ -1,0 +1,52 @@
+# The command buttons that show their label on a custom toolbar, because no drawing tells one from the
+# next. Every other button needs an icon in icons.rs. `cargo xtask icons` and the test
+# `a_button_without_an_icon_is_listed_as_text` read this file.
+#
+# A line that starts with `reason:` says why the buttons in the lines after it show text. Each of those
+# lines is a button id, where `*` stands for any text. An entry that no button needs is an error.
+
+reason: a size, an angle or a character that the menu writes out
+text.setStyle {"size":*}
+view.rotate {"angle":*}
+type.insert {"char":*}
+
+reason: one choice from a list of names
+addon.color.select {"kind":*}
+addon.packaging.setRole {"role":*}
+addon.select.byLinkStatus {"status":*}
+edit.preferences {"category":*}
+file.documentColorMode {"mode":*}
+file.newProfiles.applyDefaults {"name":*}
+perspective.grid.preset {*}
+ui.recolorDialog {*"preset":true}
+view.proofSetup {*}
+view.screenMode {"mode":*}
+view.snappingPreset {"preset":*}
+window.brightness {"brightness":*}
+
+reason: a library that comes with the app, by its name
+window.brushLibrary {"library":*}
+window.graphicStyleLibrary {"library":*}
+window.swatchLibrary {"library":*}
+window.symbolLibrary {"library":*}
+
+reason: the Options dialog of a feature whose own command has the icon
+object.blend.options
+object.envelope.options
+object.repeat.options
+object.slice.options
+object.textWrap.options
+text.areaOptions
+type.pathOptions
+ui.livePaintGapOptions
+view.snapToPixel.options
+
+reason: about the app itself
+app.quit
+help.about
+help.appPage
+help.copyTroubleshootingInfo
+help.discord
+help.github
+help.safeMode
+help.website

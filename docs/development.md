@@ -376,6 +376,18 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
   written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
   palette results that share a name, or a banner message that is not the argument of a `bad` call.
+- `cargo xtask icons`, a step of `cargo xtask ci`, reads the sources and fails when a button has no icon: a command that
+  a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
+  Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
+  with more than one row in `ICONS`. Every drawing in `COMMAND_DRAWINGS` needs a row in `ICONS` or `SLOT_ICONS`.
+  For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
+  `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  A command whose button shows text by design, such as a size, is an entry of
+  `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
+  option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can
+  miss menu rows with computed command IDs and effects with IDs it cannot read. The test
+  `a_button_without_an_icon_is_listed_as_text` in `crates/ui-egui` checks palette results, including every built-in
+  effect in the Effect menu, and menu buttons.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the

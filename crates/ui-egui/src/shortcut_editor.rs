@@ -22,6 +22,7 @@ use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
+use self::params_doc::{names_a_required_field, outside_marks};
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key, usable_bindings};
@@ -29,6 +30,8 @@ use crate::menus::Node;
 use crate::shortcut_sheet::PageSize;
 use crate::type_editing::{TypeEditorCommand, copied_command};
 use crate::{VectorcraftApp, menus};
+
+mod params_doc;
 
 pub const PRESETS: &[&str] = &["VectorCraft Defaults", "Classic Defaults"];
 pub const CUSTOM: &str = "Custom";
@@ -1269,69 +1272,10 @@ pub(crate) fn runs_with_no_values(c: &vectorcraft_engine::CommandSpec) -> bool {
         && !names_a_required_field(c.params)
 }
 
-/// Does a params doc name a field a call must give? Its fields are the top-level parts of its
-/// first `{…}`. A field is optional when it is empty, starts with `…`, gives a default (`rows=10`)
-/// or each of its names ends with `?` (`id?|ids?: [id…]`); `{index | indices}` names a required
-/// field. A doc that does not start with `{` names none.
-fn names_a_required_field(params: &str) -> bool {
-    let required = |f: &str| {
-        let f = f.trim();
-        let end = f.find([':', '=', '(']).unwrap_or(f.len());
-        !(f.is_empty() || f.starts_with('…') || f[end..].starts_with('=') || f[..end].split('|').all(|n| n.trim().ends_with('?')))
-    };
-    let Some(rest) = params.strip_prefix('{') else { return false };
-    let mut start = 0;
-    for (i, ch, depth) in outside_quotes(rest) {
-        match ch {
-            '}' if depth == 0 => return required(&rest[start..i]),
-            ',' if depth == 0 => {
-                if required(&rest[start..i]) {
-                    return true;
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Each character of `text` that is not a double quote or inside a pair of them, with its byte
-/// offset and the number of `{`, `[` and `(` groups open before it. A closing `}`, `]` or `)` comes
-/// with a count that includes the group it closes, and one with no group open counts none.
-pub(crate) fn outside_quotes(text: &str) -> impl Iterator<Item = (usize, char, usize)> + '_ {
-    outside_marks(text, &['"'])
-}
-
-/// [`outside_quotes`], with a span between backticks skipped as well, as the engine's params object
-/// reads it: inside a span opened by a double quote or a backtick, only the same mark closes it.
+/// Each character of `text` that is outside a span opened by a double quote or a backtick, as the
+/// engine's params object reads it: only the same mark closes a span ([`outside_marks`]).
 pub(crate) fn outside_quotes_and_backticks(text: &str) -> impl Iterator<Item = (usize, char, usize)> + '_ {
     outside_marks(text, &['"', '`'])
-}
-
-/// Each character of `text` that is not one of `marks` or inside a span a mark opens and the same
-/// mark closes, as [`outside_quotes`] counts them.
-fn outside_marks<'a>(text: &'a str, marks: &'static [char]) -> impl Iterator<Item = (usize, char, usize)> + 'a {
-    let (mut depth, mut quote) = (0usize, None::<char>);
-    text.char_indices().filter_map(move |(i, ch)| {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            return None;
-        }
-        if marks.contains(&ch) {
-            quote = Some(ch);
-            return None;
-        }
-        let before = depth;
-        match ch {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        Some((i, ch, before))
-    })
 }
 
 pub fn entry(key: &str) -> Option<Entry> {
