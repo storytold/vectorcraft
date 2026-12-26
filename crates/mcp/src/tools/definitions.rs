@@ -37,7 +37,16 @@ fn inspect_props() -> Value {
 
 fn paint_schema(what: &str) -> Value {
     json!({
-        "description": format!("{what}: \"#rrggbb\", \"none\", [r,g,b] (0..1), {{\"c\",\"m\",\"y\",\"k\"}}, {{\"gray\"}}, or a full paint.setFill params object ({{\"gradient\":…}} / {{\"swatch\":name}})"),
+        "description": format!("{what}: \"#rrggbb\", \"none\", [r,g,b] (0..1), {{\"c\",\"m\",\"y\",\"k\"}}, {{\"gray\"}}, or a full paint.setFill params object ({{\"gradient\":…}} / {{\"swatch\":name}} / {{\"pattern\":name}})"),
+        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}, {"type": "object"}]
+    })
+}
+
+/// The color of new type: one color, which `text.create` and `text.createInPath` take. They take no
+/// gradient, swatch or pattern.
+fn text_color_schema() -> Value {
+    json!({
+        "description": "Text colour, one color: \"#rrggbb\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"} or {\"gray\"} (set_paint gives type a gradient, swatch or pattern)",
         "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}, {"type": "object"}]
     })
 }
@@ -289,7 +298,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "set_paint",
             "Set paint",
-            "Set fill, stroke and/or stroke weight on the selection (or `ids`) and as the default for new art. Returns {applied, objects}: `objects` counts the objects painted, as paint.setFill, paint.setStroke and stroke.set report them (the largest of their counts); when it is 0, a `note` says that only the default for new art changed, and when only some of those commands painted no object, `unpainted` lists them with a `note`.",
+            "Set fill, stroke and/or stroke weight on the selection (or `ids`) and as the default for new art, as one undo step; when one of them is refused, none is kept. Returns {applied, objects}: `objects` counts the objects painted, as paint.setFill, paint.setStroke and stroke.set report them (the largest of their counts); when it is 0, a `note` says that only the default for new art changed, and when only some of those commands painted no object, `unpainted` lists them with a `note`.",
             obj(
                 json!({
                     "fill": paint_schema("Fill"),
@@ -443,7 +452,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "pathEffect": {"type": "string", "enum": ["rainbow", "skew", "3dRibbon", "stairStep", "gravity"]},
                     "size": num("Font size in pt"),
                     "font": {"type": "string", "description": "Font family"},
-                    "color": paint_schema("Text colour (#rrggbb)"),
+                    "color": text_color_schema(),
                     "justify": {"type": "string", "enum": ["auto", "left", "center", "right", "justifyAll"], "description": "Paragraph alignment (default auto: the start of the text's direction). Point type lines up on x: center centres each line on it, right ends it there"},
                 }),
                 &["text"],

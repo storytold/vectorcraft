@@ -29,7 +29,7 @@ pub(super) type Matrix = [f64; 6];
 
 const KEYS: [&str; 6] = ["mValueA", "mValueB", "mValueC", "mValueD", "mValueTX", "mValueTY"];
 
-const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(super) const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// The matrix functions of `Application`.
 pub(super) fn app_members(link: &Link) -> Vec<Described> {
@@ -76,7 +76,7 @@ fn with_defaults(mut info: MemberInfo) -> MemberInfo {
 }
 
 /// The record for `m`, or a `RangeError` when a value is not finite.
-fn record(m: Matrix) -> Answer {
+pub(super) fn record(m: Matrix) -> Answer {
     if m.iter().any(|v| !v.is_finite()) {
         return Err(HostError::Range("the matrix has a value too large for a number".into()));
     }

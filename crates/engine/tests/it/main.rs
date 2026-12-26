@@ -40,6 +40,7 @@ mod known_bugs;
 mod live_corner_targets;
 mod lossy_overwrite;
 mod model_based;
+mod named_pattern;
 mod param_keys;
 mod paste_many;
 mod pasted_clipping_path;
