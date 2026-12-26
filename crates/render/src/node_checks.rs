@@ -190,9 +190,13 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
 }
 
 /// Whether `n` can draw or knock out art, including paint and effects on a group itself. An Image Trace
-/// object always can: its hidden source image shows in some of its views.
+/// object always can: its hidden source image shows in some of its views. In a knockout group (`knockout`),
+/// a path without paint counts too, and so does a guide, which draws in the guide color. Art at 0% opacity
+/// counts there unless its knockout shape follows its opacity.
 pub(crate) fn may_draw(n: &Node, knockout: bool, left_out: &impl Fn(&Node) -> bool) -> bool {
-    if !n.visible || left_out(n) || (n.opacity <= 0.0 && !knockout) {
+    let unpainted = || !n.is_guide() && effects::is_unpainted_path(n);
+    let clear = n.opacity <= 0.0 && (!knockout || n.knockout_shape);
+    if !n.visible || left_out(n) || clear || (!knockout && unpainted()) {
         return false;
     }
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })

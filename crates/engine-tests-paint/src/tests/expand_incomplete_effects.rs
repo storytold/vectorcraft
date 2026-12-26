@@ -701,6 +701,7 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
         ("shown art", true),
         ("a painted path around hidden art", true),
         ("hidden art", false),
+        ("art without paint", false),
         ("art at 0% opacity", false),
         ("art at 0% opacity in a knockout group", true),
     ];
@@ -713,6 +714,9 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
             edit(&mut s, art, |n| {
                 n.visible = !clipped.ends_with("hidden art");
                 n.opacity = if clipped.contains("0% opacity") { 0.0 } else { 1.0 };
+                if clipped.ends_with("without paint") {
+                    n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+                }
             });
             edit(&mut s, clip, |n| {
                 if clipped.starts_with("a painted path") {
@@ -775,6 +779,58 @@ fn flatten_transparency_outlines_strokes_only_without_dropping_an_effect() {
         assert_eq!(node(&s, id), before, "hidden: {hidden}");
         assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
     }
+}
+
+/// In a knockout group, a group at 0% opacity removes the art below it, so the effect of a path in it
+/// counts, unless its opacity defines its knockout shape: it then draws and removes nothing, and the path
+/// keeps its strokes.
+#[test]
+fn flatten_transparency_outlines_strokes_only_where_a_clear_group_knocks_out() {
+    for opacity_shapes in [false, true] {
+        let mut s = session();
+        let (id, other) = (rect(&mut s, 20), rect(&mut s, 120));
+        add_effect(&mut s, id, missing_plugin());
+        select(&mut s, &[id, other]);
+        let clear = id_of(&s.execute("object.group", &json!({})).unwrap());
+        edit(&mut s, clear, |n| (n.opacity, n.knockout_shape) = (0.0, opacity_shapes));
+        select(&mut s, &[clear]);
+        let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+        edit(&mut s, outer, |n| n.knockout = vectorcraft_doc::Knockout::On);
+
+        let params = json!({"ids": [id.0, other.0], "strokesToOutlines": true});
+        if opacity_shapes {
+            let before = node(&s, id);
+            s.execute(FLATTEN, &params).unwrap();
+            assert_eq!(node(&s, id), before);
+            assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+        } else {
+            refuses(&mut s, FLATTEN, params, FLATTEN_ERROR, "a group that knocks out");
+        }
+    }
+}
+
+/// Crop Marks stay where the canvas draws them around a hidden member whose effect can't be applied: the
+/// marks go around the hidden members of a group too.
+#[test]
+fn flatten_transparency_keeps_crop_marks_around_a_hidden_member_with_an_incomplete_effect() {
+    let flat_bounds = |incomplete: bool| {
+        let mut s = session();
+        let (shown, hidden) = (rect(&mut s, 20), rect(&mut s, 120));
+        if incomplete {
+            add_effect(&mut s, hidden, missing_plugin());
+        }
+        edit(&mut s, hidden, |n| n.visible = false);
+        select(&mut s, &[shown, hidden]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"ids": [group.0], "effect": "cropMarks", "params": {}, "item": null})).unwrap();
+        set_opacity(&mut s, group, 50);
+        s.execute(FLATTEN, &json!({"ids": [group.0]})).unwrap();
+        s.doc().unwrap().doc.layers[0].visual_bounds().unwrap()
+    };
+    let (expected, bounds) = (flat_bounds(false), flat_bounds(true));
+    assert!(expected.x1 > 140.0, "the marks go around the hidden member: {expected:?}");
+    let far = [bounds.x0 - expected.x0, bounds.y0 - expected.y0, bounds.x1 - expected.x1, bounds.y1 - expected.y1];
+    assert!(far.iter().all(|d| d.abs() < 1e-6), "{bounds:?} instead of {expected:?}");
 }
 
 /// An opaque object that nothing see-through reaches is not flattened: it keeps its effect, and the
