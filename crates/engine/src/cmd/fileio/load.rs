@@ -1,6 +1,6 @@
 //! `document.open`: every readable format into a new document.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
@@ -1715,7 +1715,7 @@ struct LinkedInks {
 impl LinkedInks {
     /// Would the inks of the linked files become other colors in the color settings `doc` opens with now?
     fn changed(&self, doc: &Document) -> bool {
-        self.inks.changed(&crate::cmd::colormgmt::doc_cms(doc))
+        self.inks.changed(&crate::cmd::links::own_colors(doc))
     }
 }
 
@@ -1954,8 +1954,17 @@ impl Loaded {
         // Two files of one name in different folders have the same warning: as many are dropped as
         // files were read.
         let mut read: HashMap<String, usize> = HashMap::new();
+        let mut unshown = BTreeSet::new();
         for p in self.svg_placeholders.extract_if(.., |p| !shown.contains(&p.key)) {
             *read.entry(p.warning).or_default() += 1;
+            unshown.insert(p.key);
+        }
+        // The placeholder of an image whose file was read is no image of the document any more.
+        self.doc.visit_images(|_, image| {
+            unshown.remove(&image.key);
+        });
+        for key in &unshown {
+            self.doc.images.remove(key);
         }
         self.warnings.retain(|w| match read.get_mut(w) {
             Some(left) if *left > 0 => {
