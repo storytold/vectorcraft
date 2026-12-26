@@ -2697,7 +2697,7 @@ pub(crate) fn note_unexpanded_live_art() {
 /// `n` with the live objects in it that [`live_members_as_art`] evaluates replaced by what `evaluate`
 /// gives for each, told whether the object is the clipping path of `n` or holds one. `None` when none is
 /// replaced.
-fn live_members_replaced(n: &Node, evaluate: &dyn Fn(&Arc<Node>, bool) -> Option<Arc<Node>>) -> Option<Node> {
+fn live_members_replaced(n: &Node, evaluate: &EvaluateMember<'_>) -> Option<Node> {
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return None };
     let own = !geometry_effects(n).is_empty() || crate::has_solid(n) || crate::has_revolve(n);
     if own || crate::group::cuts_members(n) {
@@ -2726,7 +2726,7 @@ fn live_members_replaced(n: &Node, evaluate: &dyn Fn(&Arc<Node>, bool) -> Option
 
 /// Evaluates live clipping members and members with their own geometry effects whole, leaving
 /// Pathfinder operations in place. Walks other containers and evaluates nested clipped art as paint.
-fn clipping_member_replaced(c: &Arc<Node>, evaluate: &dyn Fn(&Arc<Node>, bool) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+fn clipping_member_replaced(c: &Arc<Node>, evaluate: &EvaluateMember<'_>) -> Option<Arc<Node>> {
     if !vectorcraft_doc::live::subtree_has_live(c) || crate::group::cuts_members(c) {
         return None;
     }
@@ -2750,6 +2750,9 @@ fn clipping_member_replaced(c: &Arc<Node>, evaluate: &dyn Fn(&Arc<Node>, bool) -
     }
     out.map(Arc::new)
 }
+
+/// Gives the art that replaces a member, told whether the member is a clipping path or part of one.
+type EvaluateMember<'a> = dyn Fn(&Arc<Node>, bool) -> Option<Arc<Node>> + 'a;
 
 /// Checks `n` and its group and layer descendants for compound shapes or Pathfinder effects that replace members.
 fn holds_operation(n: &Node) -> bool {
