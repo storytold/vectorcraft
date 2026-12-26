@@ -40,6 +40,7 @@ mod adjust;
 mod bake;
 mod clip;
 pub mod contour;
+pub mod dataurl;
 mod distort;
 mod drawn;
 mod group;

@@ -11,6 +11,7 @@ use craft_geom::Affine;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_effects::dataurl::{is_data_url, is_raster_data_url};
 
 use crate::ImportOptions;
 
@@ -255,15 +256,8 @@ fn glyph(svg: &str, id: &str, color: &str, reduce: bool) -> Option<Glyph> {
     // documents inside it). Their link is `href`, else `xlink:href`, as the importer reads it. Any
     // data URL not typed as a raster goes too: the importer reads an untyped one (`text/plain`) as
     // SVG, SVGZ as well, when its bytes aren't a raster.
-    let svg_image = |n: &roxmltree::Node| {
-        let data = link(*n).map(|h| h.value()).map(|h| h.trim_start()).filter(|h| h.get(..5).is_some_and(|v| v.eq_ignore_ascii_case("data:")));
-        let raster = |h: &str| {
-            ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp"]
-                .iter()
-                .any(|t| h.get(..t.len()).is_some_and(|v| v.eq_ignore_ascii_case(t)) && h[t.len()..].starts_with([';', ',']))
-        };
-        n.tag_name().name() == "image" && data.is_some_and(|h| !raster(h))
-    };
+    let svg_image =
+        |n: &roxmltree::Node| n.tag_name().name() == "image" && link(*n).is_some_and(|h| is_data_url(h.value()) && !is_raster_data_url(h.value()));
     let cut = |n: &roxmltree::Node| n.is_element() && (LEFT_OUT.contains(&n.tag_name().name()) || svg_image(n));
     for n in root.descendants().filter(cut) {
         edits.push((n.range(), String::new()));
@@ -487,7 +481,7 @@ fn refer<'a>(n: roxmltree::Node, a: roxmltree::Attribute<'a, '_>, refs: &mut Vec
     let v = a.value().trim_matches(|c: char| c.is_ascii_whitespace());
     match v.strip_prefix('#') {
         Some(id) => refs.push(plain_id(id)?),
-        None if v.is_empty() || starts_with_ignoring_case(v, "data:") || matches!(n.tag_name().name(), "image" | "a") => {}
+        None if v.is_empty() || is_data_url(v) || matches!(n.tag_name().name(), "image" | "a") => {}
         None => return None,
     }
     Some(())
@@ -516,7 +510,7 @@ fn urls<'a>(v: &'a str, refs: &mut Vec<&'a str>) -> Option<()> {
             Some(q @ ('"' | '\'')) => (Some(q), rest.get(1..)?),
             _ => (None, rest),
         };
-        if starts_with_ignoring_case(rest, "data:") {
+        if is_data_url(rest) {
             continue;
         }
         let id = rest.strip_prefix('#')?;
@@ -537,10 +531,6 @@ fn urls<'a>(v: &'a str, refs: &mut Vec<&'a str>) -> Option<()> {
 /// escape or a space.
 fn plain_id(id: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains(|c: char| matches!(c, '\\' | '%') || c.is_whitespace())).then_some(id)
-}
-
-fn starts_with_ignoring_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 /// Whether the rules of style sheet `css` are matched by each element and its ancestors alone, so
@@ -783,6 +773,68 @@ mod tests {
         ];
         for doc in &docs {
             assert_eq!(rewrite(doc, 1, true), rewrite(doc, 1, false), "{doc}");
+        }
+    }
+
+    /// Only an image whose data URL is typed as a raster stays, however the URL is spelled: tabs,
+    /// line breaks and letter case in its scheme and type don't matter.
+    #[test]
+    fn an_image_of_a_glyph_is_told_by_its_data_urls_type() {
+        let has_image = |href: &str| {
+            let doc = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1"><image width="9" height="9" href="{href}"/></g></svg>"#);
+            rewrite(&doc, 1, true).contains("<image")
+        };
+        for kept in ["data:image/png;base64,AAAA", "da&#9;ta:image/png;base64,AAAA", "D&#10;ATA:IMAGE/JPEG,x", "data:ima&#13;ge/we&#9;bp,x"] {
+            assert!(has_image(kept), "{kept}");
+        }
+        for cut in [
+            "data:image/svg+xml,&lt;svg/>",
+            "da&#9;ta:image/svg+xml,&lt;svg/>",
+            "DA&#10;TA:image/svg&#9;+xml;base64,PHN2Zy8+",
+            "da&#13;ta:,&lt;svg/>",
+            "da&#9;ta:image/tiff,x",
+            "da&#9;ta:image/png",
+        ] {
+            assert!(!has_image(cut), "{cut}");
+        }
+    }
+
+    /// Raster data URLs are told as the parser that usvg and the importer decode them with tells them.
+    #[test]
+    fn a_raster_data_url_is_the_one_the_importer_decodes_as_a_raster() {
+        for (href, raster) in [
+            ("da\tta: ima\nge/PNG ;base64,AAAA", true),
+            ("data:image/jpg;x=\",\",x", true),
+            ("data:image/svg+xml,x", false),
+            ("data:image/png\u{a0},x", false),
+            ("data:image/png/x,x", false),
+            ("data:image/png?,x", false),
+            ("data:image%2Fpng,x", false),
+            ("data:,image/png", false),
+            ("data:image/png#,", false),
+            ("data:image/png", false),
+        ] {
+            let types = ["png", "jpeg", "jpg", "gif", "webp"];
+            let decoded = data_url::DataUrl::process(href).is_ok_and(|url| types.iter().any(|t| url.mime_type().matches("image", t)));
+            assert_eq!((is_raster_data_url(href), decoded), (raster, raster), "{href:?}");
+        }
+    }
+
+    /// A data URL refers to nothing else in the document, also with a tab in its scheme: it doesn't
+    /// keep the rest of the document. A link of another scheme does.
+    #[test]
+    fn a_data_url_with_a_tab_in_its_scheme_refers_to_nothing_in_the_document() {
+        let doc = |art: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1">{art}<path d="M0 0h5v-5z"/></g><g id="glyph2"><path fill="#123456" d="M0 0h9v-9z"/></g></svg>"##
+            )
+        };
+        let keeps_the_rest = |art: &str| rewrite(&doc(art), 1, true).contains("#123456");
+        for data in [r#"<use href="da&#9;ta:image/png,x"/>"#, r#"<path fill="url('da&#9;ta:image/png,x')" d="M0 0h5v-5z"/>"#] {
+            assert!(!keeps_the_rest(data), "{data}");
+        }
+        for other in [r#"<use href="fi&#9;le:x.svg"/>"#, r#"<path fill="url('ht&#9;tp:x.svg')" d="M0 0h5v-5z"/>"#] {
+            assert!(keeps_the_rest(other), "{other}");
         }
     }
 
