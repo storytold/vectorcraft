@@ -159,6 +159,7 @@ impl VectorcraftApp {
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
+                metric_guides: None,
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),

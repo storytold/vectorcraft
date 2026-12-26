@@ -257,6 +257,20 @@ baseline and the remaining artboard height. These settings change the font
 metrics while the baseline places the outlines. The line height equals the
 ascender minus the descender plus the line gap.
 
+Turn on **Show Font Metric Guides** there, or choose **View > Show Font Metric
+Guides**, to draw the metrics across every glyph artboard: the baseline, the
+ascender and the descender, and the cap height and x-height when they are set.
+The active artboard also shows the names of the metrics. A name is left out
+where it does not fit. The guides follow the settings in the open Create Font
+window, the settings saved in the drawing while the window is closed, and the
+defaults when none are saved. They mark heights only. A glyph's side bearings
+and fitted margins have no guide. No guides show while the artboards
+are hidden, in **Trim View** or **Presentation Mode**, or when the font settings
+or the names of the glyph artboards cannot be used for a font. In the last case
+the status bar gives the reason. `view.fontMetricGuides {}` turns the guides on
+or off and returns the new state. It is a view setting: it is not saved in the
+document and makes no undo step.
+
 Automation accepts `features.fontMetrics` in `document.setFontSettings`,
 `document.suggestKerning` and `document.exportFont`, and each command rejects
 values outside these ranges. The object accepts `ascent` from 0 to 16,000,
@@ -17879,7 +17893,7 @@ Import Preferences… in the Preferences window shows that warning in the status
 
 With `menuToggleCheckmarks` on, a checkmark means the named item is visible for Show Edges, Show Template,
 Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
-Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Artboards, Show Rulers,
+Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Font Metric Guides, Show Artboards, Show Rulers,
 Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
 Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
 checked when perspective rulers are enabled. They appear while the perspective grid is visible.

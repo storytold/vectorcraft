@@ -30,6 +30,7 @@ use vectorcraft_engine::font_export::{
     collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
     spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
+use vectorcraft_engine::font_metric_guides::GuideSettings;
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
 pub(crate) mod add_art;
@@ -2392,6 +2393,18 @@ fn forget_closed_documents(app: &mut VectorcraftApp) {
     }
 }
 
+/// The settings that Create Font shows for the drawing `st`, to place its metric guides. `None` while the window is
+/// closed or shows another drawing, or when it has not read the drawing's settings since they were last saved: the saved
+/// ones count then.
+pub(crate) fn guide_settings<'a>(state: &'a crate::state::UiState, st: &vectorcraft_engine::DocState) -> Option<GuideSettings<'a>> {
+    let studio = state.font_studio.as_ref().filter(|studio| studio.open && studio.uid == Some(st.uid))?;
+    (studio.saved.as_ref() == st.doc.unknown.get(KEY)).then(|| GuideSettings {
+        sequence: studio.sequence.as_str().into(),
+        baseline: studio.baseline.unwrap_or(800),
+        metrics: studio.features.font_metrics,
+    })
+}
+
 /// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -2448,6 +2461,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         }
         s.uid = uid;
         s.saved = saved.cloned();
+        // The canvas is drawn before this window, with the metric guides of the settings it had until now.
+        ctx.request_repaint();
     }
     if let Some(st) = st
         && s.revision != st.revision
@@ -6333,6 +6348,42 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel
+    }
+
+    /// The checkbox under Font metrics shows the metric guides. They follow the settings in the open window, and the saved
+    /// ones once it is closed or the drawing's settings are changed outside it.
+    #[test]
+    fn metric_guides_follow_the_open_settings() {
+        use crate::canvas::marks::marks_of;
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = studio_with_a_clean_glyph();
+        let view = craft::behavior::CanvasView::new(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.)),
+            craft_geom::Point::new(150., 250.),
+            1.,
+        );
+        let heights =
+            |panel: &Panel| -> Vec<f64> { marks_of(&mut panel.app(), &view).metric_guides.iter().map(|guide| guide.line.0.y.round()).collect() };
+        open_tab(&mut panel, "Spacing");
+        open_section(&mut panel, "Font metrics");
+        assert!(heights(&panel).is_empty(), "off at first");
+        panel.click("Show Font Metric Guides");
+        assert_eq!(heights(&panel), [400., 0., 500.], "the baseline, the ascender and the descender");
+        panel.app().ui.font_studio.as_mut().unwrap().baseline = Some(600);
+        panel.app().ui.font_studio.as_mut().unwrap().features.font_metrics.x_height = Some(400);
+        assert_eq!(heights(&panel), [300., 100., 0., 500.], "the baseline and the x-height that are not saved");
+        panel.app().ui.font_studio.as_mut().unwrap().features.font_metrics.x_height = Some(20_000);
+        assert!(heights(&panel).is_empty(), "an x-height out of range");
+        assert!(!panel.app().ui.status.is_empty(), "the status bar gives the reason");
+        let uid = panel.app().ui.font_studio.as_mut().unwrap().uid.take();
+        assert_eq!(heights(&panel), [400., 0., 500.], "the settings of another drawing do not count");
+        panel.app().ui.font_studio.as_mut().unwrap().uid = uid;
+        panel.app().ui.font_studio.as_mut().unwrap().open = false;
+        assert_eq!(heights(&panel), [400., 0., 500.], "the closed window's settings do not count");
+        panel.app().ui.font_studio.as_mut().unwrap().open = true;
+        panel.app().run("document.setFontSettings", serde_json::json!({"family": "Proof", "baseline": 700})).unwrap();
+        assert_eq!(heights(&panel), [350., 0., 500.], "settings saved outside the window");
     }
 
     #[test]

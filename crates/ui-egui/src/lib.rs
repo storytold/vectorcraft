@@ -178,7 +178,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
