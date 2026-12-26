@@ -425,6 +425,31 @@ fn a_block_counts_with_its_most_specific_matching_selector() {
     );
 }
 
+/// usvg keeps the first `!important` declaration it reads, the rules from the least specific on and then
+/// the `style`, and without one the last declaration, as CSS does.
+#[test]
+fn usvg_keeps_the_first_important_declaration() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            #r, rect { display: inline !important; display: none !important; mask: url(#a); mask: url(#b) }
+            .a { display: none !important; fill: red; opacity: 1 !important; mask: none }
+            </style><rect id="r" class="a" style="display:none!important;fill:blue;opacity:0.5!important;stroke:red!important;stroke:blue!important;
+            clip-path:url(#c);CLIP-PATH:url(#d)"/></svg>"#,
+        |doc, st| {
+            let n = by_id(doc, "r");
+            let pairs = |name: &str| (st.declared(n).get(name).cloned().unwrap_or_default(), st.declared_in_usvg(n, name).unwrap_or_default());
+            assert_eq!(pairs("display"), ("none".into(), "inline".into()));
+            assert_eq!(pairs("fill"), ("blue".into(), "blue".into()));
+            assert_eq!(pairs("opacity"), ("0.5".into(), "1".into()));
+            assert_eq!(pairs("stroke"), ("blue".into(), "red".into()));
+            assert_eq!(st.declared_in_usvg(n, "filter"), None);
+            // The last ordinary one, of the `style` or else of the most specific rule.
+            assert_eq!(pairs("mask"), ("url(#b)".into(), "url(#b)".into()));
+            assert_eq!(pairs("clip-path"), ("url(#d)".into(), "url(#c)".into()));
+        },
+    );
+}
+
 /// Rules that set the same properties in blocks of their own give each property once, in the order the
 /// first of them sets it, with the value of the last.
 #[test]

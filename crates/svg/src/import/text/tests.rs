@@ -150,6 +150,8 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         // usvg looks at neither the conditions nor the `display` of a definition.
         format!(r##"<symbol id="s" systemLanguage="de" display="none">{shows}</symbol><use href="#s"/>"##),
         format!(r##"<mask id="m" systemLanguage="de" display="none">{shows}</mask><path mask="url(#m)"/>"##),
+        // Of two important values usvg takes the first.
+        format!(r#"<g style="display:inline!important;display:none!important">{shows}</g>"#),
     ] {
         assert!(copies(&body), "{body}");
     }
@@ -169,6 +171,10 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         // The paint of what is in a text and is no span of it, or no first paragraph.
         format!(r##"<pattern id="p">{shows}</pattern><text>a<o fill="url(#p)">b</o></text>"##),
         format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan>b<path fill="url(#p)"/></tspan></text>"##),
+        // The paint of a span that isn't displayed: what it holds isn't either, whatever its own `display` is.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none" fill="url(#p)"/></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan style="display:none" fill="url(#p)"><a display="inline">b</a></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none"><tspan fill="url(#p)">b</tspan></tspan></text>"##),
         format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<o fill="url(#p)"/><flowPara>b</flowPara></flowRoot>"##),
         format!("<switch><g/>{shows}</switch>"),
         format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
@@ -176,6 +182,7 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!(r#"<g systemLanguage="de">{shows}</g>"#),
         format!(r#"<g requiredExtensions="urn:o"><g>{shows}</g></g>"#),
         format!(r#"<g style="display:none">{shows}</g>"#),
+        format!(r#"<g style="display:none!important;display:inline!important">{shows}</g>"#),
         format!(r##"<defs><g id="s" display="none">{shows}</g></defs><use href="#s"/>"##),
         format!(r#"<switch><g display="none">{shows}</g><g/></switch>"#),
         r##"<use href="#g" font-size="30" systemLanguage="de"/>"##.to_string(),

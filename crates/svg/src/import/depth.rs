@@ -376,6 +376,29 @@ pub fn document_type(text: &str) -> Option<DocumentType<'_>> {
     Some(DocumentType { len, entities })
 }
 
+/// Where `svg` has the quoted values of its document type that stand in double quotes, in order, each
+/// with its closing quote. Markup written there can't use that quote.
+pub(super) fn in_double_quotes(svg: &str) -> Vec<Range<usize>> {
+    let b = svg.as_bytes();
+    let mut found = vec![];
+    let mut from = 0;
+    while let Some(at) = up_to_tag(b, from).1 {
+        if let Some(end) = past_unread(b, at) {
+            from = end;
+            continue;
+        }
+        if b.get(at..).is_some_and(|rest| rest.starts_with(b"<!DOCTYPE")) {
+            past_doctype(b, at, |_, value| {
+                if value.start.checked_sub(1).and_then(|quote| b.get(quote)) == Some(&b'"') {
+                    found.push(value);
+                }
+            });
+        }
+        break;
+    }
+    found
+}
+
 /// How many bytes the tag `text` starts with takes, all of it when nothing ends the tag, and
 /// whether the tag closes itself. A `>` in a quoted value ends nothing.
 pub fn tag_len(text: &str) -> (usize, bool) {
@@ -771,6 +794,17 @@ mod tests {
             assert_eq!(document_type(unclosed).unwrap().len, unclosed.len(), "{unclosed}");
         }
         assert_eq!(document_type(" <!DOCTYPE svg>"), None);
+    }
+
+    /// The values in double quotes are found past what comes before the document type, and none after it.
+    #[test]
+    fn the_values_in_double_quotes_are_found() {
+        let values = |svg: &str| in_double_quotes(svg).into_iter().filter_map(|r| svg.get(r).map(str::to_string)).collect::<Vec<_>>();
+        let doctype = r#"<!DOCTYPE svg [<!ENTITY a "<g/>"><!ENTITY b '<g id="b"/>'><!ENTITY c "<g id='c'/>">]>"#;
+        for before in ["", "<?xml version=\"1.0\"?>\n", "<!-- <!DOCTYPE x [<!ENTITY y \"z\">]> -->"] {
+            assert_eq!(values(&format!("{before}{doctype}<svg id=\"r\">&a;</svg>")), [r#"<g/>""#, r#"<g id='c'/>""#], "{before}");
+        }
+        assert!(values(r#"<svg id="r"><![CDATA[<!DOCTYPE svg [<!ENTITY a "b">]>]]></svg>"#).is_empty());
     }
 
     #[test]

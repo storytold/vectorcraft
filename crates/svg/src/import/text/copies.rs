@@ -10,7 +10,7 @@
 //! where rules match differently, so the prepass writes what the style sheets set in `style`
 //! attributes first ([`needs_inline_styles`]).
 
-use super::super::budget::{is_part, link_target, svg_name, value};
+use super::super::budget::{is_part, link_target, svg_name};
 use super::super::prepass::tag_name_end;
 use super::super::unused_symbols::{ELSEWHERE, SHAPES, holding};
 use super::super::variables::content;
@@ -94,7 +94,11 @@ pub(super) fn text_uses(
         style_ids: first_ids(style_xml),
         styled,
         slot_of,
-        reader: Reader { slot_of, css: if std::ptr::addr_eq(xml, style_xml) { cx.css.clone() } else { Rc::new(Styles::new(xml)) } },
+        reader: Reader {
+            slot_of,
+            css: if std::ptr::addr_eq(xml, style_xml) { cx.css.clone() } else { Rc::new(Styles::new(xml)) },
+            displayed: RefCell::default(),
+        },
         slots,
         inst,
         edits,
@@ -111,7 +115,7 @@ pub(super) fn text_uses(
     };
     // One that nothing shows takes nothing from the limits. Those that link to a text come before those
     // that need a copy, and of each those in definitions come last.
-    let displayed = displayed(xml, &uses.ids, &uses.reader);
+    let displayed = displayed(xml, &uses.ids, &uses.reader, &uses.styled, &cx.css);
     let defined = |n: &XNode| n.ancestors().any(|a| a.is_element() && is_definition(a.tag_name().name()));
     let links_to_text = |n: &XNode| link_target(*n, &uses.ids).is_some_and(|t| slot_of.contains_key(&t.id()));
     let mut shown: Vec<_> = xml.descendants().filter(is_use).filter(|n| displayed.contains(&n.id())).collect();
@@ -163,11 +167,23 @@ fn is_definition(name: &str) -> bool {
     ELSEWHERE.contains(&name) || matches!(name, "style" | "linearGradient" | "radialGradient")
 }
 
+/// The children of a text or of a span of one that are spans, displayed or not.
+fn spans<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    n.children().filter(|c| matches!(svg_name(*c), Some("tspan" | "textPath" | "a")))
+}
+
 /// The elements of `xml` that can show: those outside definitions, what they link to or name in a
 /// `url(#…)`, and what those hold and name in turn. What a style sheet names counts as shown.
 /// `shown` holds the elements a `<use>` finds by their ids; the other links find theirs in
 /// [`depth::by_id`]. An element usvg leaves out ([`Reader::shows`]) shows nothing, with all it holds.
-fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, XNode<'a, 'i>>, reader: &Reader) -> HashSet<roxmltree::NodeId> {
+/// `styled` holds the element each text takes its styles from, in the document of `css`.
+fn displayed<'a, 'i>(
+    xml: &'a roxmltree::Document<'i>,
+    shown: &HashMap<&'a str, XNode<'a, 'i>>,
+    reader: &Reader,
+    styled: &HashMap<roxmltree::NodeId, XNode>,
+    css: &Styles,
+) -> HashSet<roxmltree::NodeId> {
     let named = depth::by_id(xml);
     let mut todo = vec![xml.root_element()];
     for sheet in xml.descendants().filter(|n| n.has_tag_name("style")) {
@@ -186,11 +202,12 @@ fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, 
         for a in paragraph.unwrap_or(n).ancestors().take_while(|a| read.insert(a.id())) {
             todo.extend(a.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
         }
-        // The spans of a text name paints of their own.
-        let mut inside = if is_text(&n) && !flowed { vec![n] } else { vec![] };
-        while let Some(span) = inside.pop() {
+        // The spans of a text name paints of their own. One that isn't displayed where the text takes its
+        // styles from is no part of the text, with all it holds.
+        let mut inside: Vec<_> = styled.get(&n.id()).filter(|_| is_text(&n) && !flowed).map(|t| (n, *t)).into_iter().collect();
+        while let Some((span, style_span)) = inside.pop() {
             todo.extend(span.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
-            inside.extend(span.children().filter(|c| matches!(svg_name(*c), Some("tspan" | "textPath" | "a"))));
+            inside.extend(spans(span).zip(spans(style_span)).filter(|(_, style_c)| is_inline(css, *style_c)));
         }
         todo.extend(reader.children(n));
     }
@@ -202,6 +219,8 @@ struct Reader<'r> {
     slot_of: &'r HashMap<roxmltree::NodeId, usize>,
     /// The styles of the XML as usvg reads it.
     css: Rc<Styles>,
+    /// What [`Self::displays`] says of each element asked about.
+    displayed: RefCell<HashMap<roxmltree::NodeId, bool>>,
 }
 
 impl Reader<'_> {
@@ -212,9 +231,7 @@ impl Reader<'_> {
 
     /// Is element `n` displayed, by its own `display` alone? usvg doesn't look at that of a definition.
     fn displays(&self, n: &XNode) -> bool {
-        // As usvg reads it: white space around the value of the attribute makes it another.
-        is_definition(n.tag_name().name())
-            || self.css.declared(*n).get("display").map(String::as_str).or_else(|| value(*n, "display")) != Some("none")
+        *self.displayed.borrow_mut().entry(n.id()).or_insert_with(|| is_definition(n.tag_name().name()) || self.css.display_in_usvg(*n) != "none")
     }
 
     /// Does element `n` show where something shows what it stands in, or links to it? Not one that isn't
@@ -239,11 +256,6 @@ impl Reader<'_> {
     fn children<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
         self.standing(n).filter(move |c| self.displays(c))
     }
-}
-
-/// Does `outer` hold all of `inner`?
-fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// The ids of the `url(#…)`s in `value` ([`depth::urls`]), and in each declaration and comment of it

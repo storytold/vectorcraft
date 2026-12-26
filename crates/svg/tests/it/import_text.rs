@@ -618,6 +618,41 @@ fn a_copied_group_keeps_its_other_art() {
         assert_eq!(path_fills(&copied), [red()], "{display}");
         assert!(close(only_text(&copied).first_style().size, 40.0, 1e-9), "{display}");
     }
+    // A `<use>` in such a group shows too, also where a rule gives the first of the two.
+    for (sheet, style) in [("", twice), (".a{display:inline!important}", "display:none!important")] {
+        let shown = format!(r#"class="a" style="{style}""#);
+        // On the group, and on the `<use>` itself.
+        for (group, used) in [(shown.as_str(), ""), ("", shown.as_str())] {
+            let d = open(&format!(
+                r##"<style>{sheet}</style><defs><text id="t" y="50">HI</text><g id="g"><g {group}><use href="#t" font-size="40" {used}/></g></g></defs>
+                <use href="#g"/>"##
+            ));
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{sheet} {group} {used}");
+        }
+    }
+}
+
+/// A name in capitals in a `style` is no `display` to usvg, so it doesn't show a `<use>` the next one hides.
+#[test]
+fn a_display_in_capitals_shows_no_use() {
+    let d = open(
+        r##"<defs><text id="t" y="50">HI</text><g id="g"><use href="#t" font-size="40" style="DISPLAY:inline!important;display:none!important"/></g></defs>
+        <use href="#g"/>"##,
+    );
+    assert_eq!(texts(&d).len(), 0);
+}
+
+/// A text or a `<use>` of one in the value of an entity opens, whichever quotes the value stands in.
+#[test]
+fn texts_in_entities_open_whatever_the_quotes() {
+    let text = r#"<defs><text id="t" y="50">HI</text></defs>"#;
+    for (held, defs) in [("<text y='50' font-size='40'>HI</text>", ""), ("<use href='#t' font-size='40'/>", text)] {
+        for value in [format!("\"{held}\""), format!("'{}'", held.replace('\'', "\""))] {
+            let d = import(&format!("<!DOCTYPE svg [<!ENTITY e {value}>]>{}", svg(&format!("{defs}<g>&e;</g>")))).unwrap();
+            assert_eq!(only_text(&d).plain_text(), "HI", "{value}");
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{value}");
+        }
+    }
 }
 
 /// A property an attribute in the SVG namespace sets passes on as one without a namespace does, the first

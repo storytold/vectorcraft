@@ -618,7 +618,28 @@ fn replaced<'s>(
     }
     clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
     copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+    quote_for_entities(svg, &mut edits);
     (Cow::Owned(edited(svg, 0..svg.len(), edits)), slots)
+}
+
+/// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
+/// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
+fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+    let values = depth::in_double_quotes(svg);
+    if values.is_empty() {
+        return;
+    }
+    for (r, text) in edits {
+        let value = values.get(values.partition_point(|value| value.end <= r.start));
+        if value.is_some_and(|value| holds(value, r)) {
+            *text = text.replace('"', "'");
+        }
+    }
+}
+
+/// Does `outer` hold all of `inner`?
+fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// Is `n` a text the import reads: a `<text>` or `<flowRoot>` outside style sheets?
@@ -894,17 +915,12 @@ fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: 
     props.sort();
     let mut style: String = props.into_iter().map(|(k, v)| format!("{k}:{v};")).collect();
     let _ = write!(style, "transform:{};", use_placement(cx, u, style_u));
-    for (p, initial) in [
-        ("opacity", "1"),
-        ("clip-path", "none"),
-        ("mask", "none"),
-        ("filter", "none"),
-        ("mix-blend-mode", "normal"),
-        ("isolation", "auto"),
-        ("display", "inline"),
-    ] {
+    for (p, initial) in
+        [("opacity", "1"), ("clip-path", "none"), ("mask", "none"), ("filter", "none"), ("mix-blend-mode", "normal"), ("isolation", "auto")]
+    {
         let _ = write!(style, "{p}:{};", cx.css.own(style_u, p).as_deref().unwrap_or(initial));
     }
+    let _ = write!(style, "display:{};", cx.css.display_in_usvg(style_u));
     let _ = write!(style, "visibility:{}", cx.prop(style_u, "visibility").as_deref().unwrap_or("visible"));
     let _ = write!(out, " style=\"{}\">", xml_escape(&style));
 }
@@ -1060,6 +1076,14 @@ fn placeholder(
         let _ = write!(out, "<{q}path style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
     }
     let _ = write!(out, "</{q}g>");
+}
+
+/// [`Ctx::is_inline_child`], in the styles `css` of the document of `c`.
+fn is_inline(css: &Styles, c: XNode) -> bool {
+    c.is_element()
+        && c.tag_name().namespace() == Some(SVG_NS)
+        && matches!(c.tag_name().name(), "tspan" | "textPath" | "a")
+        && css.own(c, "display").as_deref() != Some("none")
 }
 
 /// Computed text properties of the document's elements.
@@ -1614,10 +1638,7 @@ impl Ctx {
     /// Whether child `c` of a `<text>` content element holds characters of the text: a shown
     /// `<tspan>`, `<textPath>` or `<a>`.
     fn is_inline_child(&self, c: XNode) -> bool {
-        c.is_element()
-            && c.tag_name().namespace() == Some(SVG_NS)
-            && matches!(c.tag_name().name(), "tspan" | "textPath" | "a")
-            && self.css.own(c, "display").as_deref() != Some("none")
+        is_inline(&self.css, c)
     }
 
     /// Characters of `el` and its `<tspan>`, `<textPath>` and `<a>` children, with white space
