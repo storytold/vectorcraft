@@ -740,6 +740,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
+        self.envelope_ended = false;
         self.legacy_apart = None;
         // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one that
         // is the last object's or the layer's, is still so.
@@ -940,7 +941,8 @@ impl<'a> Reader<'a> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
-        let after = std::mem::take(&mut self.after_object);
+        // An envelope's plugin `XP` comes between its art and its style.
+        let after = std::mem::take(&mut self.after_object) | std::mem::take(&mut self.envelope_ended);
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
@@ -1192,6 +1194,7 @@ impl<'a> Reader<'a> {
                 let look = waiting_look(&look, &object, copies, (&self.own_states, &self.joined_hidden), &self.masked_looks);
                 self.masked_looks.insert(object.id, look);
             }
+            style_drawn_envelope(&mut self.envelopes_drawn, &object);
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.
             self.hidden_ids.remove(&object.id);
@@ -2231,6 +2234,23 @@ fn look_box(object: &Node, look: &Node) -> Option<Rect> {
         Some(n)
     }
     if matches!(object.kind, NodeKind::SymbolInstance { .. }) { without_instances(look)?.visual_bounds() } else { look.visual_bounds() }
+}
+
+/// Give the drawn art of envelope `object`, the last of `drawn` ([`super::Structure::envelopes_drawn`])
+/// when it is one, the appearance and transparency `object` took from its art style and look: the art
+/// may take the envelope's place again. Art that is one path keeps its own fills and strokes under an
+/// appearance without any.
+fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
+    let Some((id, art)) = drawn.last_mut() else { return };
+    if *id == object.id {
+        if matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && object.appearance.items.is_empty() {
+            art.appearance.effects = object.appearance.effects.clone();
+        } else {
+            art.appearance = object.appearance.clone();
+        }
+        (art.opacity, art.blend, art.isolate, art.knockout, art.knockout_shape) =
+            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape);
+    }
 }
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when

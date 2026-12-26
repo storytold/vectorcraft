@@ -244,7 +244,8 @@ private editing data. VectorCraft:
   fills written as tiles or gradients that fit their object. Clipping groups clipped by a path or compound path keep them
   as groups do when no member has a brush, several fills or strokes, a fill or stroke with an opacity or a blending mode of its own, or a link to a graphic style, and so do symbol instances
   outside symbols' art that are otherwise written as instances and whose style holds effects only, without fills or strokes, both outside graphs and without Pathfinder effects, Transform,
-  Twist, Free Distort, Pucker & Bloat or Zig Zag. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. A group or symbol instance that passes the most objects VectorCraft's reader reads only
+  Twist, Free Distort, Pucker & Bloat or Zig Zag. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, and blends and envelopes without type, that are
+  otherwise written live keep effects other than geometry effects the same way, outside graphs. A group, symbol instance, gradient mesh, blend or envelope that passes the most objects VectorCraft's reader reads only
   when it is written with its style is written without it, with a warning. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
@@ -265,7 +266,7 @@ private editing data. VectorCraft:
   object limit, the images with Transforms, or with a Warp and these effects, are all written as their drawn look, and only
   where that doesn't make enough room are the other images written without these effects too. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
-  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance or type object linked to a graphic style names it when it has the style's
+  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance, gradient mesh, blend, envelope without type or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
   paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). Styles with gradient or pattern fills,
@@ -291,7 +292,7 @@ private editing data. VectorCraft:
   lays out the same steps. Key objects can be point type, area type and type on a path, alone, in groups or blended
   with paths, and open as type. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend
   Stroke Edges,
-  with effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths and
+  with geometry effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths and
   groups, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
   type blended with a filled or stroked path does, whose steps have the path's fill or stroke over their characters, and
