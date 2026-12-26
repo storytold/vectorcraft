@@ -1738,9 +1738,7 @@ impl Renderer {
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
         let symbols = self.symbol_nodes;
         let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
-        if composed
-            && let Some(repeats) = content.instance.filter(|repeats| repeats.once)
-        {
+        if composed && let Some(repeats) = content.instance.filter(|repeats| repeats.once) {
             // The bands count each draw separately. The image shares its frame charge with the other draws.
             self.symbol_nodes = self.repeat_charge.frame_symbols(repeats.start, symbols);
         }

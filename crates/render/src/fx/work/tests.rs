@@ -776,8 +776,7 @@ fn the_bands_of_a_darkened_image_of_a_group_charge_its_symbols_once() {
 fn banded_shadows_leave_room_in_the_frame_for_one_past_the_repeat_limit() {
     use crate::fx::raster::{RASTERIZE_BUDGET, RASTERIZED};
 
-    let darkened =
-        |darkness, x| ("stylize.dropShadow", json!({"shade": "darkness", "darkness": darkness, "x": x, "y": 2, "blur": 2, "opacity": 75}));
+    let darkened = |darkness, x| ("stylize.dropShadow", json!({"shade": "darkness", "darkness": darkness, "x": x, "y": 2, "blur": 2, "opacity": 75}));
     // The last shadow is drawn first, so the first one in the list is the one past the limit.
     let blurred = |shadows: &[(&'static str, Value)]| {
         let mut d = doc();
