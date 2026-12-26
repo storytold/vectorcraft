@@ -16688,9 +16688,10 @@ layer, is measured without the layer's template sublayers, as an export draws it
 its bounds overlap, also when it reaches past the artboard's edge. A group counts whole, and so does a clipping layer
 without a Pathfinder effect. Each piece that a layer's Pathfinder effect makes counts on its own. When the layer also
 has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
-Feather, and Rasterize with Create Clipping Mask, cut the effects listed before them to the outline of each piece; the
-effects listed after them can reach past it. The gap between two pieces, or between a piece and its shadow, has no art,
-but where the effects give a piece more than 16 separate boxes, or a layer has very many, neighboring boxes count as one
+Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
+Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
+effects listed after them can reach past the boxes. A gap between two pieces, or between a piece and its shadow, has no
+art where no effect reaches it, but where the effects give a piece more than 16 separate boxes, or a layer has very many, neighboring boxes count as one
 with the gap between them. The layer counts whole when it has Crop Marks, Radial Blur, an SVG filter with a filter to
 draw, or Rasterize on white without Create Clipping Mask. When a Transform effect after one of these copies the art, each
 copy counts whole on its own, and a gap between copies has no art. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
