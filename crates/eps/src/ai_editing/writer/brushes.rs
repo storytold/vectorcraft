@@ -25,6 +25,8 @@ use crate::ps;
 
 pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
 
+pub(in crate::ai_editing) const BRUSH_EFFECTS: &str = "brushed paths with Feather or Inner Glow keep their effects in their live styles, but their drawn looks omit these two; reopening the editing data in VectorCraft keeps those looks and loses the paths' brushes and live effects";
+
 /// Most brushes written (the reader's limit).
 const MAX_BRUSHES: usize = 4096;
 
@@ -62,6 +64,8 @@ pub(super) struct Brushes {
     pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
+    /// Objects whose live styles keep effects omitted from their drawn looks.
+    pub outline_effects: HashSet<NodeId>,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
@@ -638,6 +642,9 @@ impl Writer<'_> {
                     }
                 })
         });
+        if reads == Some(true) {
+            self.brush_set.outline_effects.insert(n.id);
+        }
         reads.is_some()
     }
 

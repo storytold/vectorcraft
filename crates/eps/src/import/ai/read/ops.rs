@@ -1115,7 +1115,10 @@ impl<'a> Reader<'a> {
                 let sources = (&self.brush_art, &self.brushes_kept.art);
                 let layer = self.doc.alloc_id();
                 // The look is compared opaque, so its own opacity hides none of its images.
-                let imaged = draws_image(look, &|n| paints.drawn_in(look, n) && (n.opacity > 0.0 || n.id == look.id));
+                let imaged = self.brush_checks.paths > 0
+                    && self.brush_checks.work > 0
+                    && ap.effects.iter().any(|e| e.visible && !vectorcraft_effects::is_geometry(&e.id))
+                    && draws_image(look, &|n| paints.drawn_in(look, n) && (n.opacity > 0.0 || n.id == look.id));
                 let live = drawn_with_brushes((object, look), (&ap, imaged), brush, sources, layer, &mut self.brush_checks);
                 let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, ppi: self.styles_ppi };
                 let mut spent = crate::import::ai::envelope::Spent::default();
@@ -2096,6 +2099,10 @@ fn drawn_with_brushes<'a>(
     layer: NodeId,
     left: &mut super::super::brush::ChecksLeft,
 ) -> Option<super::super::brush::Drawn> {
+    // Taking raster effects off a vector look cannot validate the path's outline-dependent effects.
+    if super::super::brush::refuses_outline_effects(&appearance.effects, true) {
+        return None;
+    }
     left.paths = left.paths.checked_sub(1)?;
     #[cfg(test)]
     super::super::brush::BRUSH_CHECKS_MADE.set(super::super::brush::BRUSH_CHECKS_MADE.get() + 1);
@@ -3210,6 +3217,34 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// Refused outline-dependent effects leave the path and drawing budgets for later comparisons.
+    #[test]
+    fn refused_brush_effects_leave_checks_for_later_paths() {
+        use super::super::super::brush::{BRUSH_CHECKS_MADE, ChecksLeft};
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let sections = HashMap::new();
+        let art = HashMap::new();
+        let sources = (&sections, &art);
+        for id in ["stylize.feather", "stylize.innerGlow"] {
+            for imaged in [false, true] {
+                let mut appearance = object.appearance.clone();
+                appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+                let mut left = ChecksLeft::ALL;
+                let before = (left.paths, left.work);
+                let checks = BRUSH_CHECKS_MADE.get();
+                for _ in 0..before.0 {
+                    assert!(drawn_with_brushes((&object, &object), (&appearance, imaged), |_| None, sources, NodeId(2), &mut left).is_none());
+                }
+                assert_eq!((left.paths, left.work), before, "{id}, imaged: {imaged}");
+                assert_eq!(BRUSH_CHECKS_MADE.get(), checks);
+                assert!(drawn_with_brushes((&object, &object), (&object.appearance, false), |_| None, sources, NodeId(2), &mut left).is_some());
+                assert_eq!(left.paths, before.0 - 1);
+                assert!(left.work < before.1);
+            }
+        }
     }
 
     /// A character's pattern that the type's space can't place with finite numbers stays as it was

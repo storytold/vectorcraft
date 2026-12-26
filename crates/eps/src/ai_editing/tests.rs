@@ -22318,6 +22318,115 @@ fn art_brushed_paths_with_effects_come_back_with_both() {
     }
 }
 
+/// A ribbon keeps its live Feather or Inner Glow settings and warns that its drawn look loses the fade.
+#[test]
+fn a_ribbon_keeps_its_live_fade_and_warns_that_its_drawn_look_loses_it() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: brush_art_node(), ..ArtBrush::default() }) };
+    for effect in [fx("stylize.feather", serde_json::json!({"radius": 2.0})), fx("stylize.innerGlow", serde_json::json!({"blur": 2.0}))] {
+        let (n, warnings, text) = read_one(|doc| {
+            vectorcraft_brush::store(doc, std::slice::from_ref(&ribbon));
+            let ap = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            let mut line = Node::path(doc.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 60.0).into()), ap);
+            // The ribbon's art is eight points high; the path's stroke is one point wide.
+            assert_eq!(line.appearance.stroke().unwrap().width, 1.0);
+            line.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+            line.appearance.effects = vec![effect.clone()];
+            line
+        });
+        assert!(warnings.iter().any(|w| w == writer::BRUSH_EFFECTS), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::STROKES), "the live brush is written: {warnings:?}");
+        assert!(text.contains("1 (Anon 1) XW"), "the path uses its live style: {text}");
+        let section = text.split_once("%AI9_BeginArtStyles\n").unwrap().1.split_once("%AI9_EndArtStyles").unwrap().0;
+        let parsed = crate::import::parse_art_style(section.as_bytes(), "Anon 1", 72.0).unwrap();
+        let stored = crate::import::read_parsed_style(&parsed, None).unwrap().appearance;
+        assert_eq!(stored.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+        let [fade] = stored.effects.as_slice() else { panic!("{stored:#?}") };
+        assert_eq!((fade.id.as_str(), fade.visible), (effect.id.as_str(), true));
+        let key = if effect.id == "stylize.feather" { "radius" } else { "blur" };
+        assert_eq!(fade.params[key].as_f64(), effect.params[key].as_f64());
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+        assert!(n.appearance.stroke().and_then(|s| s.brush.as_deref()).is_none(), "{n:#?}");
+        n.walk(&mut |piece| {
+            assert!(piece.appearance.effects.is_empty(), "the reopened look omits the fade: {piece:#?}");
+            assert!(!matches!(piece.kind, NodeKind::Image(_)), "the fade is not baked into an image: {piece:#?}");
+        });
+    }
+}
+
+/// Effects that draw nothing keep a ribbon's live style without a fade warning.
+#[test]
+fn a_ribbon_keeps_effects_that_draw_nothing() {
+    for effect in
+        [fx("stylize.innerGlow", serde_json::json!({"opacity": 0.0, "blur": 2.0})), fx("stylize.feather", serde_json::json!({"radius": 0.0}))]
+    {
+        let (n, warnings, _) = read_one(|doc| {
+            vectorcraft_brush::store(doc, &brush_library());
+            let ap = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            let mut line = Node::path(doc.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 60.0).into()), ap);
+            line.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+            line.appearance.effects = vec![effect.clone()];
+            line
+        });
+        assert!(!warnings.iter().any(|w| w == writer::BRUSH_EFFECTS), "{warnings:?}");
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+        assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+        let [stored] = n.appearance.effects.as_slice() else { panic!("{n:#?}") };
+        assert_eq!(stored.id, effect.id);
+        assert_eq!(vectorcraft_effects::merged_params(&effect.id, &stored.params), vectorcraft_effects::merged_params(&effect.id, &effect.params));
+    }
+}
+
+/// A default Calligraphic brush keeps its live Feather without a warning about losing it.
+#[test]
+fn a_default_calligraphic_brush_keeps_its_feather_without_a_warning() {
+    let (n, warnings, _) = read_one(|doc| {
+        vectorcraft_brush::store(doc, &brush_library());
+        let ap = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+        let mut line = Node::path(doc.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 60.0).into()), ap);
+        line.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        line.appearance.effects = vec![fx("stylize.feather", serde_json::json!({"radius": 2.0}))];
+        line
+    });
+    assert!(!warnings.iter().any(|w| w == writer::BRUSH_EFFECTS), "{warnings:?}");
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Nib"));
+    let [fade] = n.appearance.effects.as_slice() else { panic!("{n:#?}") };
+    assert_eq!((fade.id.as_str(), fade.visible), ("stylize.feather", true));
+}
+
+/// Refused ribbon fades leave comparison budget for a later live brush and effect.
+#[test]
+fn refused_ribbon_fades_leave_checks_for_a_later_live_style() {
+    for (id, key) in [("stylize.feather", "radius"), ("stylize.innerGlow", "blur")] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        for i in 0..=crate::import::MAX_BRUSH_CHECKS {
+            let y = 20.0 + 0.5 * i as f64;
+            brushed(&mut doc, "Ribbon", (20.0, y), (280.0, y), 1.0);
+        }
+        let lines = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+        for line in lines.iter_mut() {
+            Arc::make_mut(line).appearance.effects = vec![fx(id, serde_json::json!({key: 2.0}))];
+        }
+        Arc::make_mut(lines.last_mut().unwrap()).appearance.effects = vec![drop_shadow()];
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+        let text = String::from_utf8(out.program).unwrap().replace("\r\n", "\n");
+        let section = text.split_once("%AI9_BeginArtStyles\n").unwrap().1.split_once("%AI9_EndArtStyles").unwrap().0;
+        let parsed = crate::import::parse_art_style(section.as_bytes(), "Anon 1", 72.0).unwrap();
+        let stored = crate::import::read_parsed_style(&parsed, None).unwrap().appearance;
+        let original = &doc.layers[0].children().unwrap()[0].appearance.effects[0];
+        assert_eq!(vectorcraft_effects::merged_params(id, &stored.effects[0].params), vectorcraft_effects::merged_params(id, &original.params));
+        let back = read_back(&doc);
+        let n = back.layers[0].children().unwrap().last().unwrap();
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+        assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+        let [shadow] = n.appearance.effects.as_slice() else { panic!("{n:#?}") };
+        assert_eq!(shadow.id, "stylize.dropShadow");
+    }
+}
+
 /// A path with a Calligraphic brush and Zig Zag comes back with both, not as its drawn look.
 #[test]
 fn a_calligraphic_brushed_path_with_zig_zag_comes_back_with_both() {

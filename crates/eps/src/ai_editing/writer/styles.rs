@@ -1838,6 +1838,9 @@ impl Writer<'_> {
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         if !cut && !(copied && past) {
             self.image_shape_bytes += own_bytes * usize::from(shaped);
+            if self.brush_set.outline_effects.contains(&orig.id) {
+                self.warn(super::brushes::BRUSH_EFFECTS);
+            }
             return Styling::Written;
         }
         let lines = self.body.split_off(start);
@@ -2418,6 +2421,38 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a written live brush style warns that its drawn look omits the fade.
+    #[test]
+    fn a_fade_warning_requires_a_written_live_style() {
+        use craft_geom::shapes;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_color::Color;
+        let mut doc = Document::new(300.0, 200.0);
+        let art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0),
+        );
+        let look = Node::group(doc.alloc_id(), vec![Arc::new(art.clone()); 4]);
+        let brush = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, ..ArtBrush::default() }) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let mut orig = Node::path(
+            doc.alloc_id(),
+            shapes::line((20.0, 50.0).into(), (180.0, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        orig.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        orig.appearance.effects = vec![vectorcraft_effects::new_effect("stylize.feather", &serde_json::json!({"radius": 2.0})).unwrap()];
+        for (limit, expected) in [(0, Styling::NoRoom), (2, Styling::Cut), (usize::MAX, Styling::Written)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            let name = w.object_style(&look, &orig).unwrap();
+            w.max_objects = limit;
+            let copies = w.copies_left;
+            assert!(w.styled_object(&look, &orig, &name, None, copies) == expected);
+            assert_eq!(w.warnings.iter().any(|s| s == super::super::brushes::BRUSH_EFFECTS), expected == Styling::Written);
+        }
+    }
 
     /// At every raster effects resolution, the longest Gaussian Blur radius and a short one are written
     /// so that the reader's radius is no longer than the longest it takes, and within `1e-6` pt.

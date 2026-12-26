@@ -721,6 +721,16 @@ fn checks_effects(effects: &[Effect], art: bool) -> bool {
     effects.iter().any(|e| art || places(e))
 }
 
+/// Does a brush comparison refuse the live style before spending its budget?
+pub(super) fn refuses_outline_effects(effects: &[Effect], checked: bool) -> bool {
+    checked
+        && vectorcraft_effects::raster_effects(effects).iter().any(|e| match e {
+            vectorcraft_effects::RasterFx::Feather { radius } => *radius > 0.0,
+            vectorcraft_effects::RasterFx::InnerGlow { opacity, .. } => *opacity != 0.0,
+            _ => false,
+        })
+}
+
 /// `appearance` with only the effects that reshape a path, as a drawn look without an image shows it:
 /// the look then holds no shadow, glow, feather or blur.
 pub(super) fn reshaping_only(appearance: &Appearance) -> Appearance {
@@ -838,6 +848,11 @@ pub(super) fn as_drawn<'a>(
     first: NodeId,
     left: &mut usize,
 ) -> Option<Drawn> {
+    // The pieces supply the art's outline, not the path's outline that Feather and Inner Glow use.
+    // This comparison cannot draw those effects as the restored path does.
+    if refuses_outline_effects(&appearance.effects, true) {
+        return None;
+    }
     // Holds nothing the pieces need: only the brush's name seeds its random values.
     let mut doc = Document::new(1.0, 1.0);
     let plain = |mut n: Node| {
@@ -1727,14 +1742,15 @@ impl BrushesRead {
     /// check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to compare
     /// ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when there
     /// is other paint. Asked once for each path written, and
-    /// again for one taken out and written once more ([`Self::compare_back`]).
+    /// again for one taken out and written once more ([`Self::compare_back`]). The result says
+    /// whether the reader refuses the live style for its outline-dependent effects without a check.
     pub(crate) fn style_reads(
         &mut self,
         parsed: &crate::import::ParsedStyle,
         parts: usize,
         object: &Node,
         accepts: impl FnOnce(&[Map<String, Value>]) -> bool,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         use super::style::StyleItem;
         let st = &parsed.style;
         if !st.plain {
@@ -1758,13 +1774,14 @@ impl BrushesRead {
         }
         // The random values follow from where the path is, and the reader moves the art to its first
         // artboard's corner: it would check the path at other values than its look has.
+        let refused = refuses_outline_effects(&st.effects, checked);
         if checked && random {
             return None;
         }
         // What the reader spends on the path. It checks none that is written without its brushes, so
         // this comes off what it has only once the path is known to be written with them.
         let mut checks = self.checks;
-        if checked {
+        if checked && !refused {
             checks.paths = checks.paths.checked_sub(1)?;
             let room = checks.work.min(self.drawing).min(MAX_PATH_WORK - MAX_PATH_WORK / 16);
             let mut rest = room;
@@ -1793,7 +1810,7 @@ impl BrushesRead {
         }
         self.compared += compared;
         self.checks = checks;
-        Some(())
+        Some(refused)
     }
 
     /// The brush a stroke that names `name` is drawn with.
