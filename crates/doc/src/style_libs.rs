@@ -211,7 +211,8 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
-/// has its Pucker & Bloat amounts halved.
+/// has its Pucker & Bloat amounts halved. The values of the pattern tiles' art are kept within their
+/// ranges ([`Node::keep_values_in_range`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
@@ -223,6 +224,11 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     }
     if f.version < STYLES_VERSION {
         crate::pucker_bloat::halve_library(&mut lib);
+    }
+    // Untrusted: the values of the type and graphs in the pattern tiles, as a document's are. The
+    // walk recurses no deeper than the JSON reader's nesting limit.
+    for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        Arc::make_mut(art).keep_values_in_range();
     }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
@@ -906,6 +912,27 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    /// The type in a library file's pattern tiles is read with its values within their ranges, and
+    /// values within them stay exact.
+    #[test]
+    fn type_in_a_librarys_pattern_tiles_is_kept_within_its_ranges() {
+        use crate::{CharStyle, NodeId, TextObject};
+
+        let read_style = |style: CharStyle| {
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "abc", style))));
+            let tile = Arc::new(Node::group(NodeId(2), vec![Arc::new(text)]));
+            let lib = StyleLibrary { name: "Tiles".into(), patterns: vec![PatternDef::new("Letters", vec![tile])], ..Default::default() };
+            let read = read(&write(&lib), "x").unwrap();
+            let NodeKind::Text(t) = &read.patterns[0].art[0].children().unwrap()[0].kind else { panic!("type") };
+            t.runs[0].style.clone()
+        };
+        let damaged = CharStyle { size: -4.0, h_scale: 1e9, small_caps: Some(500.0), ..Default::default() };
+        let kept = read_style(damaged);
+        assert_eq!((kept.size, kept.h_scale, kept.small_caps), (CharStyle::default().size, crate::MAX_COORD, Some(200.0)));
+        let fine = CharStyle { size: 12.345, h_scale: 87.5, small_caps: Some(71.25), ..Default::default() };
+        assert_eq!(read_style(fine.clone()), fine);
     }
 
     #[test]

@@ -34,8 +34,8 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
+use nodes::{BlendsInside, MaskLog, SharedMasks, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::{FaceKey, FontUse};
@@ -237,6 +237,7 @@ fn write(
         patterns: HashMap::new(),
         gradients: HashMap::new(),
         pattern_nest: 0,
+        pattern_reach: 0,
         filter_context: FilterContext::default(),
         brushes: Default::default(),
         knockout: doc.page_knockout,
@@ -245,6 +246,13 @@ fn write(
         knockout_isolates: doc.page_isolate,
         marked_knockouts: false,
         knockout_levels: 0,
+        knockout_through: false,
+        wrapped: false,
+        hidden: false,
+        lowest: false,
+        definition_blends: None,
+        shared_blends: HashMap::new(),
+        blends_inside: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -443,8 +451,9 @@ pub(crate) const KNOCKOUT: &str = "data-vc-knockout";
 /// What a `<g>` marked with [`KNOCKOUT`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KnockoutMark {
-    /// The `<g>` around the elements of the group. Export isolates every knockout group; `isolate`
-    /// is the group's own setting (Isolate Blending).
+    /// The `<g>` around the elements of the group. `isolate` is the group's own setting (Isolate
+    /// Blending). Export also isolates a group without it when it can't write the elements to blend
+    /// with the art below.
     Group { isolate: bool },
     /// The `<g>` around the clipped elements and what the clipping path paints outside the clip, of
     /// a clip group whose own setting isn't to isolate.
@@ -501,6 +510,25 @@ impl FilterContext {
     }
 }
 
+/// How deep the patterns in a `<pattern>` or `<symbol>` definition nest.
+#[derive(Clone, Copy)]
+struct PatternNesting {
+    /// The pattern tiles the definition was written in.
+    at: u32,
+    /// How many more its content nests, with the definition's own tile.
+    levels: u32,
+}
+
+impl PatternNesting {
+    /// Does the definition show what the content written `at` pattern tiles deep would? One with
+    /// patterns written as one color at [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] does so only as
+    /// deep as it is, and another wherever all its patterns stay within that depth.
+    fn serves(self, at: u32) -> bool {
+        let fits = |at: u32| at + self.levels <= vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+        if fits(self.at) { fits(at) } else { at == self.at }
+    }
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -524,11 +552,17 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement.
-    patterns: HashMap<String, String>,
+    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests: one
+    /// whose patterns were cut at the depth limit serves only the depth it was written at.
+    patterns: HashMap<String, Vec<(String, PatternNesting)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
+    /// Pattern tiles being written inside one another.
     pattern_nest: u32,
+    /// How deep the patterns in the definition being written reach, counted as
+    /// [`Writer::pattern_nest`] is: one past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] where one
+    /// was cut there.
+    pattern_reach: u32,
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
@@ -545,6 +579,28 @@ struct Writer<'a> {
     /// The masks around the lower elements of knockout groups that hold what is being written.
     /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
     knockout_levels: usize,
+    /// Whether the elements of the knockout group being written blend with the art below it
+    /// ([`Writer::blending_children`]). In every other one they have nothing below them: SVG
+    /// isolates the group.
+    knockout_through: bool,
+    /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
+    /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
+    wrapped: bool,
+    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// definition starts as visible ([`Writer::shared_art`]).
+    hidden: bool,
+    /// While the art of a shared definition is written: whether the definition paints nothing below
+    /// the object being written, so that it blends only with what is below a use of the definition.
+    lowest: bool,
+    /// While the art of a shared definition is written: the warnings of [`Writer::warn_blends`]
+    /// about it, each with [`Writer::lowest`]. The visible uses of the definition give them, but
+    /// those of the lowest art only where something is below the use.
+    definition_blends: Option<Vec<(&'static str, bool)>>,
+    /// Those warnings by the id of the definition, for the ones that have any.
+    shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
+    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
+    /// kept with it, so no other one takes the address.
+    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.

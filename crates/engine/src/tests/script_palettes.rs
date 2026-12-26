@@ -1399,17 +1399,19 @@ fn a_getter_read_after_a_stop_reads_the_data_folder_and_does_not_make_it() {
     }
 }
 
-/// The engine's heap has room for the handler and its prompt, and not for the longest answer.
+/// The engine's heap is full but for the 16 KiB of `spare`: room for the handler, its prompt and the
+/// palette's controls, and not for the longest answer, which takes 32 KiB.
 #[test]
 fn a_palette_shows_what_a_handler_set_before_an_answer_that_could_not_reach_it() {
     use crate::script::{TEST_ENGINE_HEAP, dialogs::MAX_PROMPT_BYTES};
     TEST_ENGINE_HEAP.with(|h| h.set(Some(8 << 20)));
     let mut s = one_doc();
     let id = asking(&mut s, "b.text = 'Working'; prompt('Name', ''); b.text = 'Done';");
-    let fill = "#targetengine asks\nvar head = null, c = 'x';\nwhile (c.length < 4096) c += c;\nfor (var i = 0; ; i++) head = {s: c + i, n: head};";
+    let fill = "#targetengine asks\nvar spare = new Array(8193).join('x'), head = null, c = 'x';\nwhile (c.length < 4096) c += c;\n\
+                for (var i = 0; ; i++) head = {s: c + i, n: head};";
     s.execute("script.run", &json!({"source": fill, "name": "fill.js"})).unwrap();
     let filled = pump(&mut s).expect("the run ended");
-    run_in_app(&mut s, "#targetengine asks\nhead = head.n.n;");
+    run_in_app(&mut s, "#targetengine asks\nspare = null;");
     let waited = click(&mut s, id).is_none();
     let answered = s.script_answer(DialogAnswer::Prompt(Some("x".repeat(MAX_PROMPT_BYTES))));
     let ended = pump(&mut s);
