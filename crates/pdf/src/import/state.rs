@@ -1,4 +1,4 @@
-use super::actual_text::SpanGlyph;
+use super::actual_text::Waiting;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::stretched::same_ctm;
@@ -198,7 +198,7 @@ fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
 }
 
 /// The transparency groups open now, as far as knockout goes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct OpenGroups {
     /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
     groups: Vec<(bool, bool)>,
@@ -549,8 +549,8 @@ pub(super) struct OpenType {
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
     fill_pass: crate::import_text::FillPass,
-    /// The glyphs of a span that wait for its end.
-    waiting: Vec<SpanGlyph>,
+    /// The glyphs of a span that wait for its end, and the changes among them.
+    waiting: Waiting,
     /// How many of the import's objects are set aside for all of it.
     objects: usize,
 }

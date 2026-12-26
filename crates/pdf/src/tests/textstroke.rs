@@ -1039,6 +1039,17 @@ fn a_stroke_of_another_glyph_at_the_origin_of_a_fill_comes_in_as_an_outline() {
     }
 }
 
+/// A stroked letter of a span, in another blend mode than a space filled before it at its origin and
+/// turned another way, is no stroke of the space: it is type of its own with the text.
+#[test]
+fn a_stroked_letter_at_the_origin_of_a_space_is_type_of_its_own() {
+    let content = "BT /F1 48 Tf /Span << /ActualText (A) >> BDC 0 Tr 1 0 0 1 100 80 Tm ( ) Tj \
+         /M gs 1 Tr 0 1 -1 0 100 80 Tm (A) Tj EMC 0 Tr ET";
+    let mut looks = type_looks(&with_states("/M << /BM /Multiply >>", content));
+    looks.retain(|look| !look.0.trim().is_empty());
+    assert_eq!(looks, [("A".to_string(), 1.0, (false, true), vec![])]);
+}
+
 /// The letters stroked at each opacity ([`letters_stroked`]).
 type Layers = Vec<(f32, Vec<usize>)>;
 

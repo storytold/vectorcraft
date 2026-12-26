@@ -1,7 +1,10 @@
 //! Original, synthetic PDF content; no external fonts needed for semantic coverage.
 
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
-use vectorcraft_doc::{NodeKind, TextObject};
+use std::sync::Arc;
+use vectorcraft_color::BlendMode;
+use vectorcraft_doc::{Node, NodeKind, TextObject};
+use vectorcraft_testkit::pdf::PdfPage;
 
 pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
     let mut bytes = format!("<< /Length {} {entries} >>\nstream\n", content.len()).into_bytes();
@@ -331,6 +334,328 @@ fn actual_text_other_glyphs_draw_is_shared_over_their_lines() {
 fn actual_text_is_divided_where_a_clip_ends_before_the_span() {
     let content = "ET /Span << /ActualText (one two) >> BDC q 0 0 600 800 re W n BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj 0 -100 Td (y) Tj ET Q EMC BT";
     assert_eq!(lines(&open(content)), ["one ", "two"]);
+}
+
+/// The objects `nodes`, bottom first: the text of type, a clip or another group with what is in it, or
+/// a path, each with the opacity, blend mode and mask it has.
+fn drawn(nodes: &[Arc<Node>]) -> Vec<String> {
+    let object = |node: &Arc<Node>| {
+        let mut object = match &node.kind {
+            NodeKind::Text(text) => text.plain_text(),
+            NodeKind::Group { children, clip: true } => format!("clip[{}]", drawn(&children[1..]).join(", ")),
+            NodeKind::Group { children, clip: false } => format!("group[{}]", drawn(children).join(", ")),
+            _ => "path".to_string(),
+        };
+        if node.opacity < 1.0 {
+            object += &format!(" at {:.2}", node.opacity);
+        }
+        if node.blend != BlendMode::Normal {
+            object += &format!(" in {:?}", node.blend);
+        }
+        if node.extras().mask.is_some() {
+            object += " masked";
+        }
+        object
+    };
+    nodes.iter().map(object).collect()
+}
+
+/// `content` in a span with ActualText (one two), whose line `(x)` is at height 700 and `(y)` at 600.
+/// Its resources have a blend mode `/M`, an opacity `/H`, a mask `/S`, a pattern `/P` and a form `/G`,
+/// a transparency group that shows `(y)`.
+fn open_changing(content: &str) -> ImportReport {
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency >> /Resources << /Font << /F 3 0 R >> >>";
+    let mask = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /CS /DeviceGray >>";
+    let pattern = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>";
+    let bytes = custom_pdf(
+        &format!("ET /Span << /ActualText (one two) >> BDC {content} EMC BT"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "/ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 >> /S << /SMask << /S /Luminosity /G 7 0 R >> >> >> /XObject << /G 6 0 R >> /Pattern << /P 8 0 R >>",
+        &[
+            stream(group, SECOND.as_bytes()),
+            stream(mask, b"0.2 g 0 0 600 400 re f 0.8 g 0 400 600 400 re f"),
+            stream(pattern, b"1 0 0 rg 0 0 5 5 re f"),
+        ],
+    );
+    import_with_report(&bytes, &ImportOptions::default()).unwrap()
+}
+
+/// The objects of the page of `report` ([`drawn`]).
+fn page_art(report: &ImportReport) -> Vec<String> {
+    report.document.layers.iter().filter_map(|layer| layer.children()).flat_map(|art| drawn(art)).collect()
+}
+
+/// The lines of the spans of [`open_changing`].
+const FIRST: &str = "BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj ET";
+const SECOND: &str = "BT /F 20 Tf 1 0 0 1 20 600 Tm (y) Tj ET";
+
+/// Clips round [`FIRST`] and [`SECOND`]: no rectangles, so that they stay round the type.
+const ROUND_FIRST: &str = "0 680 m 300 680 l 300 720 l 0 730 l h W n";
+const ROUND_SECOND: &str = "0 580 m 300 580 l 300 620 l 0 630 l h W n";
+
+/// A replacement is divided over the lines of its span also when each is in a clip of its own, or one
+/// is in another blend mode, a transparency group or a soft mask, or painted with a pattern. Each line
+/// stays in the clip, the group, the blend mode and the mask it was drawn in.
+#[test]
+fn actual_text_is_divided_over_lines_in_clips_groups_and_blend_modes_of_their_own() {
+    let nested = format!("/Span << /ActualText (IN) >> BDC {FIRST} EMC");
+    let same_baseline = SECOND.replace("20 600", "100 700");
+    for (content, want) in [
+        (format!("q {ROUND_FIRST} {FIRST} Q q {ROUND_SECOND} {SECOND} Q"), &["clip[one ]", "clip[two]"][..]),
+        (format!("q {ROUND_FIRST} {nested} Q q {ROUND_SECOND} {SECOND} Q"), &["clip[one ]", "clip[two]"]),
+        (format!("{FIRST} q {ROUND_SECOND} /M gs {SECOND} Q"), &["one ", "clip[two in Multiply]"]),
+        (format!("{FIRST} q /M gs {SECOND} Q"), &["one ", "two in Multiply"]),
+        (format!("q /M gs {FIRST} Q {SECOND}"), &["one  in Multiply", "two"]),
+        (format!("{FIRST} q /M gs {same_baseline} Q"), &["one ", "two in Multiply"]),
+        (format!("{FIRST} q /H gs /G Do Q"), &["one ", "two at 0.50"]),
+        (format!("{FIRST} q /S gs {SECOND} Q"), &["one ", "two masked"]),
+        (format!("{FIRST} /Pattern cs /P scn {SECOND}"), &["one ", "two"]),
+    ] {
+        assert_eq!(page_art(&open_changing(&content)), want, "{content}");
+    }
+}
+
+/// Each type object takes part of the right-to-left replacement when a clip splits one baseline.
+#[test]
+fn rtl_actual_text_is_divided_at_a_clip_on_the_same_baseline() {
+    let replacement = utf16("אב");
+    let report = open(&format!(
+        "/Span << /ActualText {replacement} >> BDC (xy) Tj ET \
+         q {ROUND_FIRST} BT /F 20 Tf 1 0 0 1 100 700 Tm (zw) Tj ET Q EMC BT"
+    ));
+    assert_eq!(page_art(&report), ["א", "clip[ב]"]);
+}
+
+/// Earlier glyphs keep their colors when a clip moves the replacement text backward.
+#[test]
+fn a_clip_that_moves_actual_text_backward_preserves_earlier_colors() {
+    let report = open(
+        "/Span << /ActualText (ABC) >> BDC 1 0 0 1 60 700 Tm (A) Tj 1 0 0 rg (B) Tj ET \
+         q 0 680 m 40 680 l 40 730 l 0 720 l h W n \
+         BT /F 20 Tf 1 0 0 1 10 700 Tm 0 0 1 rg (C) Tj ET Q EMC BT",
+    );
+    assert_eq!(page_art(&report), ["AB", "clip[C]"]);
+    let fills = by_fill(&report);
+    assert_eq!(fills.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+}
+
+/// A clip to the artboard of a `.ai` does nothing: glyphs in it stay on the line of those before it, and
+/// share its part of the text with them, after a change of blend mode in the span too.
+#[test]
+fn a_clip_to_the_artboard_does_not_divide_a_line_of_an_actual_text() {
+    let open = |second: &str| {
+        open_artboard_clip_span(&format!(
+            "/Span << /ActualText (one two six) >> BDC BT /F1 20 Tf 10 80 Td (x) Tj ET /M gs BT 10 40 Td (y) Tj {second} ET EMC"
+        ))
+    };
+    let (clipped, plain) = (open("0 0 100 100 re W n (z) Tj"), open("(z) Tj"));
+    assert_eq!(lines(&clipped), ["one ", "two six"]);
+    let moved = character_origin(&clipped, 's') - character_origin(&plain, 's');
+    assert!(moved.hypot() < 0.05, "the clip moved the text by {moved:?}");
+}
+
+/// Two clips to one open path round the artboard end the line of type where the inner one ends: the
+/// glyphs after it have their own part of the text.
+#[test]
+fn actual_text_is_divided_at_the_end_of_a_repeated_page_clip() {
+    let content = format!(
+        "/Span << /ActualText (ABC) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET /M gs \
+         q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (B) Tj ET Q BT /F1 20 Tf 23.34 40 Td (C) Tj ET Q EMC"
+    );
+    assert_eq!(page_art(&open_artboard_clip_span(&content)), ["A", "B in Multiply", "C in Multiply"]);
+}
+
+/// When a space leaves the inner artboard clip empty, closing the outer clip gives each
+/// letter its own part of the replacement.
+#[test]
+fn actual_text_is_divided_after_an_empty_repeated_page_clip() {
+    let content = format!(
+        "q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} /Span << /ActualText (AB) >> BDC BT /F1 20 Tf 10 40 Td ( ) Tj ET \
+         Q BT /F1 20 Tf 15.56 40 Td (A) Tj ET Q BT /F1 20 Tf 28.9 40 Td (B) Tj ET EMC"
+    );
+    assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "B"]);
+}
+
+/// When the inner artboard clip contains a visible letter, the letters on either side
+/// of the outer clip's end share a line of replacement text.
+#[test]
+fn actual_text_stays_on_one_line_after_a_nonempty_repeated_page_clip() {
+    let content = format!(
+        "q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} /Span << /ActualText (ABC) >> BDC BT /F1 20 Tf 10 40 Td (A) Tj ET \
+         Q BT /F1 20 Tf 23.34 40 Td (B) Tj ET Q BT /F1 20 Tf 36.68 40 Td (C) Tj ET EMC"
+    );
+    assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "BC"]);
+}
+
+/// An open path around the artboard.
+const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
+
+/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and a blend mode `/M`.
+fn open_artboard_clip_span(content: &str) -> ImportReport {
+    let page = PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /M << /BM /Multiply >> >>".into(),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, content)
+    };
+    import_with_report(&vectorcraft_testkit::pdf::pdf(&[page], None), &ImportOptions::default()).unwrap()
+}
+
+/// Each stroked type object gets replacement text when a matching page clip splits the second baseline.
+#[test]
+fn matching_page_clips_divide_stroked_actual_text_on_the_second_baseline() {
+    let content = format!(
+        "q {OPEN_PAGE_CLIP} /Span << /ActualText (ABCD) >> BDC \
+         BT /F1 20 Tf 1 Tr 60 80 Td (AB) Tj -50 -40 Td (C) Tj ET \
+         q {OPEN_PAGE_CLIP} BT /F1 20 Tf 1 Tr 24.44 40 Td (D) Tj ET Q EMC Q"
+    );
+    assert_eq!(lines(&open_artboard_clip_span(&content)), ["AB", "C", "D"]);
+}
+
+/// The end of the second of two identical open artboard clips keeps the text on its baseline together
+/// when type is drawn between the two openings.
+#[test]
+fn closing_a_no_op_inner_page_clip_keeps_actual_text_together() {
+    let open = |close_before_last| {
+        let last = "BT /F1 20 Tf 36.68 40 Td (C) Tj ET";
+        let tail = if close_before_last { format!("Q {last}") } else { format!("{last} Q") };
+        let content = format!(
+            "/Span << /ActualText (one two six red) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET /M gs \
+             q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (A) Tj ET q {OPEN_PAGE_CLIP} BT /F1 20 Tf 23.34 40 Td (B) Tj ET {tail} Q EMC"
+        );
+        open_artboard_clip_span(&content)
+    };
+    let (after, before) = (open(true), open(false));
+    assert_eq!(lines(&after), ["one ", "two ", "six red"]);
+    let moved = character_origin(&after, 'r') - character_origin(&before, 'r');
+    assert!(moved.hypot() < 0.05, "closing the clip moved the text by {moved:?}");
+}
+
+/// Closing the innermost of three identical open artboard clips keeps replacement text
+/// together on one baseline.
+#[test]
+fn closing_the_third_identical_open_page_clip_keeps_actual_text_together() {
+    let open = |close_before_last| {
+        let last = "BT /F1 20 Tf 23.34 40 Td (C) Tj ET";
+        let tail = if close_before_last { format!("Q {last}") } else { format!("{last} Q") };
+        let content = format!(
+            "/Span << /ActualText (one two six) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET /M gs \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (B) Tj ET {tail} Q Q EMC"
+        );
+        open_artboard_clip_span(&content)
+    };
+    let (after, before) = (open(true), open(false));
+    assert_eq!(lines(&after), ["one ", "two six"]);
+    let moved = character_origin(&after, 's') - character_origin(&before, 's');
+    assert!(moved.hypot() < 0.05, "closing the clip moved the text by {moved:?}");
+}
+
+/// A matching artboard clip keeps replacement text together on one baseline when a change of blend
+/// mode adds type to the art between the clip openings.
+#[test]
+fn matching_page_clips_keep_actual_text_together_after_a_blend_change() {
+    let outer = format!("q {OPEN_PAGE_CLIP}");
+    let first = "BT /F1 20 Tf 10 80 Td (A) Tj ET";
+    for (before, after) in [(outer.as_str(), first), (first, outer.as_str())] {
+        let content = format!(
+            "/Span << /ActualText (ABCD) >> BDC {before} {after} BT /F1 20 Tf 23.34 80 Td (B) Tj ET /M gs \
+             BT /F1 20 Tf 10 40 Td (C) Tj ET q {OPEN_PAGE_CLIP} BT /F1 20 Tf 24.44 40 Td (D) Tj ET Q Q EMC"
+        );
+        assert_eq!(lines(&open_artboard_clip_span(&content)), ["AB", "CD"]);
+    }
+}
+
+/// When the inner page clip opening flushes text from before both clips, closing it keeps the
+/// replacement text on the same baseline together.
+#[test]
+fn matching_page_clips_keep_actual_text_together_after_flushing_earlier_text() {
+    let open = |close_before_last| {
+        let last = "BT /F1 20 Tf 23.34 40 Td (C) Tj ET";
+        let tail = if close_before_last { format!("Q {last}") } else { format!("{last} Q") };
+        let content = format!(
+            "/Span << /ActualText (one two six) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (B) Tj ET {tail} Q EMC"
+        );
+        open_artboard_clip_span(&content)
+    };
+    let (after, before) = (open(true), open(false));
+    assert_eq!(lines(&after), ["one ", "two six"]);
+    let moved = character_origin(&after, 's') - character_origin(&before, 's');
+    assert!(moved.hypot() < 0.05, "closing the clip moved the text by {moved:?}");
+}
+
+/// A third identical open artboard clip keeps replacement text together on the second baseline
+/// when the second clip flushes text from before both earlier clips.
+#[test]
+fn third_matching_page_clip_keeps_actual_text_together_after_flushing_earlier_text() {
+    let content = format!(
+        "/Span << /ActualText (ABC) >> BDC BT /F1 20 Tf 10 80 Td (A) Tj ET \
+         q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /F1 20 Tf 10 40 Td (B) Tj ET \
+         q {OPEN_PAGE_CLIP} BT /F1 20 Tf 23.34 40 Td (C) Tj ET Q Q Q EMC"
+    );
+    assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "BC"]);
+}
+
+/// A glyph with no outline that the file maps to a letter shows nothing: a letter stroked at its origin
+/// in another blend mode takes the text.
+#[test]
+fn an_empty_outline_mapped_to_a_letter_leaves_actual_text_with_the_visible_stroke() {
+    let map = to_unicode(&[("20", "0058"), ("41", "0041")]);
+    let bytes = custom_pdf(
+        "/Span << /ActualText (A) >> BDC ( ) Tj /M gs 1 Tr 1 0 0 1 20 700 Tm (A) Tj EMC",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>",
+        "/ExtGState << /M << /BM /Multiply >> >>",
+        &[stream("", map.as_bytes())],
+    );
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "A");
+    let mut strokes = Vec::new();
+    report.document.walk(|node| {
+        if let NodeKind::Text(text) = &node.kind {
+            let style = text.first_style();
+            if style.has_stroke() {
+                strokes.push((text.plain_text(), node.blend, style.fill.is_none()));
+            }
+        }
+    });
+    assert_eq!(strokes, [("A".to_string(), BlendMode::Multiply, true)]);
+}
+
+/// Strokes over the lines of a span, drawn after them in clips of their own, are type of their own, each
+/// with the text its line took.
+#[test]
+fn strokes_in_other_clips_have_the_text_of_the_lines_they_go_over() {
+    let fills = format!("q {ROUND_FIRST} {FIRST} Q q {ROUND_SECOND} {SECOND} Q");
+    let report = open_changing(&format!("{fills} 1 Tr {fills}"));
+    assert_eq!(page_art(&report), ["clip[one ]", "clip[two]", "clip[one ]", "clip[two]"]);
+    let strokes: Vec<bool> = texts(&report).iter().map(|text| text.first_style().has_stroke()).collect();
+    assert_eq!(strokes, [false, false, true, true]);
+}
+
+/// A replacement goes to the glyphs before a path drawn in its span, also when its lines are in clips
+/// of their own. The path stays over the type before it, with a clip that ends between them.
+#[test]
+fn actual_text_goes_to_the_clipped_lines_before_a_path() {
+    let path = "0 650 5 5 re f";
+    let content = format!("q {ROUND_FIRST} {FIRST} Q {path} q {ROUND_SECOND} {SECOND} Q");
+    assert_eq!(page_art(&open_changing(&content)), ["clip[one two]", "path"], "{content}");
+    let content = format!("q {ROUND_FIRST} {FIRST} Q q {ROUND_SECOND} {SECOND} Q {path}");
+    assert_eq!(page_art(&open_changing(&content)), ["clip[one ]", "clip[two]", "path"], "{content}");
+}
+
+/// The glyphs and clips kept for the end of a span are bounded: past the most glyphs, or past the bytes
+/// of a very long clip path, the replacement goes to the glyphs kept, not to the line after them too.
+#[test]
+fn actual_text_over_more_glyphs_and_clips_than_are_kept_comes_in_once() {
+    let many = format!("BT /F 20 Tf 1 0 0 1 20 700 Tm {}ET", "(x) Tj 0 0 Td ".repeat(17_000));
+    let clip = |corners: usize| format!("0 0 m {}W n", "600 0 l 0 800 l ".repeat(corners));
+    for (first, clip, want) in [
+        (FIRST, clip(1), &["one ", "two"][..]),
+        (FIRST, clip(80_000), &["one two"]),
+        (many.as_str(), clip(1), &["one two"]),
+    ] {
+        let report = open_changing(&format!("{first} q {clip} {SECOND} Q"));
+        assert_eq!(lines(&report), want, "{} bytes of the first line, {} of the clip", first.len(), clip.len());
+    }
 }
 
 /// An ActualText with fewer characters than its glyphs have lines goes whole to the first line. One
