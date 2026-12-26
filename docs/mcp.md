@@ -27366,11 +27366,13 @@ that has its fills, strokes, effects and opacity, except that a single point tak
 its own painted ones where both paint. Smooth Color compares the fills and strokes of the compound shapes, and not
 those of their members. A compound shape blended to any other group, or to a path or compound path whose stroke draws an open
 contour, gives scaled copies of the nearer key with that key's own fills and strokes. A stroke that paints nothing, such as one of
-zero width, does not count, and neither does the stroke of a key that is a single point. An export writes the steps with
-the effects, the group fills and strokes and the symbol of the nearer key, as the canvas draws them. It warns when generating
-those steps would create too many objects or nest the artwork too deeply, with PDF and print warnings limited to jobs
-whose pages show the blend, a symbol that holds it or an object that does. A PDF with editing data
-for other apps also warns when that data, which holds all the art, lacks the steps. These rules are VectorCraft's own.
+zero width, does not count, and neither does the stroke of a key that is a single point. An export makes the steps as the canvas
+does: each has the effects and the symbol of the nearer key, and the fills and strokes of paired groups blend from key to key.
+When generating those steps would create too many objects or nest the artwork too deeply, the export instead applies each
+key's effects to the key and blends the results, so the steps can differ from the canvas. It then warns, with PDF and print
+warnings limited to jobs whose pages show the blend, a symbol that holds it or an object that does. A PDF with editing data
+for other apps also warns when that data, which holds all the art, lacks the steps. That data has a limit on the anchors of
+copied art too, and past it the blend stays live between its keys, which can also lack the copies their own effects make. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
