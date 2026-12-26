@@ -1769,6 +1769,26 @@ fn a_mask_with_an_instance_left_out_is_not_kept() {
     assert!(baked_mask_art(&mut d, &art).is_some(), "room");
 }
 
+/// The instances of a symbol whose only live art is in the mask of an object that the export leaves
+/// out are not placed. The root of a symbol's art and the hidden keys of a blend are drawn.
+#[test]
+fn a_symbol_is_placed_for_the_masks_that_are_written() {
+    let masked = |visible| Arc::new(Node { visible, ..masked_square(810, moved_square(811), false) });
+    let blend = |children| Node::new(NodeId(820), NodeKind::Blend { children, spec: Default::default() });
+    let plain = || Arc::new(patterned(812, "None"));
+    for (what, art, placed) in [
+        ("shown", Node::group(NodeId(800), vec![masked(true)]), true),
+        ("hidden", Node::group(NodeId(800), vec![masked(false)]), false),
+        ("the hidden root", Node::clone(&masked(false)), true),
+        ("a hidden key", Node::group(NodeId(800), vec![Arc::new(blend(vec![plain(), masked(false)]))]), true),
+    ] {
+        let mut d = doc_with(patterned(700, "None"));
+        add_symbol(&mut d, "S", art);
+        assert_eq!(drawn_symbols(&d, ALL).contains("S"), placed, "{what}");
+        assert!(drawn_symbols(&d, WrittenLayers { masks: false, ..ALL }).is_empty(), "{what}, without masks");
+    }
+}
+
 /// The art of a mask that objects share is looked into once: with two objects sharing the mask at each
 /// of 50 levels, looking into it for each object would not end.
 #[test]
@@ -1782,7 +1802,8 @@ fn masks_shared_at_many_levels_are_looked_into_once() {
         }
         let mut d = doc_with(patterned(700, "None"));
         add_symbol(&mut d, "S", art.clone());
-        assert_eq!(drawn_symbols(&d, true).len(), usize::from(live));
+        assert_eq!(drawn_symbols(&d, ALL).len(), usize::from(live));
+        assert_eq!(draws_tiles(&art, &mut HashSet::new()), !live);
         let placing = Placing {
             symbols: HashSet::new(),
             repeaters: HashSet::new(),

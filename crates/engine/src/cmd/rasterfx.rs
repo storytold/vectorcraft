@@ -1180,8 +1180,13 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 }
 
 /// The art of `n`'s opacity mask with its raster effects as images. A disabled mask is not drawn
-/// and keeps its art as it is. The hidden root of a mask's art is drawn, and stays hidden.
+/// and keeps its art as it is, as do the masks in SVG Tiny, which has none: they take nothing from
+/// what the Repeaters in tiles may generate. The hidden root of a mask's art is drawn, and stays
+/// hidden.
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
+    if matches!(report.which, Which::Pixel { filters: false, .. }) {
+        return;
+    }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
         && let Some(art) = walk_baked(out, &m.drawn_art(), report)

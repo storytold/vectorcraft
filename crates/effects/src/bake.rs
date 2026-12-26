@@ -1070,15 +1070,24 @@ fn placed_fits(baked: &Node, spent: u64, dropped: u64) -> Option<u64> {
     })
 }
 
-/// The names of the symbols of `d` whose art needs baking ([`needs_bake`], and with `masks` in the
-/// art of its enabled opacity masks too), and of those whose art holds an instance of one of them at
-/// any depth, in the art of enabled opacity masks too.
-fn drawn_symbols(d: &Document, masks: bool) -> HashSet<String> {
+/// The names of the symbols of `d` whose art needs baking ([`needs_bake`], and when the export of
+/// `layers` writes masks, in the art of the enabled opacity masks it writes too), and of those whose
+/// art holds an instance of one of them at any depth, in the art of enabled opacity masks too.
+fn drawn_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
     // Objects can share a mask, also inside one they share: the art of each is looked into once.
     type Seen = HashSet<*const Node>;
-    fn live_mask(n: &Node, seen: &mut Seen) -> bool {
+    /// `shown`: `n` is drawn also when it is hidden, as the root of a symbol's or mask's art and what
+    /// the steps of a blend (`in_blend`) can show are.
+    fn live_mask(n: &Node, shown: bool, in_blend: bool, layers: WrittenLayers, seen: &mut Seen) -> bool {
+        if !shown && layers.leave_out(n) {
+            return false;
+        }
         let mask = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art)));
-        mask.is_some_and(|m| needs_bake(&m.art) || live_mask(&m.art, seen)) || n.children().is_some_and(|ch| ch.iter().any(|c| live_mask(c, seen)))
+        if mask.is_some_and(|m| needs_bake(&m.art) || live_mask(&m.art, true, false, layers, seen)) {
+            return true;
+        }
+        let in_blend = in_blend || shows_hidden_members(n, false);
+        n.children().is_some_and(|ch| ch.iter().any(|c| live_mask(c, in_blend, in_blend, layers, seen)))
     }
     fn used(n: &Node, names: &mut Vec<String>, seen: &mut Seen) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -1091,7 +1100,7 @@ fn drawn_symbols(d: &Document, masks: bool) -> HashSet<String> {
             used(c, names, seen);
         }
     }
-    let live = |art: &Node| needs_bake(art) || (masks && live_mask(art, &mut Seen::new()));
+    let live = |art: &Node| needs_bake(art) || (layers.masks && live_mask(art, true, false, layers, &mut Seen::new()));
     symbols_drawing(d, live, |art, names| used(art, names, &mut Seen::new()))
 }
 
@@ -3153,7 +3162,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
 fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, faces: &[bool]) -> Option<Document> {
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
-        let symbols = drawn_symbols(&placed, layers.masks);
+        let symbols = drawn_symbols(&placed, layers);
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
         // Also those that show one in a placed document only, which are not among the symbols above.
@@ -3218,7 +3227,8 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
         let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
         let baked: Vec<Arc<Node>> = crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect());
         // Only art that draws other tiles can change how deep those draw.
-        let again = places && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && (draws_tiles(old) || draws_tiles(new)));
+        let again = places
+            && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && [old, new].into_iter().any(|n| draws_tiles(n, &mut HashSet::new())));
         if let Some(p) = d.patterns.get_mut(i) {
             p.art = baked;
         }
@@ -3229,16 +3239,17 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     Some(d)
 }
 
-/// Can the art of `n` draw pattern tiles: with a pattern of its own, or as the art of a symbol?
-fn draws_tiles(n: &Node) -> bool {
+/// Can the art of `n` draw pattern tiles: with a pattern of its own, or as the art of a symbol? The
+/// art of the masks in `seen` was looked into before, as objects can share a mask.
+fn draws_tiles(n: &Node, seen: &mut HashSet<*const Node>) -> bool {
     use vectorcraft_doc::swatches::{node_paints, override_paints};
-    let mut draws = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        draws |= matches!(n.kind, NodeKind::SymbolInstance { .. })
-            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-            || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
-    });
-    draws
+    let own = matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
+    if own || n.extras().mask.as_ref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && draws_tiles(&m.art, seen)) {
+        return true;
+    }
+    n.children().is_some_and(|ch| ch.iter().any(|c| draws_tiles(c, seen)))
 }
 
 #[cfg(test)]
