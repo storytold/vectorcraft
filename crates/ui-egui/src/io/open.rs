@@ -213,7 +213,10 @@ pub(crate) fn open_document_then(
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    let mut file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    if let Some(stamp) = path.as_deref().and_then(|path| app.opening.read_stamps.get(path)) {
+        file = file.read_when(*stamp);
+    }
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
@@ -262,7 +265,7 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
 /// for its profile question or its import options, asked or queued, is being read too. One read as a
 /// template is not: it opens as another document.
-fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+pub(crate) fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
@@ -295,6 +298,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
         return Err(NO_DOCUMENT.into());
     }
     check_import_size(path, false)?;
+    let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if opens_as_content(path, &bytes).is_some() {
         return Err(NO_DOCUMENT.into());
@@ -304,7 +308,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
-    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file.read_when(stamp)).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
     let notes = open_notes(app, &r);
@@ -1117,6 +1121,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
+    crate::opening::note_read(app, path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.

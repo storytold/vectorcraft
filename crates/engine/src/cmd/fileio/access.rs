@@ -958,6 +958,23 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
     Some((m.len(), modified))
 }
 
+/// [`file_stamp`] with the modification time as the file system gives it, for a file a document was
+/// converted from ([`crate::SourceFile::stamp_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
+    let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    let modified = m.modified().ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => (false, after),
+        Err(e) => (true, e.duration()),
+    });
+    Some(crate::SourceStamp { size: m.len(), modified })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
+    None
+}
+
 /// When the file at `path` was created (ms since the Unix epoch), when the file system keeps it
 /// (and automation may read it).
 #[cfg(not(target_arch = "wasm32"))]

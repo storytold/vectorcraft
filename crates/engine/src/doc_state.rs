@@ -39,22 +39,31 @@ pub struct SourceFile {
     pub path: String,
     /// The id of the format it was read in.
     pub format: String,
-    /// Its size in bytes and modification time (ms since the Unix epoch) when it was read; `None`
-    /// when they weren't known.
-    pub(crate) stamp: Option<(u64, Option<u64>)>,
+    /// Its stamp from just before it was read; `None` when it wasn't known.
+    pub(crate) stamp: Option<SourceStamp>,
+}
+
+/// A file's size and modification time ([`SourceFile::stamp_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceStamp {
+    /// In bytes.
+    pub(crate) size: u64,
+    /// The modification time as the file system gives it: how far it is from the Unix epoch, and
+    /// whether it is before it. `None` when the file system keeps none.
+    pub(crate) modified: Option<(bool, std::time::Duration)>,
 }
 
 impl SourceFile {
-    /// The size in bytes and modification time (ms since the Unix epoch) of the file at `path` now;
-    /// `None` when there is no such file, or automation may not read it.
-    pub fn stamp_of(path: &str) -> Option<(u64, Option<u64>)> {
-        cmd::fileio::file_stamp(path)
+    /// The stamp of the file at `path` now; `None` when there is no such file, or automation may
+    /// not read it. Taken before the file's bytes are read, it tells a file replaced since.
+    pub fn stamp_of(path: &str) -> Option<SourceStamp> {
+        cmd::fileio::source_stamp(path)
     }
 
-    /// Whether the file has changed on disk since it was read. A file that is gone, or whose size
-    /// and modification time weren't known when it was read, has not.
+    /// Whether the file has changed on disk since it was read. A file that is gone, or whose stamp
+    /// wasn't known when it was read, has not.
     pub(crate) fn changed(&self) -> bool {
-        self.stamp.is_some_and(|was| cmd::fileio::file_stamp(&self.path).is_some_and(|now| now != was))
+        self.stamp.is_some_and(|was| Self::stamp_of(&self.path).is_some_and(|now| now != was))
     }
 }
 

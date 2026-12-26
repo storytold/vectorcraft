@@ -15,7 +15,7 @@ use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile};
 use super::pdfimport::LoadOptions;
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
 
@@ -1563,9 +1563,15 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
+    let file = read_with_prefs(s, name, bytes, path, p)?;
+    open_read(s, file)
+}
+
+/// The first half of [`open_bytes_with`]: [`read_for_open`] with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
+    read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -1887,9 +1893,9 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
 }
 
 impl ReadFile {
-    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken as its bytes were read, for one
-    /// that is decoded later: a file replaced in between then counts as changed.
-    pub fn read_when(mut self, stamp: Option<(u64, Option<u64>)>) -> Self {
+    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
+    /// a file replaced since then, also before it was decoded, counts as changed.
+    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
         if let Some(source) = &mut self.source_file {
             source.stamp = stamp;
         }
@@ -2000,10 +2006,11 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
-    // Looked at before the file is decoded, which takes a while. A file of another size than what
-    // was read has other contents by now, so the document doesn't stand for it.
-    let stamp = path.as_deref().and_then(file_stamp);
-    let replaced = stamp.is_some_and(|(size, _)| size != bytes.len() as u64);
+    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
+    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
+    // other contents by now, so the document doesn't stand for it.
+    let stamp = path.as_deref().and_then(source_stamp);
+    let replaced = stamp.is_some_and(|now| now.size != bytes.len() as u64);
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2772,6 +2779,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 }
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    let stamp = str_param(p, "path").and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let src = match str_param(p, "path") {
         Some(path) => Source { name: path, bytes: super::importer::read_path(path, p)?, path: Some(path) },
@@ -2800,7 +2808,8 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
-    open_bytes_with(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)?;
+    open_read(s, file.read_when(stamp))
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
