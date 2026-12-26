@@ -1174,7 +1174,8 @@ fn a_fill_shows_through_its_stroke_in_an_isolated_group_in_a_knockout_group() {
     let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /Out Do", &format!("/XObject << /Out {g} 0 R >>"), &[&outer, &inner, tiling]));
     let isolating: Vec<(f32, Vec<f32>)> =
         all(&d).iter().filter(|n| n.isolate).map(|n| (n.opacity, n.appearance.items.iter().map(AppearanceItem::opacity).collect())).collect();
-    assert_eq!(isolating, [(1.0, vec![0.5; 2])]);
+    // A pattern's opacity is read as written, a plain color's with the color, in 8 bits.
+    assert_eq!(isolating, [(1.0, vec![0.5, 128.0 / 255.0])]);
 }
 
 /// Art drawn through a soft mask in a tiling pattern is grouped by where it is, whether the cell is read

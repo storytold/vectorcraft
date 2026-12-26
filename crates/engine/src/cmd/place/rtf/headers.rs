@@ -16,6 +16,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
 
+use super::merged::covered_cells;
 use super::{CharStyle, Chars, Flow, Group, Para, Reader};
 
 /// The control words of a section's headers and footers, in the order they are placed in.
@@ -250,7 +251,8 @@ impl Reader {
     /// pages of the document and its fonts. Its notes are numbered after those already counted:
     /// `counts` of each kind, whose numbers take `numbers` bytes.
     fn header(&self, bytes: &[u8], h: &Header, (counts, numbers): ([u32; 2], usize)) -> Reader {
-        let mut r = Reader {
+        let text = bytes.get(h.start..h.end).unwrap_or_default();
+        let reader = || Reader {
             in_header: true,
             ansicpg: Some(h.page),
             default_font: self.default_font,
@@ -264,7 +266,8 @@ impl Reader {
             numbers,
             ..Reader::default()
         };
-        r.read(bytes.get(h.start..h.end).unwrap_or_default());
+        let mut r = Reader { cells: covered_cells(text, reader), ..reader() };
+        r.read(text);
         r.end_reading();
         r
     }
@@ -298,7 +301,7 @@ impl Reader {
             // The words that gave a paragraph its marker, which is placed, and an indent of 0 that the
             // file writes out don't either.
             for p in &mut flow.paras {
-                (p.ls, p.ilvl, p.pn, p.table) = (0, 0, None, false);
+                (p.ls, p.ilvl, p.pn, p.table, p.itap) = (0, 0, None, false, 0);
                 for indent in [&mut p.left, &mut p.right, &mut p.first] {
                     indent.get_or_insert(0);
                 }
