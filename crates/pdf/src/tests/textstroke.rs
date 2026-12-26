@@ -1102,7 +1102,7 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     // The boxes round letters this far apart overlap, though each `i` is clear of the `A` before it.
     let boxes_touch: &[usize] = &[20, 53, 86];
     let all_wider = [wider("Q", 20), wider("H", 53), wider("Q", 86)].concat();
-    let cases: [(String, &[usize], Layers); 13] = [
+    let cases: [(String, &[usize], Layers); _] = [
         (one(&["Q", "H", "Q"], touching), touching, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"]), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
         (spaced.map(|(state, x, text)| span(state, x, text)).concat(), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
