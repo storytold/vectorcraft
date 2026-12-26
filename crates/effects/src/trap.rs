@@ -165,9 +165,11 @@ pub struct TrapPiece {
 }
 
 /// The fill that an object with appearance `a` traps with: its top one that draws. A hidden fill, one
-/// of no paint and one at 0% opacity don't.
+/// of no paint, one at 0% opacity and a gradient whose stops are all at 0% don't.
 pub fn top_fill(a: &Appearance) -> Paint {
-    a.items.iter().rev().find(|i| i.is_fill() && i.opacity() > 0.0 && crate::paints(i)).map_or(Paint::None, |i| i.paint().clone())
+    let clear = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().all(|s| s.opacity <= 0.0));
+    let draws = |i: &&AppearanceItem| i.is_fill() && i.opacity() > 0.0 && crate::paints(i) && !clear(i.paint());
+    a.items.iter().rev().find(draws).map_or(Paint::None, |i| i.paint().clone())
 }
 
 /// Can an object filled with `p` trap? Not one without a fill, with Registration (as a gradient
@@ -686,6 +688,9 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
         }
         let spreads = if from == i { &held_i } else { &held_j };
         let (paint, opacity) = trap_paint(spreads.as_ref().map_err(|failure| *failure)?, o);
+        if opacity <= 0.0 {
+            continue; // Pattern tiles at a tint of 0% draw nothing.
+        }
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
     Ok(out)
@@ -959,6 +964,7 @@ mod tests {
             let n = trap_node(NodeId(7), t[0].clone());
             assert!(n.appearance.fill().is_some_and(|f| f.overprint && f.opacity == 0.4), "Tint Reduction is the fill's opacity");
         }
+        assert!(traps(&[pattern(LEFT, "Dots"), src(RIGHT, blue())], &TrapOptions { tint: 0.0, ..o }).is_empty(), "nothing at 0%");
         let reverse = TrapOptions { reverse: true, ..o };
         let t = traps(&[pattern(LEFT, "Dots"), src(RIGHT, blue())], &reverse);
         assert_eq!((t[0].from, t[0].opacity), (1, 1.0), "the blue spreads into the pattern");

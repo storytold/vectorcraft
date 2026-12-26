@@ -1,6 +1,6 @@
 use super::*;
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
 mod members_3d;
@@ -110,6 +110,10 @@ fn trap_skips_a_hidden_fill() {
     let mut covered = (*sq(1, 0.0, yellow)).clone();
     covered.appearance.items.push(AppearanceItem::Fill(hidden.clone()));
     covered.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: true, opacity: 0.0, ..hidden.clone() }));
+    // A gradient that is clear from end to end draws nothing either.
+    let clear = |offset: f32| GradientStop { opacity: 0.0, ..GradientStop::new(offset, blue) };
+    let faded = Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]);
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(faded))))));
     let out = trap(vec![Arc::new(covered), sq(2, 10.0, blue)]);
     assert_eq!(out.len(), 3, "both squares and one trap");
     assert_eq!(out[2].appearance.fill().unwrap().paint.color(), Some(yellow));
