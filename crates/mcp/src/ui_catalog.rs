@@ -122,7 +122,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("type.recentFont13", "Recent Font 13", "", "{} apply the 13. most recently used font"),
     ("type.recentFont14", "Recent Font 14", "", "{} apply the 14. most recently used font"),
     ("type.recentFont15", "Recent Font 15", "", "{} apply the 15. most recently used font"),
-    ("file.clearRecent", "Clear Recent Files", "", "{}"),
+    ("file.clearRecent", "Clear Recent Files", "", "{} empties Open Recent Files and Reopen Closed Document"),
+    (
+        "file.reopenClosed",
+        "Reopen Closed Document",
+        "",
+        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written",
+    ),
+    ("file.reopenClosed1", "Reopen Closed Document 1", "", "{} bring back the document closed last (file.reopenClosed)"),
+    ("file.reopenClosed2", "Reopen Closed Document 2", "", "{} bring back the document closed second to last (file.reopenClosed)"),
+    ("file.reopenClosed3", "Reopen Closed Document 3", "", "{} bring back the document closed third to last (file.reopenClosed)"),
+    ("file.reopenClosed4", "Reopen Closed Document 4", "", "{} bring back the document closed fourth to last (file.reopenClosed)"),
+    ("file.reopenClosed5", "Reopen Closed Document 5", "", "{} bring back the document closed fifth to last (file.reopenClosed)"),
     (
         "type.createFont",
         "Create Font…",
@@ -2338,7 +2349,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",

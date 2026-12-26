@@ -163,12 +163,13 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     })
 }
 
-/// Menu slots that are left out while they have nothing to show (unused saved views, recent files,
+/// Menu slots that are left out while they have nothing to show (unused saved views, recent files, closed documents,
 /// User Defined swatch and graphic style libraries).
 pub(super) fn hidden_when_disabled(id: &str) -> bool {
     id.starts_with("view.goto")
         || saved_selection_slot(id).is_some()
         || id.starts_with("file.openRecent")
+        || crate::closed_docs::is_slot(id)
         || id.starts_with(crate::panels::swatches::USER_SLOT)
         || id.starts_with(crate::panels::graphic_styles::USER_SLOT)
         || id.starts_with(crate::panels::symbols::USER_SLOT)
@@ -548,7 +549,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown() && !app.ui.presenting() && vectorcraft_engine::cmd::comparefonts::selected_text(&app.session).is_some()
         }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
-        "file.clearRecent" => !app.ui.recent_files.is_empty(),
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).is_some(),
+        "file.clearRecent" => !app.ui.recent_files.is_empty() || !app.session.closed_documents().is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
         id if id.starts_with("type.recentFont") => {
             document_shown() && id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len())
