@@ -3274,7 +3274,7 @@ fn instances_as_art(
                 // A Pathfinder effect around it takes the objects of a group without the group's
                 // transparency. Elsewhere the groups in the art are drawn, each with its own.
                 if matches!(effects, InstanceEffects::Draw(_)) || on_plane && PathShapes::on() {
-                    crate::group::transparency_onto_objects(&mut art);
+                    crate::group::transparency_onto_objects(&mut art, nodes.operands());
                 } else if on_plane {
                     crate::group::transparency_onto_members(&mut art);
                 }

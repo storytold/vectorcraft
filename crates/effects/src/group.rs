@@ -501,10 +501,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     let painting = |items: &[AppearanceItem]| -> Vec<AppearanceItem> {
         let mut items: Vec<AppearanceItem> = items.iter().filter(|i| paints(i)).cloned().collect();
         if on_shapes_only {
-            items.retain(AppearanceItem::is_fill);
-            if reshapes(&items) {
-                items.clear();
-            }
+            items.retain(|i| i.is_fill() && item_geometry(i).is_empty());
         }
         items
     };
@@ -780,7 +777,7 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             let around = c.extras().inside_symbols.clone().unwrap_or_default();
             let art = in_symbols(&around, || instance_as_drawn(doc, c, hook, nodes));
             let mut art = marked_art(crate::reshape::in_place_of(art.unwrap_or_else(|| Node::group(c.id, vec![])), c), c);
-            transparency_onto_objects(&mut art);
+            transparency_onto_objects(&mut art, nodes.operands());
             *c = Arc::new(art);
         } else if is_container(c) {
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
@@ -1132,10 +1129,13 @@ fn transparency_into_members(n: &mut Node, operands: bool) {
 
 /// Move the opacity and blend mode of group or layer `n`, and of the groups and layers inside it, onto
 /// the objects they hold, however many groups deep: a Pathfinder operation around `n` gives its result
-/// the transparency of the objects and not that of the groups between.
-pub(crate) fn transparency_onto_objects(n: &mut Node) {
-    transparency_onto_members(n);
-    transparency_into_members(n, false);
+/// the transparency of the objects and not that of the groups between. With `operands`, as for
+/// [`transparency_into_members`].
+pub(crate) fn transparency_onto_objects(n: &mut Node, operands: bool) {
+    if !(operands && has_own_paint(n)) {
+        transparency_onto_members(n);
+    }
+    transparency_into_members(n, operands);
 }
 
 /// Move the opacity and blend mode of group or layer `n` onto its members ([`drawn_in`]). A compound
