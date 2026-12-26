@@ -86,6 +86,11 @@ fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
         ("de-LU", "de"),
         ("deu", "de"),
         ("deu-AT", "de-at"),
+        ("de_AT.UTF-8", "de-at"),
+        ("deu_AT.UTF-8", "de-at"),
+        ("de_AT@euro", "de-at"),
+        ("pt@br", "pt-br"),
+        ("sr@latin", "sr-latn"),
         ("es-419", "es"),
         ("spa-MX", "es-mx"),
         ("spa-Latn-MX", "es-mx"),
@@ -118,7 +123,7 @@ fn a_three_letter_code_needs_its_pack_to_hyphenate() {
 }
 
 /// The list of offers holds sixteen. A region of Portuguese that comes after them is still offered when
-/// plain Portuguese is among them: Portugal takes its place in the list, and Brazil its tag.
+/// plain Portuguese is among them, which leaves the list for it.
 #[test]
 fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
     let _turn = packs_lock();
@@ -139,12 +144,12 @@ fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
         };
         let plain: Vec<&str> = without_system("pt").into_iter().chain(others.iter().copied()).take(16).collect();
         assert_eq!(offered_with(None), plain, "no region after {count} others");
-        let brazil: Vec<&str> = without_system("pt-BR").into_iter().chain(others.iter().copied()).take(16).collect();
-        assert_eq!(offered_with(Some("pt-BR")), brazil, "Brazil after {count} others");
         let room = 16 - usize::from(without_system("pt").is_some());
-        let before = others.iter().copied().take(room);
-        let portugal = without_system("pt-PT").map_or(plain, |portugal| before.chain([portugal]).take(16).collect());
-        assert_eq!(offered_with(Some("pt-PT")), portugal, "Portugal after {count} others");
+        for region in ["pt-PT", "pt-BR"] {
+            let before = others.iter().copied().take(room);
+            let expected = without_system(region).map_or_else(|| plain.clone(), |region| before.chain([region]).take(16).collect());
+            assert_eq!(offered_with(Some(region)), expected, "{region} after {count} others");
+        }
     }
     // Before the first fetch no pack is known, so each of these tags is an offer of its own.
     packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
@@ -188,6 +193,8 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
         assert_eq!(offered(&[plain, "pt-PT"]), portugal_first, "{plain} does not name Brazil as its region");
     }
     assert_eq!(offered(&["pt", "pt-u-br", "pt-PT"]), both, "an extension does not take the place of pt");
+    let in_document_order = without_system(&[("pt-PT", Some("pt-pt")), ("pt-BR", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", "pt-PT", "pt-BR"]), in_document_order, "the regions keep the order of the type");
     let spaced = without_system(&[(" pt-PT ", Some("pt-pt")), ("pt", Some("pt-br"))]);
     assert_eq!(offered(&["pt", " pt-PT "]), spaced, "spaces around the tag");
     for brazil in [" pt-BR ", "pt_BR.UTF-8", "pt-Latn-BR", "pt-BR-u-ca-gregory"] {

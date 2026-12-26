@@ -451,15 +451,16 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
         }
         // Two tags of one pack (`nl`, `nl-BE`) offer it once.
         if pack.is_some()
-            && let Some(offered) = out.iter_mut().find(|m| m.pack == pack)
+            && let Some(at) = out.iter().position(|m| m.pack == pack)
         {
-            if is_plain_portuguese(&offered.tag) && !is_plain_portuguese(tag) {
-                offered.tag = tag.to_string();
+            if is_plain_portuguese(tag) || !out.get(at).is_some_and(|m| is_plain_portuguese(&m.tag)) {
+                continue;
             }
-        } else {
-            let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
-            out.push(Missing { tag: tag.to_string(), pack, hyphenation });
+            // The offer for `pt` becomes the one for `pt-BR`, after the regions that come before it.
+            out.remove(at);
         }
+        let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
+        out.push(Missing { tag: tag.to_string(), pack, hyphenation });
         // Once this many keep their place, no later tag changes the list.
         if out.iter().filter(|m| !is_plain_portuguese(&m.tag)).count() >= MAX_MISSING {
             break;
@@ -524,7 +525,12 @@ fn pack_locales(tag: &str) -> Vec<String> {
         }
         return out;
     }
-    // The region counts wherever the tag has it, also after a script or before an encoding.
+    // An encoding or a modifier (`de_AT.UTF-8`) is no part of a pack's locale.
+    let locale = whole.split(['.', '@']).next().unwrap_or("");
+    if locale != whole {
+        out = pack_candidates(locale);
+    }
+    // The region counts wherever the tag has it, also after a script.
     let regional = match lang {
         ProofLang::EsMx => Some("es-mx"),
         ProofLang::EsUy => Some("es-uy"),
@@ -534,7 +540,7 @@ fn pack_locales(tag: &str) -> Vec<String> {
         out.insert(1, regional.to_string());
     }
     let code = lang.code();
-    let (primary, rest) = whole.split_at(whole.find('-').unwrap_or(whole.len()));
+    let (primary, rest) = locale.split_at(locale.find('-').unwrap_or(locale.len()));
     if !code.is_empty() && primary != code {
         out.extend(pack_candidates(&format!("{code}{rest}")));
     }
