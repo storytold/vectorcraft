@@ -236,6 +236,13 @@ impl Measure<'_, '_> {
         if effects::has_container_appearance(n) {
             return self.container(n);
         }
+        self.painted_object(n)
+    }
+
+    /// [`Self::object`] of `n` other than a blend, an envelope, a repeat, or a group or layer with an
+    /// appearance of its own: measured by the art its effects make, or by its own strokes and members.
+    fn painted_object(&self, n: &Node) -> Option<Rect> {
+        let doc = self.symbols.document();
         if effects::has_painted_effects(n)
             && let Some(art) = self.made(|| painted_art(self.symbols, n))?
         {
