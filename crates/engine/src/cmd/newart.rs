@@ -575,27 +575,31 @@ impl Session {
         let Some(n) = st.doc.node(fit.id) else { return fit };
         let shown = |fill: bool| {
             let gradient = matches!(self.paint.swatch_place(fill), Some(SwatchPlace::Gradient { .. }));
-            (gradient && self.has_current_swatch(n, None, fill)).then(|| self.paint.shown(fill))
+            (gradient && self.has_swatch_of(n, None, fill, fill, false)).then(|| self.paint.shown(fill))
         };
         (fit.fill, fit.stroke) = (shown(true), shown(false));
         fit
     }
 
-    /// Whether `n` has the current fill (`fill`) or stroke, chosen as a swatch, on item `item` as an
-    /// object with its bounds takes it.
+    /// Whether `n` shows the current fill (`fill`) or stroke swatch on `item`.
     pub(crate) fn has_current_swatch(&self, n: &Node, item: Option<usize>, fill: bool) -> bool {
-        self.has_swatch_of(n, item, fill, fill)
+        self.has_swatch_of(n, item, fill, fill, true)
     }
 
     /// [`Session::has_current_swatch`] for the current fill (`from`) or stroke, which can be on the
     /// other row: the Blob Brush fills its art with the current stroke.
-    fn has_swatch_of(&self, n: &Node, item: Option<usize>, fill: bool, from: bool) -> bool {
+    fn has_swatch_of(&self, n: &Node, item: Option<usize>, fill: bool, from: bool, allow_other_bounds: bool) -> bool {
         let paint = super::paint::proxy_paint(n, !fill, item);
         match self.paint.swatch_place(from) {
             None => false,
-            Some(SwatchPlace::Pattern) => from == fill && paint == self.paint.shown(from),
+            Some(SwatchPlace::Pattern) => {
+                let shown = self.paint.shown(from);
+                from == fill && matches!((paint, shown), (Paint::Pattern { pattern: a, .. }, Paint::Pattern { pattern: b, .. }) if a == b)
+            }
             Some(SwatchPlace::Gradient { .. }) => {
-                lies_as(&paint, &new_art_paint_on(&self.paint.shown(from), item_paint_bounds(n, item, fill)))
+                let swatch = self.paint.shown(from);
+                let fits = |bounds| lies_as(&paint, &new_art_paint_on(&swatch, bounds));
+                fits(item_paint_bounds(n, item, fill)) || (allow_other_bounds && item_paint_bounds(n, None, !fill).is_some_and(|b| fits(Some(b))))
             }
         }
     }
@@ -603,7 +607,7 @@ impl Session {
     /// The current fill or stroke that `n` has on item `item` as its fill (`fill`) or stroke, as
     /// that swatch lies there, and how it lies.
     fn swatch_shown_by(&self, n: &Node, item: Option<usize>, fill: bool) -> Option<(&Paint, SwatchPlace)> {
-        let from = [fill, !fill].into_iter().find(|from| self.has_swatch_of(n, item, fill, *from))?;
+        let from = [fill, !fill].into_iter().find(|from| self.has_swatch_of(n, item, fill, *from, true))?;
         let paint = if from { &self.paint.fill } else { &self.paint.stroke };
         self.paint.swatch_place(from).map(|place| (paint, place))
     }
@@ -871,6 +875,7 @@ impl Session {
         };
         let swatch = self.swatch_shown_by(&n, item, fill).map(|(p, place)| (p.clone(), place));
         match swatch {
+            Some((_, SwatchPlace::Pattern)) => self.paint.choose_placed(fill, paint.clone(), Some(SwatchPlace::Pattern)),
             Some((current, place)) => self.paint.choose_placed(fill, current, Some(place)),
             None => self.paint.choose_shown(fill, unplaced(paint)),
         }

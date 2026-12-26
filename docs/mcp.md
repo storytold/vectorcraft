@@ -3771,7 +3771,7 @@ paints. When it was chosen as a gradient swatch, each object takes the swatch's 
 when `paint.setFill` or `paint.setStroke` applies the swatch to the object, and a path that the Pen, Smart Pen,
 Curvature or Quick Pen tool draws keeps the gradient fitted to the box it has so far, also when an end of it joins
 another path. A pattern swatch chosen that way keeps the placement of the pattern it replaces on a face or an edge the
-bucket paints. Another default gradient has no aspect, and
+bucket paints, also after an object that shows the same pattern is selected. Another default gradient has no aspect, and
 `paint.editGradient` with an `aspect` is an error when it edits no object (nothing selected, the bucket's gradient without
 `ids`, or a fill edit of a Live Paint group without faces) and leaves the default as it was. Dither and Method apply as they do to a linear gradient. PDF export writes it as a
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a

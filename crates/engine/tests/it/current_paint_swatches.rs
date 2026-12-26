@@ -262,6 +262,23 @@ fn the_bucket_keeps_the_placement_of_the_pattern_its_current_pattern_swatch_repl
     }
 }
 
+#[test]
+fn the_bucket_keeps_face_placement_when_the_current_pattern_swatch_comes_from_selected_art() {
+    let (mut s, g) = live();
+    let face_matrix = [1.0, 0.0, 0.0, 1.0, 10.0, 20.0];
+    let placed = json!({"group": g.0, "point": [275, 250], "pattern": "Dots", "patternMatrix": face_matrix});
+    let face = NodeId(run(&mut s, "livePaint.fill", placed)["face"].as_u64().unwrap());
+    rect(&mut s, 500.0, 100.0, 100.0);
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "paint.setFill", json!({"pattern": "Dots", "patternMatrix": MATRIX}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Bars"}));
+    assert_eq!(s.paint.fill, Paint::Pattern { pattern: "Bars".into(), xf: Affine::new(MATRIX) });
+    run(&mut s, "select.none", json!({}));
+    s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+    run(&mut s, "livePaint.fill", json!({"group": g.0, "point": [275, 250]}));
+    assert_eq!(paint_of(&s, face, true), Paint::Pattern { pattern: "Bars".into(), xf: Affine::new(face_matrix) });
+}
+
 /// A pattern given by name is not a swatch, and new art and the Bucket take a gradient or a color
 /// that is not one as it is.
 #[test]
@@ -299,6 +316,20 @@ fn swapping_the_current_fill_and_stroke_swaps_their_shapes() {
     assert_glows(&paint_of(&s, id, false), Point::new(150.0, 150.0), 52.0, "the stroke");
     let Paint::Gradient(fill) = paint_of(&s, id, true) else { panic!("a gradient fill") };
     assert_eq!(fill.geom, None, "the fill has the plain gradient");
+}
+
+#[test]
+fn swapping_selected_gradient_swatches_keeps_both_shapes_for_new_art() {
+    let mut s = glow();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Glow"}));
+    run(&mut s, "paint.setStroke", json!({"swatch": "Glow"}));
+    run(&mut s, "stroke.set", json!({"weight": 4}));
+    rect(&mut s, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.swap", json!({}));
+    let id = rect(&mut s, 300.0, 100.0, 100.0);
+    assert_glows(&paint_of(&s, id, true), Point::new(350.0, 150.0), 50.0, "the swapped fill");
+    assert_glows(&paint_of(&s, id, false), Point::new(350.0, 150.0), 52.0, "the swapped stroke");
 }
 
 #[test]

@@ -2306,15 +2306,18 @@ pub(super) fn set_run_stroke(style: &mut CharStyle, paint: Paint) {
 /// `paint` as it replaces `old`: a pattern swatch picked over a pattern keeps the placement that
 /// pattern already had, so only the pattern changes (#1970).
 pub(super) fn keep_pattern_xf(paint: &Paint, p: &Value, old: Option<&Paint>) -> Paint {
-    if names_swatch(p) { keep_swatch_xf(paint, old) } else { paint.clone() }
+    if gives_swatch(paint, p) { keep_swatch_xf(paint, old) } else { paint.clone() }
+}
+
+/// Whether the params `p` give `paint` as a swatch, without a pattern placement of their own.
+pub(super) fn gives_swatch(paint: &Paint, p: &Value) -> bool {
+    names_swatch(p) && !matches!(paint, Paint::Pattern { xf, .. } if *xf != Affine::IDENTITY)
 }
 
 /// [`keep_pattern_xf`] for a `paint` that is a swatch.
 pub(super) fn keep_swatch_xf(paint: &Paint, old: Option<&Paint>) -> Paint {
     match (paint, old) {
-        (Paint::Pattern { pattern, xf }, Some(Paint::Pattern { xf: kept, .. })) if *xf == Affine::IDENTITY => {
-            Paint::Pattern { pattern: pattern.clone(), xf: *kept }
-        }
+        (Paint::Pattern { pattern, .. }, Some(Paint::Pattern { xf: kept, .. })) => Paint::Pattern { pattern: pattern.clone(), xf: *kept },
         _ => paint.clone(),
     }
 }

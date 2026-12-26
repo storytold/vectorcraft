@@ -1022,7 +1022,10 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
 /// with the shape of the swatch it was chosen as.
 fn bucket_takes(s: &Session, given: Option<super::Paint>, p: &Value, fill: bool) -> (super::Paint, bool) {
     match given {
-        Some(paint) => (paint, crate::cmd::paint::names_swatch(p)),
+        Some(paint) => {
+            let swatch = crate::cmd::paint::gives_swatch(&paint, p);
+            (paint, swatch)
+        }
         None => (s.paint.shown(fill), s.paint.swatch_place(fill).is_some()),
     }
 }
