@@ -311,20 +311,32 @@ struct Fill<'d> {
     on: bool,
     /// The shape's geometry allows its fill to be displayed.
     allowed: bool,
-    /// The image has a size or a place of its own in the shape.
-    moved: bool,
+    /// How the image is sized (`fillDztype`).
+    sizing: i32,
+    /// The properties [`FILL_ORIGINS`], which give the image a place of its own in the shape.
+    origins: [i32; 4],
+    /// The image is aligned with the shape (`fillShape`).
+    aligned: bool,
+    /// It fills a rectangle of its own (`fillUseRect`).
+    in_rect: bool,
     /// It turns with the shape.
     turns: bool,
     opacity: f64,
 }
 
 impl Fill<'_> {
+    /// The image has a size or a place of its own in the shape. Of the ways to size it,
+    /// msodztypeDefault stretches it to the shape.
+    fn moved(&self) -> bool {
+        self.sizing != 0 || self.origins != [0; 4] || !self.aligned || self.in_rect
+    }
+
     /// Why the image isn't placed in a shape that is `upright` or not, or Ok. None: it isn't a picture.
     fn placed(&self, upright: bool) -> Option<Result<(), LeftOut>> {
         match self.kind {
             _ if !self.on || !self.allowed || self.image.blip.is_none() => None,
             TEXTURE => Some(Err(LeftOut::Tiled)),
-            PICTURE => Some(if self.moved || !(upright || self.turns) { Err(LeftOut::Fitted) } else { Ok(()) }),
+            PICTURE => Some(if self.moved() || !(upright || self.turns) { Err(LeftOut::Fitted) } else { Ok(()) }),
             _ => None,
         }
     }
@@ -396,7 +408,18 @@ impl<'d> Shape<'d> {
     /// which are taken from `left`. When `charge_properties` is set, each full set of 256 entries
     /// across its property tables costs one more record. None: the shape is damaged or exceeds a limit.
     pub(super) fn of(body: &'d [u8], left: &mut usize, charge_properties: bool) -> Option<Self> {
-        let fill = Fill { image: Image::default(), kind: 0, on: true, allowed: true, moved: false, turns: false, opacity: 1.0 };
+        let fill = Fill {
+            image: Image::default(),
+            kind: 0,
+            on: true,
+            allowed: true,
+            sizing: 0,
+            origins: [0; 4],
+            aligned: true,
+            in_rect: false,
+            turns: false,
+            opacity: 1.0,
+        };
         let mut shape = Self {
             id: None,
             deleted: false,
@@ -517,24 +540,26 @@ impl<'d> Shape<'d> {
             CROP_RIGHT => *r = fixed,
             CROP_BOTTOM => *b = fixed,
             // msoblipflagLinkToFile.
-            PIB_FLAGS => self.image.linked |= op & 0x8 != 0,
-            FILL_BLIP_FLAGS => fill.image.linked |= op & 0x8 != 0,
+            PIB_FLAGS => self.image.linked = op & 0x8 != 0,
+            FILL_BLIP_FLAGS => fill.image.linked = op & 0x8 != 0,
             // fFillOK.
             GEOMETRY_BOOLEANS => fill.allowed = flag(0x1).unwrap_or(fill.allowed),
             FILL_TYPE => fill.kind = op,
             FILL_OPACITY => fill.opacity = fixed.clamp(0.0, 1.0),
-            // Of the ways to size the image, msodztypeDefault stretches it to the shape.
-            FILL_DZTYPE => fill.moved |= op != 0,
-            _ if FILL_ORIGINS.contains(&id) => fill.moved |= op != 0,
+            FILL_DZTYPE => fill.sizing = op,
             FILL_STYLE_BOOLEANS => {
                 fill.turns = flag(0x20).unwrap_or(fill.turns);
                 fill.on = flag(0x10).unwrap_or(fill.on);
-                // fillShape and fillUseRect.
-                fill.moved |= flag(0x4) == Some(false) || flag(0x2) == Some(true);
+                fill.aligned = flag(0x4).unwrap_or(fill.aligned);
+                fill.in_rect = flag(0x2).unwrap_or(fill.in_rect);
             }
             // fHidden.
             GROUP_SHAPE_BOOLEANS => self.hidden = flag(0x2).unwrap_or(self.hidden),
-            _ => {}
+            _ => {
+                if let Some(origin) = id.checked_sub(*FILL_ORIGINS.start()).and_then(|i| fill.origins.get_mut(usize::from(i))) {
+                    *origin = op;
+                }
+            }
         }
     }
 }

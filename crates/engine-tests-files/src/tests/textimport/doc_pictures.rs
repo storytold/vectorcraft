@@ -698,6 +698,31 @@ fn a_picture_that_fills_a_shape_of_a_doc_is_placed() {
     assert_size(image.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 20.0, 10.0)), (72.0, 36.0));
 }
 
+/// The last of a property given more than once counts: a size, a place, an alignment or a rectangle that
+/// a later one takes back doesn't keep a picture from filling its shape.
+#[test]
+fn a_picture_that_fills_a_shape_of_a_doc_has_the_last_of_each_property() {
+    let mut s = session();
+    for (case, first, last) in [
+        ("a size", (0x0195, 1), (0x0195, 0)),
+        ("a place", (0x0198, 0x8000), (0x0198, 0)),
+        ("another place", (0x019B, 0x8000), (0x019B, 0)),
+        ("an alignment", (0x01BF, 0x4_0000), (0x01BF, 0x4_0004)),
+        ("a rectangle", (0x01BF, 0x2_0002), (0x01BF, 0x2_0000)),
+    ] {
+        for (order, more, warnings) in [("taken back", [first, last], vec![]), ("given last", [last, first], vec![FITTED.to_string()])] {
+            let shape = shape(1025, 0, &[&[(0x0180, 3), (0x4186, 1), FILLED][..], &more].concat(), &[]);
+            let (t, told) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[shape]));
+            let text = if warnings.is_empty() { format!("a{ART}b") } else { "ab".to_string() };
+            assert_eq!((t.plain_text(), told), (text, warnings), "{case}, {order}");
+        }
+    }
+    // A picture linked by its flags, which later ones take back, is a damaged one without its file.
+    let picture = Stored { props: vec![PIB, (0x0106, 0xC), (0x0106, 0)], files: vec![], ..Stored::of(png_blip(&png(20, 10, RED))) };
+    let (t, told) = place(&mut s, &letter("a\u{1}b\r", &[picture]));
+    assert_eq!((t.plain_text().as_str(), told), ("ab", vec![DAMAGED.to_string()]));
+}
+
 /// A picture that fills a shape in another way is left out with a warning, and the image of another fill
 /// is left out with the shape.
 #[test]
