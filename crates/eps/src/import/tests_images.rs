@@ -2096,9 +2096,11 @@ fn a_devicen_image_runs_a_stateful_transform_only_for_its_pixel_colors() {
         let space = format!("[/DeviceN [/Black /S] /DeviceCMYK {{ {count} 0 exch 0 4 -1 roll }}]");
         let image = devicen_image(&space, 2, (3, 1), "", "0080 8000 0080").replace("setcolorspace gsave", "setcolorspace /Calls 0 def gsave");
         let r = read(&format!("{setup} {image} Calls 2 eq {{ 0 setgray 95 0 5 5 rectfill }} if"));
-        let image = blob(&r, &first_image(&r));
-        assert!(!image.is_separated() && !image.is_cmyk());
+        assert!(!r.preview);
         assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{:?}", r.warnings);
+        let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+        let kept = blob(&r, &image);
+        assert!(!kept.is_separated() && !kept.is_cmyk());
         assert_eq!(objects(&r.document).len(), 2, "the program counted two distinct pixel colors");
     }
 }

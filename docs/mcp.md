@@ -3502,8 +3502,11 @@ color key) as an opacity mask. Its samples can have 8 or 16 bits, a Decode array
 The importer keeps the plates only when the tint transform shows each process ink as itself and the inks of each pixel
 printed over one another or added up. It also compares the color the transform gives a spot ink with the ink's own
 definition and with the file's first one, where those are in CMYK, and doesn't keep the plates when they differ. The limits
-below on the space, the samples and the file apply to spaces without those definitions. What the draw needs applies to
-both, and a page that draws images under a transfer function keeps no plates.
+below on the space, the samples and the file apply to spaces without those definitions. An image whose space has them can
+have up to 67,108,864 pixels and 536,870,912 ink amounts (its pixels times its inks), its color space array can take up to
+16,384 bytes, and its pixels, at 4 bytes per ink and 8 more each, can take up to 2 GiB (512 MiB in the web app). These
+limits are VectorCraft's own, and an image over one of them gives a warning and uses its alternate appearance, if that can be decoded. What the draw
+needs applies to both, and a page that draws images under a transfer function keeps no plates.
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
@@ -22614,9 +22617,10 @@ dictionaries (the standard ones are values in `systemdict`; `dictstack`, `intern
 intervals share storage, resources (categories made from `Generic`, `resourceforall`), executable filters (`cvx exec`
 runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
 more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
-masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures; an image in a
-DeviceN space over DeviceCMYK opens as one separated image with a plate per ink and a swatch per spot ink, or as a CMYK image when
-its inks are all process inks, if its tint transform operates only on its own operands and shows the inks printed over one another or added up, else in RGB), and type as
+masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures; an image of two or more
+inks in a DeviceN space over DeviceCMYK opens as one separated image with a plate per ink and a swatch per spot ink, or as a CMYK image when
+its inks are all process inks, if its plates fit in the import's memory and its tint transform operates only on its own operands and shows the inks printed over one another or added up, else in RGB; an image
+of one ink opens in RGB; an image whose data source is a DCT filter (a JPEG) opens in the JPEG's own gray, RGB or CMYK colors, whatever its color space, and keeps no plates), and type as
 point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
