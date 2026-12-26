@@ -568,6 +568,13 @@ pub struct Renderer {
     /// The stack of the image node being drawn, set for [`Self::draw_image_in`] by its caller
     /// ([`Self::stack_of`]).
     stacked: Option<stacked::Stack>,
+    /// While the image of a mesh-warped image's piece is drawn through a clip layer or a mask, the
+    /// piece's outline in the document: all that shows of the image. It stays until the piece is
+    /// done, because a knockout group draws the image twice.
+    piece_clip: Option<BezPath>,
+    /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
+    /// of an image: neighboring pieces can draw from different levels.
+    kept_tiles: Vec<renderer::KeptTiles>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,
