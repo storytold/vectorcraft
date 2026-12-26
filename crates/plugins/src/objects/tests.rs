@@ -28,7 +28,7 @@ fn names(d: &Document, layer: NodeId) -> Vec<String> {
 }
 
 /// Admits every effect record as it is (the host's checks are the engine's).
-fn keep(fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
+fn keep(_: &Document, fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
     Ok(fx.to_vec())
 }
 
@@ -68,7 +68,7 @@ fn objects_round_trip_through_the_json_model() {
 }
 
 /// A mirrored conic gradient handed back keeps its negative aspect (its sweep stays mirrored),
-/// kept within the same range as other aspects; a radial's is kept positive.
+/// kept within the range the commands keep every aspect to; a radial's is kept positive.
 #[test]
 fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
     let (d, ids, _) = doc();
@@ -80,13 +80,108 @@ fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
         p["gradient"]["kind"] = json!(kind);
         p
     };
-    for (kind, aspect, want) in [("Conic", -0.5, -0.5), ("Conic", -500.0, -100.0), ("Conic", 0.5, 0.5), ("Radial", -0.5, 0.01)] {
+    let (least, most) = vectorcraft_color::GradientGeom::ASPECT_RANGE.into_inner();
+    for (kind, aspect, want) in [
+        ("Conic", -0.5, -0.5),
+        ("Conic", -500.0, -most),
+        ("Conic", 0.5, 0.5),
+        ("Radial", -0.5, least),
+        ("Radial", 0.007, 0.007),
+        ("Radial", 250.0, 250.0),
+    ] {
         let mut d = d.clone();
         let out = decode_json(json!({"objects": [{"id": a, "fills": [fill(kind, aspect)]}]})).unwrap();
         apply_output(&mut d, &ids, out, None, &keep).unwrap();
         let Paint::Gradient(g) = d.node(ids[0]).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
         assert_eq!(g.geom.unwrap().aspect, want, "{kind} {aspect}");
     }
+}
+
+/// A contour gradient `distance` points deep.
+fn contour_paint(distance: f64) -> Paint {
+    let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    g.gradient.kind = GradientKind::Contour;
+    g.contour = Some(vectorcraft_color::ContourGradient { distance, ..Default::default() });
+    Paint::Gradient(Box::new(g))
+}
+
+/// A document can hold an aspect and a contour distance no command sets. A filter that hands them
+/// back changes neither, also when it recolors the gradient or gives it to a new object.
+#[test]
+fn gradient_settings_out_of_range_stay_as_the_input_has_them() {
+    let (mut d, ids, _) = doc();
+    let mut flat = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    flat.gradient.kind = GradientKind::Radial;
+    flat.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 0.0001, focal: None });
+    d.node_mut(ids[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(flat)));
+    d.node_mut(ids[1]).unwrap().appearance.set_stroke(contour_paint(0.0));
+    let before = d.clone();
+    let input: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
+    apply_output(&mut d, &ids, decode_json(input.clone()).unwrap(), None, &keep).unwrap();
+    assert_eq!(d, before);
+
+    let mut out = input;
+    let blue = json!({"model": "rgb", "r": 0.0, "g": 0.0, "b": 1.0});
+    out["objects"][0]["fills"][0]["gradient"]["stops"][0]["color"] = blue.clone();
+    out["objects"][1]["strokes"][0]["paint"]["gradient"]["stops"][0]["color"] = blue;
+    let copy = json!({"path": square(50.0), "fills": out["objects"][0]["fills"], "strokes": out["objects"][1]["strokes"]});
+    out["objects"].as_array_mut().unwrap().push(copy);
+    let made = apply_output(&mut d, &ids, decode_json(out).unwrap(), None, &keep).unwrap();
+    for (fill, stroke) in [(made[0], made[1]), (made[3], made[3])] {
+        let Paint::Gradient(fill) = d.node(fill).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+        let Paint::Gradient(stroke) = d.node(stroke).unwrap().appearance.stroke_paint() else { panic!("a gradient stroke") };
+        for g in [&fill, &stroke] {
+            assert_eq!(g.gradient.stops[0].color, Color::rgb(0.0, 0.0, 1.0));
+        }
+        assert_eq!((fill.geom.unwrap().aspect, stroke.contour.unwrap().distance), (0.0001, 0.0));
+    }
+}
+
+/// A contour distance that draws nothing, or is past the most a contour may have, refuses the
+/// output and is named, on an object of the input and on a new one; a distance in range is taken.
+#[test]
+fn a_contour_distance_out_of_range_refuses_the_output() {
+    let (d, ids, _) = doc();
+    let apply = |distance: f64, id: Option<u64>| {
+        let mut o = json!({"path": square(0.0), "strokes": [{"paint": contour_paint(distance)}]});
+        if let Some(id) = id {
+            o["id"] = json!(id);
+        }
+        let mut d = d.clone();
+        let out = decode_json(json!({ "objects": [o] })).unwrap();
+        let made = apply_output(&mut d, &ids, out, None, &keep)?;
+        Ok::<_, Error>(d.node(made[0]).unwrap().appearance.stroke_paint())
+    };
+    for id in [Some(ids[0].0), None] {
+        for distance in [0.0, -3.0, 2.0 * vectorcraft_color::ContourGradient::MAX_DISTANCE] {
+            let e = apply(distance, id).unwrap_err().to_string();
+            assert!(e.contains("objects[0].strokes[0].paint.contour.distance:"), "{distance}: {e}");
+        }
+        assert_eq!(apply(6.0, id).unwrap(), contour_paint(6.0));
+    }
+}
+
+/// Type whose characters have a contour distance no command sets keeps it when a filter changes
+/// their size; a distance the type does not have refuses the output.
+#[test]
+fn characters_keep_the_contour_distance_they_have() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { fill: contour_paint(0.0), ..CharStyle::default() };
+    let t = TextObject::point(Point::new(0.0, 0.0), "Hi", style.clone());
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(d.layers[0].id), usize::MAX, node).unwrap();
+    let (bytes, read_only) = encode_input_with(&d, &[id], &[InputKind::Type], 1 << 20).unwrap();
+    let mut write = |style: CharStyle| {
+        let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": "Hi", "style": style}]}}]});
+        write_out(&mut d, &[id], &bytes, &read_only, &[InputKind::Type], &out)?;
+        let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+        Ok::<_, Error>(t.runs[0].style.clone())
+    };
+    let big = CharStyle { size: 24.0, ..style.clone() };
+    assert_eq!(write(big.clone()).unwrap(), big);
+    let e = write(CharStyle { fill: contour_paint(-2.0), ..style }).unwrap_err().to_string();
+    assert!(e.contains("text.runs[0].style.fill.contour.distance:"), "{e}");
 }
 
 /// A focal point handed back on a conic or diamond gradient, which have none, is dropped; a
@@ -390,9 +485,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     let (stroke, effects) = (&input["objects"][0]["strokes"][0], &input["objects"][0]["effects"]);
     assert_eq!((&stroke["join"], &stroke["cap"], &stroke["miterLimit"]), (&json!("miter"), &json!("butt"), &json!(10.0)));
     assert_eq!(*effects, json!([{"id": "distort.roughen", "params": {"size": 5.0}, "visible": true}]));
-    // Handed back unchanged, nothing changes; the host sees the records and what the object had.
+    // Handed back unchanged, nothing changes; the host sees the records and what the object had,
+    // with the document the output is applied to.
+    let layer = d.layers[0].id;
     let seen = std::cell::RefCell::new(vec![]);
-    let admit = |fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+    let admit = |doc: &Document, fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+        assert_eq!(doc.layers[0].id, layer);
         seen.borrow_mut().push((fx.to_vec(), n.appearance.effects.clone()));
         Ok(fx.to_vec())
     };
@@ -411,13 +509,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     assert_eq!(n.appearance.effects, [Effect { id: "x.y".into(), params: json!({"k": 1}), visible: false }, z]);
     // A new object's stroke takes what it is given; the rest is a new stroke's default.
     let out = json!({"objects": [{"path": square(0.0), "strokes": [{"paint": null, "cap": "round"}]}]});
-    let layer = d.layers[0].id;
     let new = apply_output(&mut d, &[], decode_json(out).unwrap(), Some(layer), &admit).unwrap();
     let st = d.node(new[0]).unwrap().appearance.stroke().unwrap().clone();
     assert_eq!((st.cap, st.join, st.width, st.miter_limit), (LineCap::Round, LineJoin::Miter, 1.0, 10.0));
     // What the host refuses changes nothing.
     let before = d.clone();
-    let refuse = |_: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
+    let refuse = |_: &Document, _: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
     let out = json!({"objects": [{"id": a.0, "effects": [{"id": "x.y"}]}]});
     let e = apply_output(&mut d, &[a], decode_json(out).unwrap(), None, &refuse).unwrap_err();
     assert_eq!((e.to_string().contains("objects[0].effects: not an effect"), &d), (true, &before), "{e}");
@@ -672,6 +769,101 @@ fn cmyk_image_pixels_go_through_the_working_cmyk_profile() {
     let ([r, g, b], [r2, g2, b2]) = (shown([0.0, 0.0, 0.0, 1.0]), shown([0.0; 4]));
     assert_eq!(pixels, [r, g, b, 255, r2, g2, b2, 255]);
     assert_ne!(&pixels[..3], &[0, 0, 0], "not converted without the profile");
+}
+
+/// The pixels of a CMYK image that shows through the profile it embeds go through that profile, as
+/// on the canvas. In a CMYK document, and with a profile that can't convert, they go through the
+/// working one.
+#[test]
+fn cmyk_image_pixels_go_through_the_profile_the_image_shows_through() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let fogra = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        broken[at..at + 4].copy_from_slice(bytes);
+    }
+    let pixels = |icc: &[u8], own: bool, mode: ColorMode| {
+        let (mut d, _, layer, _) = mixed();
+        d.color_mode = mode;
+        d.images.insert("k".into(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(icc)).unwrap());
+        let mut n = image_node(&mut d, "k", (1, 1), None);
+        n.extras_mut().embedded_profile = own;
+        let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+        let o = encode_read_only(&d, d.node(id).unwrap()).unwrap();
+        craft_vectorcraft_format::base64::decode(o["pixelsBase64"].as_str().unwrap()).unwrap()
+    };
+    let working = pixels(&fogra, false, ColorMode::Rgb);
+    let own = pixels(&fogra, true, ColorMode::Rgb);
+    let want = cms::active().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+    for (got, want) in own.iter().zip(want) {
+        assert!(got.abs_diff((want.clamp(0.0, 1.0) * 255.0).round() as u8) <= 3, "{own:?} against {want:?}");
+    }
+    assert!(own.iter().zip(&working).any(|(a, b)| a.abs_diff(*b) > 10), "the profiles differ: {own:?} and {working:?}");
+    assert_eq!(pixels(&fogra, true, ColorMode::Cmyk), working, "in a CMYK document");
+    assert_eq!(pixels(&broken, true, ColorMode::Rgb), working, "with a profile that can't convert");
+}
+
+/// Images that take turns between profiles share one table for each; other color settings get their
+/// own, and the table used longest ago goes when there are too many.
+#[test]
+fn images_that_embed_different_profiles_reuse_their_tables() {
+    use vectorcraft_color::cms::{self, ColorSettings};
+    let settings = || Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    let active = settings();
+    let profile = |name| Some(cms::icc_bytes(name).unwrap().to_vec());
+    let (a, b) = (profile(cms::FOGRA51_CMYK), profile(cms::FOGRA52_CMYK));
+    let mut kept = vec![];
+    let first = [None, a.clone(), b.clone()].map(|icc| display_table(&mut kept, &active, icc));
+    assert!(!Arc::ptr_eq(&first[0], &first[1]) && !Arc::ptr_eq(&first[1], &first[2]), "a table for each profile");
+    for _ in 0..2 {
+        for (icc, table) in [None, a.clone(), b.clone()].into_iter().zip(&first) {
+            assert!(Arc::ptr_eq(&display_table(&mut kept, &active, icc), table), "built again");
+        }
+    }
+    assert_eq!(kept.len(), 3);
+
+    let other = display_table(&mut kept, &settings(), a.clone());
+    assert!(!Arc::ptr_eq(&other, &first[1]), "other settings, another table");
+    // Profiles that can't convert, each with bytes of its own, fill the rest of the tables.
+    for bytes in 1..KEPT_TABLES {
+        display_table(&mut kept, &active, Some(vec![0; bytes]));
+        assert!(Arc::ptr_eq(&display_table(&mut kept, &active, b.clone()), &first[2]), "in use, so kept");
+    }
+    assert_eq!(kept.len(), KEPT_TABLES);
+    assert!(!Arc::ptr_eq(&display_table(&mut kept, &active, a), &first[1]), "used longest ago, so gone");
+}
+
+/// One input takes images with [`MAX_INPUT_PROFILES`] embedded profiles, here ones that can't convert,
+/// which count as the others do. One with
+/// another profile comes with `pixelsOmitted`, not decoded; images with the profiles used before it,
+/// and one that shows through the working profile, still have their pixels.
+#[test]
+fn an_input_converts_through_a_limited_number_of_embedded_profiles() {
+    let (mut d, _, layer, _) = mixed();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let mut place = |n: usize, own: bool| {
+        // A CMYK profile header of its own for each `n`.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        icc[399] = n as u8;
+        let key = format!("k{n}");
+        d.images.insert(key.clone(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+        let mut image = image_node(&mut d, &key, (1, 1), None);
+        image.extras_mut().embedded_profile = own;
+        d.insert(Some(layer), usize::MAX, image).unwrap()
+    };
+    let mut ids: Vec<NodeId> = (0..=MAX_INPUT_PROFILES).map(|n| place(n, true)).collect();
+    ids.extend([place(0, true), place(MAX_INPUT_PROFILES, false)]);
+    DECODES.with(|n| n.set(0));
+    let (bytes, _) = encode_input_with(&d, &ids, &[InputKind::Image], usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let omitted: Vec<bool> = v["objects"].as_array().unwrap().iter().map(|o| o["pixelsOmitted"] == json!(true)).collect();
+    assert_eq!(omitted, [vec![false; MAX_INPUT_PROFILES], vec![true, false, false]].concat());
+    assert_eq!(DECODES.with(|n| n.get()), MAX_INPUT_PROFILES + 2, "the one past the limit isn't decoded");
 }
 
 /// The image object for `key` in `d`'s layer, `size` pixels.
@@ -1034,7 +1226,7 @@ fn input_totals_cover_images_and_type_in_order() {
     let size: usize = ["runs", "paragraphs"].iter().map(|k| one["text"][k].to_string().len() - 2).sum();
     // A 2 × 1 image is 12 characters of base64: two fit 30, the third doesn't.
     let ids = [text, text2, embedded, image2, image3];
-    let left = Allowance { pixels: 30, text: size, input: usize::MAX };
+    let left = Allowance { pixels: 30, text: size, ..Allowance::FULL };
     let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, None, left).unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = v["objects"].as_array().unwrap();

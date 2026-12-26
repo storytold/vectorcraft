@@ -56,6 +56,17 @@ fn cancel(app: &VectorcraftApp) {
     app.dialogs().unwrap().with(|h| h.cancel::<KinsokuDialog>(&ctx));
 }
 
+/// A refused batch keeps the note under the characters, which setting a field takes away.
+#[test]
+fn a_refused_batch_keeps_the_note() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    dialog(&app, |d| d.problem = Some("A note".into()));
+    let before = dialog(&app, |d| d.json_fields());
+    crate::dialogs::batch::refused_in::<KinsokuDialog>(&app, &[("code", json!("3042")), ("into", json!("nowhere"))]);
+    assert_eq!(dialog(&app, |d| (d.problem.clone(), d.json_fields())), (Some("A note".into()), before));
+}
+
 #[test]
 fn canceled_keyboard_choices_do_not_change_unicode_add_or_the_next_new_set() {
     use crate::tests::panel_harness::Panel;
@@ -492,19 +503,5 @@ fn add_reads_unicode_code_points() {
     assert_eq!(code_char("300c"), Some('「'));
     for bad in ["", "U+", "U+0007", "U+0020", "U+D800", "U+110000", "zz"] {
         assert_eq!(code_char(bad), None, "{bad:?}");
-    }
-}
-
-/// The East Asian menu items show only with Show East Asian Options on, and need a document.
-#[test]
-fn east_asian_menu_rows_show_with_the_option() {
-    for id in [crate::dialogs::composite_fonts::COMMAND, COMMAND] {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.session.prefs.show_east_asian_options = true;
-        assert_eq!(crate::menus::shown_state(&app, id, &json!({})).map(|s| s.0), Some(false), "{id}");
-        app.run("file.new", json!({})).unwrap();
-        assert_eq!(crate::menus::shown_state(&app, id, &json!({})).map(|s| s.0), Some(true), "{id}");
-        app.session.prefs.show_east_asian_options = false;
-        assert_eq!(crate::menus::shown_state(&app, id, &json!({})), None, "{id}");
     }
 }

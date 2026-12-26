@@ -174,6 +174,8 @@ mod tests {
     use super::*;
     use craft::color_ui::ui::ColorPanelMode;
 
+    include!("../tests/support/dialogs/new_swatch/tests.rs");
+
     /// An app with a window for its dialogs and one open document.
     fn setup() -> (egui::Context, VectorcraftApp) {
         let ctx = crate::testing::ui_context();
@@ -352,12 +354,6 @@ mod tests {
         assert_eq!(w.tint_of(), Some(("Ink", 0.4)));
     }
 
-    /// The names of the colors, gradients and patterns of library `name`.
-    fn library_items(app: &VectorcraftApp, name: &str) -> Vec<String> {
-        let (_, lib) = app.session.libraries.all().iter().find(|(_, l)| l.name == name).unwrap_or_else(|| panic!("no library {name}"));
-        lib.items().map(|(_, _, name)| name.to_owned()).collect()
-    }
-
     /// Opens New Swatch for the active paint, names the swatch `name` and sets `fields`.
     fn open_with(app: &mut VectorcraftApp, name: &str, fields: &[(&str, FieldValue)]) {
         open(app, false, false, None).unwrap();
@@ -519,40 +515,5 @@ mod tests {
             ok(&mut app, &ctx);
             assert_eq!(library_items(&app, "New"), ["Sky"], "{replace}");
         }
-    }
-
-    #[test]
-    fn the_library_list_follows_the_check_box() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("library.create", json!({"name": "Brand"})).unwrap();
-        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        open(&mut panel.app(), false, false, None).unwrap();
-        panel.frame();
-        panel.frame();
-        assert!(panel.shows("Add To My Library"));
-        assert!(!panel.enabled_role("Library", Role::COMBO_BOX), "off until the box is checked");
-        assert!(!panel.shows("Library Name"), "an existing library is picked");
-
-        panel.click("Add To My Library");
-        panel.frame();
-        assert!(panel.enabled_role("Library", Role::COMBO_BOX));
-        panel.click_role("Library", Role::COMBO_BOX);
-        // Create New Library ends the list.
-        panel.key(egui::Key::End, egui::Modifiers::NONE);
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        panel.frame();
-        assert!(panel.enabled_role("Library Name", Role::TEXT_INPUT));
-        panel.click("OK");
-        panel.frame();
-        panel.frame();
-        let app = panel.app();
-        let name = app.session.doc().unwrap().doc.swatches.last().unwrap().name.clone();
-        assert_eq!(library_items(&app, "My Library"), [name]);
-        assert_eq!(library_items(&app, "Brand"), Vec::<String>::new());
     }
 }

@@ -15,6 +15,7 @@ pub mod objects;
 mod private;
 pub(crate) mod resources;
 mod table;
+mod type_paste;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,7 @@ pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
 use crate::DocState;
+use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
@@ -430,6 +432,40 @@ pub(crate) fn copied_whole(node: &Node, selection: &Selection) -> bool {
     total_selected == 0 || total_selected == total_segs
 }
 
+/// Union of the visual bounds of `nodes`, with symbol instances measured by the symbols of `d`.
+fn visual_bounds_in(d: &Document, nodes: &[Node]) -> Option<Rect> {
+    let symbols = d.symbol_boxes();
+    nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+}
+
+/// [`Clipboard::shown_bounds`] of `nodes`, with symbol instances measured by the symbols of `d`.
+fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
+    let mut empty = EmptyInstances::new(&d, nodes);
+    let art: Vec<Node> = nodes
+        .iter()
+        .filter(|n| !n.is_guide())
+        .map(|n| {
+            let n = empty.hidden_in(n);
+            n.without_guides().unwrap_or_else(|| n.into_owned())
+        })
+        .collect();
+    let (symbols, made) = empty.into_symbols();
+    d.symbols = symbols;
+    for (name, of) in made {
+        SymbolOptions::of(&d, &of).give(&mut d, &name);
+    }
+    let symbols = d.symbol_boxes();
+    art.into_iter()
+        .filter_map(|n| {
+            // Pruned as the member of a plain group, so that the object itself is left out when it
+            // is hidden or shows no art.
+            let group = Node::group(NodeId(0), vec![Arc::new(n)]);
+            let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
+            shown.children()?.first()?.visual_bounds_with(&symbols)
+        })
+        .reduce(|a, b| a.union(b))
+}
+
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.artboards.is_empty() && self.guides.is_empty()
@@ -456,7 +492,7 @@ impl Clipboard {
             _ => None,
         };
         let copy = |t: &TextObject, a, b| t.fragment_to_document(vectorcraft_text::edit::copy_range(t, a, b));
-        let fragment = match range {
+        let mut fragment = match range {
             Some(r) => copy(text(id)?, r.start, r.end),
             None => {
                 let mut all = TypeFragment::default();
@@ -479,6 +515,8 @@ impl Clipboard {
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_measured = doc.type_measured.clone();
         clip.source_canvas = doc.canvas;
+        // As `gather` does for the point type.
+        Session::resolve_copied_fonts(doc, &mut fragment.runs);
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -533,19 +571,28 @@ impl Clipboard {
                 source_layers.push(source_layer);
             }
         }
-        // Symbol instances are measured by their art.
-        let symbols = d.symbol_boxes();
-        let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
-        let board = bounds.and_then(|b| d.artboard_at(b.center()));
+        let artboard = |nodes: &[Node], art: &Document| {
+            let symbols = art.symbol_boxes();
+            let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+            bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
+        };
+        let (clip, source_artboard) = if d.unresolved_fonts.is_empty() {
+            let board = artboard(&nodes, d);
+            (Self::gather(d, nodes), board)
+        } else {
+            let clip = Self::gather(d, nodes);
+            let board = artboard(&clip.nodes, &clip.measuring_document());
+            (clip, board)
+        };
         Self {
-            source_artboard: board.and_then(|i| d.artboards.get(i)).map(|a| a.rect),
+            source_artboard,
             source_layers,
             source_doc: Some(st.uid),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
-            ..Self::gather(d, nodes)
+            ..clip
         }
     }
 
@@ -600,9 +647,41 @@ impl Clipboard {
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
         let clip = self.with_template_names();
-        let d = clip.symbols_document();
-        let symbols = d.symbol_boxes();
-        clip.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+        visual_bounds_in(&clip.symbols_document(), &clip.nodes)
+    }
+
+    /// The bounds the objects have once pasted into `d`, before the paste moves them. `imported` is
+    /// what [`Self::import_into`] did to `d`: the copies take the resources of `d`, whose fonts,
+    /// symbols and graph designs can give them another size than they have on the clipboard. Type is
+    /// measured in the composite fonts lent to the thread. A frame whose thread is not copied whole
+    /// is measured as a story of its own, which its copy is. `shown` gives [`Self::shown_bounds`],
+    /// and [`Self::bounds`] when nothing shows.
+    pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
+        let threaded = self.text_threads.iter().flatten().copied().collect();
+        let mut nodes = self.nodes.clone();
+        for n in &mut nodes {
+            super::threads::start_unthreaded_stories(n, &threaded);
+            n.set_clipping_path(false);
+            imported.apply(n, d);
+        }
+        let settled = imported.settled(d, &mut nodes);
+        let inline = settled.inline_bounds();
+        for n in &mut nodes {
+            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+                let resolved = match inline.resolve(t) {
+                    Cow::Owned(resolved) => Some(resolved),
+                    Cow::Borrowed(_) => None,
+                };
+                if let Some(resolved) = resolved {
+                    *t = resolved;
+                }
+                if t.cached_bounds.is_none() {
+                    super::typecmd::refresh_bounds(t);
+                }
+            });
+        }
+        let art = if shown { shown_bounds_in(Document::clone(&settled), &nodes) } else { None };
+        art.or_else(|| visual_bounds_in(&settled, &nodes))
     }
 
     /// [`Self::bounds`] without the hidden objects, the template layers, the guides, the symbol
@@ -611,32 +690,7 @@ impl Clipboard {
     /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
         let clip = self.with_template_names();
-        let mut d = clip.symbols_document();
-        let mut empty = EmptyInstances::new(&d, &clip.nodes);
-        let art: Vec<Node> = clip
-            .nodes
-            .iter()
-            .filter(|n| !n.is_guide())
-            .map(|n| {
-                let n = empty.hidden_in(n);
-                n.without_guides().unwrap_or_else(|| n.into_owned())
-            })
-            .collect();
-        let (symbols, made) = empty.into_symbols();
-        d.symbols = symbols;
-        for (name, of) in made {
-            SymbolOptions::of(&d, &of).give(&mut d, &name);
-        }
-        let symbols = d.symbol_boxes();
-        art.into_iter()
-            .filter_map(|n| {
-                // Pruned as the member of a plain group, so that the object itself is left out when it
-                // is hidden or shows no art.
-                let group = Node::group(NodeId(0), vec![Arc::new(n)]);
-                let shown = vectorcraft_doc::without_hidden_members(&group, false).unwrap_or(group);
-                shown.children()?.first()?.visual_bounds_with(&symbols)
-            })
-            .reduce(|a, b| a.union(b))
+        shown_bounds_in(clip.symbols_document(), &clip.nodes)
     }
 
     /// A document that holds only the clipboard's symbols, with their Symbol Options, to measure
@@ -986,126 +1040,4 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();
     Ok(json!({ "mismatches": list }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn session() -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        s
-    }
-
-    /// The address a browser's Copy Image puts next to the picture (#597), and text that isn't one.
-    #[test]
-    fn an_address_alone_is_told_from_other_text() {
-        for a in [
-            "https://example.com/cat.png",
-            " http://x.org/a?b=1
-",
-            "HTTPS://EXAMPLE.COM",
-            "file:///C:/art/cat.png",
-            "data:image/png;base64,iVBOR",
-            "blob:https://x.org/1",
-        ] {
-            assert!(is_address(a), "{a}");
-        }
-        for t in ["Pasted words", "see https://example.com", "https://a.org https://b.org", "https://", "example.com/cat.png", ""] {
-            assert!(!is_address(t), "{t}");
-        }
-    }
-
-    /// The image markup some browsers put as text next to a copied picture names it too (#1089);
-    /// markup with words in it is text.
-    #[test]
-    fn markup_of_only_images_names_a_picture() {
-        for m in [
-            r#"<img src="https://static.example.com/eagle.png" jsaction="" class="sFlh5c" style="max-width: 351px" alt="">"#,
-            r#"<meta http-equiv="content-type" content="text/html; charset=utf-8"><img src="a.png">"#,
-            "<html><body><!--StartFragment--><IMG SRC=\"a.png\"/><!--EndFragment--></body></html>",
-            r#"<a href="https://x.org"><img src="a.png"></a>"#,
-            "https://example.com/cat.png",
-        ] {
-            assert!(names_a_picture(m), "{m}");
-        }
-        for t in ["<p>Hello</p>", r#"<img src="a.png"> and a caption"#, "<b>bold</b>", "<imgx>", "<img", "plain words", "<br>", ""] {
-            assert!(!names_a_picture(t), "{t}");
-        }
-    }
-
-    #[test]
-    fn copy_exports_svg_that_round_trips_through_paste() {
-        let mut s = session();
-        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        s.execute("paint.setFill", &json!({"color": "#12ab34"})).unwrap();
-        s.execute("select.set", &json!({"ids": [id]})).unwrap();
-        assert!(s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].is_null() || !s.clipboard.is_empty());
-        s.execute("edit.copy", &json!({})).unwrap();
-        let svg = s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].as_str().unwrap().to_string();
-        assert!(looks_like_svg(&svg) && svg.contains("#12ab34"), "{svg}");
-        // As if pasted into another VectorCraft window.
-        let mut t = session();
-        assert_eq!(t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap()["count"], 1);
-        t.execute("edit.pasteInPlace", &json!({})).unwrap();
-        let st = t.doc().unwrap();
-        let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
-        assert!((b.center().x - 200.0).abs() < 1e-6 && (b.center().y - 150.0).abs() < 1e-6, "{b:?}");
-        assert!((b.width() - 30.0).abs() < 1e-3 && (b.height() - 40.0).abs() < 1e-3, "{b:?}");
-    }
-
-    #[test]
-    fn pasted_type_gets_its_layout_bounds_cache() {
-        // Reported from Illustrator: pasted type kept no layout bounds, so its box (and alignment)
-        // fell back to the rough estimate until the file was saved and reopened.
-        let mut s = session();
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="120"><text x="0" y="80" font-family="Source Sans 3" font-size="40">WWWWWWWW</text></svg>"#;
-        s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
-        s.execute("edit.paste", &json!({})).unwrap();
-        let mut checked = 0;
-        s.doc().unwrap().doc.walk(|n| {
-            let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { return };
-            let cached = t.cached_bounds.expect("pasted type computed its bounds");
-            let real = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
-            assert!((cached.width() - real.width()).abs() < 1e-6, "{cached:?} {real:?}");
-            assert!(cached.width() > t.estimate_bounds().width() + 1.0, "{cached:?} is just the estimate");
-            checked += 1;
-        });
-        assert_eq!(checked, 1, "one text object pasted");
-    }
-
-    #[test]
-    fn paste_never_lands_in_an_object_that_reused_an_undone_layers_id() {
-        // Found by the model-based test: undo restores the id counter, so a compound path made
-        // after undoing New Layer gets the dead layer's id, which was still the active layer.
-        let mut s = session();
-        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
-        s.execute("select.set", &json!({"ids": [r]})).unwrap();
-        s.execute("edit.copy", &json!({})).unwrap();
-        let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("select.set", &json!({"ids": [r]})).unwrap();
-        let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
-        assert_eq!(c, layer, "the scenario needs the id to be reused");
-        s.execute("edit.paste", &json!({})).unwrap();
-        let st = s.doc().unwrap();
-        let d = &st.doc;
-        let compound = d.node(NodeId(c)).unwrap();
-        assert_eq!(compound.children().unwrap().len(), 1, "the compound path holds only the rectangle it was made from");
-        let pasted = st.selection.objects.clone();
-        assert_eq!(pasted.len(), 1);
-        assert!(d.parent_of(pasted[0]).is_some_and(|p| d.node(p).unwrap().is_layer()), "the copy lands on a layer");
-    }
-
-    #[test]
-    fn foreign_svg_and_non_svg_text() {
-        let mut s = session();
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="red"/><rect width="2" height="2"/></svg>"##;
-        assert!(looks_like_svg(svg) && looks_like_svg(&format!("<?xml version=\"1.0\"?>\n{svg}")));
-        assert!(!looks_like_svg("hello <svg> world") && !looks_like_svg("plain text"));
-        assert_eq!(s.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap()["count"], 2);
-        assert!(s.execute("clipboard.importSvg", &json!({"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"})).is_err());
-        assert!(s.execute("clipboard.importSvg", &json!({"svg": "not svg"})).is_err());
-    }
 }

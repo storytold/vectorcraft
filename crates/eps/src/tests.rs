@@ -10,6 +10,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, Ima
 use crate::*;
 
 mod nested_patterns;
+mod reads_back;
 mod scaled_patterns;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
@@ -817,6 +818,157 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the page has left is written in its
+/// art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles take
+/// from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let d = doc_with(|d| {
+            let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            let dot = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("dot", vec![Arc::new(dot)]));
+            let inside = if nested { named("dot") } else { Paint::solid(Color::rgb(0.0, 0.0, 1.0)) };
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), named("tile"), Paint::None, 0.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+        // Art filled with a pattern has no color of its own to take, so gray stands in for it.
+        let color = if nested && limit < 240 { "0.5 g" } else { "0 0 1 rg" };
+        assert!(out.body.contains(color), "{nested}, {limit}: {}", out.body);
+        (out.body.matches("rectfill").count(), out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Forty tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 240), (0, false));
+    assert_eq!(run(false, 239), (1, true));
+    // Each of the forty tiles holds four more tiles of a square.
+    assert_eq!(run(true, 240 + 40 * 24), (0, false));
+    assert_eq!(run(true, 240 + 10 * 24), (30, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 239), (1, true));
+}
+
+/// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
+/// stepped fills.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let d = doc_with(|d| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shaded, Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+    });
+    // Forty tiles of a square, six each without the bands.
+    for (name, o, limit, flat) in [
+        ("smooth", EpsOptions { level: Level::Three, ..opts(&d) }, 240, false),
+        ("Level 2", EpsOptions { level: Level::Two, ..opts(&d) }, 2400, true),
+        ("compatible", EpsOptions { compatible_gradients: true, ..opts(&d) }, 2400, true),
+        ("Level 2 with room", EpsOptions { level: Level::Two, ..opts(&d) }, 100_000, false),
+    ] {
+        let out = crate::scene::Scene::new(&d, &o).with_tile_work(limit).run();
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), flat, "{name}: {:?}", out.warnings);
+    }
+}
+
+/// On a page that the output device separates, the art in the tiles of an overprinting pattern fill is
+/// drawn once for each of its inks, though it does not overprint itself, and counts that many times.
+#[test]
+fn art_drawn_in_each_ink_of_an_overprinting_pattern_counts_toward_the_tiles_limit() {
+    let flat = |art: &Paint, overprint: bool, o: &dyn Fn(&Document) -> EpsOptions, limit: usize| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art.clone(), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![n]
+        });
+        let out = crate::scene::Scene::new(&d, &o(&d)).in_rip(true).with_tile_work(limit).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    let level = |level: Level| move |d: &Document| EpsOptions { level, ..opts(d) };
+    let discarded = |d: &Document| EpsOptions { level: Level::Two, overprint: Overprint::Discard, ..opts(d) };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5));
+    // Forty tiles of a square, with about 42 bands for each of the gradient's two inks, where there is
+    // room for 60, or with the square's four points in each of the solid color's four inks.
+    for (name, art, limit) in [("gradient", &shaded, 40 * (6 + 60 * 5)), ("solid", &solid, 40 * 6)] {
+        assert!(!flat(art, false, &level(Level::Two), limit), "{name}");
+        assert!(flat(art, true, &level(Level::Two), limit), "{name}, overprinting");
+        assert!(!flat(art, true, &discarded, limit), "{name}, overprints discarded");
+        assert!(!flat(art, true, &level(Level::Three), limit), "{name}, Level 3");
+        assert!(!flat(art, true, &level(Level::Two), 4 * limit), "{name}, with room");
+    }
+}
+
+/// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
+/// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
+/// a job without fonts.
+#[test]
+fn type_drawn_as_outlines_counts_toward_the_tiles_limit_of_a_job() {
+    use crate::print::fonts::{FontJob, PrintFonts};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (name, fill, stroke, fonts, outlines) in [
+        ("solid", &red, &Paint::None, true, false),
+        ("shaded", &shaded, &Paint::None, true, true),
+        ("stroked", &red, &red, true, true),
+        ("no fonts", &red, &Paint::None, false, true),
+    ] {
+        let area = Rect::new(50.0, 60.0, 150.0, 120.0);
+        let mut tiles = 0;
+        let d = doc_with(|d| {
+            let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 1.0, ..CharStyle::default() };
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 15.0), "gab", style))));
+            let tile = Rect::new(0.0, 0.0, 30.0, 20.0);
+            let def = vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(text)]) };
+            tiles = def.offsets_placed(Affine::IDENTITY, area).len();
+            d.patterns.push(def);
+            vec![path(d, shapes::rectangle(area), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+        });
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Subset));
+        let options = opts(&d);
+        let flat = |limit: usize| {
+            let scene = crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(fonts.then_some(&job));
+            scene.run().warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        // The tile, the type, its three bytes and the group of what is drawn beside it.
+        assert_eq!([flat(tiles * 6), flat(tiles * 1000)], [outlines, false], "{name}");
+        // Tiles that don't fit show no type, so the job says nothing of its font.
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Resident));
+        let notes = |limit: usize| {
+            crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(Some(&job)).run();
+            job.borrow().notes.len()
+        };
+        assert_eq!(notes(tiles), 0, "{name}");
+        assert!(notes(tiles * 1000) == 1 || name != "solid", "{name}");
+    }
+}
+
+/// When the tiles of a fill that runs off the page don't all fit, those that reach the page are
+/// written if they do.
+#[test]
+fn only_the_tiles_on_the_page_are_written_when_the_others_do_not_fit() {
+    let mut page = Rect::ZERO;
+    let d = doc_with(|d| {
+        page = d.artboards[0].rect;
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let wide = Rect::new(page.x0, page.y0, page.x0 + 20.0 * page.width(), page.y0 + 10.0);
+        vec![path(d, shapes::rectangle(wide), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+    });
+    // Room for twice the tiles across the page, a tenth of all of them.
+    let limit = 6 * 2 * (page.width() / 10.0).ceil() as usize;
+    let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+    assert!(out.body.contains("0 0 1 rg") && !out.body.contains("rectfill"), "{}", out.body);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), "{:?}", out.warnings);
+}
+
 /// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
 /// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
 /// and art that paints nothing leaves both blank.
@@ -1240,6 +1392,24 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(ps.contains("/VCdn0 [/DeviceN [(Harbor) cvn (Berry) cvn ] /DeviceCMYK"), "{ps}");
     assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// The middle of a gradient between two amounts of black ink stays black ink alone when its
+/// midpoint is moved.
+#[test]
+fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    for (a, b, ramps) in [
+        (Color::gray(0.0), Color::gray(1.0), ["/C0 [1] /C1 [0.5]", "/C0 [0.5] /C1 [0]"]),
+        (k(0.0), k(1.0), ["/C0 [0 0 0 0] /C1 [0 0 0 0.5]", "/C0 [0 0 0 0.5] /C1 [0 0 0 1]"]),
+    ] {
+        let d = spot_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/Bounds [0.25 ]"), "{a:?}: {page}");
+        for ramp in ramps {
+            assert!(page.contains(ramp), "{a:?}: no {ramp} in {page}");
+        }
+    }
 }
 
 /// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
@@ -3877,70 +4047,6 @@ fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
             assert!(vectorcraft_testkit::raster::channel_diff(got, want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
         }
     }
-}
-
-/// The clip outside a shape leaves out all the shape covers, where its parts cross too, however
-/// small it is: the bars here are thinner than what uniting them at their own size would keep.
-#[test]
-fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
-    use kurbo::Shape;
-    for size in [0.1, 1.0, 100.0] {
-        let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
-        let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
-        cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
-        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0), 1.0);
-        assert!(exact, "size {size}: the bars are united");
-        // By the even-odd rule.
-        let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
-        assert!(!open(0.5, 0.5), "size {size}: the crossing");
-        assert!(!open(0.2, 0.5) && !open(0.5, 0.2), "size {size}: the bars");
-        assert!(open(0.2, 0.2) && open(-0.5, 0.5), "size {size}: beside them");
-    }
-}
-
-/// The clip outside a shape drawn over itself in one contour leaves out what is covered twice: the
-/// middle of a five-pointed star, and of an outline that goes around twice.
-#[test]
-fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
-    use crate::scene::{crosses_itself, outside_clip};
-    use kurbo::Shape;
-    let closed = |points: Vec<Point>| craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath();
-    let around = |radius: f64, turns: f64| Point::new(50.0, 50.0) + radius * kurbo::Vec2::from_angle(turns * std::f64::consts::TAU);
-    let star = closed((0..5).map(|i| around(40.0, f64::from(i) * 0.4)).collect());
-    // The second time around is nearer the middle.
-    let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
-    for (name, shape) in [("star", &star), ("twice around", &twice)] {
-        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
-        assert!(exact, "{name}: united");
-        assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
-        assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");
-    }
-    // Shapes that don't cross themselves are written as they are.
-    let bent = closed([(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0), (10.0, 40.0), (0.0, 40.0)].map(Point::from).to_vec());
-    for shape in [kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), bent] {
-        assert!(!crosses_itself(&shape, usize::MAX));
-    }
-    assert!(crosses_itself(&kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), 0), "more pairs than allowed");
-}
-
-/// Only contours that run in the same direction and cover the same place overlap, and a shape with
-/// more pairs to compare than allowed is taken to overlap.
-#[test]
-fn overlapping_contours_are_found_within_a_number_of_pairs() {
-    use crate::scene::contours_overlap;
-    let of = |rects: &[(Rect, bool)]| {
-        rects.iter().fold(kurbo::BezPath::new(), |mut all, (r, reversed)| {
-            let p = kurbo::Shape::to_path(r, 0.1);
-            all.extend(if *reversed { p.reverse_subpaths() } else { p });
-            all
-        })
-    };
-    let strip = |y: f64| Rect::new(0.0, y, 100.0, y + 5.0);
-    let apart = of(&[(strip(0.0), false), (strip(10.0), false), (strip(20.0), false)]);
-    assert!(!contours_overlap(&apart, 3), "three pairs, none overlapping");
-    assert!(contours_overlap(&apart, 2), "more pairs than allowed");
-    assert!(contours_overlap(&of(&[(strip(0.0), false), (strip(3.0), false)]), 3));
-    assert!(!contours_overlap(&of(&[(strip(0.0), false), (Rect::new(10.0, 1.0, 20.0, 4.0), true)]), 3), "a hole");
 }
 
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and

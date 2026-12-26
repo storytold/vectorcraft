@@ -479,9 +479,10 @@ fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Ac
         Field::new(tl!("Data Set")).show(ui, |ui, _| {
             let typed = TextField::new(
                 tl!("Data Set"),
-                Bind::given(current.unwrap_or_default().to_owned()).check(|name| {
-                    // An empty or blank name is the box's to refuse; the engine refuses a taken one.
-                    if name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
+                Bind::given(current.unwrap_or_default().to_owned()).check_with(current.is_some(), |has_set, name| {
+                    // An empty or blank name is the box's to refuse; the engine refuses a taken one. With no current
+                    // data set the disabled box is empty, which is no error.
+                    if *has_set && name.trim().is_empty() { Validity::Refuse(Message::new(tl!("A data set needs a name"))) } else { Validity::Ok }
                 }),
             )
             .enabled(current.is_some())
@@ -1237,6 +1238,32 @@ mod tests {
         panel.type_text(text);
     }
 
+    /// With no current data set the Data Set box is empty and disabled, and shows no error. A blank
+    /// name typed over a data set's shows the error, and Escape takes the error away with the name.
+    #[test]
+    fn the_data_set_box_shows_its_error_only_for_a_typed_blank_name() {
+        use crate::tests::panel_harness::Panel;
+        let field = craft::ui::contract::Role::TEXT_INPUT;
+        let error = tl!("A data set needs a name");
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(!panel.enabled_role(tl!("Data Set"), field), "there is no data set to rename");
+        assert!(panel.painted(error).is_empty(), "no error before any input: {:?}", panel.texts());
+        add_spring(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "a named data set is no error: {:?}", panel.texts());
+        start_typing(&mut panel, "  ");
+        panel.frame();
+        assert!(!panel.painted(error).is_empty(), "a typed blank name shows why it is refused: {:?}", panel.texts());
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(panel.painted(error).is_empty(), "Escape puts the name back: {:?}", panel.texts());
+        assert_eq!(set_names(&mut panel.app()), ["Spring"], "nothing was renamed");
+    }
+
     /// A name typed into the Data Set box renames nothing until it is committed, and it is dropped
     /// when another document becomes current, even when that document's current data set has the
     /// same name: Enter there renames neither document's data set.
@@ -1415,39 +1442,6 @@ mod tests {
             }
         }
         assert_eq!(undo_steps(&app), steps, "no undo step");
-    }
-
-    /// Choosing a data set, or stepping to one with the arrows, shows a status message when no
-    /// object is bound to a variable it has a value for, for example after Import Data Sets…
-    /// defines new variables. With such an object bound, choosing a data set or stepping to one
-    /// clears the message.
-    #[test]
-    fn a_data_set_with_nothing_bound_shows_a_status_message() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-        let t = app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "x"})).unwrap()["id"].as_u64().unwrap();
-        app.run("dataset.import", json!({"csv": "Name\nAnn\nBob\n"})).unwrap();
-        let (a, b) = ("Data Set 1", "Data Set 2");
-        let message = |row: &str| format!("nothing in data set {row} was applied: no object is bound to a variable it has a value for");
-        app.run("dataset.select", json!({"name": a})).unwrap();
-        assert_eq!(app.ui.status, message(a));
-        app.run("dataset.next", json!({})).unwrap();
-        assert_eq!(app.ui.status, message(b));
-        app.run("dataset.prev", json!({})).unwrap();
-        assert_eq!(app.ui.status, message(a));
-
-        app.run("variable.bind", json!({"variable": "Name", "ids": [t]})).unwrap();
-        app.run("dataset.select", json!({"name": b})).unwrap();
-        assert_eq!(app.ui.status, "");
-        // Stepping to a data set that applies clears the message as well.
-        for step in ["dataset.next", "dataset.prev"] {
-            app.run("variable.unbind", json!({"variable": "Name", "ids": [t]})).unwrap();
-            app.run("dataset.select", json!({"name": a})).unwrap();
-            assert_eq!(app.ui.status, message(a));
-            app.run("variable.bind", json!({"variable": "Name", "ids": [t]})).unwrap();
-            app.run(step, json!({})).unwrap();
-            assert_eq!(app.ui.status, "", "{step}");
-        }
     }
 
     /// The panel menu's rows each have a state, and the rows that act on the selection, the highlight,

@@ -39,7 +39,9 @@
 //!   character that has space before it (§15.4.6.1) and soft hyphens as `T+` (§15.4.10.1), `TO`. Standard
 //!   Vertical Roman Alignment is written as `1 Tv` and `0 Tv`, and Tate-chu-yoko in horizontal
 //!   type as a Kumi block recorded for later use, `1 TY` … `0 TY` (§15.3.4); neither operator is
-//!   written for type that has neither mark. Only the
+//!   written for type that has neither mark. A paragraph's Force burasagari (binding punctuation)
+//!   and Kurikaeshi Moji Shori (the repeat character) are written as `0` to `3 Tg` (§15.3.4) where
+//!   they change, and not for a file whose type has neither. Only the
 //!   revisable form is written: readers lay the type out again (§15.1). Fonts are named by their
 //!   PostScript names in `%%DocumentFonts` and `%%IncludeFont` (§3.1) and re-encoded to
 //!   Windows-1252 (`TE`, then `%AI3_BeginEncoding: _name name`, `TZ`, §3.3), the 8-bit encoding
@@ -49,7 +51,10 @@
 //!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
 //! - Graphs (§17): a graph whose records VectorCraft's reader reads back as the same graph
 //!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
-//!   followed by `%_2 column 0 0 Go`, and `%_GS`.
+//!   followed by `%_2 column 0 0 Go`, and `%_GS`. The column and marker designs it uses are pattern
+//!   definitions in the setup (§3.4), `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury [`,
+//!   `(colors) @ (path) &` for each object, `] E`, `%AI3_EndPattern`. When the definitions would take
+//!   the file past the objects the reader reads, the graphs with designs are written as their art.
 //!
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
@@ -78,7 +83,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint, Swatch};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify,
     LeadingModel, Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
@@ -92,11 +97,12 @@ mod encoding;
 mod prolog;
 mod writer;
 
+pub(crate) use encoding::font_line;
 use encoding::{gradient_def, latin_string};
 #[cfg(test)]
 use encoding::{rotated, writable};
-pub(crate) use prolog::PROCSET;
 use prolog::{PROLOG, PS_HEADER, fonts};
+use vectorcraft_eps_read::legacy_ai::PROCSET;
 use writer::Writer;
 
 /// How deep symbols and live objects may nest in one another (deeper art is left out). Groups and
@@ -111,7 +117,7 @@ const HEX_LINE: usize = 60;
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
 pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
 pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics and mojikumi, kinsoku, burasagari and repeated-character processing settings) are left out";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics, mojikumi, kinsoku and Regular burasagari settings, and a repeated character that Kurikaeshi Moji Shori draws at the start of a threaded frame) are left out";
 pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";
@@ -139,6 +145,7 @@ const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed document
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
+const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -198,12 +205,120 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
             .is_some_and(|b| b.takes_colorize() && fits(&b.bytes) && b.coverage().is_some_and(|(_, _, c)| c.iter().all(|&v| v == 0 || v == 255)))
 }
 
+/// Can the whole selection go on the Windows clipboard as editable paths? Section 20 of
+/// [the v7 specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)
+/// calls for a complete ASCII file. Unlike Save, Copy must not
+/// rasterize, expand, or drop part of the selection to make this optional format.
+pub fn can_copy_legacy_paths(nodes: &[Node], swatches: &[Swatch]) -> bool {
+    // Match Writer::ink: only a solid spot's name is written. A process Lab
+    // colour would become RGB, and Registration would lose its all-plates meaning.
+    fn keeps_ink(paint: &Paint, swatches: &[Swatch]) -> bool {
+        let Paint::Solid { color, swatch, .. } = paint else { return false };
+        if paint.is_registration() {
+            return false;
+        }
+        if let Some(name) = swatch
+            && let Some(sw) = swatches.iter().find(|sw| sw.name == *name)
+            && sw.spot
+            && sw.paint.color().is_some()
+        {
+            return name.chars().all(|c| latin::encode(c).is_some());
+        }
+        !matches!(color, Color::Lab { .. })
+    }
+
+    // Bound the extra work before allocating the file. A simple appearance writes
+    // each anchor once. Charge for the object's header and style too.
+    const MAX_ANCHORS: usize = 1 << 19;
+    fn supported(n: &Node, depth: usize, budget: &mut usize, swatches: &[Swatch]) -> bool {
+        let Some(left) = budget.checked_sub(4 + n.appearance.items.len()) else { return false };
+        *budget = left;
+        if depth > vectorcraft_doc::MAX_DEPTH
+            || !n.visible
+            || n.opacity != 1.0
+            || n.blend != BlendMode::Normal
+            || n.extras().mask.is_some()
+            || n.extras().graph.is_some()
+            || n.extras().perspective.is_some()
+            || n.extras().mounted_stroke_path.is_some()
+            || !n.appearance.effects.is_empty()
+        {
+            return false;
+        }
+        let mut pen = None;
+        let mut fill = false;
+        for item in n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
+            if item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() || !keeps_ink(item.paint(), swatches) {
+                return false;
+            }
+            match item {
+                AppearanceItem::Fill(_) if pen.is_none() && !fill => fill = true,
+                AppearanceItem::Stroke(s) if pen.is_none() && s.width.is_finite() && s.width > 0.0 && encoding::direct_stroke(s) => pen = Some(s),
+                _ => return false,
+            }
+        }
+        let supported_geometry = match &n.kind {
+            NodeKind::Path { path, guide: false, .. } => {
+                let Some(left) = budget.checked_sub(path.anchor_count()) else { return false };
+                *budget = left;
+                !path.is_empty()
+                    && path
+                        .subpaths
+                        .iter()
+                        .all(|sp| sp.anchors.len() >= 2 && sp.anchors.iter().all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()))
+            }
+            NodeKind::Compound { children, .. } => {
+                !children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && supported(c, depth + 1, budget, swatches))
+            }
+            NodeKind::Group { children, clip: false } => {
+                !n.is_compound_shape()
+                    && !fill
+                    && pen.is_none()
+                    && !children.is_empty()
+                    && children.iter().all(|c| supported(c, depth + 1, budget, swatches))
+            }
+            _ => false,
+        };
+        // Check the whole stroke (including a compound path's members) only once
+        // its geometry has passed the budget. A plain line cannot encode a trim.
+        supported_geometry
+            && pen.is_none_or(|s| !stroke::trims_inner_lobes() || n.stroke_path().is_some_and(|path| !stroke::loses_inner_lobe(&path, s)))
+    }
+
+    let mut budget = MAX_ANCHORS;
+    // One layer encloses all the copied objects.
+    !nodes.is_empty() && nodes.iter().all(|n| supported(n, 2, &mut budget, swatches))
+}
+
+impl LegacyAiOutput {
+    /// Copy transfers paths, not their object names. A loss other than names disqualifies
+    /// the entire alternate format. Leave the other clipboard formats intact.
+    pub fn into_clipboard_paths(self) -> Option<Vec<u8>> {
+        (self.setting_notes.is_empty() && self.warnings.iter().all(|w| w == NAMES) && self.bytes.is_ascii()).then_some(self.bytes)
+    }
+}
+
 /// Write `doc`'s first artboard and every layer (all its art, on the artboard or not) as a
 /// legacy `.ai` file of version 7. Art space is y up, its origin at the artboard's left edge and
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
-    let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
+    export_within(doc, o, crate::import::MAX_EDITING_OBJECTS)
+}
+
+/// [`export_legacy_ai`] for a reader that reads at most `max_objects` objects. It counts a graph
+/// design's definition among them, and the design it makes of it. When a file with definitions would hold
+/// more, the graphs drawn with designs are written as their art, so that the definitions take no room from
+/// the art. Reading the file back tells, for files long enough to hold that many.
+fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Result<LegacyAiOutput, String> {
+    let (out, fallback) = stroke::with_lobe_fallback(|| {
+        let (out, most) = export_legacy_ai_inner(doc, o, true)?;
+        let fits = || stroke::without_lobe_fallback(|| crate::import::designs_read_within(&out.bytes, max_objects));
+        if most <= max_objects || fits() {
+            return Ok::<_, String>(out);
+        }
+        Ok(export_legacy_ai_inner(doc, o, false)?.0)
+    });
     let mut out = out?;
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
@@ -211,8 +326,10 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     Ok(out)
 }
 
-/// Write the legacy editing program and its PostScript wrapper.
-fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+/// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
+/// as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
+/// defines no design.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: bool) -> Result<(LegacyAiOutput, usize), String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -229,6 +346,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     let below = top - height;
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y1 + below]);
     let mut w = Writer::new(doc, to_art, o);
+    w.designs_live = designs_live;
     let mut layers = 0usize;
     for layer in &doc.layers {
         if w.layer(layer) {
@@ -301,12 +419,22 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
             gradient_def(&mut s, &w, name, g);
         }
     }
+    for text in w.design_definitions.values() {
+        s.push_str(text);
+    }
     s.push_str("%%EndSetup\n");
     s.push_str(&w.body);
     // The page trailer as the specification's script has it (§3); the document trailer takes the
     // prolog's dictionary off the dictionary stack (its procedure set termination, §3).
     s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\nend\n%%EOF\n");
-    Ok(LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes })
+    // Every object takes a line or more of the body besides comments and image data (`%`), and the reader
+    // may count a fill it takes apart from its lines again with its points. An object of a definition,
+    // counted twice, takes many bytes.
+    let most = match w.design_definitions.values().map(String::len).sum::<usize>() {
+        0 => 0,
+        definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
+    };
+    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
 }
 
 #[cfg(test)]

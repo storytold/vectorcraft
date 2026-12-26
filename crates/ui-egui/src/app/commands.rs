@@ -27,8 +27,9 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
-/// the commands that embed linked images and replace embedded ones. Link updates list image warnings, and paste
+/// template, library item and Revert replies list import and color-policy warnings, and so do the replies of
+/// the commands that embed linked images and replace embedded ones. Choosing or stepping to a data set and relinking
+/// list the image files whose embedded CMYK profile can't be used. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
 /// any omitted draft.
@@ -37,13 +38,18 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     if matches!(
         id,
         "cut.export"
+            | "dataset.next"
+            | "dataset.prev"
+            | "dataset.select"
             | "document.open"
             | "document.save"
             | "file.newFromTemplate"
             | "file.newProfiles.applyDefaults"
             | "file.revert"
             | "library.editGraphic"
+            | "library.editText"
             | "links.embed"
+            | "links.relink"
             | "links.replaceEmbedded"
             | "links.update"
             | "prefs.import"
@@ -57,8 +63,8 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     (!warnings.is_empty()).then_some(warnings)
 }
 
-/// The warning that asks for a new selection after a font refresh ended the Type edit.
-const FONT_RESELECTION: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+/// The warning that asks for a new selection after a layout refresh ended the Type edit.
+const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
@@ -117,8 +123,12 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
     for id in [
         "cut.export",
+        "dataset.next",
+        "dataset.prev",
+        "dataset.select",
         "file.newProfiles.applyDefaults",
         "links.embed",
+        "links.relink",
         "links.replaceEmbedded",
         "links.update",
         "edit.paste",
@@ -174,7 +184,7 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
 fn a_batch_status_keeps_a_later_font_reselection_warning() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "text.rescanFonts"},
@@ -214,7 +224,7 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
 fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "object.expand"},
@@ -428,7 +438,19 @@ impl VectorcraftApp {
         self.run_command(id, params, true)
     }
 
+    /// Before command `id` writes the document out, or opens the dialog that does: type laid out
+    /// while the installed fonts were still being read is laid out in them. Lookups wait for them
+    /// until the guard is dropped.
+    pub(crate) fn finish_fonts_for(&mut self, id: &str) -> Result<Option<vectorcraft_text::FontWaitGuard>, String> {
+        if !vectorcraft_engine::writes_artwork(id) {
+            return Ok(None);
+        }
+        self.session.finish_fonts().map_err(|e| e.to_string())?;
+        Ok(Some(vectorcraft_text::FontWait::current().waiting().enter()))
+    }
+
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        let _fonts = self.finish_fonts_for(id)?;
         if self.font_preview_owner.is_some() {
             if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
                 panels::character::check_panel_preview_text_range(self)?;

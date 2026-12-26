@@ -50,7 +50,7 @@ pub(crate) const MAX_OVERLAP_TESTS: usize = 1 << 22;
 const SEAM_WIDTH: f64 = 0.75;
 
 /// About the bytes one copy of `paint` takes, with the strings it owns (swatch and pattern names).
-fn paint_bytes(paint: &Paint) -> usize {
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
     use std::mem::size_of;
     use vectorcraft_doc::color::{FreeformPoint, GradientStop};
     let own = size_of::<Paint>();
@@ -833,11 +833,10 @@ fn shading_paint(g: vectorcraft_three_d::ShadeGradient, color: impl Fn(f64) -> C
     Paint::Gradient(Box::new(paint))
 }
 
+/// `item`'s paint, its opacity and the blend it knocks out with: a revolved surface does not
+/// overprint.
 fn paint_of(item: &AppearanceItem) -> (Paint, f32, vectorcraft_doc::color::BlendMode) {
-    match item {
-        AppearanceItem::Fill(f) => (f.paint.clone(), f.opacity, f.blend),
-        AppearanceItem::Stroke(s) => (s.paint.clone(), s.opacity, s.blend),
-    }
+    (item.paint().clone(), item.opacity(), item.knockout_blend())
 }
 
 /// Evaluated art keeps the source's identity and transparency. Each item's opacity belongs
@@ -961,11 +960,12 @@ fn surface_meshes(
     let (paint, opacity, blend) = paint_of(item);
     let meshes = surface_meshes_of(path, shape.rule, b, fx, options, (&paint, opacity, member), art)?;
     let shown = surface.is_none() && !bare;
+    let traced = if shown { crate::MeshPaint::outline_art(item, shape) } else { None };
     Ok(meshes
         .into_iter()
         .map(|m| {
             let art = || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options);
-            let paint = if shown { crate::MeshPaint::of(item, path.bounds(), shape.in_one_color(), opacity * member, art) } else { None };
+            let paint = if shown { crate::MeshPaint::of(item, shape, traced.as_ref(), opacity * member, art) } else { None };
             let averaged = shown && paint.is_none() && crate::solids::is_picture(item.paint());
             crate::SolidMesh { paint, averaged, material, surface: surface.clone(), projection, blend, ..m }
         })
@@ -1397,10 +1397,11 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
                 }
                 None => lighting,
             };
-            if matches!(to.build, Build::Draw | Build::Draft) {
-                return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
+            match to.build {
+                Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
-            image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
         })
     } else {
         Err("Revolve requires a shape with at least two anchors".into())
@@ -1463,8 +1464,8 @@ fn members_image(
     crate::solids::rendered::reported(result, warning)
 }
 
-/// The rendered image of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its rectangle
-/// without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
+/// The rendered art of `meshes` lit by `lighting` for `to`: for [`Build::Bounds`] its images as
+/// rectangles without pixels, for [`Build::Check`] only the check of its limits. Every build uses `to.apart`
 /// to choose whether an item effect's shadow plane is separate.
 fn image_for(
     to: ImageFor,
@@ -1473,7 +1474,7 @@ fn image_for(
     settings: crate::solids::wireframe::RenderSettings,
 ) -> Result<Option<Arc<Node>>, String> {
     if to.build == Build::Bounds {
-        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart)
+        crate::solids::rendered::bounds_art(to.doc, to.id, lighting, meshes, settings, to.apart).map(Some)
     } else {
         crate::solids::rendered::art(to.doc, to.id, lighting, meshes, settings, to.apart, to.build == Build::Check)
     }

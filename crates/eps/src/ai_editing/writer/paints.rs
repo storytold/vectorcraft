@@ -22,8 +22,7 @@ use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_SHAPES: &str = "gradients without stops or with more than 256, gradients whose ramp has no length and radial gradients flattened to a line are written as their average color in the editing data for other apps";
-pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str =
-    "the placement of pattern swatches that move, turn or scale their pattern is left out of the editing data for other apps";
+pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str = "the placement of pattern swatches that flatten their pattern to a line or a point, or whose numbers are too large or too small, is left out of the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_DITHER: &str = "gradients that dither are written without dither's noise in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_PERCEPTUAL: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_HUE: &str = "gradients mixed around the hue wheel are written in process colors, with the colors between their stops as stops of their own (at most 256), in the editing data for other apps";
@@ -49,7 +48,7 @@ pub(in crate::ai_editing) const MAX_NAME: usize = 31;
 
 /// A pattern definition written: the document's name for it, the name it is written under
 /// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), how high its box is
-/// and whether the art uses it.
+/// as written and whether the art uses it.
 pub(super) struct PatternOut {
     name: String,
     written: String,
@@ -232,7 +231,7 @@ impl PatternDefs {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 
-    /// How high the box of pattern `name`'s definition is.
+    /// How high the box of pattern `name`'s definition is, as written.
     fn height(&self, name: &str) -> Option<f64> {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.height)
     }
@@ -283,6 +282,18 @@ pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
 /// through its square's corners, [`DIAMOND`])?
 fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
+}
+
+/// The size in points under which the 4 decimals a gradient's place is written with (`Xm`, or a
+/// radial one's `Bm`, which the reader takes over `Bg`'s numbers; [`Writer::instance`]) can lose it.
+const SMALLEST_PLACE: f64 = 1e-3;
+
+/// Is gradient `g`, placed on `bounds`, long enough, and one written as a radial gradient also wide
+/// enough across its vector, for the reader to place it as it is written?
+pub(super) fn keeps_its_place(g: &GradientPaint, bounds: Rect) -> bool {
+    let geom = g.resolve(bounds);
+    let length = geom.length();
+    length >= SMALLEST_PLACE && (!written_radial(g.gradient.kind) || length * geom.aspect >= SMALLEST_PLACE)
 }
 
 /// The first name of `Gradient`, `Gradient 2`, `Gradient 3`, … numbered `next` or higher for
@@ -646,7 +657,8 @@ impl Writer<'_> {
         s.push_str("BD\n%AI5_EndGradient\n");
     }
 
-    /// A stop's color and its style: gray `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB)
+    /// A stop's color, in the document's color model ([`ai_ops::in_mode`]), and its style: gray
+    /// `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB) in an RGB document
     /// `c m y k r g b 2` with its CMYK equivalent; a spot color its full color's CMYK equivalent,
     /// then its RGB values when it isn't CMYK, its name and how much lighter than the full color,
     /// then `3` (CMYK), or `1 4` (RGB, and Lab as RGB). RGB values are in the working RGB space: an
@@ -679,7 +691,7 @@ impl Writer<'_> {
                 self.warn(STOP_LINKS);
             }
         }
-        match stop.color {
+        match ai_ops::in_mode(stop.color, doc.color_mode) {
             Color::Gray { k } => {
                 ps::push_num(s, f64::from(1.0 - unit(k)));
                 s.push_str(" 0 ");
@@ -856,7 +868,11 @@ impl Writer<'_> {
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
-        let written = written_name(name, |w| patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some());
+        // A graph design's definition is a pattern's too.
+        let design = |w: &str| doc.graph_designs.iter().any(|d| d.name == w);
+        let written = written_name(name, |w| {
+            patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some() || design(w)
+        });
         let quoted = ps::bytes(written.as_bytes());
         let mut text = format!("%AI3_BeginPattern: {quoted}\n{quoted} ");
         ps::push_nums(&mut text, &[tile.x0, tile.y0, tile.x1, tile.y1]);
@@ -864,7 +880,9 @@ impl Writer<'_> {
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        self.patterns.push(PatternOut { name: name.to_string(), written, text, height: cell.height(), used });
+        // As high as the reader finds the box from its written sides, so that both place it alike.
+        let height = ps::written(tile.y1) - ps::written(tile.y0);
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, height, used });
         true
     }
 
@@ -878,11 +896,10 @@ impl Writer<'_> {
             self.warn(super::PATTERNS);
             return self.plain_color(Color::gray(0.5), stroke);
         };
-        let m = self.to_art * xf * Affine::translate((0.0, h)) * Affine::FLIP_Y;
-        let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        let m = self.to_art * xf * tile_flip(h);
         // Keep a definition's reference readable after serialization; a singular or rounded-flat
         // paint must not make the reader discard the entire symbol that contains it.
-        if !written.as_coeffs().iter().all(|v| v.is_finite()) || !written.determinant().is_finite() || written.determinant().abs() < 1e-12 {
+        if !written_places(m) {
             self.warn(super::PATTERN_PLACEMENT);
             return self.plain_color(Color::gray(0.5), stroke);
         }
@@ -896,7 +913,7 @@ impl Writer<'_> {
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
     /// each), those only the palette uses between `%AI5_Begin_NonPrinting`, `Np` and
     /// `%AI5_End_NonPrinting--`, then the patterns in the same way (a pattern after those its art
-    /// uses).
+    /// uses). The graph designs graphs use come after the patterns the art uses.
     pub(in crate::ai_editing) fn definitions(&mut self, s: &mut String) {
         let defs = std::mem::take(&mut self.gradients);
         let (used, unused): (Vec<&GradientDef>, Vec<&GradientDef>) = defs.list.iter().partition(|d| d.used);
@@ -915,6 +932,9 @@ impl Writer<'_> {
         for p in self.patterns.list.iter().filter(|p| p.used) {
             s.push_str(&p.text);
         }
+        for text in self.design_definitions.values() {
+            s.push_str(text);
+        }
         if self.patterns.list.iter().any(|p| !p.used) {
             s.push_str("%AI5_Begin_NonPrinting\nNp\n");
             for p in self.patterns.list.iter().filter(|p| !p.used) {
@@ -926,12 +946,14 @@ impl Writer<'_> {
 
     /// A gradient swatch's or pattern swatch's paint in the palette: `Bb`, a radial gradient's
     /// `0 0 0 0 Bh`, `2 (name) 0 0 0 1 1 0 0 1 0 0 1 Bg`, `0 BB`; a pattern's
-    /// `(name) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p`. False for other paint, and for paint that can't
-    /// be written.
+    /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`, the matrix being the swatch's own placement of the
+    /// pattern in the pattern's space (y up, the tile's lower left corner its origin), the identity
+    /// for a swatch that doesn't move, turn or scale it. False for other paint, and for paint that
+    /// can't be written.
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
-        // A swatch has no placement: one that repeats or reflects holds its stops repeated along
-        // its vector, and one mixed by the Perceptual method or around the hue wheel the stops on
-        // its curve.
+        // A gradient swatch has no placement: one that repeats or reflects holds its stops repeated
+        // along its vector, and one mixed by the Perceptual method or around the hue wheel the stops
+        // on its curve.
         let stops = match &sw.paint {
             Paint::Gradient(g) => Some(curve_as_stops(&g.gradient)),
             _ => None,
@@ -955,16 +977,33 @@ impl Writer<'_> {
                 true
             }
             Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
-                if *xf != Affine::IDENTITY {
+                let flip = tile_flip(self.patterns.height(pattern).unwrap_or_default());
+                let mut placed = flip * *xf * flip;
+                if !written_places(placed) {
                     self.warn(SWATCH_PLACEMENT);
+                    placed = Affine::IDENTITY;
                 }
                 let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
-                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
+                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 {} p", super::images::matrix(placed));
                 true
             }
             _ => false,
         }
     }
+}
+
+/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
+/// space with y down from the tile's upper left corner, and back: it is its own inverse.
+fn tile_flip(height: f64) -> Affine {
+    Affine::translate((0.0, height)) * Affine::FLIP_Y
+}
+
+/// Does a pattern placed by `m` still place once `m` is written ([`super::images::matrix`]), as the
+/// reader takes it: are its numbers finite and can it be inverted?
+fn written_places(m: Affine) -> bool {
+    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+    let det = written.determinant();
+    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// Where `Bg` places a gradient: its `x y angle length` operands, its matrix, and a radial

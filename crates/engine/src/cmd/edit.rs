@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New…",
             ["File"],
             None,
-            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches, stores applied colors as CMYK, and has a shipped Default Graphic Style with a CMYK white fill and a 1 pt process black stroke), canvas?: \"standard\"|\"infinite\" (default: the preset's canvas, or standard without a preset; any other value is an error; an infinite canvas holds art up to 1,000,000,000 pt from the origin instead of 4,000,000 pt and zooms from 0.0001% to 10,000,000% instead of 3.13% to 64,000%; it keeps its artboards, whose sizes have the same limits; files of version 6 and later hold it; document.setup changes it later), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; new art starts with the new document's Default Graphic Style, as after paint.default, whatever fill, stroke, style, effects or transparency were set before; the size is remembered in file.newPresets' Recent",
+            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches, stores applied colors as CMYK, and has a shipped Default Graphic Style with a CMYK white fill and a 1 pt process black stroke), canvas?: \"standard\"|\"infinite\" (default: the preset's canvas, or standard without a preset; any other value is an error; an infinite canvas holds art up to 1,000,000,000 pt from the origin instead of 4,000,000 pt and zooms from 0.0001% to 10,000,000% instead of 3.13% to 64,000%; it keeps its artboards, whose sizes have the same limits; files of version 6 and later hold it; document.setup changes it later), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults; inks of a file its art links to that are converted to RGB, such as those of a CMYK image with transparency, go through the CMYK profile that file embeds when it is usable, else through the new document's CMYK space, with the black point compensation of Color Settings both times (the profile of a JPEG 2000 file is used without it)), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; new art starts with the new document's Default Graphic Style, as after paint.default, whatever fill, stroke, style, effects or transparency were set before; the size is remembered in file.newPresets' Recent",
             always,
             super::newdoc::file_new
         ),
@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drop Artwork",
             [],
             None,
-            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
+            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
             has_doc,
             drop_selection
         ),
@@ -979,6 +979,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.new_art_weight = e.new_art_weight;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
@@ -1008,6 +1009,8 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
+    } else if let Some((before, after)) = e.new_art_weight {
+        s.give_weight_back(before, after);
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
@@ -1061,6 +1064,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.new_art_weight = e.new_art_weight;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
@@ -1088,6 +1092,8 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;
+    } else if let Some((before, after)) = e.new_art_weight {
+        crate::history::turn_new_art_weight(&mut s.paint, before, after);
     }
     s.settle_new_art_patterns(true);
     if let Some(marks) = restored {
@@ -1471,7 +1477,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     // bounds can straddle an artboard even when all of its members are on the pasteboard.
     if !clip.nodes.is_empty() {
         clip.source_artboard = clip.source_artboard.filter(|_| {
-            let symbols = st.doc.symbol_boxes();
+            let copied = (!st.doc.unresolved_fonts.is_empty()).then(|| clip.measuring_document());
+            let symbols = copied.as_ref().unwrap_or(&st.doc).symbol_boxes();
             clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, &st.doc, &symbols))
         });
     }
@@ -1798,7 +1805,9 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     // the policies say.
     let st = s.doc()?;
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, clip.source_doc == Some(st.uid));
-    let mut r = paste_clip(s, &json!({"center": [center.x, center.y]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
+    // The art moves as the pointer did, also when the document's fonts, symbols or designs give it
+    // another size.
+    let mut r = paste_clip(s, &json!({"dx": at[0] - grab[0], "dy": at[1] - grab[1]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
     }
@@ -1806,7 +1815,8 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The objects `ids` of the open document `sourceDocument` that `edit.dropSelection` drops, copied
-/// as a clipboard is (errors name command `cmd`).
+/// as a clipboard is, each once and stacked as in that document, whatever order `ids` has (errors
+/// name command `cmd`).
 pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> {
     let uid = u64_req(p, "sourceDocument", cmd)?;
     let source = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| bad(cmd, "that document is no longer open"))?;
@@ -1824,7 +1834,7 @@ pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> 
     if let Some(id) = ids.iter().find(|id| !paths.contains_key(id)) {
         return Err(EngineError::NoNode(*id));
     }
-    Ok(Clipboard::copy(source, &roots_of(&source.doc, ids), false))
+    Ok(Clipboard::copy(source, &roots_in_paint_order(&source.doc, &ids), false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1899,7 +1909,8 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     r
 }
 
-fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
+/// Adds what [`super::colormgmt::paste_profiles`] reported to a paste's `reply`.
+pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
     if report.iter().any(|line| line["blackPointCompensationSkipped"] == true) {
         reply["warning"] = json!(super::colormgmt::CMYK_BPC_WARNING);
     }
@@ -2069,14 +2080,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         None
     };
-    let placements: Vec<Affine> = match (mode, boards) {
+    // The point the objects are centered on, once the import below shows the bounds they have here.
+    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
-        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match point_param(p, "center") {
-            Some(c) => {
-                // A graphic is centered by the art that shows, which its size and thumbnail measure.
-                let shown = if mode == PasteMode::Library { clip.shown_bounds() } else { None };
-                shown.or_else(|| clip.bounds()).map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center()))
-            }
+        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {
+            Some(_) => Affine::IDENTITY,
             None => Affine::translate((number_or(p, "dx", off, mode.label())?, number_or(p, "dy", off, mode.label())?)),
         }],
         (PasteMode::AllArtboards, None) => {
@@ -2089,7 +2098,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     };
     // Guides alone don't follow a plain paste's offset or the view centre: they stay where they
     // were. With objects they move as the objects do.
-    let guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
+    let mut guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
         placements.clone()
     } else {
         vec![Affine::IDENTITY]
@@ -2101,6 +2110,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Pasted type is measured in the document's composite fonts, those that came with it
         // included, which are registered once the paste is done.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        // A graphic is centered by the art that shows, which its size and thumbnail measure.
+        if let Some(c) = center
+            && let Some(b) = clip.pasted_bounds(d, &mut imported, mode == PasteMode::Library)
+        {
+            placements = vec![Affine::translate(c - b.center())];
+            guide_placements.clone_from(&placements);
+        }
         // Draw Inside: the clip group of the object drawn into, made on the first paste.
         let into = inside.map(|t| super::create::draw_inside_group(d, t)).transpose()?;
         let made_boards: Vec<(u32, usize)> = boards

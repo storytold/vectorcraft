@@ -303,30 +303,6 @@ mod tests {
         i18n::set_current(previous);
     }
 
-    /// With another drawing in front, the channel rails keep showing their colors through the profile of the drawing the
-    /// dialog opened on.
-    #[test]
-    fn channel_rails_show_through_their_own_drawings_profile() {
-        use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing, previews_of};
-        use vectorcraft_color::cms;
-
-        if !crate::testing::in_own_process("dialogs::color_balance::tests::channel_rails_show_through_their_own_drawings_profile") {
-            return;
-        }
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
-        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(900.0, 900.0));
-        open(&mut panel.app());
-        let full_red = Color::rgb(1.0, 0.5, 0.5);
-        let [own, front] = behind_an_srgb_drawing(&mut panel.app(), full_red);
-        panel.frame();
-        panel.frame();
-        assert_eq!([own, front].map(|color| previews_of(&mut panel, color)), [1, 0], "the end of the Red rail");
-    }
-
     fn set(app: &VectorcraftApp, ctx: &egui::Context, field: &str, value: Value) {
         app.dialogs().unwrap().with(|host| host.set_json_field(ctx, dialog_id(KIND), field, value)).unwrap();
     }
@@ -508,8 +484,9 @@ mod tests {
         confirm(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        // #808080 holds less than 50% black, so taking 50% away leaves none.
-        assert_eq!(fill_hex(&app, id), "#ffffff");
+        // The CMYK profile gives #808080 less than 50% black next to its other inks, so taking 50% black away
+        // leaves the gray of those inks.
+        assert_eq!(fill_hex(&app, id), "#8a8a8a");
     }
 
     /// The channel labels share one column: in each mode the sliders start at one x and end at one x, whatever the

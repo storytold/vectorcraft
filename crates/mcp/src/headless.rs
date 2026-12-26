@@ -358,11 +358,13 @@ impl Headless {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key with these modifiers also take it before
-        // commands.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before commands. A tool
+        // claims `[` and `]` without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in
+        // the desktop app.
+        let bracket_chord = matches!(tk, Some(ToolKey::BracketLeft | ToolKey::BracketRight)) && (mods.cmd || mods.ctrl || mods.alt);
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || self.session.tool_claims_key_with(k, mods, self.view)
+                || !bracket_chord && self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
@@ -383,7 +385,7 @@ impl Headless {
             let r = self.exec("edit.clear", &json!({}))?;
             return Ok(json!({"handledBy": "command", "command": "edit.clear", "result": r}));
         }
-        if let Some(k) = tk {
+        if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut out)?;
@@ -472,7 +474,7 @@ impl Headless {
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
     /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
-    /// is saved to the library without a path.
+    /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
         let st = self.session.active().ok_or("no document")?;
         let needs_path = s(p, "path").is_none() && st.path.is_none();

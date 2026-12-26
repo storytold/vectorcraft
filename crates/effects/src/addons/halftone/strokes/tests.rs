@@ -172,6 +172,48 @@ fn dots_reaching_past_earlier_art_put_a_nearby_white_stroke_above_them() {
     assert_eq!((out.below.len(), out.above.len()), (0, 1));
 }
 
+/// Inverted dots fill the strokes that their outline holds, so an earlier white stroke that only meets
+/// one of those goes above them. The stroke of a square with a fill is not in the outline, also when
+/// the fill has an effect.
+#[test]
+fn only_strokes_in_the_outline_of_inverted_dots_put_a_white_stroke_above_them() {
+    let wide = |width: f64| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(BLACK), width));
+    let mut hidden = crate::new_effect("path.offsetPath", &json!({"offset": 5.0})).unwrap();
+    hidden.visible = false;
+    let mut with_effect = FillLayer::new(Paint::solid(BLACK));
+    with_effect.effects.push(hidden);
+    let with_effect = AppearanceItem::Fill(with_effect);
+    // These strokes reach the white one, and the paths do not.
+    let square = |items| leaf(6, 50.0, items);
+    let line = |items| {
+        let path = shapes::line(Point::new(0.0, 60.0), Point::new(20.0, 60.0));
+        Node::path(NodeId(6), path, Appearance { items, ..Default::default() })
+    };
+    let rules = Rules { fills_clips: true, ..RULES };
+    for (what, over, kept) in [
+        ("a filled square", square(vec![fill(BLACK), wide(62.0)]), (1, 0)),
+        ("a square whose fill has an effect", square(vec![with_effect, wide(62.0)]), (1, 0)),
+        ("a square without a fill", square(vec![wide(62.0)]), (0, 1)),
+        ("a line without a fill", line(vec![wide(82.0)]), (0, 1)),
+        ("a line with a fill", line(vec![fill(BLACK), wide(82.0)]), (0, 1)),
+    ] {
+        let out = without_white_strokes(&Document::new(100.0, 100.0), vec![leaf(5, 0.0, vec![stroke(WHITE)]), over], &rules);
+        assert_eq!((out.below.len(), out.above.len()), kept, "{what}");
+    }
+    // An open curve has a fill until its document leaves open paths without one. The stroke stops square
+    // at the ends of the curve, so it reaches the white one from the middle, at a height of 75.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 60.0));
+    curve.curve_to((0.0, 80.0), (20.0, 80.0), (20.0, 60.0));
+    let curve = Node::path(NodeId(6), PathData::from_bezpath(&curve), Appearance { items: vec![fill(BLACK), wide(120.0)], ..Default::default() });
+    for (unfilled, kept) in [(false, (1, 0)), (true, (0, 1))] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.dont_fill_open_paths = unfilled;
+        let out = without_white_strokes(&doc, vec![leaf(5, 0.0, vec![stroke(WHITE)]), curve.clone()], &rules);
+        assert_eq!((out.below.len(), out.above.len()), kept, "open paths without a fill: {unfilled}");
+    }
+}
+
 #[test]
 fn white_is_white_in_every_color_mode() {
     for white in [WHITE, Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::gray(0.0), Color::lab(100.0, 0.0, 0.0)] {

@@ -20,12 +20,17 @@
 //!   above is the one that takes the same columns of the grid, which §17.4.84 requires of a set. In an
 //!   `a:tbl`, whose cells in a set all say so with `hMerge` or `vMerge`, it is the one above the first
 //!   column.
-//! - A deleted cell takes its columns, but starts no set, and a deleted row is no row.
+//! - A deleted cell (`w:cellDel`) takes its columns, but is no cell of its row and starts no set: the cell
+//!   after it starts the rest of a set merged across. The first cell of a set merged across that the set
+//!   above covers, with the columns of all its cells, stays in it when it is deleted, so that the set goes
+//!   on below. A deleted row, or one whose cells are all deleted, is no row: the cells above and below it
+//!   are next to each other. These are VectorCraft's own rules.
 //!
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.verticalmerge>
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.horizontalmerge>
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridspan>
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridbefore>
+//! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.celldeletion>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/70e3977f-3686-456a-896f-b98b9a3be08e>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/11bf5b1c-943f-421d-bbf3-39088cd1b8dd>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/1af35534-516e-4b58-986e-f2084bd6d56f>
@@ -34,16 +39,32 @@ use super::pictures::number;
 use super::shape_text::is_on;
 use super::{El, attr, child, items, local};
 
-/// The rows of a table, each the places of its cells.
-pub(super) type Rows<'a> = Vec<Vec<Place<'a>>>;
+/// The rows of a table, each what it has, in the document's order.
+pub(super) type Rows<'a> = Vec<Vec<Content<'a>>>;
 
-/// A place in a row, which has one cell's text.
-pub(super) struct Place<'a> {
-    /// The cell. None: it is covered by the one above it.
-    pub(super) cell: Option<&'a El>,
-    /// The covered cells here, in their order: the one that isn't in `cell`, and the ones merged across
-    /// into it.
-    pub(super) covered: Vec<&'a El>,
+/// What a row of a table has.
+#[derive(Clone, Copy)]
+pub(super) enum Content<'a> {
+    /// A cell with its contents.
+    Placed(&'a El),
+    /// A blank cell: it is covered by the one above it.
+    Covered(&'a El),
+    /// No cell of its own: it continues the one to its left.
+    Across(&'a El),
+    /// No cell: a deleted cell or a deleted row.
+    Deleted(&'a El),
+}
+
+impl<'a> Content<'a> {
+    /// Does its row have a cell here?
+    pub(super) fn is_cell(self) -> bool {
+        matches!(self, Self::Placed(_) | Self::Covered(_))
+    }
+
+    /// The cell whose contents are placed.
+    pub(super) fn placed(self) -> Option<&'a El> {
+        if let Self::Placed(cell) = self { Some(cell) } else { None }
+    }
 }
 
 /// A cell's place in a set of cells merged in one direction.
@@ -65,8 +86,6 @@ struct Cell<'a> {
     down: Merge,
     /// It is left out, and only takes its columns.
     deleted: bool,
-    /// The cells merged across into it, without the deleted ones.
-    rest: Vec<&'a El>,
 }
 
 /// The first column of a cell and the one after its last.
@@ -84,49 +103,64 @@ struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    /// Adds a row of `cells` that starts after `skipped` columns, unless it has none that are placed.
+    /// Adds a row of `cells` that starts after `skipped` columns. One of deleted cells only is no row for the
+    /// cells below it.
     fn row(&mut self, skipped: u32, cells: impl Iterator<Item = Cell<'a>>) {
-        // Each set of cells merged across the row as its first cell, with the columns of all of them.
-        let mut merged: Vec<(Cell<'a>, Columns)> = vec![];
+        // The cells, each with its columns and where a set merged across the row that starts with it ends.
         let mut column = u64::from(skipped);
-        let mut in_set = false;
-        for cell in cells {
-            let start = column;
-            column = start.saturating_add(u64::from(cell.columns.max(1)));
-            if in_set
-                && cell.across == Merge::Next
-                && let Some((first, (_, end))) = merged.last_mut()
-            {
-                *end = column;
-                first.rest.extend((!cell.deleted).then_some(cell.el));
-                continue;
-            }
-            in_set = cell.across != Merge::No && !cell.deleted;
-            merged.push((cell, (start, column)));
+        let mut cells: Vec<(Cell<'a>, Columns, u64)> = cells
+            .map(|cell| {
+                let start = column;
+                column = start.saturating_add(u64::from(cell.columns.max(1)));
+                (cell, (start, column), column)
+            })
+            .collect();
+        let mut next = None;
+        for (cell, _, end) in cells.iter_mut().rev() {
+            *end = next.filter(|_| cell.across != Merge::No).unwrap_or(*end);
+            next = (cell.across == Merge::Next).then_some(*end);
         }
         let mut above = self.sets.iter().peekable();
-        let (mut row, mut sets) = (vec![], vec![]);
-        for (cell, columns) in merged {
+        let mut covers = |down: Merge, columns: Columns| {
             while above.next_if(|set| set.1 <= columns.0).is_some() {}
-            let continues = |set: &Columns| *set == columns || (self.within && set.0 <= columns.0);
-            let covered = cell.down == Merge::Next && above.peek().is_some_and(|set| continues(set));
+            down == Merge::Next && above.peek().is_some_and(|set| **set == columns || (self.within && set.0 <= columns.0))
+        };
+        let (mut row, mut sets) = (vec![], vec![]);
+        // Whether the cell before is in a set merged across, and whether that set has its place in `row`.
+        let (mut in_set, mut placed) = (false, false);
+        for (cell, own, end) in cells {
+            if in_set && cell.across == Merge::Next {
+                row.push(match (cell.deleted, placed) {
+                    (true, _) => Content::Deleted(cell.el),
+                    (false, true) => Content::Across(cell.el),
+                    // The cells before it in a set that the one above covers are deleted.
+                    (false, false) => Content::Covered(cell.el),
+                });
+                placed |= !cell.deleted;
+                continue;
+            }
+            let set = (own.0, end);
+            let alone = cell.deleted && !covers(cell.down, set);
+            let columns = if alone { own } else { set };
+            let covered = covers(cell.down, columns);
             if covered || (cell.down != Merge::No && !cell.deleted) {
                 sets.push(columns);
             }
-            if !cell.deleted {
-                let own = covered.then_some(cell.el);
-                row.push(Place { cell: (!covered).then_some(cell.el), covered: own.into_iter().chain(cell.rest).collect() });
-            }
+            row.push(match (cell.deleted, covered) {
+                (true, _) => Content::Deleted(cell.el),
+                (false, true) => Content::Covered(cell.el),
+                (false, false) => Content::Placed(cell.el),
+            });
+            (in_set, placed) = (cell.across != Merge::No && !alone, !cell.deleted);
         }
-        if !row.is_empty() {
-            self.rows.push(row);
+        if row.iter().any(|content| content.is_cell()) {
             self.sets = sets;
         }
+        self.rows.push(row);
     }
 }
 
-/// The rows of the table `tbl` (`w:tbl`) that have cells, without the rows and cells deleted with Track
-/// Changes.
+/// The rows of the table `tbl` (`w:tbl`). Those deleted with Track Changes have no cells.
 pub(super) fn word_rows(tbl: &El, depth: usize) -> Rows<'_> {
     // A row that skips more columns than the grid has skips none (§17.4.15).
     let grid = child(tbl, "tblGrid").map(|n| n.elements().filter(|c| local(c) == Some("gridCol")).count()).filter(|&n| n > 0);
@@ -135,6 +169,7 @@ pub(super) fn word_rows(tbl: &El, depth: usize) -> Rows<'_> {
     for row in items(tbl, "tr", depth) {
         let props = child(row, "trPr");
         if props.is_some_and(|p| child(p, "del").is_some()) {
+            table.rows.push(vec![Content::Deleted(row)]);
             continue;
         }
         let skipped = props
@@ -155,7 +190,6 @@ pub(super) fn word_rows(tbl: &El, depth: usize) -> Rows<'_> {
                 across: merge("hMerge"),
                 down: merge("vMerge"),
                 deleted: prop("cellDel").is_some(),
-                rest: vec![],
             }
         });
         table.row(skipped, cells);
@@ -163,7 +197,7 @@ pub(super) fn word_rows(tbl: &El, depth: usize) -> Rows<'_> {
     table.rows
 }
 
-/// The rows of the table `tbl` (`a:tbl`) that have cells.
+/// The rows of the table `tbl` (`a:tbl`).
 pub(super) fn shape_rows(tbl: &El) -> Rows<'_> {
     let mut table = Table { within: true, ..Table::default() };
     for row in tbl.elements().filter(|n| n.name == "a:tr") {
@@ -177,7 +211,7 @@ pub(super) fn shape_rows(tbl: &El) -> Rows<'_> {
             let down = merge(spans("rowSpan"), "vMerge");
             // A covered cell may leave out how many columns the set above it has.
             let across = merge(spans("gridSpan") || down == Merge::Next, "hMerge");
-            Cell { el, columns: 1, across, down, deleted: false, rest: vec![] }
+            Cell { el, columns: 1, across, down, deleted: false }
         });
         table.row(0, cells);
     }

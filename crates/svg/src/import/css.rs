@@ -102,6 +102,7 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         ("font-variant", or(f.font_variant)),
         ("font-weight", or(f.font_weight)),
         ("font-stretch", or(f.font_stretch)),
+        ("font-kerning", "auto".to_string()),
         ("font-size", f.font_size.to_string()),
         ("font-family", f.font_family.to_string()),
     ]
@@ -563,7 +564,8 @@ impl Size {
     }
 }
 
-/// The cascade over one parsed document.
+/// The cascade over one parsed document. The default has no rules.
+#[derive(Default)]
 pub(super) struct Styles {
     rules: Vec<Rule>,
     /// The [`Size`] of each of `rules`.

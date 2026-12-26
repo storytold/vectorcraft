@@ -49,7 +49,7 @@ use super::Live;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
 use crate::font_menu;
-use crate::panels::{pstate, set_pstate};
+use crate::panels::{option_rows, pstate, set_pstate};
 
 /// The stored character style: the selected range's (or the caret's) while the Type
 /// tool edits text, else the first selected text object's first run (including groups). With it, the paragraph
@@ -1181,7 +1181,7 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         Ok(())
     } else {
         let (_, warning) = app.session.poll_fonts_with_warning();
-        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+        Err(warning.unwrap_or(vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING))
     }
 }
 
@@ -1332,7 +1332,7 @@ pub(crate) fn end_typing(app: &mut VectorcraftApp) {
 }
 
 /// [`end_typing`] that also returns the error when the typing can't be kept.
-fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
+pub(crate) fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true) {
         if let Err(e) = app.keep_typing() {
             app.status(e.clone());
@@ -1367,6 +1367,7 @@ pub(crate) fn check_panel_preview_text_range(app: &mut VectorcraftApp) -> Result
 /// [`text_copy`], with a Cut's delete: the clipboard takes the text only once the delete succeeds. Returns the message
 /// the status bar shows when the edit is refused.
 pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bool, String> {
+    app.session.text_used();
     // Validate deferred typing before settling: other commands cancel a failed preview, but
     // Copy and Cut must leave it pending rather than read stale text or formatting.
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
@@ -1473,16 +1474,25 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
         // A clipboard may give line breaks back as CR LF.
         if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
-            app.session.set_tool_option("copy", &json!(*f));
+            let mut copy = json!(*f);
+            // The document gets the resources of the copied characters with them.
+            if app.session.active().is_some_and(|st| app.session.clipboard.type_brings_resources(st)) {
+                copy["clipboard"] = json!(true);
+            }
+            app.session.set_tool_option("copy", &copy);
         }
         let v = app.view_info();
         let result = app.session.tool_text(&s, v);
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
-        if let Err(e) = result {
-            let message = e.to_string();
-            app.status(message.clone());
-            return Err(message);
+        match result {
+            // The warnings of a paste that adds resources go to the status bar.
+            Ok(requests) => crate::canvas::apply_requests(app, Ok(requests)),
+            Err(e) => {
+                let message = e.to_string();
+                app.status(message.clone());
+                return Err(message);
+            }
         }
     }
     Ok(())
@@ -2448,9 +2458,11 @@ fn position_toggle(position: &str, p: &str) -> Value {
     json!({"position": if position == p { "normal" } else { p }})
 }
 
-/// A panel menu row: a command with its label and state, a separator, or a submenu.
+/// A panel menu row: a command with its label and state, a command that takes both from the command catalog
+/// ([`option_rows`]), a separator, or a submenu.
 enum Item {
     Row(CommandRef, String, CommandState),
+    Option(&'static str),
     Separator,
     Submenu(String, Vec<Item>),
 }
@@ -2557,6 +2569,8 @@ fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
         option("options", !app.ui.character_hide_options, tl!("Hide Options"), tl!("Show Options")),
         option("snapToGlyph", app.ui.snap_to_glyph_options, tl!("Hide Snap to Glyph Options"), tl!("Show Snap to Glyph Options")),
         option("fontHeight", app.ui.character_font_height, tl!("Hide Font Height Options"), tl!("Show Font Height Options")),
+        Item::Option(option_rows::EAST_ASIAN),
+        Item::Option(option_rows::INDIC),
         Item::Separator,
         toggle("allCaps", tl!("All Caps"), has),
         toggle("underline", tl!("Underline"), has),
@@ -2611,6 +2625,7 @@ fn panel_rows(items: Vec<Item>) -> Vec<PanelRow> {
         .into_iter()
         .map(|item| match item {
             Item::Row(command, ..) => PanelRow::Command(command),
+            Item::Option(id) => option_rows::row(id),
             Item::Separator => PanelRow::Separator,
             Item::Submenu(label, rows) => PanelRow::Submenu(label.into(), panel_rows(rows)),
         })
@@ -2622,14 +2637,15 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     panel_rows(menu_items(app))
 }
 
-/// Gives each row of the Character panel menu its label, check and enabled state.
+/// Gives each row of the Character panel menu its label, check and enabled state, except the ones the command catalog
+/// gives theirs.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     fn record(items: Vec<Item>, states: &mut CommandStates) {
         for item in items {
             match item {
                 Item::Row(command, label, state) => states.set(command, state.title(label)),
                 Item::Submenu(_, rows) => record(rows, states),
-                Item::Separator => {}
+                Item::Option(_) | Item::Separator => {}
             }
         }
     }
@@ -3090,14 +3106,15 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                     buttons.option = Some(RubyOption::Size(f.size));
                 }
             }
-            let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
-            if let Some(&on) = on.events.committed() {
-                f.overhang = on;
-                if under.iter().any(|r| r.overhang != on) {
-                    buttons.option = Some(RubyOption::Overhang(on));
-                }
-            }
         });
+        // On a line of its own: the Size field's slot has the width of its number, which cuts the label off.
+        let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
+        if let Some(&on) = on.events.committed() {
+            f.overhang = on;
+            if under.iter().any(|r| r.overhang != on) {
+                buttons.option = Some(RubyOption::Overhang(on));
+            }
+        }
         Row::new().show(ui, |ui, _| {
             if buttons.taken {
                 return;

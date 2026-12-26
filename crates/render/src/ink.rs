@@ -346,10 +346,15 @@ impl crate::Frame<'_> {
     /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
     /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
     /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
-    /// stop's. `None` when it samples `g` as it is.
+    /// stop's. On an ink plane, a moved midpoint between two amounts of black is black ink alone
+    /// ([`Gradient::with_black_midpoints`]). `None` when it samples `g` as it is.
     pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
         let mixed = self.spot_mixes(g);
-        self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed)
+        let drawn = self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed);
+        if !self.ink.is_plane() {
+            return drawn;
+        }
+        drawn.as_ref().unwrap_or(g).with_black_midpoints().or(drawn)
     }
 
     /// `g` with the stops that show two spot inks printed over each other
@@ -904,6 +909,7 @@ pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)
         return None;
     }
     let source = embedded.then(|| source_profile(blob, &images::blob_id(blob).content)).flatten();
+    let own = source.is_some();
     if let Some(source) = &source {
         keep_source(source);
     }
@@ -932,6 +938,7 @@ pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)
             *px = [r, g, b, alpha.as_ref().map_or(255, |a| a.get(at / 4 + i).copied().unwrap_or(255))];
         }
     });
+    vectorcraft_doc::source_icc::note_ink_preview(own);
     Some((width, height, data))
 }
 

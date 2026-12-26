@@ -103,6 +103,10 @@ pub struct Interaction {
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
     pub(crate) deferred_color_mode: Option<crate::cmd::colormgmt::DeferredColorMode>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The stroke weight of new art before the weight steps made in this interaction, and the weight they give it
+    /// (`stroke.weightUp`). A command run directly or in a previewed batch gives it at once, and another preview when it
+    /// is committed. The undo step keeps both.
+    pub(crate) new_art_weight: Option<(f64, f64)>,
     /// A preview ran while the active tool painted with the chosen fill or stroke
     /// ([`crate::Session::tool_paints`]): the next preview and a cancel put back the new-art paints
     /// from before the interaction, whichever tool is active then.
@@ -276,6 +280,9 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// New art had the weight that steps of the preview gave it ([`Interaction::new_art_weight`]): the command runs with
+    /// the one from before them, and the preview on show again gives it back.
+    pub(crate) weight_set_aside: bool,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
     /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
@@ -580,4 +587,19 @@ pub struct UndoScope {
     /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
     /// else none: an Undo and Redo in the scope changes it.
     pub(crate) step_selections: Vec<Arc<Selection>>,
+    /// The rest of the paint state when the scope began, which [`Session::end_undo_scope_dropping_unchanged`]
+    /// compares.
+    pub(crate) remembered_paints: RememberedPaints,
+}
+
+/// The session's paint state besides [`crate::Session::paint`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RememberedPaints {
+    pub(crate) fill_active: bool,
+    pub(crate) last_solid: vectorcraft_color::Color,
+    pub(crate) last_gradient: vectorcraft_color::GradientPaint,
+    pub(crate) recent_colors: Vec<vectorcraft_color::Color>,
+    pub(crate) pending_paint: Option<vectorcraft_color::Paint>,
+    /// The selected gradient stop, midpoint and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
 }

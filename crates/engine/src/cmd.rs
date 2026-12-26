@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names};
+pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -45,6 +45,7 @@ pub mod findfiles;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
+pub mod fontfromart;
 pub(crate) mod fonts;
 pub(crate) mod freeform;
 pub mod globaledit;
@@ -85,7 +86,8 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
+pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
+pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 pub mod patch;
 mod path;
@@ -135,10 +137,12 @@ pub(crate) mod tags;
 mod textedit;
 
 pub use textedit::effective_kerning;
+pub(crate) use textedit::selection_scope;
 mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
@@ -390,6 +394,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
+        v.extend(fontfromart::specs());
         v.extend(create::specs());
         v.extend(dimension::specs());
         v.extend(object::specs());
@@ -1059,6 +1064,7 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
+pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
 #[cfg(test)]
@@ -1157,6 +1163,11 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
+
+/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
+pub use buildcmds::{
+    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
+};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};

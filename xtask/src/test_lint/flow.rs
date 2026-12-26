@@ -1,6 +1,8 @@
 //! Where a value in a test comes from: the `let` or the parameter behind a name, and the functions
 //! and closures of a file with their calls.
 
+use std::collections::BTreeSet;
+
 use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
@@ -31,6 +33,11 @@ pub(super) struct Callable {
     pub(super) body: Span,
     /// The code that can call a closure by its name. `None` for a function: see [`called`].
     pub(super) scope: Option<Span>,
+}
+
+/// Whether the function takes a `self`.
+pub(super) fn is_method(c: &Callable) -> bool {
+    c.params.first().is_some_and(|first| first.ends_with("self"))
 }
 
 /// Where the value of a name comes from.
@@ -213,7 +220,7 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
 }
 
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
-fn type_name(m: &[u8], (from, open): Span) -> String {
+pub(super) fn type_name(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
     let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
@@ -221,9 +228,63 @@ fn type_name(m: &[u8], (from, open): Span) -> String {
     String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
 }
 
-/// Where the path that ends with the name at `at` starts: `a::b::name`.
+/// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
+/// that a function of the file has. `run` is the source, or the part of it that runs, and `happens` tells whether
+/// the name at an offset runs in the span of `code` that it is in.
+pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Span], happens: &dyn Fn(usize, Span) -> bool) -> Vec<usize> {
+    let m = &file.m;
+    let names: BTreeSet<&str> = all.iter().filter(|c| c.scope.is_none()).map(|c| c.name.as_str()).collect();
+    let bound = |name: &str, at: usize| binding(m, all, name, at).filter(|_| path_start(m, at) == at).map(|(_, source)| source);
+    let mut code = code.to_vec();
+    let mut next = 0;
+    while let Some(&(from, to)) = code.get(next) {
+        next += 1;
+        for (at, name, _) in calls_at(run, from, to).into_iter().filter(|(_, _, method)| !method) {
+            // `let run = opened;` before a call of `run`.
+            if let Some(Some(Source::Let(value))) = bound(&name, at)
+                && !code.contains(&value)
+                && happens(at, (from, to))
+            {
+                code.push(value);
+            }
+        }
+    }
+    let mut uses: BTreeSet<Span> = BTreeSet::new();
+    for name in names {
+        let refers = |at: usize| {
+            let (head, after) = (m[..at].trim_ascii_end(), skip_ws(m, at + name.len()));
+            let member = head.ends_with(b".") && !head.ends_with(b"..");
+            // The field of `Flag { shown: true }`, or the module of `shown::other`.
+            let label = m.get(after) == Some(&b':') && skip_turbofish(m, after) == after;
+            !member && !label && !head.ends_with(b"fn") && !binds(m, at) && bound(name, at).is_none()
+        };
+        let mut places = vec![];
+        for &(from, to) in &code {
+            places.extend(words(run, name.as_bytes(), from, to).into_iter().filter(|&at| refers(at) && happens(at, (from, to))));
+        }
+        if places.is_empty() {
+            continue;
+        }
+        let scope = Scope::of_functions(file, name);
+        for at in places {
+            let path = format!("{}{name}", String::from_utf8_lossy(&m[path_start(m, at)..at]));
+            uses.extend(scope.led_by(file, &path, at));
+        }
+    }
+    uses.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)).collect()
+}
+
+/// Where the path that ends with the name at `at` starts: `a::b::name`. The `:` of a label is no part of it, as in
+/// `json!({"n":name()})`.
 pub(super) fn path_start(m: &[u8], at: usize) -> usize {
-    at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count()
+    let mut from = at;
+    loop {
+        from -= match m[..from].last() {
+            Some(&c) if is_ident(c) => 1,
+            _ if m[..from].ends_with(b"::") => 2,
+            _ => return from,
+        };
+    }
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.
@@ -434,7 +495,7 @@ fn local_runs(file: &File, all: &[Callable], start: usize, end: usize, steps: us
 }
 
 /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
-fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
+pub(super) fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
     let m = &file.m;
     let text = norm(&m[from..to]);
     let std = |path: &str| matches!(path, "std::mem::drop" | "core::mem::drop");
@@ -517,27 +578,41 @@ pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opti
 pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     // Only the outermost function around `pos` is read: a file can have thousands of others.
     let own = all.iter().filter(|c| c.span.0 <= pos && pos <= c.span.1).min_by_key(|c| c.span.0)?.span.0;
-    let bound = let_binding(&m[own..], name.as_bytes(), pos - own).map(|at| own + at);
-    let param = (0..all.len())
-        .filter(|&i| all[i].body.0 <= pos && pos <= all[i].body.1)
-        .filter_map(|i| Some((all[i].body.0, Source::Param(i, all[i].params.iter().position(|p| p == name)?))))
-        .max_by_key(|&(at, _)| at);
     let end = all.iter().filter(|c| c.span.0 == own).map(|c| c.span.1).max().unwrap_or(pos);
     let function = &m[own..=end.max(pos)];
     // A closure without a name, or a pattern of one with a name; the other parameters are in `param`.
     let unnamed = |at: &usize| !all.iter().any(|c| c.span.0 <= *at && *at <= c.body.0 && c.params.iter().any(|p| p == name));
-    let closure = closure_binding(function, name, pos - own).map(|at| own + at).filter(unnamed);
-    let other = for_binding(function, name, pos - own).max(arm_binding(function, name, pos - own)).map(|at| own + at).max(closure);
+    // The last `let`, the nearest parameter and the innermost other pattern that bind the name at `pos`.
+    let binders = |pos: usize| {
+        let bound = let_binding(&m[own..], name.as_bytes(), pos - own).map(|at| own + at);
+        let param = (0..all.len())
+            .filter(|&i| all[i].body.0 <= pos && pos <= all[i].body.1)
+            .filter_map(|i| Some((all[i].body.0, Source::Param(i, all[i].params.iter().position(|p| p == name)?))))
+            .max_by_key(|&(at, _)| at);
+        let closure = closure_binding(function, name, pos - own).map(|at| own + at).filter(unnamed);
+        let other = for_binding(function, name, pos - own).max(arm_binding(function, name, pos - own)).map(|at| own + at).max(closure);
+        (bound, param, other)
+    };
+    let (bound, param, other) = binders(pos);
     let from = bound.max(param.map(|(at, _)| at));
     if let Some(at) = other.filter(|&at| from.is_none_or(|from| at > from)) {
         return Some((at, None));
     }
     let from = from?;
+    // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`.
+    let same = |at: usize| {
+        let (bound, param, other) = binders(at);
+        // In `let id = { id = "b"; "c" };` it goes to an older `id`.
+        bound.max(param.map(|(at, _)| at)).max(other).is_none_or(|at| at == from)
+    };
     let again = || {
         words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
             let equals = skip_ws(m, at + name.len());
             let head = m[..at].trim_ascii_end();
-            is_assignment(m, equals) && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
+            // The start of a statement or of a `match` arm.
+            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}'));
+            let plain = (is_assignment(m, equals) && starts).then_some(equals);
+            plain.or_else(|| destructured(m, (at, at + name.len()))).is_some_and(|equals| equals < pos) && same(at)
         })
     };
     let source = if again() {
@@ -548,6 +623,58 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
         param.map(|(_, source)| source)
     };
     Some((from, source))
+}
+
+/// Where the place whose name ends at `end` ends, after its fields and entries: `pair.0[i]`, `pair /* one */ .0`.
+pub(super) fn place_end(m: &[u8], mut end: usize) -> usize {
+    loop {
+        let next = skip_ws(m, end);
+        end = match m.get(next) {
+            Some(b'[') => match matching(m, next) {
+                Some(close) => close + 1,
+                None => return end,
+            },
+            Some(b'.') => {
+                let field = skip_ws(m, next + 1);
+                match m[field..].iter().take_while(|&&c| is_ident(c)).count() {
+                    0 => return end,
+                    len => field + len,
+                }
+            }
+            _ => return end,
+        };
+    }
+}
+
+/// The `=` of the assignment whose pattern gives the place a new value: `(id, other) = …`, `[_, (id, _)] = …`,
+/// `Pair { id, .. } = …`. `None` for a `let`, and for a name in an index or an argument (`ids[id] = …`).
+pub(super) fn destructured(m: &[u8], (mut from, mut to): Span) -> Option<usize> {
+    loop {
+        let head = m[..from].trim_ascii_end();
+        let head = head.strip_suffix(b"*").map_or(head, <[u8]>::trim_ascii_end);
+        let entry = matches!(head.last(), Some(b'(' | b'[' | b'{' | b',' | b':')) && matches!(m.get(skip_ws(m, to)), Some(b',' | b')' | b']' | b'}'));
+        let open = enclosing_open(m, from).filter(|_| entry)?;
+        let before = m[..open].trim_ascii_end();
+        let name = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+        from = if name == before.len() {
+            // `ids[0][id]`, `of::<T>(id)`, `vec![id]` and a block.
+            let value = matches!(before.last(), Some(b')' | b']' | b'!' | b'?')) || before.ends_with(b">") && !before.ends_with(b"=>");
+            if value || m[open] == b'{' {
+                return None;
+            }
+            open
+        } else if before[name].is_ascii_uppercase() && m[open] != b'[' {
+            path_start(m, name)
+        } else {
+            return None;
+        };
+        to = matching(m, open)? + 1;
+        let equals = skip_ws(m, to);
+        if is_assignment(m, equals) {
+            let head = m[..from].trim_ascii_end();
+            return (head.ends_with(b"=>") || matches!(head.last(), Some(b';' | b'{' | b'}'))).then_some(equals);
+        }
+    }
 }
 
 /// The names in `m[from..to]` that can be locals: not a field, a method, a function that is called,
@@ -600,6 +727,40 @@ mod tests {
         assert_eq!(holder(&all, at("helper(1, ")), Some(1));
         let calls: Vec<_> = calls_of(&File::new("src/tests.rs", SRC), &all, 0).into_iter().map(|(_, args)| args.len()).collect();
         assert_eq!(calls, [2, 2]);
+    }
+
+    #[test]
+    fn a_name_that_gets_another_value_leads_to_none() {
+        for (set, found) in [
+            ("other = \"b\";", Some(Source::Param(0, 0))),
+            ("id = \"b\";", None),
+            ("if first { id = \"b\"; }", None),
+            ("match first { true => id = \"b\", false => {} }", None),
+            // Another local of the name gets the value.
+            ("match Some(\"c\") { Some(mut id) => id = \"b\", None => {} }", Some(Source::Param(0, 0))),
+            ("{ let mut id = \"c\"; id = \"b\"; }", Some(Source::Param(0, 0))),
+            // A pattern on the left of an assignment, and an index or an argument there.
+            ("(id, other) = (\"b\", id);", None),
+            ("[_, (id, _)] = [one, two];", None),
+            ("Pair { name: id, .. } = two;", None),
+            ("(ids[id], other) = (1, 2);", Some(Source::Param(0, 0))),
+            ("(of(id).name, other) = (1, 2);", Some(Source::Param(0, 0))),
+            ("Pair { id: other, .. } = two;", Some(Source::Param(0, 0))),
+        ] {
+            let src = format!("fn run(mut id: &str, first: bool) {{\n    {set}\n    use_it(id);\n}}\n");
+            let m = mask(&src);
+            let at = src.find("use_it(").unwrap() + "use_it(".len();
+            assert_eq!(source(&m, &callables(&m), "id", at), found, "{set}");
+        }
+    }
+
+    #[test]
+    fn an_assignment_in_the_value_of_a_let_is_one_to_the_older_local() {
+        let src = "fn run(mut id: &str) {\n    let mut id = { id = \"b\"; \"c\" };\n    use_it(id);\n}\n";
+        let m = mask(src);
+        let at = src.find("use_it(").unwrap() + "use_it(".len();
+        let Some(Source::Let((from, to))) = source(&m, &callables(&m), "id", at) else { panic!("no let") };
+        assert_eq!(&src[from..to], "{ id = \"b\"; \"c\" }");
     }
 
     /// Four functions `seed`, one of them in an `impl`, and a closure of that name.

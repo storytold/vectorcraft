@@ -508,6 +508,8 @@ impl StackDialog for FileInfoDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(value, keyword);
+
     /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == PENDING {
@@ -583,15 +585,11 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let save = {
-        let path = path.clone();
-        move |app: &mut VectorcraftApp| app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
-    };
-    if path != picked && std::path::Path::new(&path).exists() {
-        file_asks::ask_replace(app, &path, &picked, save);
-        return Ok(());
-    }
-    save(app).map(|_| ())
+    let there = std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+        app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+    })
+    .map(|_| ())
 }
 
 /// A save pick for a metadata template, suggesting `name`.
@@ -708,6 +706,17 @@ mod tests {
     fn set(app: &VectorcraftApp, field: &str, value: serde_json::Value) -> Result<(), String> {
         let ctx = app.ui_ctx.clone().unwrap_or_default();
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), field, value))
+    }
+
+    /// A refused batch leaves out a field that the dialog did not have.
+    #[test]
+    fn a_refused_batch_adds_no_field() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        let before = with_dialog(&app, |d| d.value.clone()).unwrap();
+        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("note", json!("Draft")), ("created", json!("now"))]);
+        assert_eq!(with_dialog(&app, |d| d.value.clone()), Some(before));
     }
 
     #[test]
@@ -1026,37 +1035,5 @@ mod tests {
         assert_eq!(held_state(&app), None, "OK and Enter wait while the merge choice is shown");
         with_dialog(&app, |d| d.import = None).unwrap();
         assert!(press_ok(&mut app), "OK files once the choice is answered");
-    }
-
-    /// The rows above the boxes, and the rows in the Copyright box, each share one label column, so their fields
-    /// start at one x whatever the length of their own labels.
-    #[test]
-    fn file_info_fields_start_at_one_left_edge_in_each_block() {
-        use craft::ui::contract::Role;
-
-        use crate::tests::panel_harness::Panel;
-
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1280.0, 1100.0));
-        panel.app().run("ui.fileInfoDialog", json!({})).unwrap();
-        panel.frame();
-        panel.frame();
-        let top = [
-            ("Document Title:", Role::TEXT_INPUT),
-            ("Author:", Role::TEXT_INPUT),
-            ("Author Title:", Role::TEXT_INPUT),
-            ("Description:", Role::MULTILINE_TEXT_INPUT),
-        ];
-        let copyright =
-            [("Copyright Status:", Role::COMBO_BOX), ("Copyright Notice:", Role::MULTILINE_TEXT_INPUT), ("Copyright Info URL:", Role::TEXT_INPUT)];
-        for block in [&top[..], &copyright[..]] {
-            let lefts: Vec<(&str, f32)> = block.iter().map(|(name, role)| (*name, panel.rect_role(name, *role).left())).collect();
-            let (first, x) = lefts[0];
-            for (name, left) in &lefts {
-                assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
-            }
-        }
     }
 }

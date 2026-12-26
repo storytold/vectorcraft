@@ -532,14 +532,18 @@ fn each_copy_of_solids_is_measured_with_its_own_shadow() {
         let mut alone = d.clone();
         let id = insert(&mut alone, n.clone());
         let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        // Each shadow falls toward the other copy, so the painted box is that of the solids. What a
+        // change draws again leaves the shadow's 40 pt on every side of them, as around any object, once.
         let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
-        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        assert!(near(reach, exported.inflate(40.0, 40.0), 1.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
         let measured = assert_measured_as_painted(d, n, 1.5, what);
         assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
     }
 }
 
-/// The outline of an image on white around copied solids holds the shadow of each copy once.
+/// The outline of an image on white around copied solids is the box of the image the canvas paints:
+/// it holds the shadow of each copy once, and as for any other object the shadow's 40 pt give the
+/// image room on every side.
 #[test]
 fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
     let mut d = doc();
@@ -554,7 +558,10 @@ fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
     );
     let (outline, _) = crate::fx::drawn_outline(&d.symbol_boxes(), &n).unwrap();
     let area = outline.bounding_box();
-    assert!(near(area, Rect::new(100.0, 100.0, 180.0, 260.0), 2.5), "{area:?}");
+    assert!(near(area, Rect::new(60.0, 60.0, 180.0, 300.0), 2.5), "{area:?}");
+    insert(&mut d, n);
+    let image = painted(&d).unwrap();
+    assert!(near(area, image, 1.5), "the outline {area:?}, and the canvas paints {image:?}");
 }
 
 /// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
@@ -1268,6 +1275,43 @@ fn raster_effects_in_blends_repeats_and_envelopes_measure_as_they_are_painted() 
     }
 }
 
+/// A grid lays its tiles out to the right from the one it places, in each copy that another repeat
+/// turns or flips too, where they lie past the turned box of the whole grid.
+#[test]
+fn quick_bounds_hold_the_grids_that_a_repeat_turns() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    for (what, in_symbol) in [("grid", false), ("mirror", false), ("radial", false), ("grid", true), ("mirror", true), ("radial", true)] {
+        let mut d = doc();
+        // Three 20 pt tiles at 100..160 across. A repeat places an instance by the 20 pt square round
+        // the origin that stands for its symbol, so the art of the symbol has its first tile there and
+        // the instance moves both.
+        let corner = if in_symbol { -10.0 } else { 100.0 };
+        let tile = Arc::new(square(&mut d, corner, corner, 20.0));
+        let row = |source: Arc<Node>, columns: u32, flip: bool| {
+            let mut spec = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut spec.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, columns, flip);
+            NodeKind::Repeat(spec)
+        };
+        let inner = Node::new(d.alloc_id(), row(tile, 3, false));
+        let inner = Arc::new(if in_symbol { instance(&mut d, inner, Affine::translate((110.0, 110.0))) } else { inner });
+        let kind = match what {
+            "grid" => row(inner, 2, true),
+            "mirror" => NodeKind::Repeat(RepeatSpec::mirror(vec![inner], 90.0, 40.0)),
+            _ => NodeKind::Repeat(RepeatSpec::radial(vec![inner], 3, Some(60.0))),
+        };
+        let n = Node::new(d.alloc_id(), kind);
+        let id = insert(&mut d, n);
+        let pixels = painted(&d).unwrap();
+        for symbols in [d.symbol_boxes(), d.symbol_boxes().quick()] {
+            let measured = d.node(id).unwrap().visual_bounds_with(&symbols).unwrap();
+            // Pixels are painted only on the 400 pt page.
+            assert!(Rect::new(0.0, 0.0, 400.0, 400.0).contains_rect(measured), "{what}, in a symbol {in_symbol}: {measured:?} is not on the page");
+            assert!(near(measured, pixels, 1.0), "{what}, in a symbol {in_symbol}: measured {measured:?}, painted {pixels:?}");
+        }
+    }
+}
+
 /// An image on white around a blend, a grid or a symbol instance has the room of a shadow around the
 /// placed Rasterize image of a square in it. The image is 60 pt to the left of the square and its
 /// shadow is 40 pt to the right, which gives the image on white 100 pt of room on every side.
@@ -1633,6 +1677,24 @@ fn a_rasterize_with_a_3d_effect_is_measured_as_one_image() {
     let mut d = doc();
     let n = with(square(&mut d, 150.0, 150.0, 60.0), &[turned(0.0, 0.0, 45.0), rasterize(true, true, 0.0), shadow(50.0, 0.0)]);
     assert_measured_as_painted(d, n, 1.0, "masked");
+}
+
+/// A group's Transform scales the 3D art of a member, its depth included: the group is measured as it is
+/// painted, at half the size of the member's art outside it.
+#[test]
+fn a_transformed_groups_3d_member_is_measured_as_it_is_painted() {
+    let extrude = || effect("threeD.extrude", json!({"depth": 60, "position": "isometricTop"}));
+    let mut d = doc();
+    let alone = with(square(&mut d, 150.0, 150.0, 60.0), &[extrude()]);
+    insert(&mut d, alone);
+    let alone = painted(&d).unwrap();
+    let mut d = doc();
+    let member = with(square(&mut d, 150.0, 150.0, 60.0), &[extrude()]);
+    let g = with(group(&mut d, vec![member]), &[effect("distort.transform", json!({"scaleH": 50, "scaleV": 50}))]);
+    assert_measured_as_painted(d.clone(), g.clone(), 1.0, "in a transformed group");
+    insert(&mut d, g);
+    let pixels = painted(&d).unwrap();
+    assert!((pixels.width() - alone.width() / 2.0).abs() < 2.0 && (pixels.height() - alone.height() / 2.0).abs() < 2.0, "{pixels:?} from {alone:?}");
 }
 
 #[test]

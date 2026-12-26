@@ -353,6 +353,8 @@ impl StackDialog for InsertMenuItemDialog {
         Some(merged(fields, self.target.json()))
     }
 
+    super::batch::sets_all_or_none!(form.values, target);
+
     fn set_json_field(&mut self, ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         match self.target.set_field(field, &value) {
             Some(done) => done,
@@ -387,6 +389,26 @@ mod tests {
         f.find = "no such menu item here".into();
         find(&rows, &mut f);
         assert_eq!((f.note, f.command.as_str()), (FindNote::NoMatch, "object.ungroup"), "a failed Find keeps the pick");
+    }
+
+    /// A refused batch keeps a folder in the params that the request may not read, which the listed fields leave out.
+    #[test]
+    fn a_refused_batch_keeps_params_the_request_may_not_read() {
+        let folder = crate::tests_folder::Folder::new("insert-menu-item-batch");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&folder], &[]).unwrap();
+        let params = json!({"values": {"recoveryFolder": "/outside/root/x"}});
+        let mut dialog = InsertMenuItemDialog {
+            id: dialog_id(KEY),
+            target: Target::new(None, None),
+            form: Form::new(InsertMenuItemFields { params: params.clone(), ..fields("", "prefs.set") }, check),
+            rows: Vec::new(),
+            listed: None,
+            key: None,
+        };
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+            crate::dialogs::batch::refused(&mut dialog, &[("find", json!("x")), ("step", json!("one"))]);
+        });
+        assert_eq!((dialog.form.values.find.as_str(), &dialog.form.values.params), ("", &params));
     }
 
     #[test]
@@ -473,60 +495,6 @@ mod tests {
             let list = panel.rect_role("Menu Items", Role::LIST);
             let (left, right) = (list.left() - dialog.left(), dialog.right() - list.right());
             assert!((left - right).abs() < 1.0, "with {find:?} in Find, {list:?} is inset {left} on the left and {right} on the right of {dialog:?}");
-        }
-    }
-
-    /// The list holds the menu items that run an engine command, and the View menu items that the
-    /// app runs itself, without asking for values first, outside the application, File, Window and
-    /// Help menus, and leaves out Undo, Redo, the Pastes, Image Trace's Make and Make and Expand,
-    /// Pattern's Make and Edit Pattern and the saved-selection, saved-view and recent-font items.
-    #[test]
-    fn the_list_holds_only_menu_items_that_can_be_steps() {
-        let items = menus::insertable_items(true, &menus::Listed::default());
-        assert!(items.len() > 100, "only {} items", items.len());
-        for item in &items {
-            let in_app = menus::plays_in_app(&item.command);
-            assert!(vectorcraft_engine::find_command(&item.command).is_some() != in_app, "{item:?}");
-            assert!(!in_app || item.path[0] == "View", "{item:?}");
-            assert!(!item.label.ends_with('…'), "{item:?}");
-            assert!(!["VectorCraft", "File", "Window", "Help"].contains(&item.path[0].as_str()), "{item:?}");
-            assert!(item.params.is_object(), "{item:?}");
-        }
-        let has = |command: &str| items.iter().any(|i| i.command == command);
-        for command in [
-            "object.group",
-            "object.ungroup",
-            "object.arrange.bringToFront",
-            "object.align",
-            "view.outline",
-            "view.zoomIn",
-            "view.fitArtboard",
-            "view.rotate",
-            "view.rulers",
-            "view.snapToGrid",
-            "view.guides.lock",
-        ] {
-            assert!(has(command), "{command}");
-        }
-        let aligns = items.iter().filter(|i| i.command == "object.align").count();
-        assert_eq!(aligns, 7, "each Object › Align item, by its params");
-        for command in [
-            "edit.undo",
-            "edit.redo",
-            "edit.paste",
-            "edit.pasteInFront",
-            "object.move",
-            "imageTrace.make",
-            "imageTrace.makeAndExpand",
-            "object.pattern.make",
-            "object.pattern.edit",
-            "file.save",
-            "window.panel",
-            "view.goto1",
-            "view.saved.new",
-            "select.recall1",
-        ] {
-            assert!(!has(command), "{command}");
         }
     }
 

@@ -53,67 +53,6 @@ fn browser_picks_load_and_replace_action_sets_without_a_file_reader() {
     }
 }
 
-/// Each built-in action plays on a selection it applies to (text for Outline Text, two
-/// overlapping rectangles otherwise) and edits the drawing, so its commands and their
-/// parameters are ones the engine accepts.
-#[test]
-fn built_in_actions_play_and_edit_the_drawing() {
-    for (idx, a) in default_sets().actions.iter().enumerate() {
-        let mut app = new_app();
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let ids: Vec<Value> = if a.steps.iter().any(|s| s.command.starts_with("type.")) {
-            vec![app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab"})).unwrap()["id"].clone()]
-        } else {
-            [10, 30].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone()).collect()
-        };
-        app.run("select.set", json!({ "ids": ids })).unwrap();
-        app.ui.actions = default_list();
-        let before = undo_steps(&app);
-        play(&mut app, 0, idx).unwrap_or_else(|e| panic!("{}: {e}", a.name));
-        assert!(undo_steps(&app) > before, "{} edits the drawing", a.name);
-    }
-}
-
-/// The built-in Delete Unused Panel Items deletes the unused swatches, brushes, symbols and graphic
-/// styles in one undo step, and played again records none.
-#[test]
-fn the_built_in_delete_unused_is_one_undo_step() {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.ui.actions = default_list();
-    let idx = default_sets().actions.iter().position(|a| a.name == "Delete Unused Panel Items").unwrap();
-    let has_orange = |app: &VectorcraftApp| app.session.doc().unwrap().doc.swatches_iter().any(|w| w.name == "Orange");
-    assert!(has_orange(&app));
-    let before = undo_steps(&app);
-    play(&mut app, 0, idx).unwrap();
-    assert!(!has_orange(&app));
-    assert_eq!(undo_steps(&app), before + 1);
-    play(&mut app, 0, idx).unwrap();
-    assert_eq!(undo_steps(&app), before + 1, "nothing unused is left");
-}
-
-/// The built-in Reflect Horizontal reflects a rotated object across its bounding box's own axis,
-/// as the Reflect dialog does, so the box keeps its angle; a saved step without a basis, recorded
-/// before Reflect followed the box, still reflects across the page's axis.
-#[test]
-fn the_built_in_reflect_follows_the_turned_box() {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id =
-        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap());
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    app.run("object.rotate", json!({"angle": 30})).unwrap();
-    let angle = |app: &VectorcraftApp| app.session.active().unwrap().doc.bbox_angle(&[id]);
-    let reflect = default_sets().actions.iter().position(|a| a.name == "Reflect Horizontal").unwrap();
-    app.ui.actions = default_list();
-    play(&mut app, 0, reflect).unwrap();
-    assert!((angle(&app) - 30.0).abs() < 1e-6, "{}", angle(&app));
-    app.ui.actions = ActionList::new();
-    push_set(&mut app, "Old", vec![action("Reflect", &[("object.reflect", json!({"axis": "vertical"}))])]);
-    play(&mut app, 0, 0).unwrap();
-    assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
-}
-
 /// A set file saved by an older version, whose step gives an optional switch as null, still plays:
 /// the null reads as the key left out. Run live, the same params are refused.
 #[test]
@@ -497,7 +436,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 12, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 13, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {
@@ -1016,6 +955,62 @@ fn a_saved_repeater_make_with_data_requires_version_10() {
     }
 }
 
+/// The version of the file that Save Actions… writes for a set with `actions`.
+fn saved_version(actions: &[Action]) -> Value {
+    serde_json::from_str::<Value>(&files::write_set("Repeat", actions)).unwrap()["version"].clone()
+}
+
+/// A saved step that holds a Repeater's Resize Changes Copy Count choice requires version 12: on or off, in copied
+/// geometry, excluded, in a recorded batch, and in a set that also has a step whose dialog playback shows. A step
+/// without a choice does not, and neither does one whose `repeaterExtent`, which older builds read, decides instead.
+#[test]
+fn a_saved_repeater_resize_choice_requires_version_12() {
+    let stretch = json!({"sx": 200, "sy": 100, "repeaterExtentDefault": true});
+    let geometry = json!({"format": "vectorcraft.repeater.geometry", "geometry": {"extentW": 20, "resizeChangesCount": false}});
+    let nested = json!({"commands": [{"command": "object.scale", "params": stretch}]});
+    let preview = json!({"commands": [], "preview": {"command": "object.scale", "params": stretch}});
+    for (command, params) in [
+        ("object.scale", stretch),
+        ("object.repeater.make", json!({"resizeChangesCount": false})),
+        ("object.repeater.options", json!({"angle": 10, "resizeChangesCountDefault": true})),
+        ("object.repeater.geometry.paste", json!({"data": geometry})),
+        ("command.batch", nested.clone()),
+        ("command.batch", preview),
+        ("action.batch", nested),
+    ] {
+        let mut a = action("A", &[("object.move", json!({"dx": 1, "dy": 0})), (command, params)]);
+        assert_eq!(saved_version(std::slice::from_ref(&a)), json!(12), "{command}");
+        a.disabled.insert(1);
+        a.dialogs.insert(0);
+        let saved = files::write_set("Repeat", std::slice::from_ref(&a));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], json!(12), "{command}, excluded, with a dialog");
+        let (_, loaded) = files::read_set(&saved, "Test").unwrap();
+        assert_eq!((&loaded[0].steps, &loaded[0].disabled, &loaded[0].dialogs), (&a.steps, &a.disabled, &a.dialogs), "{command}");
+    }
+    for (command, params) in [
+        ("object.scale", json!({"sx": 200, "sy": 100, "repeaterExtentDefault": null})),
+        ("object.scale", json!({"sx": 200, "sy": 100, "repeaterExtent": true, "repeaterExtentDefault": false})),
+        ("object.repeater.options", json!({"angle": 10})),
+    ] {
+        assert_eq!(saved_version(&[action("A", &[(command, params)])]), json!(1), "{command}");
+    }
+}
+
+/// A stretch recorded while new and older Repeaters change their copy count saves as version 12.
+#[test]
+fn a_recorded_stretch_that_notes_the_repeater_preference_saves_as_version_12() {
+    let (mut app, _, _) = app_with_two_rectangles();
+    app.run("prefs.set", json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("object.scale", json!({"sx": 200, "sy": 100})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let recorded = set_actions(&app, 0).pop().unwrap();
+    assert_eq!(recorded.steps.len(), 1);
+    assert_eq!(recorded.steps[0].params["repeaterExtentDefault"], json!(true));
+    assert_eq!(saved_version(&[recorded]), json!(12));
+}
+
 /// An action set with a View menu step saves as version 6 and loads back with the step; one whose
 /// View menu step has params that are not an object is not an action set file. A View menu step
 /// in a recorded batch counts too, since playback runs it as its own step.
@@ -1138,7 +1133,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 12, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 13, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

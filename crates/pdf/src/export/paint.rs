@@ -5,10 +5,18 @@ use vectorcraft_effects::contour::ContourRaster;
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
+use super::tile_inks::TileInks;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
     Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
+
+/// The overprint state a tiling pattern cell sets before drawing.
+pub(super) enum CellOverprint {
+    Inherit,
+    KnockOut,
+    Overprint(TileInks),
+}
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
 /// of them (its calculator function tests the stops one inside another, and viewers limit how
@@ -568,7 +576,11 @@ impl Exporter<'_> {
                         // Without spot inks in the file, two of them side by side are drawn as the
                         // canvas shows them, printed over each other.
                         let shown = if self.plain_rgb { vectorcraft_doc::inks::shown_gradient(self.doc, &g.gradient) } else { None };
-                        let mut stops = shown.as_ref().unwrap_or(&g.gradient).expanded_stops();
+                        let shown = shown.as_ref().unwrap_or(&g.gradient);
+                        // The canvas masks with the colors on screen, so mask art keeps its stops.
+                        let in_mask = self.image_left_out.is_some();
+                        let black = if in_mask { None } else { shown.with_black_midpoints() };
+                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
                         if self.ink_colors {
                             for (_, c, _) in &mut stops {
                                 *c = self.ink_color(c);
@@ -576,7 +588,8 @@ impl Exporter<'_> {
                         }
                         // The PDF writer needs every stop in one colour space: stops of mixed
                         // models (midpoints sample in RGB) go through RGB, or stay CMYK in a CMYK
-                        // document, where `col` separates the rest.
+                        // document, where `col` separates the rest and a gray is black ink alone
+                        // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
                         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
@@ -585,7 +598,16 @@ impl Exporter<'_> {
                             _ => c,
                         };
                         let stops = if self.plain_rgb { ink_mixed_stops(stops, g.gradient.kind) } else { stops };
-                        stops.into_iter().map(|(o, c, a)| (o, self.col(&one(c)), a)).collect()
+                        let gray = |c: &Color| matches!(c, Color::Gray { .. });
+                        let in_inks = cmyk_doc
+                            && mixed
+                            && !in_mask
+                            && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
+                        let mut written = |c: Color| match c {
+                            Color::Gray { k } if in_inks => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
+                            c => self.col(&one(c)),
+                        };
+                        stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
                 };
                 let mut stops: Vec<Stop> = Vec::new();
@@ -704,8 +726,9 @@ impl Exporter<'_> {
     /// pattern (ISO 32000-1, 8.7.3.1): one period of the tiling ([`vectorcraft_doc::PatternDef::period`],
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
-    /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
-    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
+    /// art reaches out of it. `overprint` sets the cell's initial overprint behavior.
+    /// `None` for a missing pattern, or where [`writes_tiling`] is false.
+    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine, overprint: CellOverprint) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         if !writes_tiling(def, at) {
@@ -721,6 +744,11 @@ impl Exporter<'_> {
         });
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
+        match overprint {
+            CellOverprint::Inherit => {}
+            CellOverprint::KnockOut => crate::forms::mark_cell(&mut cs, false),
+            CellOverprint::Overprint(_) => crate::forms::mark_cell(&mut cs, true),
+        }
         let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();
         let reaches_out = def.offsets_covering(cell).into_iter().any(|o| {
             let shift = def.instance_xf(o).translation();
@@ -735,7 +763,17 @@ impl Exporter<'_> {
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
+        // Each object of a non-isolated knockout group covers those before it and overprints what is
+        // below the group.
+        let covers = matches!(overprint, CellOverprint::Overprint(TileInks::Covered));
+        if covers {
+            cs.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+            self.masked = true;
+        }
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
+        if covers {
+            cs.pop();
+        }
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;

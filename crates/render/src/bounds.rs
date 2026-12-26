@@ -40,17 +40,19 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
 /// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
-/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
-/// draws only blank type.
+/// the layout box of type with room for the longest miters its strokes can have. The brush art of the
+/// objects in a blend, envelope or repeat is measured by what it paints, where [`effect_bounds`] leaves
+/// room for the farthest it could reach. `None` when `n` draws only blank type.
 pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    if !fx::export_measures_letters(symbols, n) {
+    let _brushes = BrushOwners::name();
+    if !fx::export_measures_paint(symbols, n) {
         return effect_bounds(symbols, n);
     }
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
             if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
         {
-            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+            fx::sharing_live_brushes(|| children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c))))
         }
         _ => fx::export_cull_bounds(symbols, n),
     }
@@ -255,7 +257,8 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     {
         return art.clone();
     }
-    let art = painted_result_arc(doc, n);
+    let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
+    r.stats.three_d_built += solids;
     if !Arc::ptr_eq(n, &art) {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
@@ -270,7 +273,7 @@ fn painted_result_arc(doc: &Document, n: &Arc<Node>) -> Arc<Node> {
     {
         return n.clone();
     }
-    let evaluated = crate::effects::evaluate_container(Some(doc), n);
+    let evaluated = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), n));
     let source = evaluated.as_ref().unwrap_or(n);
     let skip = usize::from(source.extras().shaper.is_some());
     let Some(children) = source.children() else { return n.clone() };
@@ -323,7 +326,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
         // Bake those effects while their reference geometry is intact, before pruning descendants.
         if (in_result || operations.contains(&art.id))
             && crate::effects::has_geometry(&art.appearance.effects)
-            && let Some(evaluated) = crate::effects::evaluate_container(Some(doc), art)
+            && let Some(evaluated) = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), art))
         {
             *art = evaluated;
             if needs_result_source(art) {

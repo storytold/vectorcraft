@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use vectorcraft_doc::graph::{MAX_GRAPH_CSV, drop_blank_data, parse_csv, value_csv};
-use vectorcraft_doc::{DataValue, Document, Node, NodeId, NodeKind, VariableKind};
+use vectorcraft_doc::{DataValue, Document, Node, NodeId, NodeKind, TextKind, VariableKind};
 
 use super::Writer;
 use crate::ps;
@@ -297,18 +297,30 @@ fn readable_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && name.chars().count() <= MAX_ID
 }
 
-/// The type, images and graphs that `baked`, the baked `source`, holds in the group their Crop Marks
-/// make ([`vectorcraft_effects::crop_marks_art`]): each one's id there with its id in `source`, which
-/// the group has. Only objects bound to variables are among them.
+/// The type, images and graphs that `baked`, the baked `source`, holds in a group that has their id:
+/// each one's id there with its id in `source`. The group is the one that Crop Marks make
+/// ([`vectorcraft_effects::crop_marks_art`]) or, for type, the one of its copies that Transform effects
+/// make ([`vectorcraft_effects::bake_document`]) or of its frame or path and its characters
+/// ([`vectorcraft_effects::separate_type_path`]); one may be inside another. Only objects bound to
+/// variables are among them, and no type of a thread, whose copy alone would take the text of the whole
+/// thread.
 pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document) -> HashMap<NodeId, NodeId> {
     let bindings = &source.variables.bindings;
     let mut out = HashMap::new();
     if bindings.is_empty() {
         return out;
     }
+    // The frames of the threads that have more than one, as [`Document::story_of`] finds them.
+    let frame = |id: &NodeId| matches!(source.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point));
+    let threads = source.text_threads.iter().filter(|thread| thread.iter().filter(|id| frame(id)).count() > 1);
+    let threaded: HashSet<NodeId> = threads.flatten().copied().filter(frame).collect();
     let mut marked: HashMap<NodeId, &Node> = HashMap::new();
     source.walk(|n| {
-        if bindings.contains_key(&n.id) && vectorcraft_effects::has_crop_marks(n) {
+        let grouped = match &n.kind {
+            NodeKind::Text(_) => !threaded.contains(&n.id),
+            _ => vectorcraft_effects::has_crop_marks(n),
+        };
+        if grouped && bindings.contains_key(&n.id) {
             marked.insert(n.id, n);
         }
     });
@@ -317,10 +329,21 @@ pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document)
     }
     baked.walk(|group| {
         let Some(n) = marked.get(&group.id) else { return };
+        if matches!(n.kind, NodeKind::Text(_)) {
+            // All the type in the group is made of `n`.
+            for c in group.children().into_iter().flatten() {
+                c.walk(&mut |t| {
+                    if matches!(t.kind, NodeKind::Text(_)) {
+                        out.insert(t.id, n.id);
+                    }
+                });
+            }
+            return;
+        }
         // The object comes first in its group, before the marks.
         let Some(object) = group.children().and_then(|c| c.first()) else { return };
         let same = match (&n.kind, &object.kind) {
-            (NodeKind::Text(_), NodeKind::Text(_)) | (NodeKind::Image(_), NodeKind::Image(_)) => true,
+            (NodeKind::Image(_), NodeKind::Image(_)) => true,
             _ => n.extras().graph.is_some() && group.extras().graph.is_none() && object.extras().graph.is_some(),
         };
         if same {
@@ -332,29 +355,31 @@ pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document)
 
 impl Writer<'_> {
     /// The id the document's variables are bound to object `n` by: `n`'s own, or the one the group
-    /// that its Crop Marks make has ([`Self::marked`]).
+    /// that its effects make has ([`Self::marked`]).
     pub(super) fn bound_id(&self, n: &Node) -> NodeId {
         self.marked.get(&n.id).copied().unwrap_or(n.id)
     }
 
     /// The variables layer or object `n` is bound to that its XML id is written for: visibility
     /// variables, image variables when `n` was written as a placed file (`placed`, see
-    /// [`Self::placed`]), text variables when `n` was written as type (`typed`, see
-    /// [`Self::typed`]), and graph variables when `n` was written as a graph (`graphed`, see
-    /// [`Self::graphed`]). Only layers and objects of the document's own tree are bound, not copies
-    /// of them (symbol art, live objects' art, opacity masks' art, pattern tiles). In a live
-    /// envelope's contents only type directly in them is, to text variables (not type in a group
-    /// inside them): the reader binds them to the type it makes the envelope's contents of again.
+    /// [`Self::placed`]; `n` may be what an image's effects made of it, [`Self::styled`]), text
+    /// variables when `n` was written as type (`typed`, see [`Self::typed`]), and graph
+    /// variables when `n` was written as a graph (`graphed`, see [`Self::graphed`]). Only layers and
+    /// objects of the document's own tree are bound, not copies of them (symbol art, live objects'
+    /// art, opacity masks' art, pattern tiles). In a live envelope's contents only type directly in
+    /// them is, to text variables (not type in a group inside them): the reader binds them to the
+    /// type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
-    /// variables, and the object in it the others ([`Self::bound_id`]). Type written with an art
-    /// style is bound on the `%_` lines that hold it ([`Self::bound_type`]). An object at the top
-    /// level is written as a copy in a layer of its own: the layer has its visibility variables, and
-    /// the copy the others ([`Self::layered`]).
+    /// variables, and the object in it the others ([`Self::bound_id`]). So is type in a group of its
+    /// copies, each of which has the text variables, unless one of them is written as outlines
+    /// ([`Self::note_outlined_copy`]). Type written with an art style is bound on the `%_` lines that
+    /// hold it ([`Self::bound_type`]). An object at the top level is written as a copy in a layer of
+    /// its own: the layer has its visibility variables, and the copy the others ([`Self::layered`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool, graphed: bool) -> Vec<String> {
         let doc = self.doc;
         let id = self.bound_id(n);
-        let in_marks = id != n.id;
+        let in_group = id != n.id;
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
@@ -364,9 +389,11 @@ impl Writer<'_> {
         if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
+        let image = |n: &Node| matches!(n.kind, NodeKind::Image(_));
+        let was_image = image(n) || self.styled.get(&n.id).is_some_and(|orig| image(orig));
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {
-            Some(VariableKind::Visibility) => !in_contents && !in_marks && !layered,
-            Some(VariableKind::Image) => !in_contents && placed && matches!(n.kind, NodeKind::Image(_)),
+            Some(VariableKind::Visibility) => !in_contents && !in_group && !layered,
+            Some(VariableKind::Image) => !in_contents && placed && was_image,
             Some(VariableKind::Text) => typed && matches!(n.kind, NodeKind::Text(_)) && contents.is_none_or(|contents| contents.member == n.id),
             Some(VariableKind::Graph) => !in_contents && graphed,
             Some(VariableKind::Unknown) | None => false,
@@ -383,6 +410,29 @@ impl Writer<'_> {
         }
     }
 
+    /// Note in [`Self::bound`], as an entry without names, that `n`, type in a group made of type bound
+    /// to text variables ([`marked_objects`]), was written as its outlines (`typed` is false, see
+    /// [`Self::typed`]).
+    pub(super) fn note_outlined_copy(&mut self, n: &Node, typed: bool) {
+        if typed || self.in_look || !self.marked.contains_key(&n.id) || !matches!(n.kind, NodeKind::Text(_)) {
+            return;
+        }
+        // Only what would have been bound as type.
+        if !self.bound_variables(n, false, true, false).is_empty() {
+            self.bound.push((self.bound_id(n), String::new(), vec![]));
+        }
+    }
+
+    /// Take the text variables from type with a copy written as outlines ([`Self::note_outlined_copy`]):
+    /// a data set would change its other copies only.
+    fn unbind_partly_outlined(&mut self) {
+        let outlined: HashSet<NodeId> = self.bound.iter().filter(|(_, _, names)| names.is_empty()).map(|(id, _, _)| *id).collect();
+        let vars = &self.doc.variables;
+        for (_, _, names) in self.bound.iter_mut().filter(|(id, _, _)| outlined.contains(id)) {
+            names.retain(|name| vars.variable(name).is_none_or(|v| v.kind != VariableKind::Text));
+        }
+    }
+
     /// The `#document` entry of the `/Document` dictionary's `/Recorded` part that holds the
     /// variable library, on `%_` lines: nothing when the document has no variables or data sets.
     pub(in crate::ai_editing) fn variable_library(&mut self) -> String {
@@ -391,6 +441,7 @@ impl Writer<'_> {
         if vars.variables.is_empty() && vars.datasets.is_empty() && !vars.locked {
             return String::new();
         }
+        self.unbind_partly_outlined();
         // Bindings not written: to type written as outlines, to graphs written as their art, and to
         // objects not written as themselves. Bindings to objects no longer in the document have
         // nothing to write.
@@ -432,18 +483,25 @@ impl Writer<'_> {
             }
             attributes.push(("varName", Value::Unicode(&v.name)));
             // A variable bound to several objects is declared once for each.
-            let objects = self.bound.iter().filter(|(_, _, names)| names.contains(&v.name)).map(|(_, id, _)| id.as_str());
+            let objects: Vec<(NodeId, &str)> =
+                self.bound.iter().filter(|(_, _, names)| names.contains(&v.name)).map(|(n, id, _)| (*n, id.as_str())).collect();
             let mut written = 0;
-            for id in objects {
-                if bindings >= MAX_BINDINGS || id.chars().count() > MAX_ID || !budget.keep(v.name.len().saturating_add(id.len())) {
+            // The copies of one object ([`Self::bound_id`]), written one after another, are all bound or
+            // none is.
+            for copies in objects.chunk_by(|a, b| a.0 == b.0) {
+                let readable = copies.iter().all(|(_, id)| id.chars().count() <= MAX_ID);
+                let bytes = copies.iter().fold(0usize, |sum, (_, id)| sum.saturating_add(v.name.len()).saturating_add(id.len()));
+                if !readable || bindings.saturating_add(copies.len()) > MAX_BINDINGS || !budget.keep(bytes) {
                     budget.past = true;
                     continue;
                 }
-                bindings += 1;
-                written += 1;
-                let mut with = attributes.clone();
-                with.push(("docRef", Value::Uid(id)));
-                declared.push(element("variable", &with, &[]));
+                bindings += copies.len();
+                written += copies.len();
+                for &(_, id) in copies {
+                    let mut with = attributes.clone();
+                    with.push(("docRef", Value::Uid(id)));
+                    declared.push(element("variable", &with, &[]));
+                }
             }
             if written == 0 {
                 declared.push(element("variable", &attributes, &[]));

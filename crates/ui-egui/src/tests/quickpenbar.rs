@@ -11,18 +11,13 @@ use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 use super::taskbar::{Rig, on_canvas};
 use crate::VectorcraftApp;
 
+include!("../tests/support/tests/quickpenbar.rs");
+
 /// The toolbar's access name.
 const BAR: &str = "Quick Pen";
 
 /// The names of its members.
 const MEMBERS: [&str; 5] = ["Straight Line", "Continuous Arc", "Sharp Corner Arc", "Flip Arc", "More Options"];
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.select_tool("quickPen");
-    app
-}
 
 /// The toolbar's rect, once the frames have settled; `None` while it is not shown.
 fn bar(rig: &mut Rig) -> Option<Rect> {
@@ -36,16 +31,6 @@ fn click_doc(rig: &Rig, x: f64, y: f64) {
     for kind in [PointerKind::Down, PointerKind::Up] {
         app.session.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
     }
-}
-
-fn paths(app: &VectorcraftApp) -> Vec<SubPath> {
-    let mut v = vec![];
-    app.session.active().unwrap().doc.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
-            v.extend(path.subpaths.iter().cloned());
-        }
-    });
-    v
 }
 
 /// The point `x`, `y` of the document on screen.
@@ -161,21 +146,6 @@ fn the_toolbar_hides_while_the_canvas_pans() {
         rig.fx.frame(vec![button(b, PointerButton::Middle, false)]);
         assert!(bar(rig).is_some(), "shown after the pan");
     });
-}
-
-/// Flip Arc's command sends C only to the Quick Pen tool: with the Arc tool, which takes C while it
-/// drags, it returns false and changes nothing.
-#[test]
-fn flip_arc_does_nothing_with_another_tool() {
-    let mut app = app();
-    app.select_tool("arc");
-    let v = app.view_info();
-    app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), v).unwrap();
-    app.session.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 120.0), v).unwrap();
-    assert!(app.session.tool_claims_key(ToolKey::Letter('c'), v), "the Arc tool takes C mid-drag");
-    let closed = app.session.tool_options()["closed"].clone();
-    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
-    assert_eq!(app.session.tool_options()["closed"], closed, "the arc's C was not sent");
 }
 
 /// While a path is drawn, the toolbar sits below its last point, on the side the path heads toward;
@@ -361,48 +331,4 @@ fn more_options_rows_read_as_their_commands() {
         rig.click(pin);
         assert!(rig.app().ui.quick_pen_bar_place.place.pinned, "Pin Toolbar Position pins the toolbar");
     });
-}
-
-/// Remote flips report no change during a length drag and work again after release.
-#[test]
-fn flip_arc_reports_no_change_during_a_length_drag() {
-    let mut app = app();
-    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
-    let v = app.view_info();
-    for (kind, x, y) in [
-        (PointerKind::Down, 100.0, 150.0),
-        (PointerKind::Up, 100.0, 150.0),
-        (PointerKind::Down, 200.0, 150.0),
-        (PointerKind::Up, 200.0, 150.0),
-        (PointerKind::Down, 200.0, 170.0),
-        (PointerKind::Drag, 180.0, 200.0),
-    ] {
-        app.session.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
-    }
-    let before = paths(&app);
-    let undo = app.session.active().unwrap().history.undo.len();
-    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
-    assert_eq!(paths(&app), before);
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-    app.session.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 200.0), v).unwrap();
-    let released = paths(&app);
-    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(true));
-    assert_ne!(paths(&app), released);
-}
-
-/// A rejected remote flip reports false and leaves its geometry and toggle untouched.
-#[test]
-fn flip_arc_reports_rejected_geometry() {
-    let mut app = app();
-    app.run("tool.setOption", json!({"key": "action", "value": "continuousArc"})).unwrap();
-    let v = app.view_info();
-    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Up, 100.0), (PointerKind::Down, 500.0), (PointerKind::Up, 500.0)] {
-        app.session.pointer(&PointerEvent::new(kind, x, 3_999_900.0), v).unwrap();
-    }
-    let before = paths(&app);
-    let undo = app.session.active().unwrap().history.undo.len();
-    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
-    assert_eq!(paths(&app), before);
-    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), v), Some(false));
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }

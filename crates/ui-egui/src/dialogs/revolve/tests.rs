@@ -1,4 +1,5 @@
 //! The 3D dialog through the app frame: what its controls do to the document.
+
 use craft::ui::patterns::form_dialogs::FieldValue;
 use egui::{Event, Key, Modifiers, PointerButton, vec2};
 use serde_json::{Value, json};
@@ -236,6 +237,77 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     let params = &state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params;
     assert_eq!(vectorcraft_effects::surface_maps(params).len(), 1, "{params}");
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
+}
+
+/// The line Map Art shows under Symbol while the document has no symbols.
+const NO_SYMBOLS: &str = "Add artwork to the Symbols panel to map it here.";
+
+/// The Symbol select of Map Art.
+fn symbol_select(h: &ThreeD) -> craft::ui::testing::Target {
+    let tree = h.fixture.tree();
+    let selects = h.fixture.by_role(craft::ui::contract::Role::COMBO_BOX);
+    selects.into_iter().find(|t| tree.name_of(t.node) == Some("Symbol")).expect("Map Art shows the Symbol select")
+}
+
+#[test]
+fn map_art_says_how_to_add_a_symbol_only_while_the_document_has_none() {
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for (app, listed) in [(app_with(SQUARE), false), (with_symbol(SQUARE), true)] {
+            let mut h = opened(app, json!({"effect": effect, "item": null}));
+            h.set("__page", json!("mapArt"));
+            assert_eq!(doc(&h).listed_symbols().next().is_some(), listed);
+            let shown = h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count();
+            assert_eq!(shown, usize::from(!listed), "{effect}: the line with a symbol listed: {listed}");
+            let described = h.fixture.tree().description_of(symbol_select(&h).node);
+            let expected = if listed { "None" } else { NO_SYMBOLS };
+            assert_eq!(described, Some(expected), "{effect}: what a screen reader reads with Symbol");
+        }
+    }
+}
+
+#[test]
+fn map_arts_line_about_symbols_fits_a_narrow_window_and_a_larger_ui_scale() {
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for (window, scale) in [(vec2(1440.0, 900.0), 1.0_f32), (vec2(500.0, 900.0), 1.0), (vec2(1440.0, 900.0), 1.25), (vec2(625.0, 1125.0), 1.25)] {
+            let mut h = ThreeD::new(app_with(SQUARE));
+            h.app().session.prefs.ui_scaling = f64::from(scale);
+            h.fixture.ctx().set_zoom_factor(scale);
+            h.fixture.window(window / scale);
+            h.settle();
+            reopen(&mut h, json!({"effect": effect, "item": null}));
+            h.set("__page", json!("mapArt"));
+            let case = format!("{effect} in {window:?} at {scale}");
+            let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+            let line = h.fixture.texts().iter().find(|t| t.text == NO_SYMBOLS).unwrap_or_else(|| panic!("{case}: the line shows"));
+            assert!(!line.elided, "{case}: the line is whole");
+            assert!(line.clip.expand(0.5).contains_rect(line.rect), "{case}: the line {:?} is not clipped by {:?}", line.rect, line.clip);
+            assert!(dialogs[0].rect.contains_rect(line.rect), "{case}: the line {:?} is inside the dialog {:?}", line.rect, dialogs[0].rect);
+            let select = symbol_select(&h).rect;
+            assert!(line.rect.top() >= select.bottom(), "{case}: the line {:?} is under Symbol {select:?}", line.rect);
+            let surface = h.fixture.by_role(craft::ui::contract::Role::CANVAS);
+            let tree = h.fixture.tree();
+            let surface = surface.iter().find(|t| tree.name_of(t.node) == Some("Surface")).expect("the surface shows");
+            assert!(line.rect.bottom() <= surface.rect.top(), "{case}: the line {:?} is above the surface {:?}", line.rect, surface.rect);
+        }
+    }
+}
+
+#[test]
+fn map_art_offers_no_symbol_line_on_a_surface_that_takes_no_map() {
+    let mut h = opened(app_with(&many_surfaces()), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
+    h.set("preview", json!(false));
+    h.set("__page", json!("mapArt"));
+    let max = vectorcraft_effects::MAX_MAPS;
+    // Maps of a symbol that is no longer in the document.
+    let full: Vec<Value> = (1..=max).map(|surface| json!({"surface": surface, "symbol": "Mark"})).collect();
+    h.set("mapArt", json!(full));
+    h.set("__mapSurface", json!(max + 1));
+    let selects = h.fixture.by_role(craft::ui::contract::Role::COMBO_BOX);
+    assert!(!selects.iter().any(|t| h.fixture.tree().name_of(t.node) == Some("Symbol")), "Symbol is read-only with every map in use");
+    assert_eq!(h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count(), 0, "a new symbol could not be mapped here");
+    // A surface that has a map keeps the select, so the line shows there.
+    h.set("__mapSurface", json!(max));
+    assert_eq!(h.fixture.texts().iter().filter(|t| t.text == NO_SYMBOLS).count(), 1);
 }
 
 /// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
@@ -526,17 +598,21 @@ fn map_art_surface_preview_takes_the_themes_plot_size() {
     assert!(surface.rect.width() >= plot.x, "the preview is at least as wide as the theme's plot: {:?}", surface.rect);
 }
 
-#[test]
-fn map_art_maps_no_more_surfaces_than_an_object_takes() {
-    let max = vectorcraft_effects::MAX_MAPS;
-    // A star with 36 points has 72 corners, so its solid has two caps and 72 walls.
+/// The path of a star with 36 points: it has 72 corners, so its solid has two caps and 72 walls.
+fn many_surfaces() -> String {
     let corners: Vec<String> = (0..72)
         .map(|i| {
             let (r, a) = (if i % 2 == 0 { 100.0 } else { 60.0 }, f64::from(i) * std::f64::consts::TAU / 72.0);
             format!("{:.3} {:.3}", 150.0 + r * a.cos(), 150.0 + r * a.sin())
         })
         .collect();
-    let mut h = opened(with_symbol(&format!("M{}Z", corners.join(" L"))), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
+    format!("M{}Z", corners.join(" L"))
+}
+
+#[test]
+fn map_art_maps_no_more_surfaces_than_an_object_takes() {
+    let max = vectorcraft_effects::MAX_MAPS;
+    let mut h = opened(with_symbol(&many_surfaces()), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
     h.set("__page", json!("mapArt"));
     assert!(h.surfaces().map_or(0, |s| s.len()) > max);
     // Every map the object takes is used, and the surface shown has none.
@@ -1546,20 +1622,20 @@ fn isometric_presets_keep_their_exact_tilt_and_their_name() {
     assert_eq!(stored(&h, EXTRUDE), applied, "an untouched dialog keeps the exact angles");
 }
 
-/// Resets Intensity with Delete on its focused slider. A dialog's stacked slider rows have no reset dot; the 3D and
-/// Materials panel's rows do.
-fn reset_intensity(h: &mut ThreeD) {
+/// Resets the light setting `name` with Delete on its focused slider. A dialog's stacked slider rows have no reset dot;
+/// the 3D and Materials panel's rows do.
+fn reset_slider(h: &mut ThreeD, name: &str) {
     use craft::ui::contract::Role;
     use craft::ui::testing::focus::AccessActionKind;
 
     let slider = {
         let tree = h.fixture.tree();
         let sliders = h.fixture.by_role(Role::SLIDER);
-        sliders.into_iter().find(|target| tree.name_of(target.node) == Some("Intensity")).expect("the light's Intensity slider")
+        sliders.into_iter().find(|target| tree.name_of(target.node) == Some(name)).unwrap_or_else(|| panic!("the light's {name} slider"))
     };
     h.fixture.access(AccessActionKind::Focus, &slider);
     h.settle();
-    assert_eq!(h.fixture.tree().focused_key(), slider.node, "the Intensity slider has the focus");
+    assert_eq!(h.fixture.tree().focused_key(), slider.node, "the {name} slider has the focus");
     h.fixture.key(Key::Delete, Modifiers::NONE);
     h.settle();
 }
@@ -1573,7 +1649,7 @@ fn intensity_reset_restores_the_selected_lights_effect_default() {
         h.set("__page", json!("lighting"));
         h.set("lightIntensity", json!(35.0));
         assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(35.0), "the selected light was edited");
-        reset_intensity(&mut h);
+        reset_slider(&mut h, "Intensity");
         assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(single_light), "the effect's single-light default");
         assert!(h.json("lights").is_null());
         h.set("lightIntensity", json!(35.0));
@@ -1585,11 +1661,75 @@ fn intensity_reset_restores_the_selected_lights_effect_default() {
         assert_eq!(before.as_array().map(Vec::len), Some(2));
         assert_eq!(before[0]["intensity"], json!(35.0));
         assert_eq!(before[1]["intensity"], json!(45.0));
-        reset_intensity(&mut h);
+        reset_slider(&mut h, "Intensity");
         let after = h.json("lights");
         assert_eq!(after.as_array().map(Vec::len), Some(2));
         assert_eq!(after[0], before[0], "reset changes only the selected light");
         assert_eq!(after[1]["intensity"], json!(80.0), "explicit lights share the rendered default");
         h.cancel();
+    }
+}
+
+/// A reset of the selected light's Rotation and Height in the dialog gives the effect's own defaults, to every digit, for
+/// the single light and for a light of a list. Add Light starts a light at the front center, and the other lights stay.
+#[test]
+fn rotation_and_height_reset_restore_the_lights_defaults() {
+    for effect in [REVOLVE, CLASSIC_REVOLVE] {
+        let defaults = vectorcraft_effects::default_params(effect).unwrap();
+        let light = |h: &ThreeD| ["lightRotation", "lightHeight"].map(|key| super::selected_light(&h.fields()).number(key));
+        let default = ["lightRotation", "lightHeight"].map(|key| defaults[key].as_f64());
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("lighting"));
+        h.set("lightRotation", json!(20.0));
+        h.set("lightHeight", json!(55.0));
+        reset_slider(&mut h, "Rotation");
+        assert_eq!(light(&h), [default[0], Some(55.0)], "{effect}: a reset of Rotation leaves Height as it is");
+        reset_slider(&mut h, "Height");
+        assert_eq!(light(&h), default, "{effect}: the single light");
+        assert!(h.json("lights").is_null());
+
+        h.press("Add Light");
+        h.settle();
+        assert_eq!(light(&h), [Some(0.0), Some(90.0)], "{effect}: a new light starts at the front center");
+        let first = h.json("lights")[0].clone();
+        reset_slider(&mut h, "Rotation");
+        reset_slider(&mut h, "Height");
+        assert_eq!(light(&h), default, "{effect}: a light of a list");
+        assert_eq!(h.json("lights")[0], first, "{effect}: the other light stays as it is");
+        h.cancel();
+    }
+}
+
+/// The Rotation row holds the default in its own tenths and gives it back with every digit. A mixed Rotation stays
+/// mixed, and the rounded default a file holds stays until an edit.
+#[test]
+fn the_rotation_row_keeps_the_defaults_digits() {
+    let exact = vectorcraft_three_d::DEFAULT_LIGHT.0;
+    let rounded = super::default_rotation_in_row();
+    assert_ne!(rounded, exact);
+    // The stored Rotation, the one the row leaves, and the one stored after it.
+    let cases = [
+        (Some(exact), Some(rounded), Some(exact)),
+        (Some(20.0), Some(rounded), Some(exact)),
+        (None, Some(rounded), Some(exact)),
+        (Some(exact), Some(20.0), Some(20.0)),
+        (Some(rounded), Some(rounded), Some(rounded)),
+        (None, None, None),
+    ];
+    for (stored, left, kept) in cases {
+        let mut light = craft::ui::patterns::form_dialogs::DialogFields::new();
+        match stored {
+            Some(rotation) => light.set("lightRotation", rotation),
+            None => light.set_mixed("lightRotation"),
+        }
+        let was = super::rotation_to_row(&mut light);
+        assert_eq!(was, stored);
+        assert_eq!(light.number("lightRotation"), if stored == Some(exact) { Some(rounded) } else { stored });
+        if let Some(rotation) = left {
+            light.set("lightRotation", rotation);
+        }
+        super::rotation_from_row(&mut light, was);
+        assert_eq!(light.number("lightRotation"), kept, "{stored:?} left at {left:?}");
+        assert_eq!(light.is_mixed("lightRotation"), kept.is_none());
     }
 }

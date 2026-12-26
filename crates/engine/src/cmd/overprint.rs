@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint",
             [],
             None,
-            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. A graph keeps the overprint of a series' marks, its axis lines and its labels when it is drawn again → {changed: objects}",
+            "{fill?: bool, stroke?: bool, item?: appearance item index|null, aligned?: bool (as appearance.setItem), ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. A graph keeps the overprint of a series' marks, its axis lines and its labels when it is drawn again → {changed: objects}",
             has_doc,
             set_overprint
         ),
@@ -281,7 +281,7 @@ pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: i
     let n = run(d);
     if let Some(before) = before.filter(|_| n > 0) {
         let marks = super::appearance::series_children_in_paint_order(d, &marks);
-        let rows = super::graph::rows_showing_series_paint(d, super::appearance::top_overprint_changed(&before, d, &marks));
+        let rows = super::graph::rows_showing_series_paint(d, super::graph::top_overprint_changed(&before, d, &marks));
         super::graph::capture_series_overprint(d, &rows);
         super::graph::capture_label_overprint_changes(before, d, &labels);
     }
