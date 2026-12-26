@@ -20,7 +20,7 @@ use craft::automation::access::Target;
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
-use egui::accesskit::{NodeId, Role};
+use egui::accesskit::{Node, NodeId, Role};
 use egui::{ColorImage, Context, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::place::PlaceRead;
@@ -44,6 +44,8 @@ const LARGE: u32 = 1024;
 const RECORD_PAUSE: Duration = Duration::from_secs(10);
 /// How many times a start looks at records that cannot be read or whose account changed, [`RECORD_PAUSE`] apart.
 const LOOKS: u32 = 6;
+/// How far up the window's access tree a control is looked for.
+const DEEPEST: usize = 256;
 
 /// The rows of the list and what the account has saved beside them.
 struct Listing {
@@ -173,6 +175,14 @@ struct Following {
     work: CancelToken,
 }
 
+/// The thread that finishes a picture.
+struct Worker {
+    /// The [`Following::work`] it runs with. Cancelled once its account or session was left.
+    work: CancelToken,
+    /// Whether a save failure was reported during its work.
+    told: bool,
+}
+
 /// The question about a request whose answer did not arrive.
 struct Asking {
     id: JobId,
@@ -287,7 +297,8 @@ enum Question {
 /// The state of the Generate Image panel.
 pub struct Runtime {
     updates: (Sender<Update>, Receiver<Update>),
-    /// When the next look for what the app left is due, on the frame clock. `None` while one runs and after the last.
+    /// When the next look for what the app left is due, on the app's clock ([`VectorcraftApp::now`]), which goes on in a hidden
+    /// window. `None` while one runs and after the last.
     next_look: Option<f64>,
     /// How many looks were made.
     looks: u32,
@@ -307,8 +318,8 @@ pub struct Runtime {
     work: CancelToken,
     /// Stops an unsent request when the account changes, a sign-out starts, ArtCraft is turned off, or permission is revoked.
     unsent: CancelToken,
-    /// The pictures being finished and whether a save failure was reported during that work.
-    following: BTreeMap<JobId, bool>,
+    /// The pictures being finished.
+    following: BTreeMap<JobId, Worker>,
     /// The requests under way.
     sending: u32,
     front: Front,
@@ -332,7 +343,7 @@ pub struct Runtime {
 
 struct Drawn {
     pass: u64,
-    /// Where in the main window; nothing in another one.
+    /// Where in the main window; nothing in another one. A dialog or another panel can lie over it.
     place: Rect,
     /// The [`egui::Ui`] that holds every control of the panel.
     body: egui::Id,
@@ -380,7 +391,7 @@ impl Runtime {
 
     /// Has the next frame look for what the app left.
     fn look_now(&mut self, ctx: &Context) {
-        self.next_look = Some(ctx.input(|input| input.time));
+        self.next_look = Some(0.0);
         ctx.request_repaint();
     }
 
@@ -401,7 +412,7 @@ impl Runtime {
         if with.work.is_cancelled() || self.following.contains_key(&id) {
             return;
         }
-        self.following.insert(id.clone(), false);
+        self.following.insert(id.clone(), Worker { work: with.work.clone(), told: false });
         let with = with.clone();
         self.start(ctx, account, News::Followed(id.clone(), Some(lost())), move |report| {
             let mut told = false;
@@ -489,7 +500,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
 fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(due) = app.artcraft_generate.next_look else { return };
     let Some(host) = app.services.artcraft.clone() else { return };
-    let rest = due - ctx.input(|input| input.time);
+    let rest = due - app.now();
     if rest > 0.0 {
         ctx.request_repaint_after(Duration::from_secs_f64(rest));
         return;
@@ -523,20 +534,22 @@ fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
         if app.artcraft_account.is_not(id) {
             app.artcraft_generate.untold = Some(id.to_owned());
         } else if app.artcraft_generate.unsure_told.insert((id.to_owned(), app.ui.artcraft.on)) {
-            tell_unsure(app, ctx);
+            // While the panel shows, its list has the last word.
+            if tell_unsure(app, ctx) {
+                app.artcraft_generate.untold.take_if(|untold| untold == id);
+            }
         }
     }
     if left.unread {
         look_later(app, ctx);
     }
-    if app.artcraft_account.account.is_some() {
-        // The account was opened without the rows that could not be read then.
-        if open_of(app, id).is_some_and(|open| open.list.unreadable > 0) {
-            read_list(app, ctx);
-        }
-        return;
+    let is_known = app.artcraft_account.account.is_some();
+    // The account was opened without the rows that could not be read then. Without ArtCraft, [`resume`] reads the list of
+    // unfinished pictures.
+    if (is_known || !left.unfinished) && open_of(app, id).is_some_and(|open| open.list.unreadable > 0) {
+        read_list(app, ctx);
     }
-    if left.unfinished {
+    if left.unfinished && !is_known {
         if host(app).is_some() {
             artcraft_account::start_reading(app, ctx, false);
         } else {
@@ -616,11 +629,19 @@ fn take_resumed(app: &mut VectorcraftApp, ctx: &Context, resumed: Result<Option<
     }
 }
 
+/// Plans a later look unless one is planned.
+fn look_if_unscheduled(app: &mut VectorcraftApp, ctx: &Context) {
+    if app.artcraft_generate.next_look.is_none() {
+        look_later(app, ctx);
+    }
+}
+
 /// Schedules another check or tells the person when the checks run out with ArtCraft off.
 fn look_later(app: &mut VectorcraftApp, ctx: &Context) {
+    let now = app.now();
     let runtime = &mut app.artcraft_generate;
     if runtime.looks < LOOKS {
-        runtime.next_look = Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64());
+        runtime.next_look = Some(now + RECORD_PAUSE.as_secs_f64());
         ctx.request_repaint_after(RECORD_PAUSE);
     } else if !app.ui.artcraft.on && !runtime.looks_told {
         runtime.looks_told = true;
@@ -763,12 +784,14 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
         }
         News::Resumed(resumed) => take_resumed(app, ctx, *resumed, is_current),
         News::Followed(id, error) => {
-            let told = app.artcraft_generate.following.remove(&id);
+            let worker = app.artcraft_generate.following.remove(&id);
+            let (told, was_left) = worker.map_or((true, false), |worker| (worker.told, worker.work.is_cancelled()));
             let is_off = !app.ui.artcraft.on;
             let Some(open) = open_of(app, &account) else { return };
             if let Some(error) = error {
-                if error.kind == ErrorKind::Cancelled {
-                    // The account left and came back while its thread was still stopping.
+                if was_left || error.kind == ErrorKind::Cancelled {
+                    // The account left and came back, or got a newer session, while this thread was still stopping. Its
+                    // error is about the session before, and the picture goes on with the one that is open.
                     read_list(app, ctx);
                 } else {
                     note_error(app, ctx, &error);
@@ -787,7 +810,7 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                         look_for_saved(app, ctx, id, Some(secret));
                     }
                 }
-            } else if is_off && told == Some(false) && open.job(&id).is_some_and(|job| matches!(job.state, JobState::Finished { why: Some(_) })) {
+            } else if is_off && !told && open.job(&id).is_some_and(|job| matches!(job.state, JobState::Finished { why: Some(_) })) {
                 tell_not_saved(app, ctx);
             }
         }
@@ -881,12 +904,17 @@ fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened:
         large: None,
         previewing: false,
     });
+    if runtime.open.as_ref().map(|open| &open.account) == runtime.untold.as_ref() {
+        // The looks of the start can be used up, and the picture that waits gets its own.
+        runtime.looks = 0;
+    }
     tell_untold(app, ctx);
     follow_all(app, ctx, opened.unfinished);
     settle_front(app, ctx);
 }
 
-/// Tells of the picture without an answer that waited for the open account. It waits on while the list may lack its row.
+/// Tells of the picture without an answer that waited for the open account. It waits on while the list may lack its row,
+/// and a later look has the list read again.
 fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
     let runtime = &mut app.artcraft_generate;
     let Some(open) = &runtime.open else { return };
@@ -896,6 +924,9 @@ fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
     let is_listed = open.list.jobs.iter().any(is_unsure);
     if is_listed || open.list.unreadable == 0 {
         runtime.untold = None;
+    } else {
+        look_if_unscheduled(app, ctx);
+        return;
     }
     if is_listed {
         runtime.unsure_told.insert((open.account.clone(), app.ui.artcraft.on));
@@ -924,6 +955,11 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
             match (open.readings, open.stale, list) {
                 (0, true, _) => read_rows(app, ctx),
                 (0, false, Ok(list)) => take_list(app, ctx, list),
+                (0, false, Err(_)) => {
+                    if open.list.unreadable > 0 || app.artcraft_generate.untold.as_deref() == Some(account) {
+                        look_if_unscheduled(app, ctx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1412,12 +1448,14 @@ fn tell_done(app: &mut VectorcraftApp, ctx: &Context, before: &Known, job: &Job)
         }
         JobState::Finished { why: Some(_) } if !matches!(before.state, JobState::Finished { why: Some(_) }) => {
             if tell_not_saved(app, ctx)
-                && let Some(told) = app.artcraft_generate.following.get_mut(&job.id)
+                && let Some(worker) = app.artcraft_generate.following.get_mut(&job.id)
             {
-                *told = true;
+                worker.told = true;
             }
         }
-        JobState::Unsure if before.state != JobState::Unsure => tell_unsure(app, ctx),
+        JobState::Unsure if before.state != JobState::Unsure => {
+            tell_unsure(app, ctx);
+        }
         _ => {}
     }
 }
@@ -1431,13 +1469,14 @@ fn tell_not_saved(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     tell_when_hidden(app, ctx, text.to_owned())
 }
 
-fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
+/// Tells of a picture without an answer when the panel is hidden, and whether it did.
+fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) -> bool {
     let text = if host(app).is_some() {
         tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.")
     } else {
         tl!("ArtCraft did not answer about your picture. Turn on ArtCraft in Preferences to find it.")
     };
-    tell_when_hidden(app, ctx, text.to_owned());
+    tell_when_hidden(app, ctx, text.to_owned())
 }
 
 fn panel_shown(app: &VectorcraftApp) -> bool {
@@ -1685,8 +1724,9 @@ fn close_panel(app: &mut VectorcraftApp) {
     }
 }
 
-/// Whether the control that `ui.find` found for `params` and describes as `found` stands in the panel, whose controls hold
-/// descriptions, belongs to it and is scrolled out of it, or is a tooltip with a description in it.
+/// Whether the control that `ui.find` found for `params` and describes as `found` belongs to the panel, whose controls hold
+/// descriptions, or to a menu one of them opened, or is a tooltip over the panel or with a description in it. A dialog or
+/// another panel that lies over the panel is found.
 pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, params: &Value, found: &Value) -> bool {
     let Some(drawn) = &app.artcraft_generate.drawn else { return false };
     let Some(tree) = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT) else { return false };
@@ -1695,20 +1735,42 @@ pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, params: &Value, found: 
     if !nodes.iter().any(|(id, _)| *id == body) {
         return false;
     }
+    let Ok(control) = Target::from_params(params).and_then(|target| target.find(&tree)) else { return false };
+    // An open menu stands beside the panel in the tree. A combo box names its list, and the menu of a button has its name.
+    let above = |id: NodeId| {
+        let opens = |node: &Node| node.is_expanded() == Some(true) && node.controls().contains(&id);
+        nodes.iter().find(|(_, node)| opens(node)).map(|(opener, _)| *opener).or_else(|| access_parent(nodes, id))
+    };
+    let mut in_tooltip = false;
+    for id in std::iter::successors(Some(NodeId(control.raw())), |id| above(*id)).take(DEEPEST) {
+        if id == body {
+            return true;
+        }
+        if let Some((_, node)) = nodes.iter().find(|(node_id, _)| *node_id == id) {
+            if node.role() == Role::Menu && node.label().is_some_and(|label| panel_has_button(nodes, body, label)) {
+                return true;
+            }
+            in_tooltip |= node.role() == Role::Tooltip;
+        }
+    }
     let side = |at: usize| found["rect"][at].as_f64().map(|side| side as f32);
     let center = || Some(egui::pos2(side(0)? + side(2)? * 0.5, side(1)? + side(3)? * 0.5));
-    if center().is_some_and(|center| drawn.place.contains(center)) {
-        return true;
-    }
-    let Ok(control) = Target::from_params(params).and_then(|target| target.find(&tree)) else { return false };
-    let mut at = Some(NodeId(control.raw()));
-    let mut in_tooltip = false;
-    while let Some(id) = at.filter(|id| *id != body) {
-        in_tooltip |= nodes.iter().any(|(node_id, node)| *node_id == id && node.role() == Role::Tooltip);
-        at = nodes.iter().find(|(_, node)| node.children().contains(&id)).map(|(parent, _)| *parent);
-    }
+    let lies_over = || center().is_some_and(|center| drawn.place.contains(center));
     let mut jobs = app.artcraft_generate.open.iter().flat_map(|open| &open.list.jobs);
-    at.is_some() || (in_tooltip && jobs.any(|job| found["name"] == job.description.as_str()))
+    in_tooltip && (lies_over() || jobs.any(|job| found["name"] == job.description.as_str()))
+}
+
+/// The node that holds `id` in an access tree of `nodes`.
+fn access_parent(nodes: &[(NodeId, Node)], id: NodeId) -> Option<NodeId> {
+    nodes.iter().find(|(_, node)| node.children().contains(&id)).map(|(parent, _)| *parent)
+}
+
+/// Whether a button named `label` stands in `body`.
+fn panel_has_button(nodes: &[(NodeId, Node)], body: NodeId, label: &str) -> bool {
+    nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .any(|(id, _)| std::iter::successors(access_parent(nodes, *id), |id| access_parent(nodes, *id)).take(DEEPEST).any(|id| id == body))
 }
 
 /// The credits of the signed-in account, as they were last read.

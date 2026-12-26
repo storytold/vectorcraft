@@ -310,7 +310,8 @@ impl Rig {
     fn started(service: Arc<Service>) -> Self {
         let artcraft = artcraft_at(&service.address, Kept::mira(), Some(service.folders()));
         let services = Services { artcraft: Some(artcraft), ..Default::default() };
-        let app = crate::testing::windowed(VectorcraftApp::new(Engine::new(), services));
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Engine::new(), services));
+        app.now_override = Some(0.0);
         let ctx = app.ui_ctx.clone().unwrap();
         let (wake, woken) = channel();
         ctx.set_request_repaint_callback(move |_| {
@@ -343,6 +344,7 @@ impl Rig {
     /// One frame of the whole app, `later` seconds after the one before.
     fn frame(&mut self, later: f64, events: Vec<Event>) -> TreeUpdate {
         let ctx = self.app.ui_ctx.clone().unwrap();
+        self.app.now_override = Some(self.app.now() + later);
         // The buttons that wait before they take a press count only in a window that reports its place and the focus.
         let place = Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1000.0));
         let window = egui::ViewportInfo { focused: Some(true), inner_rect: Some(place), ..Default::default() };
@@ -1039,6 +1041,46 @@ fn a_control_elsewhere_is_found_also_when_a_description_has_its_name() {
     assert!(!finds(&mut rig, "Generate for 5 credits"));
 }
 
+/// Draws a frame, has the panel's place be `place`, and tells whether `ui.find` finds the control `target`.
+fn finds_with_panel_at(rig: &mut Rig, place: Rect, target: Value) -> bool {
+    rig.settle();
+    rig.app.artcraft_generate.drawn.as_mut().unwrap().place = place;
+    let found = rig.control("ui.find", target);
+    matches!(found, craft::automation::Reply::Done(answer) if answer["ok"] == json!(true))
+}
+
+#[test]
+fn a_dialog_over_the_panel_is_found_and_the_panel_under_it_is_not() {
+    let mut rig = Rig::ready();
+    rig.click("Generate for 5 credits");
+    assert!(rig.says("Send to ArtCraft?"));
+    assert!(finds_with_panel_at(&mut rig, Rect::EVERYTHING, json!({"name": "Send for 5 credits"})));
+    assert!(!finds_with_panel_at(&mut rig, Rect::EVERYTHING, json!({"name": "Generate for 5 credits"})));
+}
+
+#[test]
+fn an_open_menu_of_the_panel_is_not_described() {
+    let mut rig = Rig::ready();
+    let shape = named(&rig.settle()).into_iter().find(|(_, role, name, _)| *role == Role::ComboBox && name == "Shape").expect("the Shape menu").3;
+    rig.click_at(shape);
+    let rows: Vec<_> = named(&rig.settle()).into_iter().filter(|(_, role, ..)| *role == Role::ListBoxOption).map(|(_, _, name, _)| name).collect();
+    assert!(!rows.is_empty(), "the menu is open");
+    for name in rows {
+        // The menu can reach past the panel's edge.
+        let found = finds_with_panel_at(&mut rig, Rect::NOTHING, json!({"name": name, "role": "ListBoxOption"}));
+        assert!(!found, "{name}");
+    }
+}
+
+#[test]
+fn a_recent_pictures_more_actions_menu_is_not_described() {
+    let (mut rig, _state) = Rig::making();
+    rig.click("More Actions");
+    let is_open = named(&rig.settle()).iter().any(|(_, role, name, _)| *role == Role::MenuItem && name == "Stop Waiting");
+    assert!(is_open, "the menu is open");
+    assert!(!finds_with_panel_at(&mut rig, Rect::NOTHING, json!({"name": "Stop Waiting", "role": "MenuItem"})));
+}
+
 #[test]
 fn a_tooltip_with_a_description_is_not_described() {
     let (mut rig, _state) = Rig::making();
@@ -1157,23 +1199,64 @@ fn a_picture_without_an_answer_is_told_once_its_account_is_back() {
     assert!(!told(&rig), "nobody is signed in");
 
     let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.artcraft_generate.looks = LOOKS;
     artcraft_account::start_reading(&mut rig.app, &ctx, false);
     rig.until("the question", |rig| told(rig));
     assert_eq!(rig.app.artcraft_generate.untold, None);
 
-    // A list with a row that could not be read may lack the picture, so the notice waits for the next list.
+    // A list with a row that could not be read may lack the picture, so the notice waits for a later look.
     let runtime = &mut rig.app.artcraft_generate;
-    runtime.untold = Some("user_1".to_owned());
+    (runtime.untold, runtime.next_look) = (Some("user_1".to_owned()), None);
     let open = runtime.open.as_mut().unwrap();
-    let jobs = std::mem::take(&mut open.list.jobs);
+    open.list.jobs.clear();
     open.list.unreadable = 1;
     rig.app.ui.status.clear();
     tell_untold(&mut rig.app, &ctx);
     assert!(!told(&rig) && rig.app.artcraft_generate.untold.is_some());
-    let list = &mut rig.app.artcraft_generate.open.as_mut().unwrap().list;
-    (list.jobs, list.unreadable) = (jobs, 0);
-    tell_untold(&mut rig.app, &ctx);
-    assert!(told(&rig) && rig.app.artcraft_generate.untold.is_none());
+
+    // The look has started a refresh and that refresh fails.
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.next_look = None;
+    let open = runtime.open.as_mut().unwrap();
+    (open.readings, open.stale) = (1, false);
+    take_open(&mut rig.app, &ctx, "user_1", News::Listed(Err(lost()), None));
+    assert!(rig.app.artcraft_generate.next_look.is_some());
+    assert_eq!(rig.app.artcraft_generate.untold.as_deref(), Some("user_1"));
+
+    rig.until("the question after the look", |rig| told(rig));
+    assert_eq!(rig.app.artcraft_generate.untold, None);
+
+    // A look that tells of it leaves nothing to tell again.
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.untold = Some("user_1".to_owned());
+    runtime.unsure_told.clear();
+    take_left(&mut rig.app, &ctx, "user_1", Left { unsure: true, ..Left::default() });
+    assert_eq!(rig.app.artcraft_generate.untold, None);
+
+    // A failed refresh still needs another look after the notice was shown.
+    let runtime = &mut rig.app.artcraft_generate;
+    (runtime.next_look, runtime.looks) = (None, 0);
+    let open = runtime.open.as_mut().unwrap();
+    open.list.jobs.clear();
+    open.list.unreadable = 1;
+    (open.readings, open.stale) = (1, false);
+    take_open(&mut rig.app, &ctx, "user_1", News::Listed(Err(lost()), None));
+    assert!(rig.app.artcraft_generate.next_look.is_some());
+}
+
+/// The frame clock stands still in a hidden window.
+#[test]
+fn a_look_is_due_by_the_apps_clock() {
+    let mut rig = Rig::started(Service::start());
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.artcraft_generate.next_look = None;
+    look_later(&mut rig.app, &ctx);
+    look_at_start(&mut rig.app, &ctx);
+    assert_eq!(rig.app.artcraft_generate.looks, 0);
+
+    rig.app.now_override = Some(rig.app.now() + RECORD_PAUSE.as_secs_f64());
+    look_at_start(&mut rig.app, &ctx);
+    assert_eq!(rig.app.artcraft_generate.looks, 1);
 }
 
 #[test]
@@ -1498,6 +1581,13 @@ fn a_partial_look_with_artcraft_off_checks_open_records_again() {
     assert!(runtime.next_look.is_some());
     assert!(runtime.open.as_ref().unwrap().readings > readings);
     assert!(rig.app.ui.status.is_empty());
+
+    // Every row can be read now, and no picture is unfinished.
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    open.list.unreadable = 1;
+    let readings = open.readings;
+    take_left(&mut rig.app, &ctx, "user_1", Left::default());
+    assert_eq!(rig.app.artcraft_generate.open.as_ref().unwrap().readings, readings + 1);
 }
 
 #[test]
@@ -1523,7 +1613,7 @@ fn a_save_failure_after_a_retry_with_artcraft_off_is_reported_once() {
 
     let runtime = &mut rig.app.artcraft_generate;
     runtime.open.as_mut().unwrap().list.jobs[0] = making;
-    runtime.following.insert(failed.id.clone(), false);
+    runtime.following.insert(failed.id.clone(), Worker { work: runtime.work.clone(), told: false });
     rig.app.ui.status.clear();
     report(&mut rig.app, News::Job(Box::new(failed.clone())));
     assert!(rig.app.ui.status.contains(notice));
@@ -1561,7 +1651,7 @@ fn unreadable_rows_in_resumed_records_schedule_another_look() {
     resumed.opened.list.unreadable = 1;
     take_resumed(&mut rig.app, &ctx, Ok(Some(resumed)), true);
     let runtime = &rig.app.artcraft_generate;
-    assert_eq!(runtime.next_look, Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64()));
+    assert_eq!(runtime.next_look, Some(rig.app.now() + RECORD_PAUSE.as_secs_f64()));
     assert_eq!(runtime.open.as_ref().unwrap().account, "user_1");
 }
 
@@ -1578,7 +1668,7 @@ fn a_record_that_could_not_be_read_at_the_start_is_looked_at_again_with_artcraft
     let readings = open.readings;
     take_left(&mut rig.app, &ctx, "user_1", Left { unfinished: true, unread: true, ..Left::default() });
     let runtime = &rig.app.artcraft_generate;
-    assert_eq!(runtime.next_look, Some(ctx.input(|input| input.time) + RECORD_PAUSE.as_secs_f64()));
+    assert_eq!(runtime.next_look, Some(rig.app.now() + RECORD_PAUSE.as_secs_f64()));
     assert_eq!(runtime.open.as_ref().unwrap().readings, readings + 1);
 
     rig.until("the whole list", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().list.unreadable == 0);
@@ -1619,6 +1709,35 @@ fn pictures_go_on_with_the_newer_session_of_their_account_with_artcraft_off() {
     take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
     rig.until("the newer session", |_| work.is_cancelled());
     assert!(rig.app.artcraft_generate.key == Some(("user_1".to_owned(), saved)));
+}
+
+/// The answer that the older session has ended can come after the records were opened again with the newer one.
+#[test]
+fn a_picture_goes_on_with_the_newer_session_after_the_older_ones_worker_fails() {
+    let (mut rig, state) = Rig::making();
+    rig.until("the question how far it is", |rig| rig.service.count(JOB) == 1);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig, false);
+    let (host, folders) = (rig.app.services.artcraft.clone().unwrap(), rig.service.folders());
+    let runtime = &mut rig.app.artcraft_generate;
+    let older = Secret::new("needle-session.older");
+    runtime.key = Some(("user_1".to_owned(), older.clone()));
+    let (work, opening) = (runtime.work.clone(), runtime.opening);
+    let newer = open_saved(&host, &folders, "user_1", Some(&older)).unwrap();
+    take_resumed(&mut rig.app, &ctx, Ok(newer), true);
+    assert!(work.is_cancelled() && finishing(&rig.app) == 1, "the older worker still stops");
+    drop(state);
+    let id = loop {
+        if let News::Followed(id, _) = rig.app.artcraft_generate.updates.1.recv_timeout(GIVE_UP).unwrap().news {
+            break id;
+        }
+    };
+
+    rig.app.ui.status.clear();
+    let news = News::Followed(id, Some(Error::new(ErrorKind::Auth, "the sign-in has ended")));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert_eq!(rig.app.ui.status, "", "the error is about the older session");
+    rig.until("the picture", |rig| rig.service.pictures().len() == 1);
 }
 
 #[test]
