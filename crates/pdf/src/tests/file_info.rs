@@ -197,9 +197,12 @@ fn the_producer_in_an_xmp_packet_is_told_by_its_namespace() {
         ("white space round it", packet(&description("", "<pdf:Producer>\n VectorCraft\n</pdf:Producer>"))),
         ("no rdf:about", element.replace(" rdf:about=\"\"", "")),
         ("the file named", element.replace("rdf:about=\"\"", "rdf:about=\"uuid:1\"")),
+        ("a namespace declared on it", element.replace("<pdf:Producer>", "<pdf:Producer xmlns:e=\"http://example.com/\">")),
     ] {
         assert!(written_here(&xmp), "{case}: {xmp}");
     }
+    // A packet whose only `rdf:RDF` is inside another element.
+    let nested = |d: &str| packet(d).replace("<rdf:RDF", "<e><rdf:RDF").replace("</rdf:RDF>", "</rdf:RDF></e>");
     let other = "<pdf:Producer>Another App</pdf:Producer>";
     let part = about("rdf:about=\"urn:example:part\"", &description("pdf:Producer=\"VectorCraft\"", ""));
     let inner = format!("<rdf:RDF>{}</rdf:RDF>", description("", producer));
@@ -213,6 +216,11 @@ fn the_producer_in_an_xmp_packet_is_told_by_its_namespace() {
             "a packet in an element before the file's own",
             own.replace("<rdf:RDF", &format!("<e xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{inner}</e><rdf:RDF")),
         ),
+        ("an element in a nested packet alone", nested(&description("", producer))),
+        ("an attribute in a nested packet alone", nested(&description("pdf:Producer=\"VectorCraft\"", ""))),
+        ("a language", element.replace("<pdf:Producer>", "<pdf:Producer xml:lang=\"en\">")),
+        ("a qualifier", element.replace("<pdf:Producer>", "<pdf:Producer xmlns:e=\"http://example.com/\" e:by=\"Ada\">")),
+        ("a structure with text", element.replace("<pdf:Producer>", "<pdf:Producer rdf:parseType=\"Resource\">")),
         ("a URI", packet(&description("", "<pdf:Producer rdf:resource=\"VectorCraft\"/>"))),
         ("a list", packet(&description("", "<pdf:Producer><rdf:Seq><rdf:li>VectorCraft</rdf:li></rdf:Seq></pdf:Producer>"))),
         ("a structure", packet(&description("", "<pdf:Producer><rdf:Description><dc:title>VectorCraft</dc:title></rdf:Description></pdf:Producer>"))),
@@ -222,6 +230,9 @@ fn the_producer_in_an_xmp_packet_is_told_by_its_namespace() {
     ] {
         assert!(!written_here(&xmp), "{case}: {xmp}");
     }
+    // File Info is still read from a nested packet.
+    let f = file_info(&pdf(None, Some(&nested(&description("", "<dc:title>Manual</dc:title>")))), None).unwrap();
+    assert_eq!(f.title.as_deref(), Some("Manual"));
     // The Producer of the information dictionary is taken where both give one.
     let both = pdf(Some("/Producer (Another App)"), Some(&element));
     assert!(!crate::file_info::written_here(&crate::pages::open(&both, None).unwrap()));

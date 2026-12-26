@@ -93,11 +93,12 @@ pub(crate) fn written_here(pdf: &Pdf) -> bool {
     }
 }
 
-/// The `pdf:Producer` of the file itself in the packet `root`: the first that is not blank. This app writes
-/// it as plain text, so a URI, a list, a structure or a value with qualifiers is not one.
+/// The `pdf:Producer` of the file itself in the packet `root`, in its [`top_rdf`]: the first that is not
+/// blank. This app writes it as plain text, so a URI, a list, a structure or a value with a qualifier (an
+/// element inside it, or an attribute other than a namespace declaration) is not one.
 fn producer(root: &El) -> Option<String> {
-    let plain = |p: &&El| p.elements().next().is_none() && p.attr("rdf:resource").is_none();
-    descriptions(root).into_iter().find_map(|d| {
+    let plain = |p: &&El| p.elements().next().is_none() && p.attrs.len() == p.ns_decls().count();
+    descriptions(top_rdf(root)?).into_iter().find_map(|d| {
         let elements = d.children("pdf:Producer").filter(plain).map(|p| p.text().into_owned());
         let attribute = d.attr("pdf:Producer").map(str::to_string);
         attribute.into_iter().chain(elements).map(|name| name.trim().to_string()).find(|name| !name.is_empty())
@@ -142,18 +143,23 @@ fn parse(packet: &[u8]) -> Option<El> {
     opts.parse(text.as_bytes()).ok()
 }
 
-/// The packet's `rdf:RDF` element: `root` or its child, else the first at any depth.
-fn rdf(root: &El) -> Option<&El> {
-    std::iter::once(root).chain(root.elements()).find(|n| n.is("rdf:RDF")).or_else(|| root.find("rdf:RDF"))
+/// The packet's `rdf:RDF` element where XMP has it: `root` or its child.
+fn top_rdf(root: &El) -> Option<&El> {
+    std::iter::once(root).chain(root.elements()).find(|n| n.is("rdf:RDF"))
 }
 
-/// The descriptions of the file itself, right under the packet's `rdf:RDF`: those with an empty `rdf:about`
+/// The `rdf:RDF` element File Info is read from: [`top_rdf`], else the first at any depth.
+fn rdf(root: &El) -> Option<&El> {
+    top_rdf(root).or_else(|| root.find("rdf:RDF"))
+}
+
+/// The descriptions of the file itself, right under `rdf`: those with an empty `rdf:about`
 /// or none. Where there are none of these, the file's name is the first `rdf:about`, as a packet describes
 /// one resource (ISO 16684-1, 7.4). Those with another name, or with an `rdf:ID` or `rdf:nodeID` in place of
 /// it, are of other resources and left out. Old packets write these attributes without the prefix.
-fn descriptions(root: &El) -> Vec<&El> {
+fn descriptions(rdf: &El) -> Vec<&El> {
     let mut found: Vec<(&str, &El)> = vec![];
-    for d in rdf(root).into_iter().flat_map(|rdf| rdf.children("rdf:Description")) {
+    for d in rdf.children("rdf:Description") {
         let node = ["rdf:ID", "rdf:nodeID"].iter().any(|name| d.attr_or_plain(name).is_some());
         match d.attr_or_plain("rdf:about") {
             None if node => {}
@@ -168,10 +174,11 @@ fn descriptions(root: &El) -> Vec<&El> {
 /// [`xmp`]; with `need_rdf`, `None` for XML that has no `rdf:RDF` element.
 fn read_xmp(packet: &[u8], need_rdf: bool) -> Option<FileInfo> {
     let root = parse(packet)?;
-    if need_rdf && rdf(&root).is_none() {
+    let rdf = rdf(&root);
+    if need_rdf && rdf.is_none() {
         return None;
     }
-    let descriptions = descriptions(&root);
+    let descriptions = rdf.map(descriptions).unwrap_or_default();
     let get = |name: &str| property(&descriptions, name);
     let first = |name: &str| get(name).into_iter().next();
     let creators = get("dc:creator");
