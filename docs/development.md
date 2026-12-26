@@ -709,6 +709,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
   engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
+  `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
+  `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that
+  only reads goes in `crates/eps-read`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.

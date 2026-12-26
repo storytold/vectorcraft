@@ -5,6 +5,7 @@
 //! while editing goes on: the status bar shows it, and after the progress window's delay it shows how
 //! many of its colours are traced, with Cancel (also Esc, `imageTrace.cancelRuns`) and Continue in
 //! Background (`imageTrace.hideRuns`). A new trace of the same object cancels the one before it.
+//! With AI Enlarge ([`crate::ai_enlarge`]) the window first shows the download and the enlarging.
 //!
 //! When it is done, what it traced is handed to its command with the same parameters
 //! ([`Traced::hand_in`]), so the edit is one undo step like any trace, unless the image or the
@@ -22,8 +23,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::cancel::CancelToken;
 use vectorcraft_engine::EngineError;
-use vectorcraft_engine::cmd::{TraceRun, Traced};
+use vectorcraft_engine::cmd::{TraceEnlarger, TraceRun, Traced};
 
+use crate::ai_enlarge::{self, Stage};
 use crate::{VectorcraftApp, export_progress};
 
 /// What the status bar and the progress window say.
@@ -46,8 +48,14 @@ pub struct Running {
     /// How far the trace has got and in all, as the trace counts it (color layers, or finer steps for Overlapping
     /// with Fills; 0 in all while the image is prepared).
     steps: Arc<[AtomicU64; 2]>,
+    /// How far AI Enlarge has got, in a trace that enlarges its image.
+    enlarging: Option<Arc<ai_enlarge::Progress>>,
     /// The Image Trace panel started it, and takes its result ([`crate::panels::image_trace::traced`]).
     from_panel: bool,
+    /// The command a person traces with and its params, with every setting it traces with, for [`set_enlarge`].
+    asked: Option<(String, Value)>,
+    /// AI Enlarge is on in its settings.
+    enlarge: bool,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
     done: Receiver<Done>,
@@ -59,8 +67,17 @@ impl Running {
         !self.hidden && !self.token.is_cancelled()
     }
 
-    /// The share of the trace done, once its steps are known.
+    /// What AI Enlarge is doing for it now.
+    fn enlarging(&self) -> Option<Stage> {
+        self.enlarging.as_ref()?.stage()
+    }
+
+    /// The share of the work under way done, once its steps are known: of the download, of the enlarging, then of the
+    /// trace.
     fn fraction(&self) -> Option<f32> {
+        if let Some(progress) = self.enlarging.as_ref().filter(|progress| progress.stage().is_some()) {
+            return progress.fraction();
+        }
         let [done, total] = &*self.steps;
         let (done, total) = (done.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
         (total > 0).then(|| done.min(total) as f32 / total as f32)
@@ -93,6 +110,10 @@ pub fn available(app: &VectorcraftApp) -> bool {
 /// thread of its own → `{background: true, status}`; `from_panel` when the Image Trace panel asks.
 /// Where no thread can run it, at once (the command's result).
 pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool) -> Result<Value, String> {
+    // A command that automation sends has AI Enlarge off when it leaves the setting out, and only a trace that the
+    // person makes downloads its file.
+    let person = !app.automation_asked();
+    let p = if person { ai_enlarge::with_setting(app, p) } else { p };
     if !available(app) {
         return app.run(command, p);
     }
@@ -104,11 +125,18 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         r.token.cancel();
         r.superseded = true;
     }
+    let enlarge = run.enlarge_on();
+    let asked = person.then(|| {
+        let mut p = run.params().clone();
+        p["params"] = run.settings().clone();
+        (command.to_string(), p)
+    });
     let (tx, done) = channel();
     let token = CancelToken::new();
     let stop = token.clone();
     let steps = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let counts = Arc::clone(&steps);
+    let (enlarger, enlarging) = run.enlarges().then(|| ai_enlarge::for_trace(app, person)).flatten().unzip();
     std::thread::Builder::new()
         .name("vectorcraft-trace".into())
         .spawn(move || {
@@ -118,7 +146,8 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
                 total_now.store(total, Ordering::Relaxed);
                 !stop.is_cancelled()
             };
-            let traced = vectorcraft_engine::guard::catch_panic(|| run.run(&report))
+            let enlarger = enlarger.as_ref().map(|enlarger| enlarger as &dyn TraceEnlarger);
+            let traced = vectorcraft_engine::guard::catch_panic(|| run.run_enlarging(enlarger, &report))
                 .map_err(|msg| format!("internal error: {msg} (please report this bug)"))
                 .and_then(|r| r.map_err(|e| e.to_string()));
             // The app may have quit meanwhile: nothing to hand it to.
@@ -126,7 +155,20 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         })
         .map_err(|e| e.to_string())?;
     let started = crate::export_progress::now(app);
-    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, from_panel, hidden: false, done });
+    app.trace_runs.running.push(Running {
+        started,
+        doc,
+        target,
+        token,
+        superseded: false,
+        steps,
+        enlarging,
+        from_panel,
+        asked,
+        enlarge,
+        hidden: false,
+        done,
+    });
     // This frame may have asked for its next one before the trace started (`tick`): ask now.
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
@@ -134,6 +176,33 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let status = format!("{}…", crate::i18n::msg(LABEL));
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+/// The latest trace running for the object `target` of the document `doc`.
+fn latest(app: &VectorcraftApp, doc: u64, target: NodeId) -> Option<&Running> {
+    app.trace_runs.running.iter().rfind(|r| r.doc == doc && r.target == target && !r.token.is_cancelled())
+}
+
+/// Whether AI Enlarge is on in the trace that runs for a person on the object `target` of the document `doc`, when there
+/// is one.
+pub(crate) fn asked_enlarge(app: &VectorcraftApp, doc: u64, target: NodeId) -> Option<bool> {
+    latest(app, doc, target).filter(|r| r.asked.is_some()).map(|r| r.enlarge)
+}
+
+/// The person set AI Enlarge to `on` while the object `target` of the document `doc` is traced for them: the trace
+/// starts again with it, with the rest of its settings as they were, also when their preset was changed since.
+pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on: bool) {
+    let Some(running) = latest(app, doc, target).filter(|r| r.enlarge != on) else { return };
+    let (from_panel, Some((command, mut p))) = (running.from_panel, running.asked.clone()) else { return };
+    p["params"]["enlarge"] = json!(on);
+    // A preset that was deleted since: the settings are complete, so they are traced over Default.
+    let presets = crate::panels::image_trace::presets(app);
+    if p["preset"].as_str().is_some_and(|name| crate::panels::image_trace::find_preset(&presets.presets, name).is_none()) {
+        p["preset"] = json!("Default");
+    }
+    if let Err(e) = start(app, &command, p, from_panel) {
+        app.status(e);
+    }
 }
 
 /// Applies the traces that are done (each frame), in the order they were started. Not while a
@@ -243,11 +312,14 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
 }
 
 /// The progress window's Cancel (also Esc): every trace running stops at its next colour and
-/// changes nothing → `{cancelled: n}`.
+/// changes nothing → `{cancelled: n}`. One that downloads AI Enlarge's file stops the download
+/// only, and goes on with the image as it is.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let mut n = 0;
     for r in app.trace_runs.running.iter().filter(|r| !r.token.is_cancelled()) {
-        r.token.cancel();
+        if !r.enlarging.as_ref().is_some_and(|progress| progress.skip_download()) {
+            r.token.cancel();
+        }
         n += 1;
     }
     json!({ "cancelled": n })
@@ -269,6 +341,11 @@ pub fn any_running(app: &VectorcraftApp) -> bool {
     app.trace_runs.running.iter().any(|r| !r.token.is_cancelled())
 }
 
+/// What AI Enlarge is doing now for the object `target` of the document `doc`.
+pub(crate) fn enlarging(app: &VectorcraftApp, doc: u64, target: NodeId) -> Option<Stage> {
+    app.trace_runs.running.iter().filter(|r| r.doc == doc && r.target == target && !r.token.is_cancelled()).find_map(Running::enlarging)
+}
+
 /// Is a trace running that the progress window shows?
 pub fn any_shown(app: &VectorcraftApp) -> bool {
     app.trace_runs.running.iter().any(Running::shown)
@@ -279,7 +356,12 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
     let first = app.trace_runs.running.iter().find(|r| r.shown())?;
     let fraction = first.fraction();
-    let step = if fraction.is_some() { tl!("Tracing the colors…") } else { tl!("Preparing the image…") };
+    let step = match first.enlarging() {
+        Some(Stage::Downloading) => tl!("Downloading AI Enlarge (19 MB, only once)…"),
+        Some(Stage::Enlarging) => tl!("Enlarging the picture…"),
+        None if fraction.is_some() => tl!("Tracing the colors…"),
+        None => tl!("Preparing the image…"),
+    };
     Some(export_progress::Shown {
         title: format!("{}…", crate::i18n::msg(LABEL)),
         step: step.to_string(),

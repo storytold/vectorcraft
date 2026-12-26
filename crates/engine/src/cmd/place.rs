@@ -62,10 +62,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::{Affine, Homography, Point, Rect, shapes};
+use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
+pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -98,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place…",
             ["File"],
             Some("Cmd+Shift+P"),
-            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given, and an EPS file, a PostScript file or a PostScript .ai at path, showing the art false gives; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set) | \"shiftJis\" | \"gb2312\" (read as GBK) | \"chineseBig5\" | \"cyrillic\" (windows-1251, x-mac-cyrillic on mac) | \"gb18030\" | \"greek\" (windows-1253) | \"turkish\" (windows-1254) | \"baltic\" (windows-1257) | \"centralEuropean\" (windows-1250) (the WHATWG Encoding Standard's decoders: a byte-order mark is read as ordinary bytes, a malformed sequence as U+FFFD), platform?: \"windows\" (ANSI is Windows-1252) | \"mac\" (ANSI is Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), parent?: id (a shown, unlocked layer or group: the art goes on top of its contents; default: where new art goes; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, a group inside one or inside a graph, an image that would go first in a group named Image Trace, and parent with replace or template; art that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused where it would go into an Intertwine group, with replace too), replace?: false (swap the one selected object, keeping its stacking place and transform; an image changed by Perspective Distort or Free Distort keeps its corners, which a raster image or a DCS file's image fills, with its file's clipping path drawn through them, and other files but text are refused; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] center (default: the first artboard's center. Placement rejects transformed geometry beyond the destination document's coordinate limit on either axis (±4,000,000 pt on a standard canvas or ±1,000,000,000 pt on an infinite canvas), including geometry retained outside a crop frame and geometry placed on a template layer, before changing the document), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), textAs?: \"text\" | \"outlines\" (what a PDF page's text becomes. Horizontal lines whose ActualText cannot reproduce the painted glyphs in the kept font come in as outlines with a warning), textAsDefault?: \"text\" | \"outlines\" (without textAs: what the text of a PDF placed embedded becomes, unless the PDF carries an editor's copy of its art or a VectorCraft document; it does not embed a linked page; the app sends its pdfTextAs preference), textAsDefaultForAi?: false (true applies textAsDefault to an embedded .ai PDF page when editing artwork was not restored), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer (a path for a solid color shape that stores no pixels) and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), layerComp?: a layer comp's id or name (with layers: true, the layers come in as that comp of the file records them, as document.open reads it; refused without it, for a file that isn't a PSD file and for a comp the file doesn't list), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), legacyNameEncoding?: the code page of the names in the editing data of a .ai or an EPS (as document.open takes it), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first, and an encrypted PDF given page and no password asks for its password; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password), importer?: \"plugin.<id>\" (an importer plug-in whose manifest sets place, see document.formats: it reads the file, which must have an extension it lists, also one a built-in format reads; without importer, a file no built-in format reads, by its content or its extension, is read by the first such importer by id that lists its extension; it is given the file, at most 128 MiB, with _context.mode \"place\", and its visible layers' objects (all objects without layers), guides left out, are placed as one group named after the file, from the bottom layer upward in each layer's listed order (returned object order without layers), embedded whatever link says), params?: {…} (the importer's own parameters, see plugin.info)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg; each page in its own place in rows; placed at its size, the pages that would pass the destination canvas's coordinate limit where the group goes (centered on at, else the first artboard's center, or where replace puts it) are left out from the first such page on, with a warning; with rect, every page), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use; in a document in CMYK mode the RGB colors of such a group become CMYK through its color settings, as edit.paste brings them (a linked placed document or page keeps its file's colors). A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. The reported geometric size of placed SVG art uses its visible group members. A clip containing only hidden art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity paints the frame. A clip holding shown art adds its whole clipping frame, so the size can be larger than the visible art; hidden members stay editable and an explicit crop uses its frame. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed. An embedded RGB or CMYK image whose file embeds a profile other than the document's follows edit.colorSettings' policy for its colors: off (and preserveNumbers for CMYK) keeps its color numbers and leaves the profile out, convert converts its pixels into the document's profile with the intent and bpc, and preserveEmbedded keeps it as its file has it; one that can't be changed (an unusable profile) is left as it is, with a warning. The opaque layers of a CMYK PSD or PSB file placed with layers follow it too, unless they are merged. Its other layers, a CMYK PSD, PSB or TIFF image with transparency and an RGB PSD or PSB file are read as RGB without their profile, an AVIF file and a gray or CMYK JPEG 2000 file are converted to sRGB through their own when they are read, and the policies leave them all as they are. An RGB JPEG 2000 or HEIC file keeps its RGB profile and follows them. A linked image keeps its file's pixels, with a warning when a policy would change it: links.embed applies the policy",
+            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given, and an EPS file, a PostScript file or a PostScript .ai at path, showing the art false gives; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set) | \"shiftJis\" | \"gb2312\" (read as GBK) | \"chineseBig5\" | \"cyrillic\" (windows-1251, x-mac-cyrillic on mac) | \"gb18030\" | \"greek\" (windows-1253) | \"turkish\" (windows-1254) | \"baltic\" (windows-1257) | \"centralEuropean\" (windows-1250) (the WHATWG Encoding Standard's decoders: a byte-order mark is read as ordinary bytes, a malformed sequence as U+FFFD), platform?: \"windows\" (ANSI is Windows-1252) | \"mac\" (ANSI is Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), parent?: id (a shown, unlocked layer or group: the art goes on top of its contents; default: where new art goes; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, a group inside one or inside a graph, an image that would go first in a group named Image Trace, and parent with replace or template; art that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused where it would go into an Intertwine group, with replace too), replace?: false (swap the one selected object, keeping its stacking place and transform; an image changed by Perspective Distort or Free Distort keeps its corners, which a raster image or a DCS file's image fills, with its file's clipping path drawn through them, and other files but text are refused; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] center (default: the first artboard's center. Placement rejects transformed geometry beyond the destination document's coordinate limit on either axis (±4,000,000 pt on a standard canvas or ±1,000,000,000 pt on an infinite canvas), including geometry retained outside a crop frame and geometry placed on a template layer, before changing the document), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), textAs?: \"text\" | \"outlines\" (what a PDF page's text becomes. Horizontal lines whose ActualText cannot reproduce the painted glyphs in the kept font come in as outlines with a warning. With outlines, type of a .ai file saved without PDF compatibility, other than a PostScript one, that would look different as outlines stays type, with a warning), textAsDefault?: \"text\" | \"outlines\" (without textAs: what the text of a PDF placed embedded becomes, unless the PDF carries an editor's copy of its art or a VectorCraft document; it does not embed a linked page; the app sends its pdfTextAs preference), textAsDefaultForAi?: false (true applies textAsDefault to an embedded .ai PDF page when editing artwork was not restored), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer (a path for a solid color shape that stores no pixels) and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), layerComp?: a layer comp's id or name (with layers: true, the layers come in as that comp of the file records them, as document.open reads it; refused without it, for a file that isn't a PSD file and for a comp the file doesn't list), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), legacyNameEncoding?: the code page of the names in the editing data of a .ai or an EPS (as document.open takes it), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first, and an encrypted PDF given page and no password asks for its password; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password), importer?: \"plugin.<id>\" (an importer plug-in whose manifest sets place, see document.formats: it reads the file, which must have an extension it lists, also one a built-in format reads; without importer, a file no built-in format reads, by its content or its extension, is read by the first such importer by id that lists its extension; it is given the file, at most 128 MiB, with _context.mode \"place\", and its visible layers' objects (all objects without layers), guides left out, are placed as one group named after the file, from the bottom layer upward in each layer's listed order (returned object order without layers), embedded whatever link says), params?: {…} (the importer's own parameters, see plugin.info)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg; each page in its own place in rows; placed at its size, the pages that would pass the destination canvas's coordinate limit where the group goes (centered on at, else the first artboard's center, or where replace puts it) are left out from the first such page on, with a warning; with rect, every page), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use; in a document in CMYK mode the RGB colors of such a group become CMYK through its color settings, as edit.paste brings them (a linked placed document or page keeps its file's colors). A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. The reported geometric size of placed SVG art uses its visible group members. A clip containing only hidden art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity paints the frame. A clip holding shown art adds its whole clipping frame, so the size can be larger than the visible art; hidden members stay editable and an explicit crop uses its frame. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed. An embedded RGB or CMYK image whose file embeds a profile other than the document's follows edit.colorSettings' policy for its colors: off (and preserveNumbers for CMYK) keeps its color numbers and leaves the profile out, convert converts its pixels into the document's profile with the intent and bpc, and preserveEmbedded keeps it as its file has it; one that can't be changed (an unusable profile) is left as it is, with a warning. The opaque layers of a CMYK PSD or PSB file placed with layers follow it too, unless they are merged. Its other layers, a CMYK PSD, PSB or TIFF image with transparency and an RGB PSD or PSB file are read as RGB without their profile, an AVIF file and a gray or CMYK JPEG 2000 file are converted to sRGB through their own when they are read, and the policies leave them all as they are. An RGB JPEG 2000 or HEIC file keeps its RGB profile and follows them. A linked image keeps its file's pixels, with a warning when a policy would change it: links.embed applies the policy",
             has_doc,
             place
         ),
@@ -578,6 +579,13 @@ fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rec
         let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(symbols, Arc::new(art.into_owned())));
         craft_geom::union_opt(bounds, measured)
     })
+}
+
+/// The bounds that `file.place` uses to center an imported DXF or DWG drawing.
+pub fn drawing_place_bounds(doc: &Document) -> Option<Rect> {
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
+    shown_bounds(&symbols, &art_of(layer_art(&doc.layers)))
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
@@ -1107,7 +1115,8 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
                 placement: Default::default(),
                 pixels: None,
             };
-            let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            let mut image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            fileio::set_shown_profile(&mut image, img.embedded_profile == Some(true));
             fileio::file_clipped(d, image, clip)
         }
         Art::Dcs(a) => {
@@ -1137,8 +1146,14 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 /// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
 /// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
 /// installed fonts, which would take the carried font from them and move their text.
+///
+/// A connector among the copies is attached to the copies of its objects, and to nothing at an end
+/// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
 pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
-    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let mut children = d.reid_connector_parts(&parts);
+    children.iter_mut().for_each(Node::keep_connector_routes);
+    let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
     let mut frames = std::collections::HashMap::new();
     let mut in_file_fonts = std::collections::HashSet::new();
     if !threads.is_empty() {
@@ -1176,19 +1191,6 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
 fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
     std::mem::take(&mut story.pictures).place(d, &mut story.runs, &story.paras, frame)?;
     Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
-}
-
-/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
-/// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
-/// tiles the instances put on that art. The rest of the symbols' art is placed by [`symbols::fit`].
-pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
-    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    adopt::each_mut(&mut node, &mut |n| {
-        vectorcraft_doc::pattern::transform_pattern_paints(n, m);
-        symbols::place_override_tiles(n, m);
-    });
-    node
 }
 
 // ---------- file.place ----------
@@ -1398,7 +1400,7 @@ impl PlaceJob {
             self.bytes = None;
         }
         let reader_warnings = loaded.warnings.len();
-        PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken()
+        PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken(false)
     }
 
     /// The file's art and slices, with the document's color settings for the inks that become RGB, and
@@ -1427,15 +1429,25 @@ impl PlaceRead {
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
-        self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+        let now = policies.color_settings();
+        let before = self.job.policies.color_settings();
+        let preview_follows = match &self.loaded.art {
+            Art::Image(img, _) if self.loaded.link.is_some() && bool_or(&self.job.params, "link", true) && img.blob.is_cmyk() => {
+                if img.embedded_profile == Some(true) { before.settings().bpc == now.settings().bpc } else { before.shows_inks_as(now) }
+            }
+            _ => true,
+        };
+        self.inks.as_ref().is_none_or(|inks| inks.follows(now))
             && !(holds_images(&self.loaded) && self.job.policies.differ_from(policies))
+            && preview_follows
     }
 
     /// Decode the file again when its inks would become other colors in the color settings of the job's
     /// policies. When it can't be decoded again, such as for lack of memory, its art keeps the colors it
-    /// has, with a note ([`fileio::InkColors::kept`]). An error when the work is canceled.
-    fn decode_again(&mut self) -> Result<()> {
-        let Some(inks) = self.inks.clone() else { return Ok(()) };
+    /// has, with a note ([`fileio::InkColors::kept`]) → whether it was decoded again. An error when the
+    /// work is canceled.
+    fn decode_again(&mut self) -> Result<bool> {
+        let Some(inks) = self.inks.clone() else { return Ok(false) };
         let now = self.job.policies.color_settings().clone();
         if inks.changed(&now) && !inks.follows(&now) {
             let again = self.job.decode();
@@ -1450,13 +1462,13 @@ impl PlaceRead {
                 self.reader_warnings = loaded.warnings.len();
                 self.loaded = Loaded { link, ..loaded };
                 (self.slices, self.inks) = (slices, inks);
-                return Ok(());
+                return Ok(true);
             }
         }
         let inks = inks.kept(&now);
         self.loaded.warnings.extend(inks.note());
         self.inks = Some(inks);
-        Ok(())
+        Ok(false)
     }
 
     /// The art as `policies` take it into a document, made from what was read of the file, on any
@@ -1470,28 +1482,42 @@ impl PlaceRead {
         }
         self.loaded.warnings.truncate(self.reader_warnings);
         self.job.policies = policies;
-        self.decode_again()?;
-        self.taken()
+        let decoded_again = self.decode_again()?;
+        self.taken(!decoded_again)
     }
 
     /// The art, still as the file has it, taken in by the job's policies and checked to be readable.
-    fn taken(mut self) -> Result<Self> {
+    /// With `checked`, it was found readable before, and a linked CMYK image only gets its preview.
+    fn taken(mut self, checked: bool) -> Result<Self> {
         let policies = &self.job.policies;
         let linked = self.loaded.link.is_some() && bool_or(&self.job.params, "link", true);
         match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    policies.linked_note(&img.blob)
+                    policies.linked_note(&img.blob).or(policies.choose_shown_profile(img))
                 } else {
                     let (made, note) = policies.embedded(img.clone())?;
                     if made.key != img.key {
                         self.before = Some(BeforePolicies::Image(std::mem::replace(img, made)));
+                    } else {
+                        img.embedded_profile = made.embedded_profile;
                     }
                     note
                 };
                 self.loaded.warnings.extend(note);
-                let unread = super::links::kept_unread(&img.blob.bytes);
-                img.blob = super::links::readable_and_kept(img.blob.clone(), unread, linked)?;
+                let mut blob = img.blob.clone();
+                if linked {
+                    blob = super::links::ShownInks::taken_in(policies).preview(blob);
+                }
+                let linked_cmyk = linked && blob.is_cmyk();
+                img.blob = if linked_cmyk && checked && blob.proxy.is_none() {
+                    fileio::preview_with_clip(blob)
+                } else {
+                    // The inks decoded for its preview were the check.
+                    let previewed = linked_cmyk && blob.proxy.is_some();
+                    let unread = !previewed && super::links::kept_unread(&blob.bytes);
+                    super::links::readable_and_kept(blob, unread, linked)?
+                };
             }
             Art::Dcs(a) => a.img.blob = super::links::readable(a.img.blob.clone(), false, true)?,
             Art::Vector { src, nodes, .. } if matches!(self.loaded.format.id, "psd" | "psb") => {
@@ -1513,23 +1539,23 @@ fn layers_with_policies(
     nodes: &mut [Node],
     before: &mut Option<BeforePolicies>,
 ) -> Result<Vec<String>> {
-    let (made, notes) = policies.images_of(&*nodes, &src.images)?;
-    if made.is_empty() {
-        return Ok(notes);
+    let (made, mut notes) = policies.images_of(&*nodes, &src.images)?;
+    if !made.is_empty() {
+        *before = Some(BeforePolicies::Layers(src.clone(), nodes.to_vec()));
+        for n in &mut *nodes {
+            adopt::each_mut(n, &mut |n| {
+                if let NodeKind::Image(im) = &mut n.kind
+                    && let Some(img) = made.get(&im.key)
+                {
+                    im.key.clone_from(&img.key);
+                }
+            });
+        }
+        // The pixels no layer shows any more would be copied into the document with the art.
+        src.images.retain(|key, _| !made.contains_key(key));
+        src.images.extend(made.into_values().map(|img| (img.key, img.blob)));
     }
-    *before = Some(BeforePolicies::Layers(src.clone(), nodes.to_vec()));
-    for n in nodes {
-        adopt::each_mut(n, &mut |n| {
-            if let NodeKind::Image(im) = &mut n.kind
-                && let Some(img) = made.get(&im.key)
-            {
-                im.key.clone_from(&img.key);
-            }
-        });
-    }
-    // The pixels no layer shows any more would be copied into the document with the art.
-    src.images.retain(|key, _| !made.contains_key(key));
-    src.images.extend(made.into_values().map(|img| (img.key, img.blob)));
+    notes.extend(policies.show_profiles(nodes, &src.images));
     Ok(notes)
 }
 
@@ -1845,10 +1871,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.
         (None, None) if let (Some(src), Some(to)) = (loaded.board, target) => Affine::translate((to.x0 - src.x0, to.y1 - src.y1)),
-        (None, None) => {
-            let c = at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default();
-            Affine::translate(c - natural.center())
-        }
+        (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
     let mut retained = natural;
     match &loaded.art {
@@ -1974,6 +1997,18 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
 /// The artboard under `at` (its edges included, [`Document::artboard_holding`]), else the first.
 fn board_at(d: &Document, at: Option<Point>) -> Option<Rect> {
     at.and_then(|c| d.artboard_holding(c, false)).and_then(|i| d.artboards.get(i)).or(d.artboards.first()).map(|a| a.rect)
+}
+
+/// The point where the center of unanchored art goes.
+fn place_center(d: &Document, at: Option<Point>) -> Point {
+    at.or_else(|| d.artboards.first().map(|a| a.rect.center())).unwrap_or_default()
+}
+
+/// The destination artboard's size and where centered art goes relative to its top-left corner.
+pub fn target_board(d: &Document, params: &Value) -> Option<(Size, Vec2)> {
+    let at = at_param(params).ok().flatten();
+    let board = board_at(d, at)?;
+    Some((board.size(), place_center(d, at) - board.origin()))
 }
 
 /// Placed type's frame without `rect` or Replace: the artboard `board` (the one under `at`, else the

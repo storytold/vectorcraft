@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::SCREEN_PRESETS;
 
 use super::export_for_screens::folders;
-use super::screen_formats::{PresetPick, apply_platform};
+use super::screen_formats::{PresetPick, apply_platform, off_for};
 
 /// The folder modes Folders offers: (`folders` value, label).
 pub(crate) const FOLDERS: [(&str, &str); 5] = [
@@ -111,15 +111,15 @@ pub(crate) fn set_folders(fields: &mut Map<String, Value>, mode: &str) -> bool {
 }
 
 /// Folders: where the files go below the export folder, one of [`FOLDERS`]. It shows the mode the
-/// sub-folder fields give, and a pick sets those fields.
-pub(crate) fn folders_row(ui: &mut Ui, fields: &mut Map<String, Value>) {
+/// sub-folder fields give, and a pick sets those fields. With `off` it is disabled for that reason.
+pub(crate) fn folders_row(ui: &mut Ui, fields: &mut Map<String, Value>, off: Option<&'static str>) {
     let current = folders(fields);
     let entries: Vec<Entry<&'static str>> = FOLDERS.iter().map(|(id, label)| Entry::new(*id, tl!(label))).collect();
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
         let label = tl!("Folders:");
         Text::new(label).shade(Shade::Muted).show(ui);
-        picked = Select::new(label, Bind::given(current), &entries).id_salt("efs-folders").show(ui).events.committed().copied();
+        picked = off_for(Select::new(label, Bind::given(current), &entries).id_salt("efs-folders"), off).show(ui).events.committed().copied();
     });
     if let Some(mode) = picked.filter(|m| *m != current) {
         set_folders(fields, mode);
@@ -138,11 +138,12 @@ pub(crate) fn counter_start(fields: &Map<String, Value>) -> u64 {
 
 /// Insert (a menu of [`TOKENS`] that adds the token picked to the end of the filename pattern), Start
 /// at (the counter's first value, a whole number from 0 to [`MAX_COUNTER_START`]) and, when `example`
-/// is not empty, the example of the first file's name, announced to screen readers when `changed`.
-pub(crate) fn naming_row(ui: &mut Ui, fields: &mut Map<String, Value>, example: &str, changed: bool) {
+/// is not empty, the example of the first file's name, announced to screen readers when `changed`. With
+/// `off`, Insert and Start at are disabled for that reason.
+pub(crate) fn naming_row(ui: &mut Ui, fields: &mut Map<String, Value>, example: &str, changed: bool, off: Option<&'static str>) {
     Row::new().show(ui, |ui, _| {
         let name = Label::from(tl!("Insert"));
-        let opener = Button::new(tl!("Insert")).id_salt("efs-name-token").show(ui);
+        let opener = off_for(Button::new(tl!("Insert")).id_salt("efs-name-token"), off).show(ui);
         let entries: Vec<Entry<usize>> = TOKENS.iter().enumerate().map(|(i, (label, _))| Entry::new(i, tl!(label))).collect();
         if let Some((_, token)) = Menu::new(name).opened_by(&opener.response, Trigger::Click).pick(ui, &entries).picked.and_then(|i| TOKENS.get(i)) {
             let pattern = with_token(text(fields, "name"), token);
@@ -151,18 +152,13 @@ pub(crate) fn naming_row(ui: &mut Ui, fields: &mut Map<String, Value>, example: 
         let label = tl!("Start at:");
         Text::new(label).shade(Shade::Muted).show(ui);
         let start = counter_start(fields);
-        let typed = NumberField::new(label, Bind::given(Some(start as f64)))
+        let field = NumberField::new(label, Bind::given(Some(start as f64)))
             .range(0.0..=MAX_COUNTER_START as f64)
             .step(1.0)
             .fixed_decimals(0)
             .commit_decimals(0)
-            .id_salt("efs-counter-start")
-            .show(ui)
-            .edit
-            .events
-            .landed()
-            .copied()
-            .flatten();
+            .id_salt("efs-counter-start");
+        let typed = off_for(field, off).show(ui).edit.events.landed().copied().flatten();
         if let Some(v) = typed.filter(|v| v.is_finite()) {
             let v = v.round().clamp(0.0, MAX_COUNTER_START as f64) as u64;
             if v != start {
@@ -181,8 +177,8 @@ pub(crate) fn naming_row(ui: &mut Ui, fields: &mut Map<String, Value>, example: 
 
 /// Preset: where the format rows come from, Custom or a platform preset of [`SCREEN_PRESETS`] (the
 /// rows the iOS and Android buttons set). A platform pick sets its rows as those buttons do; Custom
-/// keeps the rows and clears `preset`.
-pub(crate) fn platform_row(ui: &mut Ui, fields: &mut Map<String, Value>) {
+/// keeps the rows and clears `preset`. With `off` it is disabled, as the format rows are.
+pub(crate) fn platform_row(ui: &mut Ui, fields: &mut Map<String, Value>, off: Option<&'static str>) {
     let current = text(fields, "preset").to_string();
     let at = SCREEN_PRESETS.iter().position(|(id, _)| *id == current).map_or(0, |i| i + 1);
     let mut entries = vec![Entry::new(0, tl!("Custom"))];
@@ -191,7 +187,7 @@ pub(crate) fn platform_row(ui: &mut Ui, fields: &mut Map<String, Value>) {
     Row::new().show(ui, |ui, _| {
         let label = tl!("Preset:");
         Text::new(label).shade(Shade::Muted).show(ui);
-        picked = Select::new(label, Bind::given(at), &entries).id_salt("efs-preset").show(ui).events.committed().copied();
+        picked = off_for(Select::new(label, Bind::given(at), &entries).id_salt("efs-preset"), off).show(ui).events.committed().copied();
     });
     match picked.filter(|i| *i != at).map(|i| i.checked_sub(1).and_then(|i| SCREEN_PRESETS.get(i))) {
         Some(Some((id, _))) => _ = apply_platform(fields, id),
