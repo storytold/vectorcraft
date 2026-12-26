@@ -4396,6 +4396,32 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
 }
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member on the page as on the canvas.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let blue = Color::rgb8(0, 0, 200);
+    let d = doc_with(|d| {
+        let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+        let clip = path(d, shapes::rectangle(left), Paint::None, Paint::None, 0.0);
+        let member = path(d, shapes::rectangle(left), Paint::solid(Color::rgb8(200, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let last = path(d, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), Paint::solid(blue), Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        vec![Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec })]
+    });
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+    let back = import_with(&out.bytes, false).unwrap().document;
+    let (page, canvas) = (vectorcraft_testkit::raster::render_artboard(&back), vectorcraft_testkit::raster::render_artboard(&d));
+    let of_step = canvas.over_white(55, 20);
+    assert!(of_step[2] > 150 && of_step[0] < 50, "the first step is blue on the canvas: {of_step:?}");
+    vectorcraft_testkit::raster::assert_similar(&canvas, &page, 24.0, 0.003);
+}
+
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
 /// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
 /// A pattern's art shows the same with strokes and without.

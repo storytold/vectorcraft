@@ -930,6 +930,52 @@ fn the_shadow_of_blend_steps_off_the_page_gives_a_warning() {
     }
 }
 
+/// Three steps between a clipping group with a red member and a blue path with a green stroke.
+fn group_to_path_blend() -> Document {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let left = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let clip = path(left.clone(), Paint::None, Paint::None, 0.0);
+    let mut window = Node::group(NodeId(0), vec![clip.into(), path(left, red(), Paint::None, 0.0).into()]);
+    window.set_clips(true);
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let last = path(shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), blue(), green, 4.0);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    doc_with(200.0, 40.0, vec![Node::new(NodeId(0), NodeKind::Blend { children: vec![window.into(), last.into()], spec })])
+}
+
+/// The first step of a blend between a clipping group and a path is the clipping group with the
+/// path's fill and stroke as its own: both are written, as those of the other steps and the path are.
+#[test]
+fn a_step_that_is_a_group_with_paint_of_its_own_is_painted() {
+    let d = group_to_path_blend();
+    for clips in [true, false] {
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+        let blue = fills(&ops).iter().filter(|(_, rgb)| *rgb == [0, 0, 255]).count();
+        assert_eq!(blue, 4, "three steps and the path, clips {clips}");
+        let green = ops.iter().filter(|op| matches!(op, crate::scene::Op::Stroke { pen, .. } if pen.rgb == [0, 255, 0])).count();
+        assert_eq!(green, 4, "three steps and the path, clips {clips}");
+        assert!(!warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{warnings:?}");
+    }
+}
+
+/// When the budget for live art takes the steps but not the paint of the first, which is a group, the
+/// file is written without that paint, with a warning.
+#[test]
+fn the_paint_of_a_step_past_the_budget_for_live_art_is_reported() {
+    let d = group_to_path_blend();
+    let reported = |limit: usize| {
+        vectorcraft_doc::live::with_generation_budget(limit, || {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            (fills(&ops).len(), warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT))
+        })
+    };
+    let (whole, warned) = reported(1000);
+    assert!(!warned, "the blend and its paint fit");
+    // One red member of the group and one of its step, and four blue fills.
+    assert_eq!(whole, 6);
+    assert!((1..1000).any(|limit| reported(limit) == (5, true)), "the steps fit, without the fill of the first");
+}
+
 /// PICT outlines the pen at write time and keeps only the trimmed band.
 #[test]
 fn pict_keeps_the_pen_for_a_trimmed_stroke() {

@@ -1068,7 +1068,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, self.placed);
+                let (g, copies) = self.live_art(n, written);
                 let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
@@ -1099,6 +1099,22 @@ impl<'a> Scene<'a> {
             }
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// The art that live object or distorted image `n` is written as, with the fills and strokes of
+    /// the groups in it as paths ([`vectorcraft_effects::expand_painted`]), and where it has the copies
+    /// of distorted Repeaters.
+    fn live_art(&mut self, n: &Node, written: vectorcraft_effects::WrittenArt) -> (Node, vectorcraft_effects::UndistortedCopies) {
+        let mut copies = vectorcraft_effects::UndistortedCopies::None;
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, || {
+            let (art, found) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, self.placed);
+            copies = found;
+            art
+        });
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        (art, copies)
     }
 
     /// Report a Repeater written without its distortion when the page holds some of its copies, which

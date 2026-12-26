@@ -117,6 +117,29 @@ fn write(doc: &Document) -> LegacyAiOutput {
     write_with(doc, LegacyAiOptions::default())
 }
 
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member in print as on the canvas
+/// ([`write`] runs the file).
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let clip = shape(&mut doc, shapes::rectangle(left), Paint::None, Paint::None);
+    let member = shape(&mut doc, shapes::rectangle(left), red(), Paint::None);
+    let mut window = Node::group(doc.alloc_id(), vec![clip.into(), member.into()]);
+    window.set_clips(true);
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let last = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), blue, Paint::None);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec });
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, blend).unwrap();
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+}
+
 /// The format has no conic gradient: a conic fill, and a conic stroke (written as its filled
 /// outline), are solid wedges clipped to the shape, with a warning, and print as the canvas
 /// draws them ([`write`] runs the file).

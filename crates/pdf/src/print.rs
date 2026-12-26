@@ -690,12 +690,16 @@ impl Placing {
         let limit = self.generation_left.min(usize::try_from(self.budget.max(0)).unwrap_or(usize::MAX));
         self.check_limit((limit > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         let mut generation_left = limit;
+        // The group that replaces the live object is no longer drawn as live art, whose groups the PDF
+        // writer paints, so the groups in it are painted here. The object stays live when that does
+        // not fit.
         let expanded = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-            vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)
+            let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
+            vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
         });
         self.generation_left -= limit - generation_left;
-        let (mut g, used) = self.check_limit(expanded)?;
-        let left = self.budget - used as i128;
+        let mut g = self.check_limit(expanded)?;
+        let left = self.budget - g.count_with_masks() as i128;
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
@@ -1915,6 +1919,53 @@ mod repeater_review_tests {
         );
         assert!(vectorcraft_doc::live::expand_live(&blend).iter().any(|n| n.visible && colors_repeater_copies(n)));
         assert!(holds_repaint(&doc, &blend, &HashSet::new(), false), "a Blend step can make its hidden key visible");
+    }
+
+    /// Separations place a blend whose key holds a stained symbol as a plain group. The first step
+    /// between that key, a clipping group, and a path is the clipping group with the path's fill as
+    /// its own, which is art in the group placed. With room for one object less, the blend stays live
+    /// and the limit is flagged.
+    #[test]
+    fn the_paint_of_a_placed_blends_steps_is_made_within_the_placement_budget() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId, Symbol};
+        let mut doc = Document::new(200.0, 40.0);
+        let square = |id: u64, x: f64, fill: Paint| {
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        doc.symbols.push(Symbol { name: "Square".into(), dynamic: false, art: square(901, 10.0, Paint::solid(Color::gray(0.5))) });
+        let mut stained = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let mut window = Node::group(NodeId(903), vec![square(904, 10.0, Paint::None), Arc::new(stained)]);
+        window.set_clips(true);
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let children = vec![Arc::new(window), square(905, 150.0, blue.clone())];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Arc::new(Node::new(NodeId(906), NodeKind::Blend { children, spec }));
+        let place = |room: usize| {
+            let mut placing = Placing {
+                holders: HashSet::new(),
+                overprint_black: true,
+                heights: PlacementDepth::of(&doc),
+                budget: i128::from(vectorcraft_doc::MAX_SYMBOL_NODES),
+                generation_left: room,
+                limited: false,
+                undistorted: false,
+            };
+            let placed = placing.subtree(&doc, &blend, Some(1));
+            (placed, room - placing.generation_left, placing.limited)
+        };
+        let (placed, spent, limited) = place(1000);
+        assert!(!limited);
+        let placed = placed.unwrap();
+        let step = &placed.children().unwrap()[1];
+        assert!(!vectorcraft_effects::has_plain_group_paint(step), "the step has no fill left of its own");
+        assert!(step.children().unwrap().iter().any(|c| c.appearance.fill_paint() == blue), "its fill is art among its members");
+        let (placed, _, limited) = place(spent);
+        assert!(placed.is_some() && !limited, "the blend and the paint of its steps fit exactly");
+        let (placed, _, limited) = place(spent - 1);
+        assert!(placed.is_none() && limited);
     }
 
     #[test]
