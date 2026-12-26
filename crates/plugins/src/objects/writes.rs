@@ -15,6 +15,7 @@ use super::{
     MAX_COORD, MAX_INPUT_RUNS, MAX_INPUT_TEXT, MAX_INPUT_TEXT_TOTAL, admit_paint, decode_name, decode_paint, first_difference, out_err,
     read_only_changed,
 };
+use crate::gradients::GivenGradients;
 use crate::{Error, InputKind, Result};
 
 /// The longest font family name a filter may set, in characters.
@@ -214,8 +215,9 @@ fn given_transform(n: &Node) -> Option<Affine> {
 }
 
 /// Applies `changes` ([`changes`]) to `n`, an input object of `doc`; `at` names it in errors. Each
-/// value is checked first, and an error leaves `n` to be dropped.
-pub(super) fn apply(doc: &Document, n: &mut Node, changes: &Map<String, Value>, at: &str) -> Result<()> {
+/// value is checked first, and an error leaves `n` to be dropped. `given` holds the gradient
+/// settings of the input.
+pub(super) fn apply(doc: &Document, n: &mut Node, changes: &Map<String, Value>, given: &GivenGradients, at: &str) -> Result<()> {
     if let Some(v) = changes.get("transform") {
         let at = format!("{at}.transform");
         let new = decode_transform(v, &at)?;
@@ -254,7 +256,7 @@ pub(super) fn apply(doc: &Document, n: &mut Node, changes: &Map<String, Value>, 
     if changes.contains_key("runs") || changes.contains_key("paragraphs") {
         let story = doc.story_of(n.id).len();
         let NodeKind::Text(t) = &mut n.kind else { return Err(read_only_changed(at, "text")) };
-        set_text(doc, t, story > 1, changes.get("runs"), changes.get("paragraphs"), at)?;
+        set_text(doc, t, story > 1, (changes.get("runs"), changes.get("paragraphs")), given, at)?;
     }
     if let Some(v) = changes.get("name") {
         n.name = Some(decode_name(v, at)?).filter(|s| !s.trim().is_empty());
@@ -271,7 +273,14 @@ pub(super) fn apply(doc: &Document, n: &mut Node, changes: &Map<String, Value>, 
 /// family, and its paints are checked as an object's are. Paragraph styles are one per paragraph
 /// ([`para_style`]). With runs alone, each paragraph keeps its style when the number of paragraphs stays
 /// the same, and otherwise the styles follow the paragraphs' text ([`moved_para_styles`]).
-fn set_text(doc: &Document, t: &mut TextObject, threaded: bool, runs: Option<&Value>, paragraphs: Option<&Value>, at: &str) -> Result<()> {
+fn set_text(
+    doc: &Document,
+    t: &mut TextObject,
+    threaded: bool,
+    (runs, paragraphs): (Option<&Value>, Option<&Value>),
+    given: &GivenGradients,
+    at: &str,
+) -> Result<()> {
     if let Some(runs) = runs {
         let at = format!("{at}.text.runs");
         let list = runs.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -307,7 +316,7 @@ fn set_text(doc: &Document, t: &mut TextObject, threaded: bool, runs: Option<&Va
                     }
                 }
                 if !serde_json::to_string(&style).is_ok_and(|s| own.contains(&s)) {
-                    check_style(doc, &mut style, t.runs.get(i).map(|r| &r.style), &format!("{at}.style"))?;
+                    check_style(doc, &mut style, t.runs.get(i).map(|r| &r.style), given, &format!("{at}.style"))?;
                 }
             }
             new.push(TextRun { text: text.to_string(), style, inline });
@@ -494,7 +503,7 @@ fn para_style(doc: &Document, v: &Value, parent: &str, key: &str) -> Result<Para
 /// its font family is 1 to [`MAX_FAMILY`] printable characters, counted as given, and its fill and
 /// stroke are admitted as an object's paints are. Its numbers and its paints' keys are checked for
 /// every run ([`set_text`]).
-fn check_style(doc: &Document, s: &mut CharStyle, was: Option<&CharStyle>, at: &str) -> Result<()> {
+fn check_style(doc: &Document, s: &mut CharStyle, was: Option<&CharStyle>, given: &GivenGradients, at: &str) -> Result<()> {
     let family = s.font_family.trim();
     if family.is_empty() || s.font_family.chars().count() > MAX_FAMILY || s.font_family.chars().any(char::is_control) {
         return Err(out_err(&format!("{at}.font_family"), format!("must be 1-{MAX_FAMILY} printable characters")));
@@ -502,7 +511,7 @@ fn check_style(doc: &Document, s: &mut CharStyle, was: Option<&CharStyle>, at: &
     let paint = |p: &vectorcraft_color::Paint, was: Option<&vectorcraft_color::Paint>, key: &str| {
         let at = format!("{at}.{key}");
         let v = serde_json::to_value(p).map_err(|e| out_err(&at, e))?;
-        admit_paint(doc, decode_paint(&v, &at)?, was, &at)
+        admit_paint(doc, decode_paint(&v, &at)?, was, given, &at)
     };
     s.fill = paint(&s.fill, was.map(|w| &w.fill), "fill")?;
     s.stroke = paint(&s.stroke, was.map(|w| &w.stroke), "stroke")?;
