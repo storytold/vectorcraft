@@ -275,8 +275,8 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     if got != (0, 1) {
         wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
     }
-    // Baking leaves the art of a placed document as it is, so its Repeater stays live in every file.
-    // As the art of an opacity mask or a pattern tile, it counts in the files that hold those.
+    // The Repeater in the art of a placed document is baked too when it fits, but not one in an opacity
+    // mask or a pattern tile there. These count in the files that hold masks or patterns.
     let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
     let layer = doc.default_layer().unwrap();
     let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
@@ -293,12 +293,14 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     let mut clear = Document::clone(&doc);
     clear.node_mut(repeater.id).unwrap().opacity = 0.0;
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
-    for (what, doc, without) in [
-        ("a placed document", &*doc, &[][..]),
-        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
-        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
+    // With each: the files that don't warn when the Repeater does not fit in the allowance, and
+    // whether it is baked when it does.
+    for (what, doc, without, bakes) in [
+        ("a placed document", &*doc, &[][..], true),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..], false),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..], false),
         // These formats hold no opacity, so their writers leave the art out.
-        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..]),
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..], true),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();
@@ -314,11 +316,16 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
                 "eps" => json!({ "format": "eps", "editableEps": true }),
                 _ => json!({ "format": format }),
             };
-            let out = s.execute("document.export", &params).unwrap();
-            let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
-            let expected = usize::from(!without.contains(&format));
-            if warned != expected {
-                wrong.push(format!("{format}, in {what}: {warned}, not {expected}"));
+            let mut warned = || {
+                let out = s.execute("document.export", &params).unwrap();
+                out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count()
+            };
+            let got = (warned(), with_repeater_allowance(0, &mut warned));
+            let live = usize::from(!without.contains(&format));
+            // The legacy .ai writer doesn't bake.
+            let expected = (if bakes && format != "ai7" { 0 } else { live }, live);
+            if got != expected {
+                wrong.push(format!("{format}, in {what}: {got:?}, not {expected:?}"));
             }
         }
         std::fs::remove_file(&path).unwrap();

@@ -1335,7 +1335,7 @@ impl SaveJob {
     /// Encode one file of `doc` in the job's format.
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+        let effects_left_out = crate::cmd::rasterfx::bake_losses();
         let mut enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
             "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
             "eps" => super::eps::encode_save(doc, &self.params),

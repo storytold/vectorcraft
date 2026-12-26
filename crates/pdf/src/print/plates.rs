@@ -3279,6 +3279,98 @@ mod mask_tests {
         assert!(cropped.over_white(12, 22)[0] < 64 && cropped.over_white(12, 62)[0] > 192, "only the first repeat fits the shared budget");
     }
 
+    /// A placed file on a page of 100 by 100 points with a distorted Repeater and a black square at
+    /// (80, 80), under `key` in `host`, and [`Node::count`] of its art as the file has it.
+    fn place_distorted_repeater(host: &mut Document, key: &str) -> (Node, usize) {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{Appearance, Effect, RepeatKind, RepeatSpec};
+        let mut linked = Document::new(100.0, 100.0);
+        let frame = linked.artboards[0].rect;
+        let mut square =
+            |rect| Arc::new(Node::path(linked.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let mut spec = RepeatSpec::repeater(vec![square(Rect::new(0.0, 0.0, 5.0, 5.0))], square(Rect::new(0.0, 0.0, 50.0, 50.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        let plain = square(Rect::new(70.0, 70.0, 90.0, 90.0));
+        let repeater = Arc::new(Node::new(linked.alloc_id(), NodeKind::Repeat(spec)));
+        let group = Node::group(linked.alloc_id(), vec![repeater, plain]);
+        let count = group.count();
+        (place_brush_file(host, key, Affine::IDENTITY, (linked, group, frame)), count)
+    }
+
+    /// A knockout group in live art is drawn through soft masks of its placed art. When those masks leave
+    /// too little of the generation budget to draw the same art, the group is written as a PDF knockout
+    /// group, so no mask keeps the distorted shape of art that is written undistorted.
+    #[test]
+    fn knockout_masks_give_way_when_the_placed_art_they_draw_no_longer_fits() {
+        use crate::export::{GENERATION_LIMIT, KNOCKOUT_SHAPES};
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Knockout, RepeatKind, RepeatSpec};
+        use vectorcraft_effects::REPEATER_UNDISTORTED;
+        let mut host = Document::new(100.0, 100.0);
+        let (mut placed, _) = place_distorted_repeater(&mut host, "knockout-budget");
+        // The mask of the lowest square draws the placed art, whose opacity does not define its knockout
+        // shape. The opacity of the top square does, so the group needs masks.
+        let [below, mut top] = [(); 2].map(|()| {
+            let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            Node::path(host.alloc_id(), page, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0))
+        });
+        placed.opacity = 0.5;
+        (top.opacity, top.knockout_shape) = (0.5, true);
+        let mut group = Node::group(host.alloc_id(), [below, placed, top].map(Arc::new).to_vec());
+        group.knockout = Knockout::On;
+        // The copies of a repeat share one budget with the placed art in them.
+        let kind =
+            RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: Default::default(), flip_rows: false, flip_cols: false };
+        let repeat = Node::new(host.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(group)] }));
+        host.insert(host.default_layer(), 0, repeat).unwrap();
+
+        let warned = |limit: usize| {
+            let limited = GENERATION_LIMIT.replace(limit);
+            let report = crate::export_with_report(&host, &Default::default()).unwrap();
+            GENERATION_LIMIT.set(limited);
+            [REPEATER_UNDISTORTED, KNOCKOUT_SHAPES].map(|w| report.warnings.iter().any(|x| x == w))
+        };
+        // The least limit at which the masks and the drawn art fit.
+        let (mut short, mut room) = (20, 100_000);
+        assert_eq!((warned(short), warned(room)), ([true; 2], [false; 2]));
+        while room - short > 1 {
+            let limit = (short + room) / 2;
+            *(if warned(limit) == [false; 2] { &mut room } else { &mut short }) = limit;
+        }
+        // One object less leaves the masks whole and the drawn art without room.
+        assert_eq!(warned(short), [true; 2], "the masks are left out with the distortion");
+    }
+
+    /// Baked art of a placed file that does not fit in the generation budget gives way to the art of the
+    /// file: what else is in the file is still written, and the export says that the Repeater is not
+    /// distorted.
+    #[test]
+    fn placed_art_too_large_when_baked_is_written_as_the_file_has_it() {
+        use vectorcraft_effects::REPEATER_UNDISTORTED;
+        use vectorcraft_testkit::raster::render_artboard;
+        let mut host = Document::new(100.0, 100.0);
+        let (art, count) = place_distorted_repeater(&mut host, "baked-too-large");
+        let room = count + 1;
+        host.insert(host.default_layer(), 0, art).unwrap();
+
+        let draw = || {
+            let report = crate::export_with_report(&host, &Default::default()).unwrap();
+            let pixels = render_artboard(&crate::import(&report.bytes).unwrap());
+            let warned = [REPEATER_UNDISTORTED, "placed artwork exceeded the live expansion limit"].map(|w| report.warnings.iter().any(|x| x == w));
+            (pixels.over_white(80, 80)[0] < 64, warned)
+        };
+        assert_eq!(draw(), (true, [false; 2]), "the baked art fits");
+        // There is room for the placed document and the art as the file has it.
+        let limited = crate::export::GENERATION_LIMIT.replace(room);
+        let short = draw();
+        crate::export::GENERATION_LIMIT.set(limited);
+        assert_eq!(short, (true, [true; 2]), "the other art of the file is written");
+    }
+
     #[test]
     fn translated_placed_scatter_masks_match_preview_and_export() {
         assert_placed_scatter_mask(false);

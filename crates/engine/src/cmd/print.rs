@@ -1094,7 +1094,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let effects_left_out = super::rasterfx::bake_losses();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();

@@ -6,16 +6,17 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::image_quad::{Density, max_stretch};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
-use vectorcraft_doc::placed_document::{FileArt, rebase_materialized_art};
+use vectorcraft_doc::placed_document::{FileArt, SourceArt, largest_baked_use, rebase_materialized_art};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::bake::bake_appearance_for_effects;
+use crate::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::{bake_appearance, bake_type_appearance, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
@@ -184,9 +185,108 @@ fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> 
     with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
 }
 
+thread_local! {
+    /// [`files_shown_unbaked`].
+    static UNBAKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts expansions on this thread that kept a retry with less baked art.
+/// Writers compare the count before and after expanding ([`crate::REPEATER_UNDISTORTED`]).
+pub fn files_shown_unbaked() -> u64 {
+    UNBAKED.get()
+}
+
+/// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
+/// gave, are taken back.
+fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = UNBAKED.get();
+    let spent = crate::bake::Spent::now();
+    let inlines = crate::reshape::inline_counts();
+    let ((result, incomplete), fallback) = without_lobe_fallback(|| {
+        with_lobe_fallback(|| {
+            crate::trial_effects(|| {
+                crate::geometry::dropping_failed_outlines(|| crate::group::undoing_failed_member_work(|| live::undoing_failed_work(attempt)))
+            })
+        })
+    });
+    if result.is_err() {
+        UNBAKED.set(before);
+        spent.put_back();
+        crate::reshape::set_inline_counts(inlines);
+    } else {
+        if incomplete {
+            crate::note_incomplete_effect();
+        }
+        if fallback {
+            note_lobe_fallback();
+        }
+    }
+    result
+}
+
+/// Maximum retries with lower baked limits before trying all source art if baked art is still in use.
+pub(crate) const MAX_BAKED_LIMITS: usize = 8;
+
+/// Expand as is, then try lower limits by dropping the largest baked art used each time.
+/// Stop lowering the limit when no baked art was used. If the last limit still used baked art,
+/// try all source art. Keep the first result that fits and leaves nothing out, or the first result if
+/// it used no baked art. Otherwise prefer results that fit, then those that leave out fewer objects
+/// ([`live::counting_left_out`]), then the earliest attempt. Expand again with the winning limit.
+/// Only the kept result spends the budget and reports warnings. With nothing left in the budget at
+/// the start, expand only once.
+pub(crate) fn files_that_fit<T>(expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
+    if live::generation_left() == Some(0) {
+        return expand();
+    }
+    let mut limit = None;
+    let mut best = ((true, u64::MAX), None);
+    for i in 0..=MAX_BAKED_LIMITS + 1 {
+        let _source = if i > MAX_BAKED_LIMITS { Some(SourceArt::show()) } else { limit.map(SourceArt::past) };
+        let attempt = undoing(|| {
+            let ((art, largest), left_out) = live::counting_left_out(|| largest_baked_use(&expand));
+            let score = (!fits(&art), left_out);
+            if score == (false, 0) || (i == 0 && largest.is_none()) { Ok(art) } else { Err((largest, score)) }
+        });
+        match attempt {
+            Ok(art) => {
+                if i != 0 {
+                    UNBAKED.set(UNBAKED.get() + 1);
+                }
+                return art;
+            }
+            Err((largest, score)) => {
+                if score < best.0 {
+                    best = (score, limit);
+                }
+                let Some(most) = largest else { break };
+                limit = Some(if i == MAX_BAKED_LIMITS { 0 } else { most - 1 });
+            }
+        }
+    }
+    let (_, best_limit) = best;
+    let _source = best_limit.map(SourceArt::past);
+    let art = expand();
+    if best_limit.is_some() {
+        UNBAKED.set(UNBAKED.get() + 1);
+    }
+    art
+}
+
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
+    files_that_fit(|| with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h)), |_| true)
+}
+
+/// [`expand_live`] for a writer that takes at most `most` objects of the art, with how many it has.
+/// Try less baked art when needed, starting with the largest files. Prefer results within `most`,
+/// then those that leave out fewer objects, then the earliest attempt.
+pub fn expand_live_counted(doc: &Document, n: &Node, most: u64) -> (Vec<Node>, u64) {
+    let expand = || {
+        let art = with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_live_hooks(n, h));
+        let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
+        (art, count)
+    };
+    files_that_fit(expand, |(_, count)| *count <= most)
 }
 
 /// [`expand_live_for_drawing`] making at most `left` objects, opacity masks included, which it takes
@@ -294,9 +394,11 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 }
 
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
-/// what the exporters write for live objects.
+/// what the exporters write for live objects. Where the baked art of placed files does not fit in the
+/// budget, they show their own art ([`files_shown_unbaked`]), as in [`expand_live_deep_placed`] and
+/// [`expand_live_deep_mounted`].
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
+    files_that_fit(|| with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
 }
 
 /// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
@@ -317,26 +419,27 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) 
 /// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
 /// When that many pieces do not fit the budget of an evaluation, which then leaves art out, or the art
 /// takes more than one part in `share` of what is left of a budget the caller set, the images are cut
-/// as in art of its own size instead. That budget is then charged for that art only. Where it leaves
-/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]).
+/// as in art of its own size instead. Only the returned art spends the budget and contributes to
+/// [`live::generation_refusals`]. Placed files show their own art where their baked art does not
+/// fit ([`files_that_fit`]).
 fn for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
+    files_that_fit(|| cut_for_page(placed, share, &expand), |_| true)
+}
+
+/// [`for_page`] with the placed files as they are shown now.
+fn cut_for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
-    let (before, left) = (live::generation_refusals(), live::generation_left());
-    let art = expand(Some(density));
     if density.tolerance >= Density::PAGE.tolerance {
-        return art;
+        return expand(Some(density));
     }
-    let refused = live::generation_refusals();
-    let (all, after) = (left.unwrap_or(0), live::generation_left().unwrap_or(0));
-    if refused == before && after >= all - all / share {
-        return art;
-    }
-    live::restore_generation(left);
-    let coarse = expand(Some(Density::PAGE));
-    if live::generation_refusals() == refused {
-        live::forget_generation_refusals(before);
-    }
-    coarse
+    undoing(|| {
+        let (before, all) = (live::generation_refusals(), live::generation_left().unwrap_or(0));
+        let art = expand(Some(density));
+        let refused = live::generation_refusals();
+        let after = live::generation_left().unwrap_or(0);
+        if refused == before && after >= all - all / share { Ok(art) } else { Err(()) }
+    })
+    .unwrap_or_else(|()| expand(Some(Density::PAGE)))
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -771,7 +874,7 @@ mod tests {
                 let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
                 Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
             };
-            let art = for_page(Affine::scale(scale), 1, cut);
+            let art = cut_for_page(Affine::scale(scale), 1, cut);
             let children = art.children().unwrap();
             assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
             (children.len(), children[0].geometric_bounds().unwrap().height())
@@ -781,6 +884,28 @@ mod tests {
         assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
         assert_eq!(expanded(4.0, &|_| true), (1, 2.0), "no cut fits");
         assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
+    }
+
+    #[test]
+    fn only_the_coarse_refusal_reaches_the_caller() {
+        let before = live::generation_refusals();
+        let (art, fallback) = with_lobe_fallback(|| {
+            live::with_generation_budget(1, || {
+                for_page(Affine::scale(4.0), 1, |density| {
+                    assert!(!live::charge_generated(2));
+                    let id = if density.unwrap().tolerance < Density::PAGE.tolerance {
+                        note_lobe_fallback();
+                        1
+                    } else {
+                        2
+                    };
+                    Node::group(NodeId(id), vec![])
+                })
+            })
+        });
+        assert_eq!(art.id, NodeId(2));
+        assert_eq!(live::generation_refusals().wrapping_sub(before), 1);
+        assert!(!fallback);
     }
 
     /// The coarser cut has all of the budget around it that the finer one started with, as in a PDF,
@@ -795,7 +920,7 @@ mod tests {
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
                 };
-                for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
+                cut_for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
@@ -814,7 +939,7 @@ mod tests {
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..pieces).map(|_| Arc::new(square.clone())).collect())
                 };
-                let art = for_page(Affine::scale(4.0), share, cut);
+                let art = cut_for_page(Affine::scale(4.0), share, cut);
                 assert_eq!((art.children().unwrap().len(), live::generation_left()), (pieces, Some(20 - pieces)), "{fine} pieces of 1/{share}");
             });
         }

@@ -410,6 +410,7 @@ impl Exporter<'_> {
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
         let before = *self.mask_counter();
+        let budget = vectorcraft_doc::live::generation_left();
         let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, drawn)| drawn.is_none()).map(|(id, _)| *id).collect();
         let mut masks = Vec::with_capacity(above.len());
         for above in above {
@@ -418,6 +419,15 @@ impl Exporter<'_> {
             if self.mask_art_left_out {
                 break;
             }
+        }
+        // The elements are drawn from what the masks leave of the budget around the group. Without room
+        // for their placed art there, they would show other art than the masks were made of.
+        let left = vectorcraft_doc::live::generation_left();
+        if left != budget
+            && let Some(left) = left
+        {
+            let cost = elements.iter().fold(0, |sum: usize, (c, _)| sum.saturating_add(self.placed_art_cost(c, page)));
+            self.mask_art_left_out |= cost > left;
         }
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
         if left_out {
@@ -434,6 +444,26 @@ impl Exporter<'_> {
             self.warn(KNOCKOUT_HIDES);
         }
         Some(masks)
+    }
+
+    /// What [`Self::mounted_document`] charges for the placed documents in `n` that draw on `page`, those
+    /// in the art of its opacity masks included, when their baked art fits.
+    fn placed_art_cost(&self, n: &Node, page: Rect) -> usize {
+        // What [`Self::measured_node`] leaves out.
+        let layer_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || self.non_printing));
+        if !n.visible || layer_out {
+            return 0;
+        }
+        let placed = match &n.kind {
+            NodeKind::PlacedDocument(p) if self.painted_box(n).is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)) => {
+                let baked = self.doc.baked_placed_count(&p.key);
+                self.doc.mounted_placement(p).map_or(0, |read| baked.unwrap_or_else(|| read.art.count()).saturating_add(1))
+            }
+            _ => 0,
+        };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled).map_or(0, |m| self.placed_art_cost(&m.art, page));
+        let members = n.children().into_iter().flatten().fold(0, |sum: usize, c| sum.saturating_add(self.placed_art_cost(c, page)));
+        placed.saturating_add(mask).saturating_add(members)
     }
 
     /// [`Self::measured_children`] of a plain group or layer. When they are the pieces of a
@@ -956,11 +986,15 @@ impl Exporter<'_> {
             NodeKind::Mesh(m) if self.mesh(s, m) => return,
             _ => {}
         }
-        if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
-            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-        }
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
-            let (g, piece) = self.evaluated(n, masked);
+            let (doc, unbaked) = (self.doc, vectorcraft_effects::files_shown_unbaked());
+            let evaluate = || self.evaluated(n, masked);
+            let ((g, piece), undistorted) = vectorcraft_effects::expand_finding_undistorted(doc, n, Default::default(), evaluate);
+            if undistorted {
+                self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
+            // Files without what baking made of them may not match a knockout mask of the same art.
+            self.mask_art_left_out |= self.in_knockout_mask && vectorcraft_effects::files_shown_unbaked() != unbaked;
             let outer = piece.map(|p| self.piece_image.replace(*p));
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
@@ -1040,18 +1074,31 @@ impl Exporter<'_> {
             && n.children().into_iter().flatten().all(|c| !c.visible || self.draws_over(c, in_brush))
     }
 
-    /// Write mounted art at its local scale, rebased before converting geometry to f32.
+    /// Write mounted art at its local scale, rebased before converting geometry to f32. Baked art that
+    /// does not fit in what is left of the budget gives way to the art of the file, whose Repeaters
+    /// are then live.
     #[inline(never)]
     fn mounted_document(&mut self, s: &mut Surface, p: &vectorcraft_doc::PlacedDocument, page: Rect) {
         let Some(read) = self.doc.mounted_placement(p) else { return };
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
-            use vectorcraft_doc::live::charge_generated;
-            if !charge_generated(1) || !charge_generated(read.art.count()) {
+            use vectorcraft_doc::live::{charge_generated, generation_left};
+            const EXCEEDED: &str = "placed artwork exceeded the live expansion limit";
+            let made = self.doc.baked_placed_count(&p.key);
+            // Together with the placed document itself. A refused charge leaves nothing for the other art.
+            let baked = made.filter(|count| generation_left().is_none_or(|left| *count < left));
+            if made.is_some() && baked.is_none() {
+                // The art of the file has none of the effects that baking applied, so a knockout mask of it
+                // may not match what it masks.
                 self.mask_art_left_out |= self.in_knockout_mask;
-                self.warn("placed artwork exceeded the live expansion limit");
+                self.warn(EXCEEDED);
+            }
+            if !charge_generated(1) || !charge_generated(baked.unwrap_or_else(|| read.art.count())) {
+                self.mask_art_left_out |= self.in_knockout_mask;
+                self.warn(EXCEEDED);
                 return;
             }
-            if let Some((art, transform, origin)) = p.mounted_art(self.doc)
+            let mounted = if baked.is_some() { p.mounted_art(self.doc) } else { p.mounted_source_art(self.doc) };
+            if let Some((art, transform, origin)) = mounted
                 && writable(s, Affine::IDENTITY, p.bounds())
                 && in_range(&transform.as_coeffs())
                 && transform.determinant().abs() > 0.0

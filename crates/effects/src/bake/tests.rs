@@ -1650,7 +1650,7 @@ fn placing_symbols_keeps_the_instances_stain() {
 }
 
 /// Every layer written, as DXF writes them (template layers are never written).
-const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
+const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false, no_masks: true };
 
 fn is_instance(d: &Document, id: u64) -> bool {
     d.node(NodeId(id)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
@@ -2600,6 +2600,962 @@ fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
     let out = bake(&d, None).unwrap();
     let live = [900, 910].map(|id| matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_)));
     assert_eq!(live, [false, true]);
+    drop(budget);
+}
+
+/// Object `id`, a 100 × 100 document placed by `xf`, read as `file` with the art `art`. `d` gets its
+/// file as `key`.
+fn placed_in(d: &mut Document, key: &str, id: u64, xf: Affine, (file, art): (Document, Node)) -> Node {
+    let p = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf,
+        placement: Default::default(),
+    };
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![48]);
+    let read = (file, Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    d.images.insert(p.key.clone(), blob);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// [`placed_in`] of a file that shows a distorted Repeater.
+fn placed_repeater(d: &mut Document, key: &str, id: u64, xf: Affine) -> Node {
+    placed_in(d, key, id, xf, (Document::new(100.0, 100.0), distorted_repeater(900)))
+}
+
+/// The boxes of the painted paths that a writer expands `n`, an object of `d`, into.
+fn written_boxes(d: &Document, n: &Node) -> Vec<Rect> {
+    let mut boxes = vec![];
+    crate::expand_live_deep(Some(d), n).walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind
+            && (c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke())
+        {
+            boxes.extend(path.bounds());
+        }
+    });
+    boxes
+}
+
+fn assert_boxes(got: &[Rect], want: &[Rect], what: &str) {
+    let same = !want.is_empty() && got.len() == want.len() && got.iter().zip(want).all(|(a, b)| near_rect(*a, *b));
+    assert!(same, "{what}: {got:?}, not {want:?}");
+}
+
+/// The boxes of the paths that the distorted Repeater 900 becomes in an export, placed by `xf`.
+fn exported_copies(xf: Affine) -> Vec<Rect> {
+    let out = bake_document(&doc_with(distorted_repeater(900))).unwrap();
+    let mut copies = out.node(NodeId(900)).unwrap().clone();
+    copies.transform(xf, true);
+    written_boxes(&out, &copies)
+}
+
+/// A distorted Repeater in a placed document keeps its distortion on export: it is evaluated at the
+/// size of its file, and its copies are placed with the file, wherever the export shows the file. The
+/// placed document itself stays, for the writer to place.
+#[test]
+fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
+    let turned = Affine::translate((30.0, 40.0)) * Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 0.5);
+    for (xf, wrap) in [(Affine::IDENTITY, "a layer"), (turned, "a layer"), (turned, "a symbol"), (turned, "a mask"), (turned, "an envelope")] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let n = placed_repeater(&mut d, "repeater-baked-in-file", 701, xf);
+        let layer = d.layers[0].id;
+        let shown = match wrap {
+            "a symbol" => {
+                add_symbol(&mut d, "Placed", n.clone());
+                instance(702, "Placed", Affine::IDENTITY)
+            }
+            "a mask" => {
+                let mut masked = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                // The art of a mask is drawn even when it is a hidden object.
+                let mut art = n.clone();
+                art.visible = false;
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                masked
+            }
+            "an envelope" => envelope(n.clone(), false),
+            _ => n.clone(),
+        };
+        let id = shown.id;
+        d.insert(Some(layer), 0, shown).unwrap();
+        for placing in [None, Some((true, u64::MAX, ALL))] {
+            let what = format!("in {wrap}, placed by {xf:?}, placing {placing:?}");
+            let out = bake(&d, placing).unwrap();
+            assert_boxes(&written_boxes(&out, &n), &exported_copies(xf), &what);
+            assert!(!found(&out, &n) && !found(&out, out.node(id).unwrap()), "{what}: no Repeater is left for a writer");
+            if wrap == "a layer" {
+                assert!(matches!(out.node(id).unwrap().kind, NodeKind::PlacedDocument(_)), "{what}");
+            }
+            // A copy prepared again keeps the baked art.
+            assert!(!found(&out.with_placed_art(), &n), "{what}: prepared again");
+        }
+    }
+}
+
+/// The art of a file placed in a placed file is baked for the name that the document has it under.
+#[test]
+fn a_distorted_repeater_in_a_file_placed_in_a_placed_file_is_baked() {
+    let (outer, inner) = (Affine::translate((5.0, 0.0)) * Affine::rotate(0.25), Affine::translate((30.0, 40.0)) * Affine::scale(0.5));
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut file = Document::new(100.0, 100.0);
+    let nested = placed_repeater(&mut file, "repeater-inner", 950, inner);
+    // Mounting the outer file reads the inner one again, under this name.
+    let NodeKind::PlacedDocument(p) = &nested.kind else { panic!("a placed document") };
+    let mounted = PlacedDocument { key: "placed:repeater-outer/repeater-inner".into(), ..(**p).clone() };
+    let art = Node::group(NodeId(0), vec![Arc::new(distorted_repeater(900))]);
+    let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&mounted, file.images["repeater-inner"].bytes.clone(), read);
+    let n = placed_in(&mut d, "repeater-outer", 701, outer, (file, nested));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    assert!(found(&d.with_placed_art(), &n), "before baking");
+    let out = bake_document(&d).unwrap();
+    assert!(!found(&out, &n));
+    assert_boxes(&written_boxes(&out, &n), &exported_copies(outer * inner), "the copies in the inner file");
+}
+
+/// The steps of a blend and the copies of a Repeat of placed documents hold the baked art, and lie
+/// where they lie between the frames of the placed documents.
+#[test]
+fn baked_placed_art_keeps_the_layout_of_a_blend_and_a_repeat() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let [first, last] = [(701, 0.0), (702, 300.0)].map(|(id, x)| placed_repeater(&mut d, "repeater-layout", id, Affine::translate((x, 0.0))));
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let steps = Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(first.clone()), Arc::new(last)], spec: Box::new(spec) });
+    let layer = d.layers[0].id;
+    for n in [steps, grid(first)] {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let mut places = vec![];
+        crate::expanded_live_group(Some(&d.with_placed_art()), &n).walk(&mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                places.push(p.xf);
+            }
+        });
+        assert!(places.len() > 2, "{places:?}");
+        let want: Vec<Rect> = places.into_iter().flat_map(exported_copies).collect();
+        let out = bake_document(&d).unwrap();
+        assert_boxes(&written_boxes(&out, out.node(n.id).unwrap()), &want, "the copies");
+    }
+}
+
+/// The Repeater in a placed document stays live where its copies do not fit in the allowance, and where
+/// the export leaves the placed document out. A writer that expands it there finds it.
+#[test]
+fn a_repeater_in_a_placed_document_stays_live_without_room_or_when_it_is_left_out() {
+    let hidden = WrittenLayers { hidden_objects: true, ..Default::default() };
+    for (what, room, visible, layers, live) in [
+        ("shown", 100_000, true, WrittenLayers::default(), false),
+        ("shown, no room", 0, true, WrittenLayers::default(), true),
+        ("hidden", 100_000, false, WrittenLayers::default(), true),
+        ("hidden, but written", 100_000, false, hidden, false),
+    ] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let n = placed_repeater(&mut d, "repeater-stays-live", 701, Affine::IDENTITY);
+        let mut placed = n.clone();
+        placed.visible = visible;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, placed).unwrap();
+        let out = with_repeater_allowance(room, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        assert_eq!(found(&out, &n), live, "{what}");
+    }
+}
+
+/// The Repeater of a placed document takes its share of the allowance before the document's own. One in
+/// a clipping path, which clips by its frame, takes nothing, and neither does any when the caller takes
+/// the art from the files itself.
+#[test]
+fn placed_documents_whose_art_is_not_used_leave_the_allowance_to_the_others() {
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut doc_with(distorted_repeater(900)), &distorted_repeater(900)).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    drop(budget);
+    for (what, clips, leaves_files, live) in
+        [("shown", false, false, true), ("a clipping path", true, false, false), ("taken from the file", false, true, false)]
+    {
+        let mut d = doc_with(distorted_repeater(900));
+        let placed = placed_repeater(&mut d, "repeater-allowance", 701, Affine::IDENTITY);
+        let square = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(700), vec![Arc::new(placed), Arc::new(square)]);
+        group.set_clips(clips);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let bake = if leaves_files { bake_document_leaving_files } else { bake_document };
+        let out = with_repeater_allowance(cost, || bake(&d)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), live, "{what}");
+    }
+}
+
+/// A placement at 0% opacity or with an empty frame takes the allowance last.
+/// A placement in a drawn opacity mask takes it first.
+#[test]
+fn placed_documents_that_do_not_draw_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for (what, in_mask) in [("mask", true), ("clear", false), ("empty frame", false)] {
+        let mut d = alone.clone();
+        let key = "repeater-allowance-last";
+        let mut placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
+        let n = placed.clone();
+        let layer = d.layers[0].id;
+        let shown = if in_mask {
+            let mut masked = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+            masked
+        } else {
+            if what == "clear" {
+                placed.opacity = 0.0;
+            } else if let NodeKind::PlacedDocument(p) = &mut placed.kind {
+                p.width = 0.0;
+            }
+            placed
+        };
+        d.insert(Some(layer), 0, shown).unwrap();
+        // Whether the Repeater of the document and that of the file stay live.
+        for (room, live) in [(cost, (in_mask, !in_mask)), (100 * cost, (false, false))] {
+            let out = with_repeater_allowance(room, || bake(&d, None)).unwrap();
+            let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+            assert_eq!((own, found(&out, &n)), live, "{what}, room for {room}");
+        }
+        if in_mask {
+            // Writers that leave masks out take the Repeater of the document first.
+            let no_masks = Some((true, u64::MAX, WrittenLayers { no_masks: true, ..WrittenLayers::default() }));
+            for (what, out) in [
+                ("without symbols", with_repeater_allowance(cost, || bake_document_without_masks(&d))),
+                ("placing symbols", with_repeater_allowance(cost, || bake(&d, no_masks))),
+            ] {
+                let out = out.unwrap();
+                let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+                assert_eq!((own, found(&out, &n)), (false, true), "{what}");
+            }
+        }
+    }
+}
+
+/// A clipping path's mask draws when the path paints and the writer includes opacity masks.
+#[test]
+fn placed_documents_in_masks_on_painted_clipping_paths_are_baked() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let key = "repeater-in-painted-clip-mask";
+    for (painted, no_masks) in [(true, false), (true, true), (false, false)] {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let look = if painted { Appearance::default_art() } else { Appearance::basic(Paint::None, Paint::None, 0.0) };
+        let mut clip = Node::path(NodeId(702), path.clone(), look);
+        clip.set_clipping_path(true);
+        clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+        let art = Node::path(NodeId(703), path, Appearance::default_art());
+        let group = Node::new(NodeId(704), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let layers = WrittenLayers { no_masks, ..WrittenLayers::default() };
+        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        let draws = painted && !no_masks;
+        assert_eq!(out.baked_placed_art(key).is_some(), draws, "painted: {painted}, no masks: {no_masks}");
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), draws);
+    }
+}
+
+#[test]
+fn placed_documents_in_repeater_boundary_masks_are_baked_first_when_drawn() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let key = "repeater-boundary-mask";
+    for (clipped, disabled, no_masks, has_source) in
+        [(true, false, false, true), (false, false, false, true), (true, true, false, true), (true, false, true, true), (true, false, false, false)]
+    {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, key, 701, Affine::IDENTITY);
+        let mut boundary = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut mask = vectorcraft_doc::OpacityMask::new(placed, true);
+        mask.disabled = disabled;
+        boundary.extras_mut().mask = Some(Box::new(mask));
+        let tile = Node::path(NodeId(703), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(has_source.then(|| Arc::new(tile)).into_iter().collect(), Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        d.insert(Some(d.layers[0].id), 0, Node::new(NodeId(704), NodeKind::Repeat(spec))).unwrap();
+
+        let layers = WrittenLayers { no_masks, ..WrittenLayers::default() };
+        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+        let draws = clipped && !disabled && !no_masks && has_source;
+        assert_eq!(
+            out.baked_placed_art(key).is_some(),
+            draws,
+            "clipped: {clipped}, disabled: {disabled}, no masks: {no_masks}, source: {has_source}"
+        );
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), draws);
+    }
+}
+
+/// A placed document in the art of a symbol draws as the instances show it: one that every instance
+/// gives 0% opacity takes the allowance last, and the hidden root of the art is shown.
+#[test]
+fn placed_documents_in_symbols_take_the_allowance_as_their_instances_show_them() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    // The opacity that each instance gives the placed document, and whether that takes the allowance first.
+    for (opacities, first) in [(&[None][..], true), (&[Some(0.0)][..], false), (&[Some(0.0), None][..], true)] {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, "repeater-allowance-symbol", 701, Affine::IDENTITY);
+        let mut art = Node::group(NodeId(700), vec![Arc::new(placed)]);
+        art.visible = false;
+        add_symbol(&mut d, "S", art);
+        let layer = d.layers[0].id;
+        for (id, opacity) in (910..).zip(opacities) {
+            let mut n = instance(id, "S", Affine::IDENTITY);
+            if opacity.is_some() {
+                let faded = symbol_overrides::SymbolOverride { path: vec![0], opacity: *opacity, ..Default::default() };
+                n.extras_mut().symbol_overrides = vec![faded];
+            }
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), first, "{opacities:?}");
+    }
+}
+
+/// The Repeater of a placed document that only an inline graphic in type shows is baked, before those of
+/// the document. An overset graphic does not draw, so its file takes nothing.
+#[test]
+fn placed_documents_in_the_inline_graphics_of_type_are_baked() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for overset in [false, true] {
+        let mut d = alone.clone();
+        let n = placed_repeater(&mut d, "repeater-allowance-inline", 701, Affine::IDENTITY);
+        add_symbol(&mut d, "S", n.clone());
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        if overset {
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 2.0)) };
+        }
+        text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("S"), CharStyle::default()));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(710), NodeKind::Text(Box::new(text)))).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+        assert_eq!((own, found(&out, &n)), (!overset, overset), "overset: {overset}");
+    }
+}
+
+/// The art of a file that an inline graphic shows sits as deep as an instance in the group of the outlined
+/// type.
+#[test]
+fn placed_documents_in_inline_graphics_are_as_deep_as_the_art_of_the_graphic() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let n = placed_repeater(&mut d, "repeater-inline-depth", 701, Affine::IDENTITY);
+    add_symbol(&mut d, "S", n);
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("S"), CharStyle::default()));
+    let layer = d.layers[0].id;
+    let inline = Node::new(NodeId(710), NodeKind::Text(Box::new(text)));
+    let outlined = Node::group(NodeId(711), vec![Arc::new(instance(712, "S", Affine::IDENTITY))]);
+    let levels = [inline, outlined].map(|n| {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        shown_files(&d.with_placed_art(), false, true)
+    });
+    assert_eq!(levels[0].len(), 1, "{levels:?}");
+    assert_eq!(levels[0], levels[1]);
+}
+
+/// Some writers draw inline graphics more than [`vectorcraft_doc::MAX_INLINE_DEPTH`] deep in one another,
+/// so a placed document in one that deep takes the allowance before the Repeaters of the document too.
+#[test]
+fn placed_documents_in_nested_inline_graphics_are_baked() {
+    let mut d = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&d, &distorted_repeater(900));
+    let type_showing = |id, symbol: String| {
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), CharStyle::default()));
+        Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+    };
+    let deepest = vectorcraft_doc::MAX_INLINE_DEPTH + 1;
+    let n = placed_repeater(&mut d, "repeater-allowance-inline-deep", 701, Affine::IDENTITY);
+    add_symbol(&mut d, "S1", n.clone());
+    for depth in 2..=deepest {
+        add_symbol(&mut d, &format!("S{depth}"), type_showing(710 + u64::from(depth), format!("S{}", depth - 1)));
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, type_showing(730, format!("S{deepest}"))).unwrap();
+    let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+    let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+    assert_eq!((own, found(&out, &n)), (true, false));
+}
+
+/// The original shapes that a Shaper group keeps do not draw, in the steps of a blend either. A placed
+/// document among them takes the allowance after the Repeaters of the document. One in the result of the
+/// group draws.
+#[test]
+fn placed_documents_in_the_original_shapes_of_a_shaper_group_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    for (in_blend, original, first) in [(false, true, false), (true, true, false), (true, false, true)] {
+        let mut d = alone.clone();
+        let n = placed_repeater(&mut d, "repeater-allowance-shaper", 701, Affine::IDENTITY);
+        let (kept, result) = if original { (n.clone(), square(702)) } else { (square(702), n.clone()) };
+        let mut sources = Node::group(NodeId(703), vec![Arc::new(kept)]);
+        sources.opacity = 0.0;
+        let mut shaper = Node::group(NodeId(704), vec![Arc::new(sources), Arc::new(result)]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        let shown = if in_blend {
+            let spec = Box::new(vectorcraft_doc::BlendSpec::default());
+            Node::new(NodeId(705), NodeKind::Blend { children: vec![Arc::new(shaper), Arc::new(square(706))], spec })
+        } else {
+            shaper
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, shown).unwrap();
+        let what = format!("in a blend: {in_blend}, an original shape: {original}");
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+        assert_eq!((own, found(&out, &n)), (first, !first), "{what}");
+        let out = with_repeater_allowance(100 * cost, || bake(&d, None)).unwrap();
+        assert!(!found(&out, &n), "{what}, with room for all");
+    }
+}
+
+/// A placed document among the sources of a Template Repeater takes the allowance last when no area of
+/// the template draws it, and is baked when enough is left, so that no writer finds its Repeater.
+#[test]
+fn placed_documents_that_a_template_repeater_leaves_out_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for (name, drawn) in [("Tile", true), ("Other", false)] {
+        let mut d = alone.clone();
+        let mut placed = placed_repeater(&mut d, "repeater-allowance-template", 701, Affine::IDENTITY);
+        placed.name = Some(name.into());
+        let boundary = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(cells) = &mut spec.kind else { panic!("a Repeater") };
+        cells.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+        cells.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(703), NodeKind::Repeat(spec))).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), drawn, "{name}");
+        // The file that is drawn was baked, and the Repeater of the other one is not drawn.
+        assert!(!found(&out, out.node(NodeId(703)).unwrap()), "{name}");
+        let out = with_repeater_allowance(100 * cost, || bake(&d, None)).unwrap();
+        assert!(!found(&out, out.node(NodeId(703)).unwrap()), "{name}, with room for all");
+    }
+}
+
+/// A placed document in the source or mask of a Repeater that makes no copies takes the allowance last.
+#[test]
+fn placed_documents_in_a_repeater_without_copies_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    let square = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let key = "repeater-allowance-no-copies";
+    let empty = Node::group(NodeId(702), vec![]);
+    for (boundary, copies, mask) in [(square.clone(), true, false), (empty.clone(), false, false), (empty, false, true)] {
+        let mut d = alone.clone();
+        let placed = placed_repeater(&mut d, key, 701, Affine::scale(0.1));
+        let source = if mask { Node { id: NodeId(704), ..square.clone() } } else { placed.clone() };
+        let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        assert_eq!(spec.instances(None) > 0, copies);
+        let mut repeater = Node::new(NodeId(703), NodeKind::Repeat(spec));
+        if mask {
+            repeater.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, repeater).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), copies, "the Repeater of the document");
+        assert_eq!(out.baked_placed_art(key).is_some(), copies, "the file");
+        let out = with_repeater_allowance(100 * cost, || bake(&d, None)).unwrap();
+        assert!(out.baked_placed_art(key).is_some(), "there is room for both, with copies: {copies}");
+    }
+}
+
+/// How many paths of `n` are `side` wide.
+fn paths_as_wide_as(n: &Node, side: f64) -> usize {
+    let mut count = 0;
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            count += usize::from(path.bounds().is_some_and(|b| (b.width() - side).abs() < 1e-6));
+        }
+    });
+    count
+}
+
+/// Placements whose baked art makes more objects than an expansion may show the art of the file, which
+/// the writer reports, so that the plain art in the file is written at every placement.
+#[test]
+fn placed_art_too_large_when_baked_is_expanded_as_the_file_has_it() {
+    use vectorcraft_doc::live::{generation_left, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::placed_document::SourceArt;
+
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(cells) = &mut spec.kind else { panic!("a Repeater") };
+    // The distortion makes copies, so the baked art has more objects.
+    cells.boundary_distortion.as_mut().unwrap().effects = vec![fx("distort.transform", json!({"moveH": 20, "copies": 3}))];
+    let plain = Node::path(NodeId(950), shapes::rectangle(Rect::new(60.0, 60.0, 67.0, 67.0)), Appearance::default_art());
+    let art = Node::group(NodeId(899), vec![Arc::new(repeater), Arc::new(plain)]);
+    let placed = placed_in(&mut d, "repeater-too-large", 701, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, grid(placed.clone())).unwrap();
+    let out = bake(&d, None).unwrap();
+    let host = out.node(NodeId(800)).unwrap();
+
+    const ALL_ROOM: usize = 1_000_000;
+    let deep = |n: &Node| {
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(&out), ..Default::default() };
+        vectorcraft_doc::live::expand_deep_hooks(n, hooks)
+    };
+    let cost = |expand: &dyn Fn() -> Node| {
+        with_generation_budget(ALL_ROOM, || {
+            expand();
+            ALL_ROOM - generation_left().unwrap()
+        })
+    };
+    let written = || crate::expand_live_deep(Some(&out), host);
+    let baked = cost(&written);
+    let own = {
+        let _source = SourceArt::show();
+        cost(&written)
+    };
+    assert!(own < baked, "{own} objects, {baked} when baked");
+
+    let expand = |limit| {
+        with_generation_budget(limit, || {
+            let refusals = generation_refusals();
+            let made = expand_finding_undistorted(&out, host, WrittenArt::default(), written);
+            assert_eq!(generation_refusals(), refusals, "nothing is left out within {limit}");
+            made
+        })
+    };
+    let (whole, undistorted) = expand(baked);
+    let placements = paths_as_wide_as(&whole, 7.0);
+    assert!(placements > 1 && !undistorted);
+    for limit in [baked - 1, own] {
+        let (art, undistorted) = expand(limit);
+        assert_eq!(paths_as_wide_as(&art, 7.0), placements, "within {limit}");
+        assert!(undistorted, "within {limit}");
+        assert!(art.count() < whole.count(), "within {limit}");
+    }
+
+    // So is one placement for a writer that takes a level at a time.
+    let before = crate::files_shown_unbaked();
+    let (_, count) = crate::expand_live_counted(&out, &placed, u64::MAX);
+    assert_eq!(crate::files_shown_unbaked(), before);
+    let (art, fewer) = crate::expand_live_counted(&out, &placed, count - 1);
+    assert!(fewer < count && art.iter().map(|n| paths_as_wide_as(n, 7.0)).sum::<usize>() == 1);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
+
+    // And art that baking takes placements into, with or without a distorted Repeater of the document.
+    let beside = Node::group(NodeId(970), vec![Arc::new(host.clone()), Arc::new(distorted_repeater(960))]);
+    for n in [host, &beside] {
+        let taken = || {
+            let Ok(Some(art)) = with_repeaters_charged(&out, n, None, || Some(deep(n))) else { panic!("the Repeaters have room") };
+            art
+        };
+        let before = crate::files_shown_unbaked();
+        let limit = cost(&taken) - 1;
+        assert_eq!(crate::files_shown_unbaked(), before);
+        let art = with_generation_budget(limit, taken);
+        assert_eq!(paths_as_wide_as(&art, 7.0), placements);
+        assert_eq!(crate::files_shown_unbaked(), before + 1);
+    }
+}
+
+/// A group of `n` squares with sides of `side`.
+fn squares(side: f64, n: usize) -> Node {
+    let square = Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+    Node::group(NodeId(0), vec![square; n])
+}
+
+/// A Grid Repeat that places several files with baked art.
+struct BakedFiles {
+    /// The document prepared for export, with the Repeat in it.
+    doc: Document,
+    host: Node,
+    /// How many squares baking made of each file, in ascending order. Those of file `i` are `20 + i`
+    /// wide.
+    baked: Vec<usize>,
+}
+
+impl BakedFiles {
+    /// `files`: the art of each file, and how many squares baking made of it.
+    fn new(key: &str, files: Vec<(Node, usize)>) -> Self {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let (mut placed, mut baked) = (vec![], vec![]);
+        for (i, (own, n)) in files.into_iter().enumerate() {
+            let file = (Document::new(100.0, 100.0), own);
+            placed.push(Arc::new(placed_in(&mut d, &format!("{key}-{i}"), 701 + i as u64, Affine::IDENTITY, file)));
+            baked.push(n);
+        }
+        let host = grid(Node::group(NodeId(750), placed));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, host.clone()).unwrap();
+        let mut doc = d.with_placed_art().into_owned();
+        for (i, n) in baked.iter().enumerate() {
+            doc.bake_placed_art(&format!("{key}-{i}"), squares(20.0 + i as f64, *n));
+        }
+        Self { doc, host, baked }
+    }
+
+    /// The objects that the Repeat makes when only the first `kept` files show their baked art.
+    fn cost(&self, kept: usize) -> usize {
+        const ALL_ROOM: usize = 1_000_000;
+        // The group around the squares counts too.
+        let most = kept.checked_sub(1).map_or(0, |last| self.baked[last] + 1);
+        let _source = vectorcraft_doc::placed_document::SourceArt::past(most);
+        vectorcraft_doc::live::with_generation_budget(ALL_ROOM, || {
+            crate::expand_live_deep(Some(&self.doc), &self.host);
+            ALL_ROOM - vectorcraft_doc::live::generation_left().unwrap()
+        })
+    }
+
+    /// The Repeat expanded with room for `room` objects, and which files show their baked art in it.
+    fn expanded(&self, room: usize) -> (Node, Vec<bool>) {
+        let art = vectorcraft_doc::live::with_generation_budget(room, || crate::expand_live_deep(Some(&self.doc), &self.host));
+        let shown = |(i, n): (usize, &usize)| match paths_as_wide_as(&art, 20.0 + i as f64) {
+            0 => false,
+            copies => {
+                assert_eq!(copies, 9 * n, "every copy of file {i} is the same");
+                true
+            }
+        };
+        let shown = self.baked.iter().enumerate().map(shown).collect();
+        (art, shown)
+    }
+}
+
+/// Of several placed files, those with the largest baked art give way first, and only as many as it
+/// takes.
+#[test]
+fn placed_files_whose_baked_art_fits_beside_the_others_keep_it() {
+    let files = BakedFiles::new("repeater-fits", vec![(squares(3.0, 1), 4), (squares(4.0, 1), 20), (squares(5.0, 1), 200)]);
+    let costs = [0, 1, 2, 3].map(|kept| files.cost(kept));
+    assert!(costs.windows(2).all(|c| c[0] < c[1]), "{costs:?}");
+    for (kept, room) in costs.into_iter().enumerate() {
+        let before = crate::files_shown_unbaked();
+        let (art, shown) = files.expanded(room);
+        assert_eq!(crate::files_shown_unbaked() - before, u64::from(kept < 3), "{kept} files keep their baked art");
+        assert_eq!(shown, [0, 1, 2].map(|i| i < kept), "room for {kept}");
+        let own = [3.0, 4.0, 5.0].map(|side| paths_as_wide_as(&art, side));
+        assert_eq!(own, [0, 1, 2].map(|i| if i < kept { 0 } else { 9 }), "room for {kept}");
+    }
+}
+
+#[test]
+fn only_the_kept_file_attempt_reports_incomplete_effects() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback};
+    use vectorcraft_doc::live::{Hooks, expand_deep_hooks};
+
+    let files = BakedFiles::new("repeater-retry-effects", vec![(squares(3.0, 1), 2)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    let expand = || {
+        let art = expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        if paths_as_wide_as(&art, 20.0) != 0 {
+            crate::note_incomplete_effect();
+            note_lobe_fallback();
+            GROUP_EFFECTS_LOST.set(group_effects_left_out() + 1);
+        }
+        art
+    };
+    let before = group_effects_left_out();
+    let (art, fallback) =
+        with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |art| paths_as_wide_as(art, 3.0) == 1)));
+    assert_eq!(paths_as_wide_as(&art.unwrap(), 3.0), 1);
+    assert!(!fallback);
+    assert_eq!(group_effects_left_out(), before);
+    for (kept, fits) in [true, false].into_iter().enumerate() {
+        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |_| fits)));
+        assert!(art.is_err());
+        assert!(fallback);
+        assert_eq!(group_effects_left_out(), before + kept as u64 + 1);
+    }
+}
+
+#[test]
+fn a_retry_that_fits_wins_even_with_a_refusal() {
+    use vectorcraft_doc::live::{Hooks, charge_generated, expand_deep_hooks, generation_refusals, with_generation_budget};
+
+    let files = BakedFiles::new("repeater-retry-fits", vec![(squares(3.0, 1), 2)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    let fits = |art: &Node| paths_as_wide_as(art, 20.0) == 0;
+    let room = 100;
+    let expand = || {
+        let before = generation_refusals();
+        let art = expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        assert_eq!(generation_refusals(), before);
+        if fits(&art) {
+            assert!(!charge_generated(room + 1));
+        }
+        art
+    };
+
+    let before = generation_refusals();
+    let art = with_generation_budget(room, || crate::live::files_that_fit(expand, fits));
+    assert_eq!(paths_as_wide_as(&art, 3.0), 1);
+    assert_eq!(generation_refusals().wrapping_sub(before), 1);
+}
+
+/// A refusal in a separate branch does not cost a file its baked art.
+#[test]
+fn a_placed_file_stays_baked_when_an_unrelated_repeat_cannot_fit() {
+    use vectorcraft_doc::live::{generation_refusals, with_generation_budget};
+
+    let files = BakedFiles::new("repeater-unrelated-refusal", vec![(squares(3.0, 1), 2)]);
+    let room = files.cost(1) + 10;
+    let mut large = grid(squares(7.0, 200));
+    large.id = NodeId(810);
+    let refused = generation_refusals();
+    with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &large));
+    assert!(generation_refusals() > refused);
+
+    let both = Node::group(NodeId(811), vec![Arc::new(files.host), Arc::new(large)]);
+    let (before, refused) = (crate::files_shown_unbaked(), generation_refusals());
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &both));
+    assert!(generation_refusals() > refused);
+    assert_eq!(paths_as_wide_as(&art, 7.0), 0);
+    assert_eq!(paths_as_wide_as(&art, 20.0), 18);
+    assert_eq!(crate::files_shown_unbaked(), before);
+}
+
+/// When nothing fits, the try that leaves out the least is kept, also when it is neither the first nor
+/// the one without baked art.
+#[test]
+fn a_lower_baked_limit_recovers_a_file_even_when_a_repeat_cannot_fit() {
+    use vectorcraft_doc::live::{Hooks, expand_deep_hooks, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::placed_document::SourceArt;
+
+    let files = BakedFiles::new("repeater-best-limit", vec![(squares(3.0, 30), 2), (squares(4.0, 1), 30)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = repeat.repeated()[0].children().unwrap();
+    let mut large = grid(squares(7.0, 200));
+    large.id = NodeId(810);
+    let both = Node::group(NodeId(811), vec![placed[1].clone(), placed[0].clone(), Arc::new(large)]);
+    let room = 12;
+    let refusals = |limit: Option<usize>| {
+        let _source = limit.map(SourceArt::past);
+        let before = generation_refusals();
+        with_generation_budget(room, || expand_deep_hooks(&both, Hooks { symbols: Some(&files.doc), ..Hooks::default() }));
+        generation_refusals().wrapping_sub(before)
+    };
+    // Fully baked, the first file costs 32 and uses up the budget on refusal.
+    // With the lower limit, both files cost 4 each. In source art the second costs 33.
+    // The Repeat costs 1819 and adds one refusal in every case.
+    assert_eq!([None, Some(30), Some(0)].map(refusals), [3, 1, 2]);
+
+    let (before, refused) = (crate::files_shown_unbaked(), generation_refusals());
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), &both));
+    assert_eq!([3.0, 4.0, 7.0, 20.0, 21.0].map(|side| paths_as_wide_as(&art, side)), [0, 1, 0, 2, 0]);
+    assert_eq!(generation_refusals().wrapping_sub(refused), 1);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
+}
+
+/// When the limit refuses art once in every try, the try that leaves out only the Repeater of a file is
+/// kept over the one that leaves out the whole file.
+#[test]
+fn a_file_keeps_the_art_beside_its_repeater_when_neither_fits() {
+    use vectorcraft_doc::live::{Hooks, counting_left_out, expand_deep_hooks, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::placed_document::SourceArt;
+
+    let own = Node::group(NodeId(0), vec![Arc::new(squares(3.0, 1)), Arc::new(grid(squares(5.0, 2)))]);
+    let files = BakedFiles::new("repeater-beside-art", vec![(own, 30)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    // The file takes 32 objects baked. As the file has it, it takes at most 10, and its Repeat at
+    // least the 18 squares of its copies.
+    let room = 12;
+    let tried = |limit: Option<usize>| {
+        let _source = limit.map(SourceArt::past);
+        let before = generation_refusals();
+        let expand = || expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        let (_, left_out) = with_generation_budget(room, || counting_left_out(expand));
+        (generation_refusals().wrapping_sub(before), left_out)
+    };
+    let (baked, own) = (tried(None), tried(Some(0)));
+    assert_eq!((baked.0, own.0), (1, 1), "each try has one refusal");
+    // The Repeat, the group in it and its two squares.
+    assert_eq!(own.1, 4);
+    assert!(baked.1 > own.1, "the whole file is {} objects", baked.1);
+
+    let before = crate::files_shown_unbaked();
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), placed));
+    assert_eq!([3.0, 5.0, 20.0].map(|side| paths_as_wide_as(&art, side)), [1, 0, 0]);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
+}
+
+/// What the limit leaves out of a placed file counts as the file has it, baked or not, with the files
+/// placed in it.
+#[test]
+fn a_placed_file_that_is_left_out_counts_with_the_files_in_it() {
+    use vectorcraft_doc::live::{Hooks, counting_left_out, expand_deep_hooks, with_generation_budget};
+
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut file = Document::new(100.0, 100.0);
+    let nested = placed_in(&mut file, "counted-inner", 950, Affine::IDENTITY, (Document::new(100.0, 100.0), squares(5.0, 3)));
+    // Mounting the outer file reads the inner one again, under this name.
+    let NodeKind::PlacedDocument(p) = &nested.kind else { panic!("a placed document") };
+    let mounted = PlacedDocument { key: "placed:counted-outer/counted-inner".into(), ..(**p).clone() };
+    let read = (Document::new(100.0, 100.0), squares(5.0, 3), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&mounted, file.images["counted-inner"].bytes.clone(), read);
+    let n = placed_in(&mut d, "counted-outer", 701, Affine::IDENTITY, (file, nested));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let mut doc = d.with_placed_art().into_owned();
+    let left_out = |doc: &Document, n: &Node| {
+        let hooks = Hooks { symbols: Some(doc), ..Hooks::default() };
+        counting_left_out(|| with_generation_budget(0, || expand_deep_hooks(n, hooks))).1
+    };
+    // The placed document, the group of its file, the placed document in it, and there a group with
+    // three squares.
+    assert_eq!(left_out(&doc, &n), 7);
+    let both = Node::group(NodeId(810), vec![Arc::new(n.clone()), Arc::new(n.clone())]);
+    assert_eq!(left_out(&doc, &both), 14, "each copy counts");
+    let square = Node::path(NodeId(811), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let clip = Node::new(NodeId(812), NodeKind::Group { children: vec![Arc::new(n.clone()), Arc::new(square)], clip: true });
+    assert_eq!(left_out(&doc, &clip), 1, "a clipping path is the frame alone");
+    // The Repeat, and in it the clip group, the frame and the square.
+    assert_eq!(left_out(&doc, &grid(clip)), 4, "in an object that is left out too");
+    doc.bake_placed_art("counted-outer", squares(20.0, 50));
+    assert_eq!(left_out(&doc, &n), 7, "baked");
+}
+
+/// A file whose own art makes more objects than its baked art keeps the baked art when that fits,
+/// although the art would not fit with fewer files baked.
+#[test]
+fn a_placed_file_with_more_art_than_its_baked_art_keeps_the_baked_art() {
+    let own = grid(squares(5.0, 10));
+    let files = BakedFiles::new("repeater-heavier-file", vec![(squares(3.0, 1), 2), (squares(4.0, 1), 20), (own, 30), (squares(6.0, 1), 200)]);
+    let room = files.cost(3);
+    assert!(room < files.cost(2) && room < files.cost(4));
+    assert_eq!(files.expanded(room).1, [true, true, true, false]);
+}
+
+/// When all candidate sizes are seen, eight retries can reach two baked files, but not one.
+#[test]
+fn placed_files_try_a_bounded_number_of_sizes_of_baked_art() {
+    let count = crate::live::MAX_BAKED_LIMITS + 2;
+    // One copy can reach every file, even when only one file can stay baked across all copies.
+    let files = BakedFiles::new("repeater-bounded", (1..=count).map(|i| (squares(3.0, 1), 10 + i)).collect());
+    let kept = |room| files.expanded(room).1.into_iter().filter(|shown| *shown).count();
+    assert_eq!(kept(files.cost(count)), count);
+    assert_eq!(kept(files.cost(2)), 2);
+    assert_eq!(kept(files.cost(1)), 0);
+}
+
+/// Files with larger baked art elsewhere in the document take no tries from an expansion that does not
+/// show them.
+#[test]
+fn placed_files_outside_an_expansion_do_not_use_its_retries() {
+    let mut files = BakedFiles::new("repeater-used-files", vec![(squares(3.0, 1), 2), (squares(4.0, 1), 20)]);
+    let layer = files.doc.layers[0].id;
+    let elsewhere: Vec<_> = (0..=crate::live::MAX_BAKED_LIMITS).map(|i| (format!("repeater-unused-{i}"), 30 + i)).collect();
+    for (key, count) in &elsewhere {
+        let own = (Document::new(100.0, 100.0), squares(5.0, 1));
+        let placed = placed_in(&mut files.doc, key, 900 + *count as u64, Affine::IDENTITY, own);
+        files.doc.insert(Some(layer), 0, placed).unwrap();
+    }
+    files.doc = files.doc.with_placed_art().into_owned();
+    for (key, count) in elsewhere {
+        files.doc.bake_placed_art(&key, squares(40.0, count));
+        assert_eq!(files.doc.baked_placed_count(&key), Some(count + 1));
+    }
+
+    let room = files.cost(1);
+    assert!(room < files.cost(2));
+    let before = crate::files_shown_unbaked();
+    let (art, shown) = files.expanded(room);
+    assert_eq!(shown, [true, false]);
+    assert_eq!(paths_as_wide_as(&art, 4.0), 9);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
+}
+
+/// The instances in the art of a placed document have a count of their own: with room for the art of
+/// one, the instance in the file and the one in the document are both placed.
+#[test]
+fn the_instances_in_a_placed_document_leave_the_count_to_those_of_the_document() {
+    let mut d = doc_with(instance(910, "S", Affine::IDENTITY));
+    add_symbol(&mut d, "S", gradient_copies(800));
+    let each = bake(&d, Some((true, u64::MAX, ALL))).unwrap().node(NodeId(910)).map_or(0, |n| n.count_with_masks() as u64);
+    let mut file = Document::new(100.0, 100.0);
+    add_symbol(&mut file, "S", gradient_copies(800));
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
+    let n = placed_in(&mut d, "repeater-with-instance", 701, Affine::IDENTITY, (file, art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    let out = bake(&d, Some((true, each, ALL))).unwrap();
+    assert!(!is_instance(&out, 910), "the instance of the document is placed");
+    assert_eq!(instances(out.baked_placed_art("repeater-with-instance").unwrap()), 0, "the instance of the file is placed");
+}
+
+/// How many symbol instances `n` holds.
+fn instances(n: &Node) -> usize {
+    let mut count = 0;
+    n.walk(&mut |n| count += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    count
+}
+
+/// The art of a placed document is baked for the deepest place that shows it: an instance in it whose
+/// baked art would draw too deep there stays an instance.
+#[test]
+fn placed_documents_are_baked_within_the_drawn_depth_of_their_deepest_place() {
+    for deep in [false, true] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let mut file = Document::new(100.0, 100.0);
+        // The copies that its effect makes are one level deeper than the square.
+        add_symbol(&mut file, "S", in_groups(5000, 30, gradient_copies(5100)));
+        let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
+        let n = placed_in(&mut d, "repeater-deep", 701, Affine::IDENTITY, (file, art));
+        let layer = d.layers[0].id;
+        if deep {
+            // The placed document is 2 + 3 × 31 = 95 deep here, the instance in it 97, and the square 128.
+            add_symbol(&mut d, "C", in_groups(3000, 30, n.clone()));
+            for (i, (name, next)) in [("A", "B"), ("B", "C")].into_iter().enumerate() {
+                let base = 1000 * (i as u64 + 1);
+                add_symbol(&mut d, name, in_groups(base, 30, instance(base + 100, next, Affine::IDENTITY)));
+            }
+            d.insert(Some(layer), 0, instance(910, "A", Affine::IDENTITY)).unwrap();
+        }
+        // The first place that shows the file is not the deepest.
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        assert!(!found(&out, &n), "deep: {deep}");
+        assert_eq!(instances(out.baked_placed_art("repeater-deep").unwrap()), usize::from(deep), "deep: {deep}");
+    }
+}
+
+/// Baked art of too many objects for a writer is left out. What its Repeaters took from the allowance
+/// is given back once.
+#[test]
+fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
+    let budget = RepeaterBudget::enter();
+    let left = || REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let layer = d.layers[0].id;
+    for (id, key) in [(701, "repeater-left-out-1"), (702, "repeater-left-out-2")] {
+        let n = placed_repeater(&mut d, key, id, Affine::IDENTITY);
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let mut d = d.with_placed_art().into_owned();
+    let mut files = PlacedFiles::of(&d, true);
+    files.too_many = 1;
+    let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
+    let second = drawn.split_off(1);
+    assert!(!files.bake(&mut d, drawn));
+    assert_eq!(left(), before, "given back");
+    assert!(!files.bake(&mut d, second));
+    assert!(left() < before, "not given back again");
+    assert!(d.baked_placed_art("repeater-left-out-1").is_none() && d.baked_placed_art("repeater-left-out-2").is_none());
     drop(budget);
 }
 

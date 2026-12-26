@@ -336,7 +336,8 @@ fn plan_keeping(
     tmp.separate_placed_swatches();
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
-    // Geometry effects first: what is left on the art are raster effects. The groups and layers around
+    // Geometry effects first: what is left on the art are raster effects. The planner reads the files of
+    // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
     let baked = effects::bake_isolated_document(&tmp, &faces).unwrap_or(tmp);

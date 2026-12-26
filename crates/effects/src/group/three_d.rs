@@ -128,6 +128,15 @@ fn with_state<T>(change: impl FnOnce(&mut State), f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = STATE.get();
+    let out = attempt();
+    if out.is_err() {
+        STATE.set(before);
+    }
+    out
+}
+
 /// Run `f`, which evaluates groups or layers to draw or export them: the members' 3D effects in Render
 /// Settings › Rendered give their image, at Low quality with `draft`, as those of an object outside a
 /// group do ([`crate::solid_art_drawn_in`], [`crate::solid_art_draft_in`]). Outside such a call they give

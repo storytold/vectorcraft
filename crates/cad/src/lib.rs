@@ -471,7 +471,7 @@ pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, boo
 /// nothing changes.
 fn bake_for_drawings(doc: &Document) -> Option<Document> {
     // Symbols' art is placed without clipping, as the scene places it.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false, no_masks: true };
     vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers)
 }
 

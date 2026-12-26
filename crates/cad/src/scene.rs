@@ -820,8 +820,8 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let expand = || vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }

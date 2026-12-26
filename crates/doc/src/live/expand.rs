@@ -1176,7 +1176,8 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     if !reserve(0) {
         return vec![];
     }
-    match &n.kind {
+    let left_out = LEFT_OUT.get();
+    let expand = || match &n.kind {
         NodeKind::Blend { children, spec } => {
             let mut counted = None;
             if let Some(charge) = hooks.reserve {
@@ -1242,7 +1243,13 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
+    };
+    let art: Vec<Node> = expand();
+    // Art refused in a member can leave the whole object out, as in an envelope.
+    if art.is_empty() && LEFT_OUT.get() != left_out {
+        left_out_since(left_out, n, hooks);
     }
+    art
 }
 
 /// The most objects that may be evaluated to count the anchors of the copies of one live object
@@ -1378,12 +1385,13 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 /// thread keeps its own budgets and its count of refusals, and its room for copies
 /// ([`super::with_copy_room`]) neither limits the measured art nor is taken by it.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
-    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
+    let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
     let budget = PlacementBudget::enter(limit, true);
     let art = super::without_copy_room(|| expand_deep(n, outline));
     let over = PlacementBudget::refused();
     drop(budget);
     GENERATED_LEFT.set(left);
+    LEFT_OUT.set(left_out);
     let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
     (!over && !refused).then_some(art)
 }
@@ -1556,6 +1564,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     }
     let mut out = if is_drawn_live(n) {
         let before = PlacementBudget::left();
+        let left_out = LEFT_OUT.get();
         let mut g = {
             let _unfinished = Unfinished::enter();
             expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks })
@@ -1564,6 +1573,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         // A budget that counts anchors takes only what the expansion did not reserve itself.
         let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
         if !Generating::charge_after_placement(count, PlacementBudget::reserve(placed)) {
+            left_out_since(left_out, n, hooks);
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
         if let Some(enclosing) = hooks.in_knockout {
@@ -1635,10 +1645,12 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
         return None;
     }
     let hook = hooks.live_member?;
+    let left_out = LEFT_OUT.get();
     let left = GENERATED_LEFT.get().unwrap_or(0);
     let art = hook(n, hooks.outline_at_depth.map_or(0, |o| o.level))?;
     let charged = left.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
     if !Generating::charge(art.count().saturating_sub(charged)) {
+        left_out_since(left_out, n, hooks);
         return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
     }
     Some(art)
@@ -1673,6 +1685,51 @@ std::thread_local! {
     static UNFINISHED_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many objects those refusals left out, in the running [`counting_left_out`].
+    static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What the placed files hold ([`crate::placed_document::held_objects`]), for the running
+    /// [`counting_left_out`]; `None` outside one.
+    static FILES_HOLD: std::cell::Cell<Option<std::collections::HashMap<String, u64>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Count a refusal ([`generation_refusals`]). It leaves out one object until [`left_out_since`] says
+/// otherwise.
+fn count_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+    LEFT_OUT.set(LEFT_OUT.get().saturating_add(1));
+}
+
+/// Count the whole of `n`, evaluated with `hooks`, as left out in place of what was counted since
+/// `before`, the [`LEFT_OUT`] when its evaluation started: art refused inside `n` is part of it. In a
+/// clipping path a placed document is its frame alone. Outside [`counting_left_out`] the count stays
+/// as it is.
+fn left_out_since(before: u64, n: &Node, hooks: Hooks) {
+    if let Some(mut files) = FILES_HOLD.take() {
+        let held = crate::placed_document::held_objects(n, hooks.symbols, hooks.clipping, &mut files);
+        LEFT_OUT.set(before.saturating_add(held));
+        FILES_HOLD.set(Some(files));
+    }
+}
+
+/// Run `run` and return its result with how many objects live evaluation left out in it because they
+/// did not fit in its budget: 0 when [`generation_refusals`] stays the same. An object that is left out
+/// counts with everything it holds, and a placed document with the art of its file as the file has it,
+/// so the count does not depend on what baking made of the art. Each copy that is left out counts.
+/// Where only a part of an object is left out, as the pieces of a warped image, that is one object.
+pub fn counting_left_out<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    /// The files and the count around this one, which takes the count of this one too.
+    struct Scope(Option<std::collections::HashMap<String, u64>>, u64);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            FILES_HOLD.set(self.0.take());
+            LEFT_OUT.set(self.1.saturating_add(LEFT_OUT.get()));
+        }
+    }
+
+    let _scope = Scope(FILES_HOLD.replace(Some(std::collections::HashMap::new())), LEFT_OUT.replace(0));
+    let out = run();
+    (out, LEFT_OUT.get())
 }
 
 /// How often live evaluation on this thread has left art out because it would make more objects
@@ -1682,21 +1739,9 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
-/// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
-/// complete now.
-pub fn forget_generation_refusals(refusals: u64) {
-    GENERATION_REFUSALS.set(refusals);
-}
-
-/// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
+/// What is left of the budget around the caller, `None` outside one.
 pub fn generation_left() -> Option<usize> {
     GENERATED_LEFT.get()
-}
-
-/// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
-/// again. Every use must be followed by at most one more evaluation of that art.
-pub fn restore_generation(left: Option<usize>) {
-    GENERATED_LEFT.set(left);
 }
 
 std::thread_local! {
@@ -2047,7 +2092,7 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
 /// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
 /// evaluation has what it had.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get());
+    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get(), LEFT_OUT.get());
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
@@ -2055,6 +2100,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
         GENERATED_LEFT.set(before.1);
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
+        LEFT_OUT.set(before.4);
         copies.put_back();
     }
     out
@@ -2080,7 +2126,7 @@ pub fn fits_generation(count: usize) -> bool {
     });
     if !fits {
         PlacementBudget::refuse();
-        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        count_refusal();
     }
     fits
 }
@@ -2181,7 +2227,7 @@ impl Generating {
         if placed {
             return Self::charge_unplaced(n);
         }
-        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        count_refusal();
         false
     }
 
@@ -2191,7 +2237,7 @@ impl Generating {
         GENERATED_LEFT.set(Some(left.saturating_sub(n)));
         if n > left {
             PlacementBudget::refuse();
-            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+            count_refusal();
         }
         n <= left
     }
@@ -2976,6 +3022,40 @@ mod tests {
                 assert_eq!(seen, 1);
             }
         }
+    }
+
+    /// An envelope gives no art when one of its members does not fit, nor does a blend when its keys do
+    /// not fit, so all of it counts as left out.
+    #[test]
+    fn an_envelope_or_blend_that_gives_no_art_counts_whole() {
+        let square = |id| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "a", crate::CharStyle::default()))));
+        let clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(text), square(3)], clip: true });
+        let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: crate::live::WARP_NET };
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![square(4), Arc::new(clip)],
+                kind: Box::new(kind),
+                fidelity: 100.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        // What the clipping type paints becomes more objects than there is room for.
+        let separate = |_: &Node| Some(Node::group(NodeId(6), vec![square(7); 20]));
+        let hooks = Hooks { separate_clip: Some(&separate), ..Default::default() };
+        let (art, left_out) = with_generation_budget(5, || counting_left_out(|| expand_live_hooks(&envelope, hooks)));
+        assert!(art.is_empty());
+        assert_eq!(left_out, 5, "the envelope, its square, and the clip group with its two members");
+
+        // A blend is refused before any of its art is made.
+        let blend = Node::new(NodeId(8), NodeKind::Blend { children: vec![square(9), square(10)], spec: Default::default() });
+        let hooks = Hooks { reserve: Some(&fits_generation), ..Default::default() };
+        let (art, left_out) = with_generation_budget(1, || counting_left_out(|| expand_live_hooks(&blend, hooks)));
+        assert!(art.is_empty());
+        assert_eq!(left_out, 3, "the blend and its two keys");
     }
 
     /// A budget that counts anchors reserves, before anything is copied, the anchors of the paths an
