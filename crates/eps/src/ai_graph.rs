@@ -921,7 +921,8 @@ fn tick(t: TickLength) -> u8 {
 /// as the bands' outline ([`band_outline`]), which the reader reads as bands, a pie position and sort
 /// only on a pie graph (where the art gives them, [`pie_layout`]), column and cluster widths of 1% to
 /// 1000%, at most [`MAX_TICK_MARKS`] tick marks a division, and no category tick marks on a scatter graph,
-/// which draws none. The records store a single stroke overprint per series. `cmyk`: as [`paint_as_written`] takes it.
+/// which draws none. The records store a single stroke overprint per series, so filled bands share the
+/// overprint of the series' markers. `cmyk`: as [`paint_as_written`] takes it.
 fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
     let pie = if g.kind == GraphKind::Pie {
@@ -939,7 +940,7 @@ fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(g.filled_lines && g.series_paints.iter().enumerate().any(outlined))
-        && g.series_paints.iter().all(|p| p.band_overprint.is_none_or(|on| on == p.stroke_overprint))
+        && (!g.filled_lines || g.series_paints.iter().all(|p| p.band_overprint.is_none_or(|on| on == p.stroke_overprint)))
         && percent(g.column_width)
         && percent(g.cluster_width)
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
@@ -2775,6 +2776,19 @@ mod tests {
         assert!(!written(&[over, plain.clone()]), "strokes that overprint and one that doesn't");
         let hidden = StrokeLayer { overprint: true, visible: false, ..plain };
         assert!(written(&[hidden]), "an overprinting stroke that is hidden");
+    }
+
+    /// A stored band overprint that differs from the stroke overprint stops the records only with Filled Lines on.
+    #[test]
+    fn a_stored_band_overprint_stops_records_only_with_filled_lines() {
+        let written = |filled_lines| {
+            let mut g = sample::spec(GraphKind::Line);
+            g.filled_lines = filled_lines;
+            g.series_paints = vec![SeriesPaint { band_overprint: Some(true), stroke_overprint: false, ..SeriesPaint::default() }];
+            records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
+        };
+        assert!(written(false), "Filled Lines off");
+        assert!(!written(true), "Filled Lines on");
     }
 
     /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
