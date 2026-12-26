@@ -156,13 +156,19 @@ impl<'a> Blanks<'a> {
             return false;
         }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
-            return self.covers(n, r) && self.art_draws(n);
+            return self.reaches(n, r) && self.art_draws(n);
         };
-        // Effects can spread clipped art past the boxes of the members, so art that they are on
-        // draws anywhere in the box of the layer or group.
-        if n.clips() && has_effects(n) {
-            return self.covers(n, r) && self.art_draws(n);
+        // Effects can move the members or spread clipped art past them, so art with those draws
+        // anywhere in the box of the layer or group.
+        let lists = || n.appearance.items.iter().map(|item| item.effects()).chain([&n.appearance.effects]);
+        if lists().any(|fx| vectorcraft_effects::has_geometry(fx)) || (n.clips() && has_effects(n)) {
+            return self.reaches(n, r) && self.art_draws(n);
         }
+        // Its raster effects paint past the members, so members that far from `r` count.
+        let spreads = lists().flatten().any(|e| e.visible);
+        let bounds = if spreads { n.visual_bounds_with(&self.symbols).unwrap_or_default() } else { Rect::ZERO };
+        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds, n.id.0)).fold(0.0, f64::max);
+        let r = r.inflate(spread, spread);
         // The fills and strokes of the layer or group paint the shapes of its members, or of its
         // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
         if n.appearance.paints_members() {
@@ -206,6 +212,13 @@ impl<'a> Blanks<'a> {
         let mut any = false;
         printed(n, &self.symbols, &mut |b| any |= overlaps(b, r));
         any
+    }
+
+    /// Does the box of `n`, or what its effects paint past it, reach into `r`?
+    fn reaches(&self, n: &Node, r: Rect) -> bool {
+        use vectorcraft_effects::preview::{Measure, bounds_in_with};
+        let painted = || bounds_in_with(&self.symbols, n, Affine::IDENTITY, Measure { preview: true, glyphs: false });
+        self.covers(n, r) || (has_effects(n) && painted().is_some_and(|b| overlaps(b, r)))
     }
 
     /// Does the container's paint `ap` on `c` reach into `r`, including its brush art?
