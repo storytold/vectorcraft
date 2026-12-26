@@ -17,7 +17,7 @@ fn i32_at(b: &[u8], at: usize) -> i32 {
 }
 
 /// The EMF's record types.
-fn emf_kinds(b: &[u8]) -> Vec<u32> {
+pub(super) fn emf_kinds(b: &[u8]) -> Vec<u32> {
     let mut out = vec![];
     let mut at = 0;
     while at + 8 <= b.len() {
@@ -111,6 +111,86 @@ fn images_that_cant_be_decoded_give_the_raster_note_once() {
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(w.iter().filter(|w| **w == NOTE).count(), 1, "{format}: {w:?}");
         assert!(!w.iter().any(|w| keys.iter().any(|k| w.contains(k.as_str()))), "{format}: {w:?}");
+    }
+}
+
+/// Raster effects are images in an EMF, WMF or PICT, made for every artboard. One that lacks a
+/// damaged image gives the note raster exports give, once, also beside another damaged image, and
+/// only in a picture that shows it.
+#[test]
+fn metafiles_note_an_image_missing_from_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, cut, (boards[1].x0 + 20.0, boards[1].y0 + 20.0), &blur);
+    let notes = |s: &mut Session, format: &str, pick: &Value| {
+        let mut p = pick.clone();
+        p["format"] = json!(format);
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    for format in ["emf", "wmf", "pict"] {
+        for (pick, count) in [(json!({"artboard": 0}), 0), (json!({"artboard": 1}), 1), (json!({"useArtboards": true}), 1)] {
+            assert_eq!(notes(&mut s, format, &pick), count, "{format} {pick}");
+        }
+    }
+    // The writer misses this one itself.
+    let plain = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 36, 9);
+    let at = s.doc().unwrap().doc.node(plain).and_then(|n| n.geometric_bounds()).unwrap();
+    let (dx, dy) = (boards[1].x0 + 55.0 - at.x0, boards[1].y0 + 70.0 - at.y0);
+    s.execute("object.move", &json!({"ids": [plain.0], "dx": dx, "dy": dy})).unwrap();
+    for format in ["emf", "wmf", "pict"] {
+        assert_eq!(notes(&mut s, format, &json!({"artboard": 1})), 1, "{format} with a second damaged image");
+    }
+}
+
+/// An image that a raster effect draws and whose pixels the document doesn't hold gives an EMF, WMF
+/// or PICT the note once, only in a picture that shows it.
+#[test]
+fn metafiles_note_an_image_without_pixels_in_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 2);
+    let board = s.doc().unwrap().doc.artboards[1].rect;
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, missing, (board.x0 + 20.0, board.y0 + 20.0), &blur);
+    let notes = |s: &mut Session, format: &str, artboard: usize| {
+        let p = json!({"format": format, "artboard": artboard});
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    for format in ["emf", "wmf", "pict"] {
+        assert_eq!(notes(&mut s, format, 1), 0, "{format} with the pixels");
+    }
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    for format in ["emf", "wmf", "pict"] {
+        for (artboard, count) in [(0, 0), (1, 1)] {
+            assert_eq!(notes(&mut s, format, artboard), count, "{format} of artboard {artboard} without the pixels");
+        }
+    }
+}
+
+/// An EMF, WMF or PICT holds no opacity masks, so an image missing from the art of one gives only
+/// the warning about the mask.
+#[test]
+fn metafiles_skip_the_missing_image_note_for_an_omitted_mask() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    let mask = super::tests_pdf::image_in_effect(&mut s, missing, (20.0, 20.0), &blur);
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+
+    for format in ["emf", "wmf", "pict"] {
+        let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let warnings = r["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w == "opacity masks are left out"), "{format}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == NOTE), "{format}: {warnings:?}");
     }
 }
 

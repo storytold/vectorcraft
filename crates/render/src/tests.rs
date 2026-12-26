@@ -2495,6 +2495,35 @@ fn an_undecodable_image_is_tried_once_and_marked_on_screen() {
     assert_eq!((attempts() - tried, decode_failures() - failed), (1, 3), "and counts it without decoding it again");
 }
 
+/// An image whose pixels the document doesn't hold is counted in `decode_failures` each time it is
+/// drawn, also in the raster of an effect, which later renders draw from the cache.
+#[test]
+fn an_image_without_pixels_is_counted_for_exports() {
+    use vectorcraft_doc::{Effect, ImageObject, NodeKind};
+    for effect in [None, Some(serde_json::json!({"radius": 2.0}))] {
+        let mut d = Document::new(80.0, 60.0);
+        let im = ImageObject {
+            key: "none".into(),
+            width: 61,
+            height: 47,
+            xf: Affine::translate((10.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let blurred = effect.is_some();
+        n.appearance.effects.extend(effect.map(|params| Effect { id: "blur.gaussian".into(), params, visible: true }));
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let mut r = Renderer::new();
+        for render in 1..=2 {
+            let failed = decode_failures();
+            r.render(&d, 80, 60, Affine::IDENTITY, &RenderOptions::default());
+            assert!(decode_failures() > failed, "render {render}, blurred {blurred}");
+        }
+    }
+}
+
 #[test]
 fn pattern_tile_follows_undecoded_image_mark_in_both_cache_orders() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};

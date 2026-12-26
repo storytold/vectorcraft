@@ -21,7 +21,7 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
         let mut calls = 0;
         let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
             calls += 1;
-            crate::flatten_raster_effects(d)
+            crate::cmd::rasterfx::flatten_raster_effects_noting(d)
         });
         (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
     };
