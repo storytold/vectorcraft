@@ -2,6 +2,7 @@
 //! process plate, zeros included, whatever the overprint mode (ISO 32000-1, 8.6.7), so one is written
 //! in a DeviceN space (8.6.6.5) of only the inks it puts down.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect, shapes};
@@ -12,7 +13,7 @@ use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, CharStyle, ColorMode, Document, FillLayer, LineCap, Node, NodeId, NodeKind, PatternDef,
-    StrokeGradientMode, TextObject,
+    StrokeGradientMode, StrokeLayer, TextObject,
 };
 
 use super::add;
@@ -682,6 +683,139 @@ fn gradients_in_pattern_tiles_and_brush_art_leave_the_other_plates() {
         assert!(pdf.contains(shading) && pdf.contains(CYAN_ALONE), "{case}: {pdf}");
         assert!(!pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}");
+    }
+}
+
+/// A magenta square under a stroke of a scatter brush of `art`, changed by `change`.
+fn brushed(art: Node, change: impl FnOnce(&mut StrokeLayer)) -> Document {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let mut d = magenta(ColorMode::Cmyk);
+    store(&mut d, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.brush = Some("Art".into());
+    change(stroke);
+    add(&mut d, Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look));
+    d
+}
+
+/// A mesh of two patches side by side, `opacity` opaque: the points on its right edge are `right`, the others `left`.
+fn two_patches(left: &Paint, right: &Paint, opacity: f32) -> Node {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0));
+    let mut mesh = GradientMesh::for_path_painted(&path, 1, 2, left, MeshAppearance::Flat, 0.0).unwrap();
+    for p in &mut mesh.points {
+        p.opacity = opacity;
+        if p.p.x > 15.0 {
+            p.set_paint(right);
+        }
+    }
+    Node::new(NodeId(0), NodeKind::Mesh(mesh))
+}
+
+/// The colorants of each DeviceN space in `pdf`, once each.
+fn device_n_inks(pdf: &str) -> BTreeSet<&str> {
+    pdf.split("[/DeviceN[").skip(1).filter_map(|rest| rest.split(']').next()).collect()
+}
+
+/// A mesh with see-through points is written in flat pieces. In overprinting brush art each names the inks of
+/// the whole mesh, as the shading of an opaque mesh does, so that a piece of paper white knocks them out.
+#[test]
+fn the_pieces_of_a_see_through_mesh_set_the_plates_of_the_whole_mesh() {
+    for (left, right, inks) in [(NONE, CYAN, "/Cyan"), (YELLOW, CYAN, "/Cyan/Yellow")] {
+        for (opacity, shaded) in [(1.0, true), (0.5, false)] {
+            let d = brushed(two_patches(&Paint::solid(left), &Paint::solid(right), opacity), |st| st.overprint = true);
+            let r = export_with_report(&d, &options()).unwrap();
+            let pdf = text(&r);
+            assert_eq!(pdf.contains("/ShadingType 6"), shaded, "{inks}: {pdf}");
+            assert_eq!(device_n_inks(&pdf), BTreeSet::from([inks]), "{inks}, {opacity}: {pdf}");
+            assert!(!pdf.contains(" 0 0 0 k"), "no white or cyan piece in DeviceCMYK: {inks}, {opacity}: {pdf}");
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{inks}, {opacity}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// The yellow points of a patch at 0% opacity, next to one that fades out, print nothing.
+#[test]
+fn an_invisible_patch_of_a_mesh_adds_no_plate() {
+    let mut art = two_patches(&Paint::solid(CYAN), &Paint::solid(YELLOW), 0.0);
+    let NodeKind::Mesh(mesh) = &mut art.kind else { panic!("a mesh") };
+    for p in mesh.points.iter_mut().filter(|p| p.p.x < 5.0) {
+        p.opacity = 1.0;
+    }
+    let pdf = text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan"]), "{pdf}");
+}
+
+/// A mesh of one spot ink stays in its Separation space, where a piece of paper white prints 0% of the ink,
+/// also when the ink has the name of a process ink, which a DeviceN space refuses for a spot ink.
+#[test]
+fn the_white_pieces_of_a_see_through_mesh_of_one_spot_ink_print_no_tint_of_it() {
+    let spot = Paint::Solid { color: CYAN, swatch: Some("Black".into()), tint: 1.0 };
+    let mut d = brushed(two_patches(&Paint::solid(NONE), &spot, 0.5), |st| st.overprint = true);
+    // The default swatches hold a process one of that name.
+    d.swatches.clear();
+    d.swatches.push(Swatch { name: "Black".into(), paint: Paint::solid(CYAN), global: true, spot: true });
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/Separation/Black"), "{pdf}");
+    assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{pdf}");
+    assert!(!pdf.contains("0 0 0 0 k"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+#[test]
+fn the_pieces_of_a_see_through_mesh_that_does_not_overprint_stay_in_cmyk() {
+    let art = two_patches(&Paint::solid(NONE), &Paint::solid(CYAN), 0.5);
+    let pdf = text(&export_with_report(&brushed(art, |_| {}), &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{pdf}");
+    assert!(pdf.contains("0 0 0 0 k"), "{pdf}");
+}
+
+/// In a stroke below 100% opacity the pieces set every process plate, with the warning an opaque mesh gives.
+#[test]
+fn the_pieces_of_a_see_through_mesh_knock_out_in_translucent_brush_art() {
+    let art = two_patches(&Paint::solid(NONE), &Paint::solid(CYAN), 0.5);
+    let r = export_with_report(&brushed(art, |st| (st.overprint, st.opacity) = (true, 0.5)), &options()).unwrap();
+    let pdf = text(&r);
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+/// The patch between a spot ink and magenta is written in process inks. Its cyan is a plate that the mesh's own
+/// points do not use, so the export warns, and all pieces name that ink and the spot ink too.
+#[test]
+fn the_pieces_of_a_see_through_mesh_of_a_spot_ink_and_magenta_share_their_plates() {
+    let spot = Paint::Solid { color: CYAN, swatch: Some("Ink".into()), tint: 1.0 };
+    let mut d = brushed(two_patches(&spot, &Paint::solid(MAGENTA), 0.5), |st| st.overprint = true);
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(CYAN), global: true, spot: true });
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Ink"]), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+/// The blend mode of a brush stroke, or of a fill whose tiles are written one by one, applies to each paint
+/// in it: a gradient there that overprints on its own blends in all its inks.
+#[test]
+fn a_gradient_in_the_art_of_a_screen_stroke_or_fill_draws_in_cmyk() {
+    let art = || {
+        let mut n = square(0.0, 5.0, paint(ramp(CYAN, TINT)));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    };
+    let stroked = brushed(art(), |st| st.blend = BlendMode::Screen);
+    let mut filled = magenta(ColorMode::Cmyk);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    filled.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art())]) });
+    let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+    n.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
+    add(&mut filled, n);
+    for (case, d) in [("stroke", stroked), ("fill", filled)] {
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType 2") && pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
     }
 }
 

@@ -8,8 +8,8 @@ use super::images::{printed_inks, process_image};
 use super::nodes::PaintOverprint;
 use super::tile_inks::TileInks;
 use super::{
-    Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
-    Shape, Size, SpreadMethod, Standard, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
+    Affine, AppearanceItem, BlendMode, Color, Exporter, GradientKind, HashSet, LinearGradient, Node, Paint, RadialGradient, Rect, SepColor,
+    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Standard, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
 
 /// The warning for overprinting gradients that knock out.
@@ -20,7 +20,8 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "or in a clipped area, ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
     "below 100% opacity or a gradient in it covers other art of it, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
-    "and ones with spot colors along a stroke, in the parts that are written without the spot ink"
+    "ones with spot colors along a stroke, in the parts that are written without the spot ink, ",
+    "and meshes with see-through points whose colors mix into other inks than those of the points"
 );
 /// The warning for overprinting process colors in PDF/A, which has no nonzero overprint mode for them.
 pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out every process ink below them in PDF/A files";
@@ -30,6 +31,53 @@ pub(super) enum CellOverprint {
     Inherit,
     KnockOut,
     Overprint(TileInks),
+}
+
+/// The plates that every flat piece of an overprinting gradient mesh sets ([`Exporter::mesh_plates`]).
+pub(super) struct MeshPlates {
+    /// The process inks (C, M, Y, K).
+    process: [bool; 4],
+    /// A stop that prints each spot ink.
+    spots: Vec<vectorcraft_color::GradientStop>,
+}
+
+/// The points of the patches of valid mesh `m` that show: those with a corner above 0% opacity.
+fn shown_points(m: &vectorcraft_doc::live::GradientMesh) -> Vec<vectorcraft_doc::live::MeshPoint> {
+    let mut shown = vec![false; m.points.len()];
+    for r in 0..m.rows as usize {
+        for c in 0..m.cols as usize {
+            let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
+            if corners.iter().any(|&i| m.points[i].opacity > 0.0) {
+                corners.iter().for_each(|&i| shown[i] = true);
+            }
+        }
+    }
+    m.points.iter().zip(shown).filter(|(_, shown)| *shown).map(|(p, _)| p.clone()).collect()
+}
+
+/// The `points` of a mesh as the stops of a gradient, one stop per point, apart so every stop draws. The
+/// default midpoint (0.5) adds no intermediate stops, keeping output colors aligned with mesh vertices.
+fn mesh_points(points: &[vectorcraft_doc::live::MeshPoint]) -> vectorcraft_color::Gradient {
+    use vectorcraft_color::{Gradient, GradientStop};
+    let stop = |(i, p): (usize, &vectorcraft_doc::live::MeshPoint)| GradientStop {
+        swatch: p.swatch.clone(),
+        tint: p.tint,
+        ..GradientStop::new(i as f32, p.color)
+    };
+    Gradient { stops: points.iter().enumerate().map(stop).collect(), ..Default::default() }
+}
+
+/// The tint of Registration at each of the `points` of a mesh of its tints and paper white, which prints 0%
+/// of it. `None` for any other points.
+fn registration_tints(points: &[vectorcraft_doc::live::MeshPoint]) -> Option<Vec<f32>> {
+    if points.iter().all(|p| p.swatch.is_none()) {
+        return None;
+    }
+    let tint = |p: &vectorcraft_doc::live::MeshPoint| match &p.swatch {
+        Some(name) => (name == vectorcraft_color::swatch::REGISTRATION).then_some(p.tint),
+        None => paper(&p.color).then_some(0.0),
+    };
+    points.iter().map(tint).collect()
 }
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
@@ -498,33 +546,133 @@ impl Exporter<'_> {
     /// spot ink, and, with a warning, when the points can't share such a space: their colors are then
     /// written as they show.
     pub(super) fn mesh_spots(&mut self, m: &vectorcraft_doc::live::GradientMesh) -> Option<Vec<krilla::color::Color>> {
-        use vectorcraft_color::{Gradient, GradientStop, swatch::REGISTRATION};
+        use vectorcraft_color::swatch::REGISTRATION;
         let linked = m.points.iter().any(|p| p.swatch.is_some());
         if self.plain_rgb || !(linked || self.keeps_inks_below()) {
             return None;
         }
-        // Paper white points print 0% of Registration.
-        let registration = |p: &vectorcraft_doc::live::MeshPoint| match &p.swatch {
-            Some(name) => (name == REGISTRATION).then_some(p.tint),
-            None => paper(&p.color).then_some(0.0),
-        };
-        if linked && let Some(tints) = m.points.iter().map(registration).collect::<Option<Vec<f32>>>() {
+        if let Some(tints) = registration_tints(&m.points) {
             return Some(tints.into_iter().map(|t| self.solid(&Color::BLACK, Some(REGISTRATION), t)).collect());
         }
         if m.points.iter().any(|p| p.swatch.as_deref() == Some(REGISTRATION) && p.tint > 0.0) {
             self.warn("gradient meshes that mix Registration with other colors are exported without it on the spot plates");
         }
-        // One stop per point, apart so every stop draws. The default midpoint (0.5)
-        // adds no intermediate stops, keeping output colors aligned with mesh vertices.
-        let stops = m
-            .points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| GradientStop { swatch: p.swatch.clone(), tint: p.tint, ..GradientStop::new(i as f32, p.color) })
-            .collect();
-        let points = Gradient { stops, ..Default::default() };
+        let points = mesh_points(&m.points);
         let stops = self.spot_stops(&points).or_else(|| self.overprinting_stops(&points))?;
         Some(stops.into_iter().map(|(_, color, _)| color).collect())
+    }
+
+    /// The plates that the flat pieces `art` of gradient mesh `m` set where the mesh overprints: those of
+    /// the inks of its points, as in the shading of an opaque mesh ([`Self::mesh_spots`]), so that a piece
+    /// without one of the inks knocks it out. Patches at 0% opacity do not count ([`shown_points`]). Every
+    /// process plate where that shading knocks out, and where the inks fit in no DeviceN space. A piece
+    /// whose mixed color separates into other inks adds them, and it warns, as it does for a piece written
+    /// in RGB or Lab. `None` where the mesh does not overprint, and in PDF/A, where flat process colors set
+    /// every process plate.
+    #[inline(never)]
+    pub(super) fn mesh_plates(&mut self, m: &vectorcraft_doc::live::GradientMesh, art: &Node) -> Option<MeshPlates> {
+        if !self.keeps_inks_below() || self.out.standard == Standard::PdfA2b || !m.is_valid() {
+            return None;
+        }
+        let every = MeshPlates { process: [true; 4], spots: vec![] };
+        let shown = shown_points(m);
+        let points = mesh_points(&shown);
+        if registration_tints(&shown).is_some() || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
+            return Some(every);
+        }
+        let doc = self.doc;
+        let mut names = HashSet::new();
+        let mut spots: Vec<vectorcraft_color::GradientStop> = vec![];
+        for p in &points.stops {
+            if let Some(name) = self.printed_spot(p, true)
+                && names.insert(name)
+            {
+                spots.push(vectorcraft_color::GradientStop { offset: spots.len() as f32 + 1.0, ..p.clone() });
+            }
+        }
+        // A spot ink is a plate of its own. A white puts no ink down, except that the output conversion can
+        // give a CMYK one ink in a mesh without a spot ink ([`Self::device_n_stops`]).
+        let inked = |color: &Color, swatch: Option<&str>| {
+            let spot = swatch.is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot));
+            !spot && ((spots.is_empty() && matches!(color, Color::Cmyk { .. })) || !vectorcraft_doc::overprint::is_white(&Paint::solid(*color)))
+        };
+        let own = points.stops.iter().filter(|p| inked(&p.color, p.swatch.as_deref())).map(|p| p.color);
+        let own = self.process_inks(own).unwrap_or([true; 4]);
+        let mut process = own;
+        let mut knocks_out = false;
+        for item in art.children().into_iter().flatten().flat_map(|piece| &piece.appearance.items) {
+            if let AppearanceItem::Fill(fl) = item
+                && fl.source_inks.is_some()
+                && fl.opacity > 0.0
+                && let Paint::Solid { color, swatch, .. } = &fl.paint
+                && inked(color, swatch.as_deref())
+            {
+                match self.process_inks([*color]) {
+                    Some(inks) => process.iter_mut().zip(inks).for_each(|(plate, ink)| *plate |= ink),
+                    None => knocks_out = true,
+                }
+            }
+        }
+        if knocks_out || process != own {
+            self.warn_gradient_knocks_out();
+        }
+        let plates = MeshPlates { process, spots };
+        // The inks that mixed pieces add can be more than a DeviceN space holds.
+        let white = self.piece_color(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), &plates);
+        Some(if white.is_some() { plates } else { every })
+    }
+
+    /// The paint of `fl`, the fill of a flat piece of the mesh whose plates are in [`Exporter::mesh_plates`],
+    /// in a DeviceN space of those plates. `None` for any other fill, and for a piece that [`Self::solid`]
+    /// writes on the same plates or in RGB or Lab.
+    pub(super) fn mesh_piece_paint(&mut self, fl: &vectorcraft_doc::FillLayer) -> Option<krilla::paint::Paint> {
+        fl.source_inks.as_ref()?;
+        let plates = self.mesh_plates.take()?;
+        // The color of an invisible piece is not among the inks of the mesh.
+        let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        let color = self.piece_color(if fl.opacity > 0.0 { &fl.paint } else { &white }, &plates);
+        self.mesh_plates = Some(plates);
+        color.map(Into::into)
+    }
+
+    /// The color of the solid `paint` of a piece on `plates`, as [`Self::mesh_piece_paint`] writes it.
+    fn piece_color(&mut self, paint: &Paint, plates: &MeshPlates) -> Option<krilla::color::Color> {
+        use vectorcraft_color::{Gradient, GradientStop, swatch::REGISTRATION};
+        let Paint::Solid { color, swatch, tint } = paint else { return None };
+        let link = swatch.as_deref();
+        if link == Some(REGISTRATION) {
+            return None;
+        }
+        let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
+        if !spot {
+            // DeviceGray, DeviceRGB and Lab colors set every process plate themselves.
+            let every = plates.process == [true; 4] && plates.spots.is_empty();
+            let keeps = match self.page_color(color) {
+                Color::Cmyk { .. } => true,
+                Color::Gray { .. } => !every,
+                Color::Rgb { .. } | Color::Lab { .. } => !every && vectorcraft_doc::overprint::is_white(paint),
+            };
+            if !keeps {
+                return None;
+            }
+        }
+        if plates.process == [false; 4] {
+            match plates.spots.as_slice() {
+                [] => return Some(self.inkless_paint()),
+                // One spot ink is written as a Separation color, whatever its name. Any other piece prints 0% of it.
+                [ink] => {
+                    let name = ink.swatch.as_deref();
+                    return Some(self.solid(color, name, if link == name { *tint } else { 0.0 }));
+                }
+                _ => {}
+            }
+        }
+        let piece = GradientStop { swatch: swatch.clone(), tint: *tint, ..GradientStop::new(0.0, *color) };
+        let stops = std::iter::once(piece).chain(plates.spots.iter().cloned()).collect();
+        let outer = std::mem::replace(&mut self.slice_inks, plates.process);
+        let written = self.device_n_stops(&Gradient { stops, ..Default::default() });
+        self.slice_inks = outer;
+        written?.into_iter().next().map(|(_, color, _)| color)
     }
 
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
@@ -968,7 +1116,6 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let object_blends = std::mem::take(&mut self.object_blends);
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
@@ -988,7 +1135,6 @@ impl Exporter<'_> {
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
-        self.object_blends = object_blends;
         if clip.is_some() {
             cs.pop();
         }

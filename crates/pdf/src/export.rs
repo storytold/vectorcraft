@@ -189,8 +189,6 @@ pub(crate) struct Exporter<'a> {
     tiles_overprint: bool,
     /// Whether the current paint blends in place of preserving the inks below it.
     overprint_blends: bool,
-    /// Whether the current object applies its own blend mode.
-    object_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
@@ -201,9 +199,12 @@ pub(crate) struct Exporter<'a> {
     /// them ([`Self::gradient_covers_pieces`], [`Self::gradient_covers_tiles`]): those that do not
     /// overprint on their own warn and are not written in their inks alone.
     gradients_cover: bool,
-    /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices uses: a slice
-    /// that lacks one of them knocks it out, as the gradient does where the ink is 0%.
+    /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices, or the mesh
+    /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
+    /// gradient does where the ink is 0%.
     slice_inks: [bool; 4],
+    /// The plates that every flat piece of the overprinting gradient mesh being drawn sets.
+    mesh_plates: Option<paint::MeshPlates>,
     /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
     /// unless they can overprint.
     tiles_knock_out: bool,

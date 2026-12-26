@@ -11278,7 +11278,9 @@ EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an
 gray or CMYK color in only the process inks the color puts down, and EPS export does too (one DeviceN image at Level
 3, one Separation image per ink at Level 2). An overprinting gradient, or a gradient mesh in the art of an
 overprinting brush stroke, is written in PDF in only the process inks its colors put down: a cyan to white gradient
-leaves the magenta below it, and an ink that is 0% at only some stops knocks out there. A fill or stroke with a blend
+leaves the magenta below it, and an ink that is 0% at only some stops knocks out there. A mesh with see-through points
+is written as flat pieces, which all name the inks of the whole mesh. Where its colors mix into other inks than those
+of its points (cyan and gray, for example), the pieces name those too, with a warning. A fill or stroke with a blend
 mode other than Normal blends and does not overprint. Gradients with colors that are written in RGB or Lab, gradients
 in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across
 a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as images or slices or in a clipped area
