@@ -168,22 +168,37 @@ struct Planes {
 /// onto the plane `planes.to`, failing if any point would leave the plane's visible side or a
 /// projection would not be finite. An object moved as a whole goes by the derivative of `h` at its
 /// center, which can take a corner of its box past the horizon although `h` does not, so the points of
-/// the mapped object are checked on the plane as well. An object that reached past the horizon of
+/// the mapped object are checked on the plane as well. A member of it that reached past the horizon of
 /// `planes.from` before, as a grid change can leave it, needs no place there after the edit either.
 /// `symbols` measures the symbol instances.
 fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
-    let in_front = |n: &Node, h: &Homography| {
-        let mut pts = vec![];
-        collect_points_with(n, symbols, &mut pts);
-        pts.iter().all(|q| h.apply(*q).is_some())
-    };
     let [from, to] = [planes.from, planes.to].map(|h| h.and_then(|h| h.inverse()));
-    let was_past = from.is_some_and(|hi| !in_front(n, &hi));
-    if in_front(n, h) && project_node_with(n, h, Some(symbols)) && to.is_some_and(|hi| was_past || in_front(n, &hi)) {
+    let before = from.map(|hi| members_in_front(n, symbols, &hi)).unwrap_or_default();
+    let stays = |n: &Node, hi: &Homography| {
+        let after = members_in_front(n, symbols, hi);
+        after.iter().enumerate().all(|(i, in_front)| *in_front || before.get(i) == Some(&false))
+    };
+    let maps = members_in_front(n, symbols, h).iter().all(|in_front| *in_front);
+    if maps && project_node_with(n, h, Some(symbols)) && to.is_some_and(|hi| stays(n, &hi)) {
         return Ok(());
     }
     Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()))
+}
+
+/// Whether `h` maps every point ([`collect_points_with`]) of each object in `n` in front of the
+/// viewer: one entry for each object that is not a layer, a group or a compound path, in order.
+fn members_in_front(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Vec<bool> {
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
+            children.iter().flat_map(|c| members_in_front(c, symbols, h)).collect()
+        }
+        _ => {
+            let mut points = vec![];
+            collect_points_with(n, symbols, &mut points);
+            vec![points.iter().all(|q| h.apply(*q).is_some())]
+        }
+    }
 }
 
 /// The geometric bounds of `id`, with symbol instances measured by their art from `symbols`
