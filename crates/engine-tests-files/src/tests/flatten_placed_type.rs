@@ -335,6 +335,36 @@ fn flattening_outlines_the_shown_page_of_a_pdf_in_the_font_it_carries() {
     assert!((ink.width() - 80.0).abs() < 1.0 && (ink.height() - 70.0).abs() < 1.0, "the bar of the file's font: {ink:?}");
 }
 
+/// The group for the look of a file's layer adds a level to the art that takes the place of a linked
+/// file: art that then nests too deep is merged, with a warning, and the type is outlined.
+#[test]
+fn flattening_merges_deep_art_in_a_layer_with_a_look_and_warns() {
+    use vectorcraft_doc::depth::{MAX_DEPTH, merged_note};
+
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-deep-look");
+    let src = dir.file("deep.vectorcraft");
+    source(&src, "flatten-deep-look", |d| {
+        // A hidden effect makes a group of the layer and adds no transparency.
+        let hidden = Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: false };
+        Arc::make_mut(&mut d.layers[0]).appearance.effects.push(hidden);
+        let mut art = filled(d, Rect::new(2.0, 2.0, 14.0, 14.0), solid(BLUE));
+        // The layer is 1 deep and the square one level short of the limit.
+        for _ in 0..MAX_DEPTH - 3 {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        }
+        vec![art, letters(d)]
+    });
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!((&r["warning"], &r["warningDetails"]), (&json!(merged_note()), &json!([merged_note()])), "{r}");
+    assert_eq!(tally(doc(&s)), Tally::default(), "outlines alone");
+    assert!(!doc(&s).too_deep(None));
+    assert_looks_like(&s, &before, "deep art");
+}
+
 /// A file that can't be read stays linked, with a warning and no undo step.
 #[test]
 fn flattening_keeps_a_missing_file_linked_and_warns() {

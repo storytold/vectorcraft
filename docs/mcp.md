@@ -8186,7 +8186,8 @@ Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
 members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
-and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
+and put the objects of a knockout layer in one knockout group, without its guides and template sublayers. Place also
+makes a group of a layer with another look of its own (see Place).
 That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
 When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
 groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
@@ -18668,8 +18669,23 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. The art's bounds of a placed file hold its type by its
-layout box. A placed document's art and symbols draw, on the canvas and in
+with `link: false` or from `dataBase64` it is one group. A top-level layer of the file with an opacity, blend mode,
+isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its own becomes an unlocked group with it.
+A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
+Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
+layer that has a visible effect, or a fill or stroke that draws, comes in with its art beside the artboard too, since
+that art can change what the look draws; when the bounds of that layer do not reach the artboard, the whole layer is
+left out. From any other layer that does not clip, such as one with only an opacity or a hidden effect, only the objects
+directly in it that reach the artboard come in; a group that reaches it comes in whole.
+With `crop: "bounding"` that holds for every layer that does not clip, and the layer's own effect measures the objects
+that come in. With either, a clipping layer whose bounds reach the artboard comes in whole, with its objects beside the
+artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
+its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
+draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
+effects add. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
