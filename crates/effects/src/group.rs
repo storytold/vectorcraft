@@ -1788,28 +1788,36 @@ fn note_left_out_operations(n: &Node) {
 /// Make `path`, the area of compound shape `n`, the area that `n` draws with the visible Pathfinder
 /// effects in its own list. False, with `path` as it was, when they leave nothing of it, as Crop does,
 /// and Divide with Remove Unpainted Artwork when the shape has no fill: the compound shape then draws
-/// nothing and takes part without an area. Outline leaves the outlines of the area, and a fill that
-/// paints fills each of them, so a hole in the area is filled too. Otherwise the area takes part
-/// whole, as it does past the budget of the effects.
+/// nothing and takes part without an area. Outline leaves the open outlines of the area, and a fill that
+/// paints open paths fills each of them, so a hole in the area is filled too. Without such a fill the
+/// area takes part whole, as it does past the budget of the effects, where the evaluation is
+/// incomplete.
 fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     if own_operations(n).next().is_none() {
         return true;
     }
     let mut shape = n.clone();
     shape.kind = NodeKind::Group { children: vec![Arc::new(Node::path(n.id, path.clone(), Appearance::default()))], clip: false };
-    let Some(left) = crate::geometry::trial_effects(|| pathfinder_children(None, &shape, None)).0 else { return true };
+    // Traps are laid over the area and are no part of it.
+    shape.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
+    let Some(left) = pathfinder_children(None, &shape, None) else { return true };
     if left.is_empty() {
         return false;
     }
-    // Past the budget the area comes back as it was, which has the hole.
-    let outlined = own_operations(n).any(|op| op == PathfinderOp::Outline) && top_painting_fill(&n.appearance).is_some();
-    if outlined && path.subpaths.len() > 1 {
-        let outlines: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).collect();
-        let refs: Vec<(&PathData, FillRule)> = outlines.iter().map(|(p, r)| (p, *r)).collect();
-        let filled = po::unite_all(&refs);
-        if !filled.is_empty() {
-            *path = filled;
-        }
+    let fills_open = n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i));
+    let closed = |p: &PathData| p.subpaths.iter().all(|sp| sp.closed);
+    let mut parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).filter(|(p, _)| fills_open || closed(p)).collect();
+    if let [(part, FillRule::NonZero)] = parts.as_mut_slice()
+        && closed(part)
+    {
+        *path = std::mem::take(part);
+        return true;
+    }
+    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
+    match po::try_unite_all(&refs) {
+        Ok(drawn) if !drawn.is_empty() => *path = drawn,
+        Ok(_) => {}
+        Err(_) => crate::note_incomplete_effect(),
     }
     true
 }
