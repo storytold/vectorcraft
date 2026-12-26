@@ -1173,8 +1173,9 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator() {
 }
 
 /// The opacity of a gradient is read as it is written, and that of a color in 8 bits (0.5 as 128/255). So a
-/// gradient at 0.5 and a color at 0.5 have one opacity, while two gradients at 0.5 and 128/255 have two and
-/// come in as two objects. A shading that comes in as its average color has its opacity read as a gradient's.
+/// gradient at 0.5 and a color at 0.5 have one opacity, while a gradient at 0.5 has another than a gradient
+/// or a color at 128/255, and the two come in as two objects. A shading that comes in as its average color has
+/// its opacity read as a gradient's.
 #[test]
 fn gradients_filled_and_stroked_at_nearly_the_same_opacity_keep_both() {
     let _held = shadings();
@@ -1202,6 +1203,8 @@ fn gradients_filled_and_stroked_at_nearly_the_same_opacity_keep_both() {
         ("/Same", "1 0 0 rg", line, vec![128.0 / 255.0]),
         ("/Same", fill, "0 0 1 RG", vec![0.5]),
         ("/Near", fill, line, vec![0.5, 0.5019608]),
+        ("/Near", fill, "0 0 1 RG", vec![0.5, 128.0 / 255.0]),
+        ("/Above", "1 0 0 rg", line, vec![128.0 / 255.0, 0.5]),
         ("/Nearly", fill, line, vec![1.0, 0.9992]),
         ("/Same", mean_fill, mean_line, vec![0.5]),
         ("/Same", "1 0 0 rg", mean_line, vec![128.0 / 255.0]),

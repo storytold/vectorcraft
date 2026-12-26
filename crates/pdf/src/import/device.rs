@@ -80,23 +80,29 @@ fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: boo
     fill.appearance.items.push(AppearanceItem::Stroke(st));
 }
 
+/// The opacity (`ca` or `CA`) that the file gives `paint`.
+fn written_opacity(paint: &craft::pdf::interpret::Paint<'_>) -> f32 {
+    match paint {
+        craft::pdf::interpret::Paint::Color(c) => c.opacity(),
+        craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
+            Pattern::Shading(s) => s.opacity,
+            Pattern::Tiling(t) => t.opacity,
+        },
+    }
+}
+
 /// Can `st`, which replaces the fill of `fill` where they overlap, be a stroke of that object? In one
 /// object the fill shows through a see-through stroke. The object takes the shared opacity if the two
-/// values match within `1e-6`. `colors` tells whether the file paints the fill and the stroke with a color,
-/// whose opacity is read in 8 bits. Patterns and shadings, also those that come in as one color, keep the
-/// written value, which is rounded to 8 bits to compare it with that of a color. Zero matches only zero. An
-/// opaque stroke hides the fill, but over other art of a knockout group (`inside`) the opacity of the fill
-/// alone would lessen what the object replaces. The reader does not report `/AIS`, which makes the opacities
-/// part of the shape.
-fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, colors: (bool, bool), inside: bool) -> bool {
+/// values match within `1e-6`, as they are read or as the file gives them (`written`: the fill's and the
+/// stroke's, [`written_opacity`]): a color's is read in 8 bits, and that of a pattern or a shading as it is
+/// written. Zero matches only zero. An opaque stroke hides the fill, but over other art of a knockout group
+/// (`inside`) the opacity of the fill alone would lessen what the object replaces. The reader does not report
+/// `/AIS`, which makes the opacities part of the shape.
+fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, written: (f32, f32), inside: bool) -> bool {
     let Some(f) = fill.appearance.fill_mut() else { return false };
-    let round = |opacity: f32| (opacity * 255.0).round() / 255.0;
     let same = |a: f32, b: f32| (a - b).abs() <= 1e-6;
-    let same_opacity = if f.opacity == 0.0 || st.opacity == 0.0 {
-        f.opacity == st.opacity
-    } else {
-        same(f.opacity, st.opacity) || (colors.0 && same(f.opacity, round(st.opacity))) || (colors.1 && same(round(f.opacity), st.opacity))
-    };
+    let same_opacity =
+        if f.opacity == 0.0 || st.opacity == 0.0 { f.opacity == st.opacity } else { same(f.opacity, st.opacity) || same(written.0, written.1) };
     if !same_opacity {
         return same(st.opacity, 1.0) && !inside;
     }
@@ -118,11 +124,11 @@ impl Builder<'_> {
     }
 
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
-    /// under the same mask and blend mode, which a stroke along `bp` belongs to, and whether the file
-    /// fills it with a color. The fill is forgotten.
-    fn take_filled(&mut self, bp: &BezPath) -> Option<(&mut Node, bool)> {
+    /// under the same mask and blend mode, which a stroke along `bp` belongs to, and the opacity that
+    /// the file fills it with. The fill is forgotten.
+    fn take_filled(&mut self, bp: &BezPath) -> Option<(&mut Node, f32)> {
         let current = self.current_group();
-        let (id, outline, _, color) = self.last_fill.take().filter(|(_, _, group, _)| *group == current)?;
+        let (id, outline, _, written) = self.last_fill.take().filter(|(_, _, group, _)| *group == current)?;
         let blend = self.blend;
         let last = match self.mask {
             Some(_) => self.masked.art.last_mut(),
@@ -137,7 +143,7 @@ impl Builder<'_> {
             && last.extras().mask.is_none()
             && last.appearance.stroke().is_none()
             && same_outline(&outline, bp);
-        same.then(move || (Arc::make_mut(last), color))
+        same.then(move || (Arc::make_mut(last), written))
     }
 
     /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
@@ -304,7 +310,7 @@ impl<'a> Device<'a> for Builder<'_> {
         let pd = PathData::from_bezpath(&bp);
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
         let tiled = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(_)));
-        let color = matches!(paint, craft::pdf::interpret::Paint::Color(_));
+        let written = written_opacity(paint);
         let (paint, opacity, cell_blend) = self.path_paint(paint, stroke, walked);
         // A stroke in a see-through or blending tiling pattern blends with the fill of its path or replaces
         // it, so the two stay apart. A cell that only shows what is below it does so on the fill of one
@@ -368,7 +374,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     *r = fill_rule(*rule);
                 }
                 n.blend = cell_blend;
-                self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group(), color));
+                self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group(), written));
                 let n = wrap(self, n);
                 self.push_node(n);
             }
@@ -394,8 +400,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 // of the same outline) becomes one object: a path with a fill and a live stroke. In a
                 // knockout group, which `B` is (ISO 32000-1, 11.7.4.4), the stroke replaces the fill, and
                 // one that cannot in one object stays an object of its own.
-                if let Some((last, fill_color)) = filled.filter(|_| !apart)
-                    && (!in_knockout || takes_replacing_stroke(last, &mut st, (fill_color, color), inside))
+                if let Some((last, fill_written)) = filled.filter(|_| !apart)
+                    && (!in_knockout || takes_replacing_stroke(last, &mut st, (fill_written, written), inside))
                 {
                     stroke_filled(last, pd, st, rows);
                     self.warn_shared_mask();

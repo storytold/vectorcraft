@@ -578,9 +578,9 @@ impl Builder<'_> {
     }
 }
 
-/// The node of a filled path, its outline, the optional content group it was drawn in, and whether the
-/// file fills it with a color, whose opacity is read in 8 bits.
-pub(super) type LastFill = (NodeId, BezPath, Option<usize>, bool);
+/// The node of a filled path, its outline, the optional content group it was drawn in, and the opacity
+/// that the file fills it with.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>, f32);
 
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
