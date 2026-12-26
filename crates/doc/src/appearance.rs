@@ -2,7 +2,7 @@
 //! effects, plus object-level effects.
 
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, ContourGradient, Paint};
 
 mod layers;
 mod profile;
@@ -342,13 +342,14 @@ impl Appearance {
     }
     /// How far a visible contour fill grows past the path's own bounds.
     pub(crate) fn fill_outset(&self) -> f64 {
-        self.items
-            .iter()
-            .filter_map(|it| match it {
-                AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => Some(f.paint.contour_outset()),
-                _ => None,
-            })
-            .fold(0.0, f64::max)
+        self.contour_fills().map(ContourGradient::outset).fold(0.0, f64::max)
+    }
+    /// The contour gradients of the fills that draw.
+    pub(crate) fn contour_fills(&self) -> impl Iterator<Item = ContourGradient> {
+        self.items.iter().filter_map(|it| match it {
+            AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.contour(),
+            _ => None,
+        })
     }
     /// Scale stroke weights, dash lengths and dash offsets (Scale Strokes & Effects).
     pub fn scale_strokes(&mut self, s: f64) {

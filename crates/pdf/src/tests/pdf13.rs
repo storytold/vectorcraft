@@ -107,7 +107,7 @@ fn pdf13_contour_ignores_transparency_outside_the_sampled_ramp() {
     let vectorcraft_doc::NodeKind::Path { path, .. } = &mut art.kind else { panic!("expected a path") };
     *path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
-    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0, ..Default::default() });
     g.gradient.stops[1].opacity = 0.25;
     g.gradient.stops.insert(1, GradientStop::new(0.5, Color::BLACK));
     d.insert(d.default_layer(), 0, art).unwrap();
@@ -123,7 +123,7 @@ fn pdf_contour_with_only_clear_samples_exports_without_an_image() {
     let mut d = Document::new(100.0, 100.0);
     let mut art = contour_art(&mut d, 1, 0.0);
     let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
-    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0, ..Default::default() });
     let mut clear = GradientStop::new(0.5, Color::WHITE);
     clear.opacity = 0.0;
     g.gradient.stops.insert(1, clear);

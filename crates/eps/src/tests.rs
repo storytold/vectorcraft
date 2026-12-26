@@ -2667,7 +2667,7 @@ fn a_contour_gradient_does_not_lose_a_band_of_ink_on_a_nearly_full_plate() {
         // Ink for 0.16 points of the 40 that the gradient spans.
         let stop = GradientStop::new;
         let stops = vec![stop(0.0, Color::WHITE), stop(0.498, Color::WHITE), stop(0.5, Color::BLACK), stop(0.502, Color::WHITE)];
-        let contour = Some(ContourGradient { distance: 40.0, direction: ContourDirection::Inward });
+        let contour = Some(ContourGradient { distance: 40.0, direction: ContourDirection::Inward, ..Default::default() });
         let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }));
         let mut node = path(d, shapes::ellipse(Rect::new(20.0, 20.0, 180.0, 180.0)), paint, Paint::None, 0.0);
         if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {

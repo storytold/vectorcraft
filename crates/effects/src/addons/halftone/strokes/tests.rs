@@ -398,7 +398,7 @@ fn live_halftone_covers_strokes_through_gaps_and_past_its_path() {
 #[test]
 fn outward_contour_paint_reaches_a_white_stroke_past_the_path() {
     let gradient = GradientPaint {
-        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, BLACK), GradientStop::new(1.0, WHITE)]))
     };
     let paint = Paint::Gradient(Box::new(gradient));

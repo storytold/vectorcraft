@@ -6,6 +6,7 @@ use super::{
     base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
+use vectorcraft_doc::contour_corners::region_box;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
@@ -869,7 +870,7 @@ impl Writer<'_> {
                     && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
                 {
                     if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
-                        self.clear_contour_bounds(contour.bounds(shape));
+                        self.clear_contour_bounds(region_box(contour, shape, &region));
                     }
                 } else {
                     self.clear_contour_path(&outline, rule);

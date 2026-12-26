@@ -1650,7 +1650,7 @@ mod tests {
         let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         stops[0].opacity = 0.5;
         let fill = Paint::Gradient(Box::new(GradientPaint {
-            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         }));
         // The letter is narrower than its size of 20, so its fill ends before x = 120.

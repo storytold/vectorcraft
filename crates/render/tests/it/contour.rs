@@ -1,5 +1,5 @@
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
-use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, ContourCorners, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_view};
@@ -7,8 +7,8 @@ use vectorcraft_testkit::raster::{Image, render_view};
 fn rectangle(direction: ContourDirection, stroke: bool) -> Document {
     let mut doc = DocBuilder::new(100.0, 100.0);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let paint =
-        Paint::Gradient(Box::new(GradientPaint { contour: Some(ContourGradient { direction, distance: 10.0 }), ..GradientPaint::new(gradient) }));
+    let contour = Some(ContourGradient { direction, distance: 10.0, ..Default::default() });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     let appearance = if stroke { Appearance::basic(Paint::None, paint, 24.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
     doc.path(shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)), appearance, |_| {});
     doc.build()
@@ -32,6 +32,39 @@ fn outward_falloff_stays_visible_past_the_geometry_and_stops_at_its_distance() {
     assert!(shade(25) < shade(20), "the interior takes the first stop");
 }
 
+/// Round corners keep the ramp as far from the corner everywhere, and sharp ones run it out to the
+/// point where the sides' ramps meet, for a fill, a stroke, and a fill that an effect grows.
+#[test]
+fn sharp_corners_paint_the_point_that_round_ones_leave_clear() {
+    use vectorcraft_doc::Effect;
+
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(50.0, 40.0), Point::new(80.0, 90.0), Point::new(20.0, 90.0)], true));
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    for art in ["fill", "stroke", "grown"] {
+        let drawn = |corners| {
+            let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 14.0, corners });
+            let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient.clone()) }));
+            let look = if art == "stroke" { Appearance::basic(Paint::None, paint, 0.5) } else { Appearance::basic(paint, Paint::None, 0.0) };
+            let mut doc = DocBuilder::new(100.0, 100.0);
+            doc.path(triangle.clone(), look, |n| {
+                if art == "grown" {
+                    let effect = Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 0.1}), visible: true };
+                    n.appearance.fill_mut().unwrap().effects.push(effect);
+                }
+            });
+            let doc = doc.build();
+            let top = doc.layers[0].children().unwrap()[0].visual_bounds().unwrap().y0;
+            (render_view(&doc, 100, 100), top)
+        };
+        let ((round, round_top), (sharp, sharp_top)) = (drawn(ContourCorners::Round), drawn(ContourCorners::Sharp));
+        // The sides' lines 14 points away meet 27.2 points above the corner.
+        assert!(round.over_white(50, 20)[0] > 250 && sharp.over_white(50, 20)[0] < 5, "{art}: 20 points above the corner");
+        assert!(sharp.over_white(50, 9)[0] > 250 && sharp.over_white(42, 20)[0] > 250, "{art}: past the point and beside it");
+        assert!(sharp.over_white(50, 60)[0] < 5 && round.over_white(50, 30)[0] < 5, "{art}: the shape and its band");
+        assert!(sharp_top < 13.5, "{art}: the bounds hold the point: {sharp_top}, {round_top} with round corners");
+    }
+}
+
 /// A large shape zoomed in on shows the ramp and the edge that the same shape drawn that large has.
 #[test]
 fn an_enlarged_contour_is_as_sharp_as_one_drawn_at_that_size() {
@@ -42,7 +75,7 @@ fn an_enlarged_contour_is_as_sharp_as_one_drawn_at_that_size() {
     let drawn = |direction, size: f64, view: Affine| {
         let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
         let paint = GradientPaint {
-            contour: Some(ContourGradient { direction, distance: 40.0 * size }),
+            contour: Some(ContourGradient { direction, distance: 40.0 * size, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         };
         let mut doc = DocBuilder::new(400.0 * size, 300.0 * size);
@@ -120,7 +153,8 @@ fn black_contour(direction: ContourDirection, opacity: f32) -> Paint {
         stop.opacity = opacity;
     }
     let gradient = Gradient::new(GradientKind::Contour, stops);
-    Paint::Gradient(Box::new(GradientPaint { contour: Some(ContourGradient { direction, distance: 10.0 }), ..GradientPaint::new(gradient) }))
+    let contour = Some(ContourGradient { direction, distance: 10.0, ..Default::default() });
+    Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }))
 }
 
 #[test]
@@ -213,7 +247,7 @@ fn hard_contour_edges_follow_the_render_grid_at_subpixel_offsets() {
             path.subpaths.extend(shapes::rectangle(Rect::new(20.2, 10.0, 20.8, 30.0)).subpaths);
             path.subpaths.extend(shapes::rectangle(Rect::new(right - 2.0, 10.0, right, 30.0)).subpaths);
             let Paint::Gradient(mut paint) = black_contour(direction, 0.5) else { panic!("expected a contour") };
-            paint.contour = Some(ContourGradient { direction, distance: 0.15 });
+            paint.contour = Some(ContourGradient { direction, distance: 0.15, ..Default::default() });
             let mut doc = DocBuilder::new(100.0, 100.0);
             doc.path(path, Appearance::basic(Paint::Gradient(paint), Paint::None, 0.0), |_| {});
             let doc = doc.build();

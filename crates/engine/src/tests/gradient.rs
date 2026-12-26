@@ -79,6 +79,34 @@ fn contour_gradient_edits_keep_valid_geometry() {
     assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
 }
 
+/// Sharp corners go through a command, the file and undo, and widen the bounds of a corner that
+/// points out. Round ones, the default, leave no entry, and any other value is refused.
+#[test]
+fn contour_corners_are_set_read_back_and_undone() {
+    let mut s = session();
+    let r = s.execute("shape.polygon", &json!({"cx": 300, "cy": 300, "radius": 60, "sides": 3})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let contour = |s: &Session| vectorcraft_tools::params::gradient_params(&fill_gradient(s, id))["contour"].clone();
+    s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 20}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
+    let round = node(&s, id).visual_bounds().unwrap();
+
+    for wrong in [json!("miter"), json!("Sharp"), json!(true), Value::Null] {
+        let error = s.execute("paint.editGradient", &json!({"contour": {"corners": wrong}})).unwrap_err().to_string();
+        assert!(error.contains("round or sharp"), "{wrong}: {error}");
+        assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}), "{wrong} changes nothing");
+    }
+    s.execute("paint.editGradient", &json!({"contour": {"corners": "sharp"}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0, "corners": "sharp"}));
+    // The corner of a regular triangle reaches two distances.
+    let sharp = node(&s, id).visual_bounds().unwrap();
+    assert!((round.y0 - sharp.y0 - 20.0).abs() < 1e-3, "{sharp:?} with sharp corners, {round:?} with round ones");
+    let opened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
+}
+
 #[test]
 fn a_contour_drawing_default_leaves_selected_vector_gradient_edits_available() {
     let mut s = session();
@@ -3085,7 +3113,8 @@ fn contour_character_stroke_bounds_follow_anisotropic_text_scaling() {
     use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
 
     let g = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let paint = GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(g) };
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0, ..Default::default() });
+    let paint = GradientPaint { contour, ..GradientPaint::new(g) };
     let style = CharStyle { stroke: Paint::Gradient(Box::new(paint)), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..Default::default() };
     let mut text = TextObject::point(Point::ORIGIN, "A", style);
     let initial = text.char_stroke_outset();

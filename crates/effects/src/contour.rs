@@ -9,6 +9,7 @@ use craft_geom::kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, Re
 use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::color::gradient::{Ramp, dither_noise};
 use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientPaint};
+use vectorcraft_doc::contour_corners::{OutwardCorner, spiked_box};
 
 const MAX_EDGES: usize = 4096;
 const MAX_CURVE_DEPTH: u8 = 8;
@@ -82,6 +83,8 @@ pub struct ContourField {
     bounds: Rect,
     region: PathData,
     edges: Vec<Edge>,
+    /// The corners the ramp runs to a point at, none for a ramp with round corners.
+    corners: Vec<OutwardCorner>,
     ramp: Ramp,
     contour: ContourGradient,
     dither: bool,
@@ -123,7 +126,8 @@ impl ContourField {
             return Err(ContourRasterError);
         }
         let shape = path.bounding_box();
-        let bounds = contour.bounds(shape);
+        let corners = if contour.is_sharp() { OutwardCorner::of(&region) } else { Vec::new() };
+        let bounds = if contour.is_sharp() { spiked_box(shape, &corners, contour.distance) } else { contour.bounds(shape) };
         if !bounds.is_finite() || shape.width() <= 0.0 || shape.height() <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return Err(ContourRasterError);
         }
@@ -131,7 +135,7 @@ impl ContourField {
         let edges = flattened(&path, tolerance(cells_per_point.recip()), tolerance(bounds.width().max(bounds.height()) / COARSE_SIDE));
         let edges = edges.ok_or(ContourRasterError)?;
         let ramp = Ramp::new(&g.gradient, rgb);
-        Ok(Some(Self { bounds, region, edges, ramp, contour, dither: fill && g.gradient.dither }))
+        Ok(Some(Self { bounds, region, edges, corners, ramp, contour, dither: fill && g.gradient.dither }))
     }
 
     /// The box around what the gradient paints.
@@ -144,22 +148,34 @@ impl ContourField {
         self.contour.direction == ContourDirection::Outward
     }
 
-    /// The outline of what an outward gradient paints: the region grown by the distance. `None` when
-    /// it cannot be worked out.
+    /// The outward gradient outline for a nonzero fill. The corner spikes overlap the grown region.
+    /// `None` when the region cannot be grown.
     ///
     /// The grown path is fitted within an absolute distance, so the region is grown at the size
     /// that `cells_per_point` draws it at.
     pub fn outer_edge(&self, cells_per_point: f64) -> Option<BezPath> {
         let scale = cells_per_point.max(1.0);
         let region = self.region.transformed(Affine::scale(scale));
-        let grown = craft_pathops::try_offset_path(&region, self.contour.distance * scale, craft_pathops::Join::Round, 4.0).ok()?;
+        let mut grown = craft_pathops::try_offset_path(&region, self.contour.distance * scale, craft_pathops::Join::Round, 4.0).ok()?;
+        let turn = grown.subpaths.iter().map(|s| s.signed_area()).sum::<f64>().signum();
+        for corner in &self.corners {
+            let around: Vec<Point> = corner.spike(self.contour.distance).into_iter().map(|p| Affine::scale(scale) * p).collect();
+            let mut spike = craft_geom::SubPath::polyline(&around, true);
+            if spike.signed_area().signum() != turn {
+                spike.reverse();
+            }
+            grown.subpaths.push(spike);
+        }
         Some(grown.transformed(Affine::scale(scale.recip())).to_bezpath())
     }
 
     /// About how many bytes the field holds.
     pub fn bytes(&self) -> usize {
         let anchors: usize = self.region.subpaths.iter().map(|s| s.anchors.len()).sum();
-        std::mem::size_of::<Self>() + std::mem::size_of_val(self.edges.as_slice()) + anchors * std::mem::size_of::<craft_geom::Anchor>()
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(self.edges.as_slice())
+            + std::mem::size_of_val(self.corners.as_slice())
+            + anchors * std::mem::size_of::<craft_geom::Anchor>()
     }
 
     /// Give `put` the column, row and color of each of `cells`, in no set order. `to_cells` maps the
@@ -195,8 +211,9 @@ impl ContourField {
     }
 
     /// Give `put` each of `cells` with the distance of its center from the outline, positive inside
-    /// the region, and the direction across the nearest edge. Past the reach of the gradient the
-    /// distance is only known to be past it. Returns how many distances to an edge were measured.
+    /// the region, and how fast the distance grows across the grid. Past the reach of the gradient the
+    /// distance is only known to be past it. Around a sharp corner, the distance is the one whose
+    /// spike has the cell on its edge. Returns how many distances to an edge or corner were measured.
     fn distances(&self, to_cells: Affine, cells: Cells, put: impl FnMut(i64, i64, f64, Vec2)) -> usize {
         if cells.is_empty() {
             return 0;
@@ -212,6 +229,7 @@ impl ContourField {
             reach: self.contour.distance,
             outward: self.is_outward(),
             near: [self.edges.clone(), Vec::new(), Vec::new(), Vec::new()],
+            corners: [self.corners.clone(), Vec::new(), Vec::new(), Vec::new()],
             squares: Vec::new(),
             first_row: 0,
             crossings: Vec::new(),
@@ -245,6 +263,8 @@ struct Sampler<F> {
     outward: bool,
     /// All edges, then the ones that can be nearest to a cell of the current block of each side.
     near: [Vec<Edge>; BLOCKS.len() + 1],
+    /// All sharp corners, then the ones whose spikes can reach the current block of each side.
+    corners: [Vec<OutwardCorner>; BLOCKS.len() + 1],
     /// Squared distances of the edges from the center of a block.
     squares: Vec<f64>,
     /// The row `crossings` starts at.
@@ -310,12 +330,20 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
         let limit = ((distance + 2.0 * radius) * (1.0 + 1e-9)).powi(2);
         to.clear();
         to.extend(from.iter().zip(&self.squares).filter(|(_, square)| **square <= limit).map(|(e, _)| *e));
+        let (from, to) = self.corners.split_at_mut(level + 1);
+        let (Some(from), Some(to)) = (from.last(), to.first_mut()) else { return };
+        self.work += from.len();
+        to.clear();
+        // Only the spikes that can be nearer than the outline and than every spike that has the block.
+        let least = from.iter().filter_map(|corner| corner.most_within(center, radius)).fold(self.reach.min(distance + radius), f64::min);
+        to.extend(from.iter().filter(|corner| corner.may_reach(center, 2.0 * radius, least)));
+        let spiked = !to.is_empty();
         // No edge crosses a block that is farther from all of them than it reaches.
         let side_of_outline = (distance > radius).then(|| self.inside(cells.x0, cells.y0));
         if let Some(inside) = side_of_outline {
             // The ramp runs on one side of the outline, up to its distance.
             let past = if inside == self.outward { 0.0 } else { self.reach };
-            if distance > past + 2.0 * radius {
+            if distance > past + 2.0 * radius && (inside || !spiked) {
                 let signed = if inside { distance } else { -distance };
                 for y in cells.y0..cells.y1 {
                     for x in cells.x0..cells.x1 {
@@ -340,7 +368,7 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
     /// `side_of_outline` tells whether a block that no edge crosses is inside the region.
     fn leaf(&mut self, x: i64, y: i64, cells: Cells, side_of_outline: Option<bool>) {
         let [.., side] = BLOCKS;
-        let count = self.near.last().map_or(0, Vec::len);
+        let count = self.near.last().map_or(0, Vec::len) + self.corners.last().map_or(0, Vec::len);
         let points = |step: i64| ((side / step + 1) * (side / step + 1)) as usize;
         // A mix misses the distance by at most half the diagonal between the points it mixes. Points
         // are only as far apart as keeps that within one of 256 levels of the ramp.
@@ -352,16 +380,15 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
             // points and mix between them.
             let mut steps = [2, 4, side].into_iter().filter(|step| close(*step));
             let step = steps.clone().find(|step| count * points(*step) <= MAX_BLOCK_WORK).or_else(|| steps.next_back()).unwrap_or(2);
-            let sign = if inside { 1.0 } else { -1.0 };
             let along = side / step + 1;
             let mut measured = Vec::with_capacity(points(step));
             for j in 0..along {
                 for i in 0..along {
-                    measured.push(sign * self.nearest(Point::new((x + i * step) as f64, (y + j * step) as f64)).0);
+                    measured.push(self.signed(Point::new((x + i * step) as f64, (y + j * step) as f64), inside).0);
                 }
             }
             let half = 0.5 * side as f64;
-            let normal = self.nearest(Point::new(x as f64 + half, y as f64 + half)).1;
+            let normal = self.signed(Point::new(x as f64 + half, y as f64 + half), inside).1;
             let at = |i: i64, j: i64| measured.get((j * along + i) as usize).copied().unwrap_or_default();
             let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
             for row in cells.y0..cells.y1 {
@@ -378,11 +405,29 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
         }
         for row in cells.y0..cells.y1 {
             for column in cells.x0..cells.x1 {
-                let (distance, normal) = self.nearest(Point::new(column as f64 + 0.5, row as f64 + 0.5));
                 let inside = side_of_outline.unwrap_or_else(|| self.inside(column, row));
-                (self.put)(column, row, if inside { distance } else { -distance }, normal);
+                let (signed, normal) = self.signed(Point::new(column as f64 + 0.5, row as f64 + 0.5), inside);
+                (self.put)(column, row, signed, normal);
             }
         }
+    }
+
+    /// The distance of `p`, in cells, from the outline, or outside the region from a nearer spike of
+    /// the current smallest block, and how fast it grows. It is positive with `inside`.
+    fn signed(&mut self, p: Point, inside: bool) -> (f64, Vec2) {
+        let mut found = self.nearest(p);
+        if inside {
+            return found;
+        }
+        let p = self.to_path * p;
+        let corners = self.corners.last().map_or(&[][..], Vec::as_slice);
+        self.work += corners.len();
+        for (distance, across) in corners.iter().filter_map(|corner| corner.distance(p)) {
+            if distance < found.0 {
+                found = (distance, across);
+            }
+        }
+        (-found.0, found.1)
     }
 
     /// The distance from `p`, in cells, to the nearest edge of the current smallest block, and the
@@ -720,11 +765,35 @@ fn edges(path: &BezPath, tolerance: f64) -> Option<Vec<Edge>> {
 mod tests {
     use super::*;
     use craft_geom::shapes;
-    use vectorcraft_doc::color::{Gradient, GradientKind, GradientStop};
+    use vectorcraft_doc::color::{ContourCorners, Gradient, GradientKind, GradientStop};
 
     fn paint(distance: f64, direction: ContourDirection) -> GradientPaint {
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
-        GradientPaint { contour: Some(ContourGradient { distance, direction }), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }
+        let contour = Some(ContourGradient { distance, direction, ..Default::default() });
+        GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }
+    }
+
+    /// The field of an outward gradient with sharp corners.
+    fn sharp_field(path: &BezPath, distance: f64, scale: f64) -> ContourField {
+        let mut g = paint(distance, ContourDirection::Outward);
+        g.contour = g.contour.map(|c| ContourGradient { corners: ContourCorners::Sharp, ..c });
+        ContourField::new(&g, path, true, scale, true, &Color::to_rgb).unwrap().expect("the path fills an area")
+    }
+
+    fn polygon(points: &[(f64, f64)]) -> BezPath {
+        let points: Vec<Point> = points.iter().map(|p| Point::from(*p)).collect();
+        PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath()
+    }
+
+    /// A star with a flat bar, a curved side and a corner of 12 degrees, which passes the miter limit.
+    fn spiky() -> BezPath {
+        let mut path = polygon(&[(50.0, 0.0), (62.0, 38.0), (100.0, 38.0), (70.0, 60.0), (80.0, 100.0), (50.0, 75.0), (20.0, 100.0), (30.0, 60.0)]);
+        path.extend(polygon(&[(0.0, 150.0), (95.0, 160.0), (0.0, 170.0)]));
+        path.move_to((120.0, 100.0));
+        path.curve_to((150.0, 90.0), (170.0, 120.0), (160.0, 160.0));
+        path.line_to((120.0, 160.0));
+        path.close_path();
+        path
     }
 
     fn field(path: &BezPath, distance: f64, direction: ContourDirection, scale: f64) -> ContourField {
@@ -842,6 +911,19 @@ mod tests {
         }
     }
 
+    /// Far from a comb, where the spikes of all its teeth overlap, a cell measures a few of them.
+    #[test]
+    fn overlapping_spikes_are_narrowed_down() {
+        let teeth = (0..300).flat_map(|i| [(4.0 * f64::from(i), 0.0), (4.0 * f64::from(i) + 2.0, -30.0)]);
+        let comb: Vec<(f64, f64)> = teeth.chain([(1200.0, 0.0), (1200.0, 20.0), (0.0, 20.0)]).collect();
+        let field = sharp_field(&polygon(&comb), 200.0, 1.0);
+        assert!(field.corners.len() > 300, "{} corners", field.corners.len());
+        let cells = Cells::covering(field.bounds());
+        let (_, work) = sampled(&field, Affine::IDENTITY, cells);
+        let every = (field.edges.len() + field.corners.len()) * cells.width() * cells.height();
+        assert!(work < every / 10, "{work} distances, {every} for every edge and corner of every cell");
+    }
+
     /// An outline that has too many edges at a high zoom is measured with fewer of them.
     #[test]
     fn a_curved_outline_is_still_sampled_at_a_very_high_zoom() {
@@ -955,12 +1037,84 @@ mod tests {
         assert!(points > 0);
     }
 
+    /// Sharp corners change the distance past corners that point out and nowhere else: past the corner
+    /// of a square it is that of the farther side's line, and beside a side, past a notch and inside
+    /// the shape it is the distance to the outline.
+    #[test]
+    fn sharp_corners_measure_the_lines_of_both_sides() {
+        let frame = polygon(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)]);
+        let field = sharp_field(&frame, 10.0, 1.0);
+        let (bounds, expected) = (field.bounds(), Rect::new(-10.0, -10.0, 50.0, 50.0));
+        assert!(bounds.inflate(1e-6, 1e-6).contains_rect(expected) && expected.inflate(1e-6, 1e-6).contains_rect(bounds), "{bounds:?}");
+        let cells = Cells { x0: -10, y0: -10, x1: 50, y1: 50 };
+        let mut signed = vec![0.0; cells.width() * cells.height()];
+        field.distances(Affine::IDENTITY, cells, |x, y, d, _| signed[cells.index(x, y)] = d);
+        let at = |x, y| signed[cells.index(x, y)];
+        // The centers of the cells are half a point past their columns and rows.
+        for (x, y, expected) in [(-8, -5, -7.5), (-3, -9, -8.5), (44, -3, -4.5), (10, -6, -5.5), (-4, 20, -3.5), (24, 28, -4.5), (5, 8, 5.5)] {
+            assert!((at(x, y) - expected).abs() < 1e-6, "({x}, {y}) is {}, not {expected}", at(x, y));
+        }
+    }
+
+    /// Narrowing down the corners by blocks finds the least distance that measuring every edge and
+    /// every corner for every cell finds, and the outer edge holds the cells within the gradient's
+    /// distance, on corners past the miter limit too.
+    #[test]
+    fn blocks_and_the_outer_edge_agree_on_sharp_corners() {
+        let field = sharp_field(&spiky(), 12.0, 8.0);
+        let (cut, whole): (Vec<_>, Vec<_>) = field.corners.iter().partition(|corner| corner.is_cut());
+        assert!(!cut.is_empty() && whole.len() > 5, "{} cut and {} whole corners", cut.len(), whole.len());
+        let outer = field.outer_edge(8.0).expect("the shape grows");
+        let to_cells = Affine::scale(2.0) * Affine::rotate(0.4);
+        let to_path = to_cells.inverse();
+        let mut spiked = 0;
+        field.distances(to_cells, Cells::covering(to_cells.transform_rect_bbox(field.bounds())), |x, y, signed, _| {
+            let p = to_path * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            if signed >= 0.0 {
+                return;
+            }
+            let round = field.edges.iter().map(|e| e.offset(p).hypot()).fold(f64::INFINITY, f64::min);
+            let nearest = field.corners.iter().filter_map(|corner| corner.distance(p)).map(|d| d.0).fold(round, f64::min);
+            if nearest < 12.0 {
+                assert!((signed + nearest).abs() < 0.05, "({x}, {y}) is {signed} from the outline, not {nearest}");
+                spiked += usize::from(round > 12.5);
+            } else {
+                assert!(signed < -11.95, "({x}, {y}) is {signed} from the outline, not {nearest}");
+            }
+            if (nearest - 12.0).abs() > 0.1 {
+                assert_eq!(outer.winding(p) != 0, nearest < 12.0, "the outer edge at {p:?}, {nearest} away");
+            }
+        });
+        assert!(spiked > 100, "{spiked} cells are only in the spikes");
+        assert!(field.bounds().contains_rect(outer.bounding_box().inflate(-0.05, -0.05)), "{:?} holds {:?}", field.bounds(), outer.bounding_box());
+    }
+
+    #[test]
+    fn an_outward_image_keeps_a_sharp_tip() {
+        let top = Point::new(20.0, 0.0);
+        let height = 20.0;
+        let half_width = height / 3.0_f64.sqrt();
+        let path = polygon(&[(top.x, top.y), (top.x + half_width, height), (top.x - half_width, height)]);
+        let distance = 10.0;
+        let mut g = paint(distance, ContourDirection::Outward);
+        let image = |g: &GradientPaint| ContourRaster::new(g, &path, false, 8.0, true, &Color::to_rgb).unwrap().unwrap();
+        let round = image(&g);
+        g.contour = g.contour.map(|c| ContourGradient { corners: ContourCorners::Sharp, ..c });
+        let sharp = image(&g);
+
+        assert!((round.bounds.y0 - (top.y - distance)).abs() < 1e-6, "{:?}", round.bounds);
+        assert!((sharp.bounds.y0 - (top.y - 2.0 * distance)).abs() < 1e-6, "{:?}", sharp.bounds);
+        let x = ((top.x - sharp.bounds.x0) * f64::from(sharp.width) / sharp.bounds.width()) as usize;
+        let y = ((top.y - 1.6 * distance - sharp.bounds.y0) * f64::from(sharp.height) / sharp.bounds.height()) as usize;
+        assert_eq!(sharp.rgba[4 * (y * usize::from(sharp.width) + x) + 3], 255);
+    }
+
     #[test]
     fn thin_outward_contour_samples_both_long_edges() {
         let mut first = GradientStop::new(0.0, Color::BLACK);
         first.opacity = 0.0;
         let g = GradientPaint {
-            contour: Some(ContourGradient { distance: 0.4, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 0.4, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::BLACK)]))
         };
         for bounds in [Rect::new(0.0, 0.0, 1000.0, 0.1), Rect::new(0.0, 0.0, 0.1, 1000.0), Rect::new(0.0, 0.0, 1000.0, 10.0)] {

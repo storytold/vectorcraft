@@ -77,7 +77,7 @@ fn placed_paints_are_enlarged_with_the_stroke() {
     assert_eq!(xf.as_coeffs(), [100.0, 0.0, 0.0, 100.0, 50.0, 25.0]);
     let distance = |distance, scale| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() });
-        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
         let Paint::Gradient(g) = enlarged(Paint::Gradient(Box::new(g)), scale) else { panic!("a gradient stays one") };
         g.contour().unwrap().distance
     };
@@ -127,7 +127,7 @@ fn a_cut_contour_distance_keeps_the_place_of_each_color() {
         ];
         let gradient = Gradient { method, ..Gradient::new(GradientKind::Contour, stops) };
         let mut paint = GradientPaint::new(gradient.clone());
-        paint.contour = Some(ContourGradient { distance: 5000.0, direction: ContourDirection::Inward });
+        paint.contour = Some(ContourGradient { distance: 5000.0, direction: ContourDirection::Inward, ..Default::default() });
         let stroke = StrokeLayer::new(Paint::Gradient(Box::new(paint)), 1000.0);
         let Paint::Gradient(cut) = EnlargedStroke::new(&line, &stroke, 1000.0).stroke.paint else { panic!("a gradient stays one") };
         assert_eq!(cut.contour().unwrap().distance, ContourGradient::MAX_DISTANCE);

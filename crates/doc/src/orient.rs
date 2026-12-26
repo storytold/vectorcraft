@@ -751,7 +751,7 @@ mod tests {
         let mut group = Node::group(d.alloc_id(), vec![bar]);
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let contour = GradientPaint {
-            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         };
         group.appearance = Appearance::basic(Paint::Gradient(Box::new(contour)), Paint::None, 0.0).into();

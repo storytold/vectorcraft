@@ -1297,9 +1297,9 @@ fn painted_box(doc: &Document, id: NodeId) -> Option<craft_geom::Rect> {
     let dots = a.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
     let b = path.drawn_bounds(dots).or_else(|| n.geometric_bounds())?;
     let place = MemberPlace::of(painter, id);
-    let mut shape = None;
-    Some(a.stroked_bounds_by(b, |s| {
-        let bp = shape.get_or_insert_with(|| n.stroke_path().unwrap_or_default());
+    let shape = std::cell::LazyCell::new(|| n.stroke_path().unwrap_or_default());
+    let shaped = |s: &crate::StrokeLayer| {
+        let bp: &craft_geom::BezPath = &shape;
         match &place {
             Some(place) if s.start_arrow.is_some() || s.end_arrow.is_some() => {
                 let (start, end) = place.heads_on(s);
@@ -1311,7 +1311,8 @@ fn painted_box(doc: &Document, id: NodeId) -> Option<craft_geom::Rect> {
             }
             _ => s.bounds_on(bp, b),
         }
-    }))
+    };
+    Some(a.stroked_bounds_by(b, || craft_geom::BezPath::clone(&shape), shaped))
 }
 
 /// Where the subpaths of a compound path's member are among all of the compound path's, and how

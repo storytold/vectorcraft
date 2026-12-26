@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Once, Weak};
 
 use craft_geom::kurbo::{Affine, BezPath, PathEl, Rect, Shape as _};
-use vectorcraft_color::{GradientPaint, cms};
+use vectorcraft_color::{ContourGradient, GradientPaint, cms};
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_effects::contour::{Cells, ContourField, ContourRasterError};
 use vello_cpu::color::PremulRgba8;
 use vello_cpu::peniko::{Extend, Fill, ImageQuality, ImageSampler};
@@ -54,8 +55,13 @@ struct ContourArt {
 /// Most pictures of one paint, for copies of a shape that show different parts of it in a frame.
 const PARTS: u64 = 4;
 
+/// Most bytes of kept boxes ([`contour_box`]).
+const SHARP_BOX_BYTES: usize = 1 << 18;
+
 thread_local! {
     static PICTURES: RefCell<FrameCache<u64, ContourArt>> = RefCell::new(FrameCache::new(lru::contour_budget(), usize::MAX));
+    /// The absolute painted boxes of sharp contours, keyed by exact path and distance bits.
+    static SHARP_BOXES: RefCell<FrameCache<u64, Rect>> = RefCell::new(FrameCache::new(SHARP_BOX_BYTES, usize::MAX));
     /// The number of the frame being drawn.
     static FRAME: Cell<u64> = const { Cell::new(0) };
 }
@@ -173,16 +179,21 @@ fn key(g: &GradientPaint, path: &BezPath, to_cells: Affine, sampling: Sampling, 
     let mut key = DefaultHasher::new();
     (to_cells.as_coeffs().map(f64::to_bits), sampling, Arc::as_ptr(cms)).hash(&mut key);
     if let Some(c) = g.contour() {
-        (c.direction as u8, c.distance.to_bits()).hash(&mut key);
+        (c.direction as u8, c.corners, c.distance.to_bits()).hash(&mut key);
     }
     (g.gradient.method as u8, g.gradient.dither).hash(&mut key);
     for s in &g.gradient.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut key);
     }
+    // Round in millionths of a unit so a moved shape can reuse its picture.
+    hash_path(path, &mut key, |v| (v * 1_048_576.0).round() as i64);
+    key.finish()
+}
+
+fn hash_path<T: Hash>(path: &BezPath, key: &mut DefaultHasher, coordinate: impl Fn(f64) -> T) {
     for el in path.elements() {
-        std::mem::discriminant(el).hash(&mut key);
-        // In millionths of a unit, so the rounding of a move does not count as an edit.
-        let mut point = |p: &craft_geom::Point| [p.x, p.y].map(|v| (v * 1_048_576.0).round() as i64).hash(&mut key);
+        std::mem::discriminant(el).hash(key);
+        let mut point = |p: &craft_geom::Point| [p.x, p.y].map(&coordinate).hash(key);
         match el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) => point(p),
             PathEl::QuadTo(p, q) => {
@@ -197,7 +208,28 @@ fn key(g: &GradientPaint, path: &BezPath, to_cells: Affine, sampling: Sampling, 
             PathEl::ClosePath => {}
         }
     }
-    key.finish()
+}
+
+/// The box around what `contour` paints on `path`, cached for sharp corners.
+fn contour_box(contour: ContourGradient, path: &BezPath) -> Rect {
+    let shape = path.bounding_box();
+    if !contour.is_sharp() {
+        return contour.bounds(shape);
+    }
+    let mut key = DefaultHasher::new();
+    contour.distance.to_bits().hash(&mut key);
+    hash_path(path, &mut key, f64::to_bits);
+    let key = key.finish();
+    SHARP_BOXES.with(|boxes| {
+        let mut cache = boxes.borrow_mut();
+        let tick = cache.tick();
+        if let Some(kept) = cache.get(&key, tick) {
+            return *kept;
+        }
+        let painted = painted_box(contour, shape, || path.clone());
+        cache.insert(key, painted, std::mem::size_of::<(u64, Rect)>(), tick);
+        painted
+    })
 }
 
 impl Renderer {
@@ -216,7 +248,7 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
     }
-    let bounds = contour.bounds(path.bounding_box());
+    let bounds = contour_box(contour, path);
     let view = *ctx.transform();
     let screen = view.transform_rect_bbox(bounds);
     let target = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
@@ -408,14 +440,14 @@ fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientStop};
+    use vectorcraft_color::{Color, ContourCorners, ContourDirection, Gradient, GradientKind, GradientStop};
 
     const SAMPLING: Sampling = Sampling { fill: true, even_odd: false, hard_edges: false, ink: Ink::Display };
 
     fn paint(direction: ContourDirection) -> GradientPaint {
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         GradientPaint {
-            contour: Some(ContourGradient { distance: 12.0, direction }),
+            contour: Some(ContourGradient { distance: 12.0, direction, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         }
     }
@@ -434,6 +466,33 @@ mod tests {
         assert!(!Arc::ptr_eq(&image, &render(&second)), "a different context gets a new image");
         assert!(Arc::weak_count(&first) > 0, "the cached image keeps the context address reserved");
         assert_eq!(Arc::strong_count(&first), 1, "the cache permits the context itself to be dropped");
+    }
+
+    /// Round and sharp corners do not share a picture on the same grid.
+    #[test]
+    fn each_kind_of_corner_has_its_own_picture() {
+        let round = paint(ContourDirection::Outward);
+        let mut sharp = round.clone();
+        sharp.contour = sharp.contour.map(|c| ContourGradient { corners: ContourCorners::Sharp, ..c });
+        let shape = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let grid = Grid::new(Affine::IDENTITY, shape.inflate(12.0, 12.0), Rect::new(0.0, 0.0, 60.0, 60.0), MAX_CELLS).unwrap();
+        let picture = |g| art(g, &shape.to_path(0.1), &grid, SAMPLING).unwrap().unwrap().pixels;
+        let first = picture(&round);
+        assert!(first.data() != picture(&sharp).data(), "the corners differ");
+        assert!(Arc::ptr_eq(&first, &picture(&round)), "the round picture is kept");
+    }
+
+    /// A square's box grows by the contour distance alone, and a moved shape or another distance has
+    /// its own box.
+    #[test]
+    fn the_box_of_sharp_corners_follows_the_shape() {
+        let sharp = |distance| ContourGradient { distance, direction: ContourDirection::Outward, corners: ContourCorners::Sharp };
+        let near = |a: Rect, b: Rect| (a.origin() - b.origin()).hypot() < 1e-6 && (a.size() - b.size()).to_vec2().hypot() < 1e-6;
+        for (at, distance) in [(0.0, 50.0), (0.0, 20.0), (1000.1, 50.0)] {
+            let square = Rect::from_origin_size((at, at), (40.0, 40.0));
+            let painted = contour_box(sharp(distance), &square.to_path(0.1));
+            assert!(near(painted, square.inflate(distance, distance)), "{painted:?} at {at}, {distance} away");
+        }
     }
 
     /// Cells sampled so far.

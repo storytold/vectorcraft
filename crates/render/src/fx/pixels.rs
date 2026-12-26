@@ -18,6 +18,7 @@ use super::{
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::pattern::with_nesting;
 use std::collections::VecDeque;
+use vectorcraft_doc::contour_corners::{painted_box, region_box};
 use vello_cpu::Pixmap;
 
 /// The options that draw the art of Separations Preview's frame `f` in its own colors.
@@ -2169,15 +2170,14 @@ impl Renderer {
 }
 
 fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
-    let outset = item.paint().contour_outset();
     let bounds = outline.bounding_box();
     if let AppearanceItem::Stroke(st) = item {
         let st = f.stroke(st);
         let px = r.cell(72.0 / doc_raster_ppi(f.doc));
         let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);
-        if matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some()) {
+        if let Some(contour) = st.paint.contour() {
             if let Ok(region) = effects::stroke::contour_region(&craft_geom::PathData::from_bezpath(path), rule, &st, min_width) {
-                return region.bounds().map_or(bounds, |region| region.inflate(outset, outset));
+                return region.bounds().map_or(bounds, |shape| region_box(contour, shape, &region));
             }
         } else if st.start_arrow.is_none() && st.end_arrow.is_none() {
             return bounds;
@@ -2194,7 +2194,7 @@ fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, 
             .reduce(|a, b| a.union(b))
             .unwrap_or(bounds);
     }
-    bounds.inflate(outset, outset)
+    item.paint().contour().map_or(bounds, |contour| painted_box(contour, bounds, || outline.clone()))
 }
 
 /// Whether a Feather in `chain` follows the pixels that `content` draws ([`Content::loose`]).

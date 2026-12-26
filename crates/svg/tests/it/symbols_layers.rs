@@ -78,7 +78,7 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
     let mut d = symbol_doc(0.0, &[transform]);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
-    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0 };
+    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() };
     let paint = GradientPaint { contour: Some(settings), ..GradientPaint::new(gradient) };
     *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
     let svg = export(&d, &ExportOptions::default());
@@ -96,7 +96,7 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
 fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
     let mut d = symbol_doc(0.0, &[]);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
-    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
     let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
     let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
@@ -119,7 +119,7 @@ fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
     let outer = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
     let mut art = Node::path(d.alloc_id(), outer, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
     let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     let outline = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
     let shape = Node::path(d.alloc_id(), outline, Appearance::basic(paint, Paint::None, 0.0));

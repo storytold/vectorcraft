@@ -55,8 +55,8 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
-    Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
-    GradientStop, Paint,
+    Color, ContourCorners, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint,
+    GradientSpread, GradientStop, Paint,
 };
 use vectorcraft_doc::inks::SpotInks;
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
@@ -1324,6 +1324,17 @@ fn contour_fields(app: &mut VectorcraftApp, ui: &mut Ui, contour: ContourGradien
         let pick = Segmented::new(tl!("Direction"), Bind::given(contour.direction), &directions).show(ui);
         if let Some(direction) = pick.events.committed() {
             edit(app, json!({"contour": {"direction": direction}}), Live::Released);
+        }
+        // An inward ramp meets in a sharp line at every corner.
+        if contour.direction == ContourDirection::Outward {
+            let corners = icon_entries([
+                (ContourCorners::Round, "dc-join-round", tl!("Round Corners")),
+                (ContourCorners::Sharp, "dc-join-miter", tl!("Sharp Corners")),
+            ]);
+            let pick = Segmented::new(tl!("Corners"), Bind::given(contour.corners), &corners).show(ui);
+            if let Some(corners) = pick.events.committed() {
+                edit(app, json!({"contour": {"corners": corners}}), Live::Released);
+            }
         }
         let field = NumberField::length(tl!("Distance"), Bind::given(Some(contour.distance)), crate::canvas::general_lengths(app))
             .range(0.001..=ContourGradient::MAX_DISTANCE)

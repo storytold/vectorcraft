@@ -520,16 +520,24 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
     // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
     let closed = crate::effects::stroke::is_closed(&path);
-    let painted = n.appearance.stroked_bounds_by(bounds, |st| {
+    let shaped = |st: &StrokeLayer| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
         // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
         // too ([`crate::stroke::outline`]).
         StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
-    });
-    // A stroke that does not need the path's shape is measured at its own weight, up to half an
-    // output pixel less than it draws.
-    Some(painted.inflate(px, px))
+    };
+    let painted = n.appearance.stroked_bounds_by(bounds, || path.clone(), shaped);
+    // Allow one pixel for stroke widening and the maximum sharp corner reach beyond the contour
+    // distance already included in `painted`.
+    let margin = px
+        + n.appearance
+            .painted_strokes()
+            .filter_map(|s| s.paint.contour())
+            .filter(|contour| contour.is_sharp())
+            .map(|contour| contour.outset() - contour.distance)
+            .fold(0.0, f64::max);
+    Some(painted.inflate(margin, margin))
 }
 
 /// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves

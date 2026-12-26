@@ -11,7 +11,7 @@ use craft::ui::primitives::{CachedTexture, ContentPainterCx, FacePaint};
 use craft_geom::kurbo::{Point, Rect as Bounds};
 use egui::emath::GuiRounding;
 use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, ContourCorners, ContourDirection, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
 use crate::panels::color::printable_paint;
 
@@ -288,10 +288,14 @@ pub fn gradient_chip_colors(gp: &GradientPaint, width: f32, height: f32, cols: u
         return (0..n)
             .map(|k| {
                 let p = at(k);
-                let from_edge = p.x.min(b.width() - p.x).min(p.y).min(b.height() - p.y);
-                let depth = (from_edge / reach).clamp(0.0, 1.0) as f32;
-                let t = if contour.direction == vectorcraft_color::ContourDirection::Inward { depth } else { 1.0 - depth };
-                rgba(sample(t))
+                let from_sides = (p.x.min(b.width() - p.x), p.y.min(b.height() - p.y));
+                if contour.direction == ContourDirection::Inward {
+                    return rgba(sample((from_sides.0.min(from_sides.1) / reach).clamp(0.0, 1.0) as f32));
+                }
+                // Out from a shape whose sides are `reach` inside the chip's.
+                let (across, down) = ((reach - from_sides.0).max(0.0), (reach - from_sides.1).max(0.0));
+                let out = if contour.corners == ContourCorners::Sharp { across.max(down) } else { across.hypot(down) };
+                rgba(sample((out / reach).clamp(0.0, 1.0) as f32))
             })
             .collect();
     }
@@ -386,6 +390,25 @@ mod tests {
         for (i, j) in [(2, 0), (0, 2), (1, 1), (3, 3)] {
             assert!(at(&chip, i, j).abs_diff(128) <= 2, "({i}, {j}): {chip:?}");
         }
+    }
+
+    /// The chip of an outward contour goes round the shape's corners as the gradient does: round
+    /// ones are farther from the shape than its sides are, and sharp ones as far as its sides.
+    #[test]
+    fn an_outward_contour_chip_shows_its_corners() {
+        use vectorcraft_color::ContourGradient;
+        let chip = |direction, corners| {
+            let mut gp = paint(GradientKind::Contour, 0.0);
+            gp.contour = Some(ContourGradient { direction, corners, ..Default::default() });
+            let colors = gradient_chip_colors(&gp, 20.0, 20.0, 20, 20);
+            // Three points in from the left side at its middle, and from both sides of the corner.
+            (colors[10 * 21 + 3].r(), colors[3 * 21 + 3].r())
+        };
+        let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Round);
+        assert!(corner + 20 < side, "round: {corner} at the corner, {side} at the side");
+        let (side, corner) = chip(ContourDirection::Outward, ContourCorners::Sharp);
+        assert_eq!(corner, side);
+        assert_eq!(chip(ContourDirection::Inward, ContourCorners::Sharp), chip(ContourDirection::Inward, ContourCorners::Round));
     }
 
     /// A gradient that repeats or reflects as many times as a chip has cells (8 on a 24-point chip)

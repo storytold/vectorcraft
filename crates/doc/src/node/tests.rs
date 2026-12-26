@@ -1073,7 +1073,7 @@ fn perspective_type_visual_bounds_take_in_strokes_the_projection_enlarges() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use crate::text::{CharStyle, TextObject};
     let contour = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
     }));
     let style = CharStyle { stroke: contour, stroke_width: 4.0, ..Default::default() };
@@ -1098,7 +1098,7 @@ fn perspective_type_visual_bounds_keep_the_whole_contour_distance() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use crate::text::{CharStyle, TextObject};
     let contour = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
     }));
     let fill = CharStyle { fill: contour.clone(), ..Default::default() };

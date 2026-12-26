@@ -3890,7 +3890,7 @@ it is off, the panels show the type only for a paint that is a contour gradient.
 commands take contour gradients either way.
 
 `paint.setFill` and `paint.setStroke` accept a paint with `gradient.kind` set to `contour`
-and optional `gradient.contour` settings. `paint.editGradient` can change either setting
+and optional `gradient.contour` settings. `paint.editGradient` can change any of the settings
 without replacing the stops. `distance` is a positive length in points, up to 4,000,000.
 The defaults are 12 points and `inward`. An inward gradient starts at the outline and holds
 the last color beyond the chosen distance. An outward gradient uses the first color inside
@@ -3898,13 +3898,22 @@ the shape and grades out to the last color at the edge of its painted extent. A 
 uses the stroke's outline, including its two sides, caps, and joins. Selection spanning
 requires a linear, radial, conic, or diamond gradient.
 
+`corners` sets how an outward gradient passes the corners that point out of the shape. With
+`round`, the default, the gradient keeps the same distance from the corner all the way around
+it. With `sharp`, the gradient beside each of the two sides continues straight until they meet
+in a point. The point is cut off square 4 distances from the corner, which happens at corners
+of less than about 29 degrees. The limit of 4 is VectorCraft's own. Points where the outline
+turns by less than about 1.15 degrees count as smooth and stay round. An inward gradient looks
+the same with either value and keeps it for when the direction changes. Files store `corners`
+only when it is `sharp`.
+
 When the Gradient tool displays a vector annotator, `gradient.selectStop` and
 `gradient.selectMidpoint` use the displayed gradient even if a contour gradient is
 selected first. The Gradient panel can show a contour gradient when the selection
 has no editable gradient with an annotator.
 
 ```json
-{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18}}}}
+{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"kind":"contour","contour":{"direction":"outward","distance":18,"corners":"sharp"}}}}
 ```
 
 Native VectorCraft files keep the settings editable. SVG, PDF and EPS export their appearance

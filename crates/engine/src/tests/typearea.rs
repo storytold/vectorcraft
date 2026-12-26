@@ -681,7 +681,7 @@ fn letters_above_the_frame_are_picked_on_their_own_contour_fill() {
     let letter = glyph_box(&plain, 0);
     let beside = Point::new(letter.x1 + 20.0, letter.center().y);
     let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+    let contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward, ..Default::default() });
     let fill = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }));
     for (filled_run, on_fill) in [(0, true), (1, false)] {
         let mut t = plain.clone();
