@@ -333,7 +333,8 @@ fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
     content.iter().zip(infos).filter_map(region).collect()
 }
 
-/// Symbols used by artwork outside the Symbols panel, and the definitions that use each symbol.
+/// Symbols used by artwork outside the Symbols panel, and the definitions whose art uses each symbol.
+/// The art of a variant is complete in itself, so it doesn't use its base symbol by being one.
 struct SymbolUsers {
     artwork: HashSet<String>,
     definitions: HashMap<String, Vec<String>>,
@@ -360,11 +361,6 @@ impl SymbolUsers {
         let mut definitions: HashMap<String, Vec<String>> = HashMap::new();
         for (name, used) in doc.symbols.iter().map(|s| (&s.name, references(&s.art))) {
             for used in used {
-                definitions.entry(used).or_default().push(name.clone());
-            }
-        }
-        for (name, variant) in doc.symbol_variants() {
-            for used in std::iter::once(variant.of).chain(variant.swaps.into_iter().map(|swap| swap.symbol)) {
                 definitions.entry(used).or_default().push(name.clone());
             }
         }
@@ -490,9 +486,15 @@ fn fill_symbol_type(
     Ok((regions, MAX_TEXT - text.remaining, made, filled))
 }
 
-/// Removes the unread definitions and their symbol properties.
+/// Removes the unread definitions and their symbol properties. The variants of a removed symbol
+/// become ordinary symbols, their art as it is.
 fn remove_unread_symbols(doc: &mut Document, omitted: &HashSet<String>, notes: &mut Vec<String>) {
     doc.symbols.retain(|s| !omitted.contains(&s.name));
+    for (name, base) in doc.variant_bases() {
+        if omitted.contains(&base) {
+            doc.set_symbol_variant(&name, None);
+        }
+    }
     for name in omitted {
         doc.set_symbol_registration(name, vectorcraft_doc::SymbolRegistration::CENTER);
         doc.clear_symbol_export_type(name);
@@ -1228,6 +1230,37 @@ mod tests {
         let mut t = vectorcraft_doc::TextObject::point(r.origin(), text, Default::default());
         (t.xf, t.kind) = (Affine::IDENTITY, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) });
         Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))))
+    }
+
+    /// A variant whose own art doesn't show its base symbol stays, as an ordinary symbol, when the base
+    /// is left out, also when the layers place it. A placed symbol whose art shows the base leaves the
+    /// layers unread.
+    #[test]
+    fn a_variant_outlives_a_base_symbol_that_is_left_out() {
+        let mut doc = Document::new(200.0, 100.0);
+        let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+        let own = page_object(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0)).remove(0);
+        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base });
+        doc.symbols.push(Symbol { dynamic: true, name: "Variant".into(), art: own });
+        doc.set_symbol_variant("Variant", Some(&vectorcraft_doc::SymbolVariant { of: "Base".into(), swaps: vec![] }));
+        let placed = instance(&mut doc, "Variant", Affine::IDENTITY);
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(placed);
+        let frames = Frames::new();
+        let space = SymbolSpace { frames: &frames, template: None, scale: 10.0 };
+        let leave_out = |doc: &Document, text: &mut SymbolText| text.keep::<()>(doc, space, "Base", MAX_TEXT, Err(SYMBOL_TYPE_TOO_LARGE));
+
+        let mut shown = doc.clone();
+        let nested = instance(&mut shown, "Base", Affine::IDENTITY);
+        shown.symbols[1].art = nested;
+        assert_eq!(leave_out(&shown, &mut SymbolText::new()), Err(SYMBOL_TYPE_TOO_LARGE));
+
+        let mut text = SymbolText::new();
+        assert_eq!(leave_out(&doc, &mut text), Ok(None));
+        let mut notes = vec![];
+        remove_unread_symbols(&mut doc, &text.omitted, &mut notes);
+        assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Variant"]);
+        assert_eq!(doc.symbol_variant("Variant"), None);
+        assert_eq!(notes, [SYMBOLS_LEFT_OUT]);
     }
 
     /// Texts next to each other on a line are compared one by one when no region has them all, each
