@@ -277,7 +277,13 @@ fn pastes_without_a_conflict_ask_nothing() {
     app.session.prefs.paste_text_formatting = "keep".into();
     // Text another app copied.
     sysclip::copy_elsewhere(&board, vec![(vectorcraft_engine::cmd::clipboard::TEXT, b"xyz".to_vec())]);
-    pasted(&mut app, "edit.paste", json!({}), "abxyz");
+    let into = pasted(&mut app, "edit.paste", json!({}), "abxyz");
+    // An unknown answer is refused, also where nothing asks for it.
+    for (key, choice) in [("swatchConflict", "typo"), ("profileMismatch", "typo")] {
+        let error = app.run("edit.paste", json!({key: choice})).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert_eq!(text_at(&app, into), "abxyz");
+    }
 
     // The document the characters come from, though its Brand has another color since the copy.
     let (mut app, source, _board) = copied(0, 2);

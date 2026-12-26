@@ -3639,6 +3639,9 @@ fn a_queued_paste_of_characters_goes_into_the_type_being_edited() {
     edit(&mut app, &into, 1, 3);
     placed(&mut app);
     assert!(swatches_asked(&app) && app.placing.swatch_paste.is_some());
+    // What another app copies meanwhile is not what this paste asked about.
+    let text = Some(Flavour { mime: TEXT, data: b"xyz".to_vec() });
+    app.clipboard = Clipboard::new(OtherApps { bitmap: None, text, converts: true, fails: false, thread: Arc::default(), holds: vec![] });
     answer_swatches(&mut app, true);
     let node = app.session.doc().unwrap().doc.node(NodeId(into.as_u64().unwrap())).unwrap();
     let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("not type") };

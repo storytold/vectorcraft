@@ -302,6 +302,13 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
+impl Placing {
+    /// Does the paste that runs now take the internal clipboard as it is?
+    pub(crate) fn takes_internal_clipboard(&self) -> bool {
+        self.adopted
+    }
+}
+
 /// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]

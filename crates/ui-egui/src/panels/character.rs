@@ -1522,7 +1522,10 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if type_paste_params(app, &answers).is_none_or(|now| type_paste_into(&now) != type_paste_into(params)) {
         return Err(changed());
     }
-    let result = newest_import_text(app).and_then(|imported| text_paste_answered(app, imported, false, &answers));
+    // A queued paste keeps the characters it asked about, whatever was copied since.
+    let text =
+        if app.placing.takes_internal_clipboard() { Ok(Some(app.session.clipboard.text().unwrap_or_default())) } else { newest_import_text(app) };
+    let result = text.and_then(|text| text_paste_answered(app, text, false, &answers));
     app.sync_views();
     result
 }
@@ -1581,7 +1584,8 @@ fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool,
     app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
         // What the Type tool copied last, while the clipboard still holds it.
-        let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
+        let ours = app.placing.takes_internal_clipboard() || app.type_paste_has_our_clipboard();
+        let copied = if !plain && ours { app.session.clipboard.type_range.clone() } else { None };
         // A clipboard may give line breaks back as CR LF.
         if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
             let mut copy = json!(*f);
@@ -1628,6 +1632,9 @@ fn newest_import_text(app: &mut VectorcraftApp) -> Result<Option<String>, String
 pub(crate) fn intercept_text_paste(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if !matches!(id, "edit.paste" | "edit.pasteWithoutFormatting") || !app.session.tool_wants_text() {
         return None;
+    }
+    if let Err(e) = vectorcraft_engine::cmd::clipboard::check_paste_answers(params, id) {
+        return Some(Err(e.to_string()));
     }
     let result = newest_import_text(app)
         .and_then(|imported| text_paste_answered(app, imported, id == "edit.pasteWithoutFormatting", &picked_keys(params, &PASTE_ANSWERS)));

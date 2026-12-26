@@ -958,6 +958,13 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": count, "warnings": warnings }))
 }
 
+/// Checks the answers in `p`, the params of paste command `cmd`: `swatchConflict` and `profileMismatch`.
+pub fn check_paste_answers(p: &Value, cmd: &str) -> Result<()> {
+    SwatchChoices::parse(cmd, p)?;
+    super::colormgmt::PasteProfile::param(p, cmd)?;
+    Ok(())
+}
+
 /// The characters copied last from type as `text.paste` pastes them into `into` (`{id, start, end,
 /// clear?}`) of `p`, the params of paste query `cmd`; `None` without it.
 fn typed_into(s: &Session, p: &Value, cmd: &str) -> Result<Option<Clipboard>> {
