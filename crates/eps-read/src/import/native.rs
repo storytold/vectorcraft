@@ -47,6 +47,7 @@ pub(super) mod layers;
 mod mask_type;
 mod plan;
 mod slots;
+mod stored_wrap;
 mod symbol_type;
 
 #[cfg(test)]

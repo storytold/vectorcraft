@@ -3156,8 +3156,9 @@ impl<'a> Writer<'a> {
             && self.texts.canvas_scale == 1.0
             && !self.defining.last().is_some_and(|pattern| self.distorted_patterns.contains(pattern));
         let apart = in_mask || in_tile;
-        // A tile's art may hold an object with the id of a wrap object on the layers.
-        let wrap_held = !in_tile && self.wraps_held.contains(&n.id);
+        // A tile's art may hold an object with the id of a wrap object on the layers. Drawn art, such as
+        // an instance written as its symbol's art, has no wrap options.
+        let wrap_held = !in_tile && self.drawn == 0 && self.wraps_held.contains(&n.id);
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
@@ -3527,17 +3528,16 @@ impl<'a> Writer<'a> {
     }
 
     /// The spot color swatches, with their full colors' CMYK equivalents (as the palette writes
-    /// them), for the header.
+    /// them), for the header: those of [`crate::colorants::ink_names`], in its order. Tints of other
+    /// swatches are among them, as a PostScript page writes each as an ink of its own.
     pub(super) fn spot_swatches(&self) -> Vec<(String, [f32; 4])> {
         let intent = self.cms.settings().intent;
         self.doc
             .swatches_iter()
             .filter(|sw| sw.spot)
-            .filter_map(|sw| match sw.paint {
-                Paint::Solid { color, swatch: None, .. } => {
-                    Some((sw.name.clone(), self.cms.to_cmyk(&self.doc.linked_color(ai_ops::as_written(color), true), intent).map(unit)))
-                }
-                _ => None,
+            .filter_map(|sw| {
+                let color = ai_ops::as_written(sw.paint.color()?);
+                Some((sw.name.clone(), self.cms.to_cmyk(&self.doc.linked_color(color, true), intent).map(unit)))
             })
             .collect()
     }

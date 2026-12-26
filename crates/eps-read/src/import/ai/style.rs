@@ -38,8 +38,8 @@
 //! gradient instance as on an object: `Bb` … `flag (name) x y angle length … Bg` … `Xm` … `Bm` … `BB`.
 //!
 //! A stroke with a Calligraphic or Art brush is its own basic filter, `(Adobe Calligraphic Brush
-//! Tool)` or `(Adobe ArtOnPath Brush Tool)`, with its stroke's style and the brush's settings for
-//! the object as entries (see [`super::brush`]).
+//! Tool)` or `(Adobe ArtOnPath Brush Tool)`, with its stroke's style, the brush's settings for the
+//! object and an Art brush's width along the path as entries (see [`super::brush`]).
 //!
 //! A stroke aligned inside or outside its path (Stroke panel › Align Stroke,
 //! https://helpx.adobe.com/illustrator/desktop/draw-and-paint/use-strokes/stroke-panel-options.html)
@@ -253,6 +253,8 @@ pub(super) struct ArtStyle {
     pub effects: Vec<Effect>,
     /// How many of [`Self::items`] paint below the object's contents (`None`: none do).
     pub contents_index: Option<usize>,
+    /// Its contents row is hidden (`0 /Visible`): the object's contents aren't drawn.
+    pub contents_hidden: bool,
     /// The object's own opacity, blend mode, isolation and knockout (its blend filter), when the
     /// style has them.
     pub transparency: Option<(f32, BlendMode, bool, Knockout)>,
@@ -295,7 +297,7 @@ pub(super) struct ArtStyle {
 impl ArtStyle {
     /// Do its effects move the object's outline (Transform, Twist, Free Distort)?
     pub fn moves_outline(&self) -> bool {
-        self.effects.iter().any(|e| matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort"))
+        self.effects.iter().any(moves_outline)
     }
 
     /// Does a fill or stroke of it paint with a pattern?
@@ -309,6 +311,11 @@ impl ArtStyle {
         self.patterned()
             && self.effects.iter().chain(self.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble")
     }
+}
+
+/// Does `e` move the object's outline (Transform, Twist, Free Distort)?
+pub(super) fn moves_outline(e: &Effect) -> bool {
+    matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort")
 }
 
 // A stroke takes about 300 bytes and the other items about 100; a style holds a few of each.
@@ -1018,7 +1025,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
         "Bg" => {
             (f.gradient, f.fill_last) = (true, LastPaint::Gradient);
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
-            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
+            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v, obj::ReadAs::GRADIENT));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             f.gradient_of = Some((name, angle));
@@ -1038,7 +1045,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
 /// finite numbers) and the numbers between the name and the matrix. `None` without a name.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
-    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
+    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, obj::ReadAs::PATTERN))?;
     let matrix = vals.iter().rev().find_map(|v| match v {
         V::Arr(a) => {
             let n: Vec<f64> = a.iter().filter_map(V::num).collect();
@@ -2007,9 +2014,9 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
     })
 }
 
-/// The entries an Art brush's filter may hold, with the settings [`art_stroke`] reads. Any other
-/// entry keeps the drawn look, a variable width's among them.
-const ART_ENTRIES: [&str; 18] = [
+/// The entries an Art brush's filter may hold, with the settings [`art_stroke`] reads and those of a
+/// width that varies along the path ([`brush_profile`]). Any other entry keeps the drawn look.
+const ART_ENTRIES: [&str; 21] = [
     "StrokeStyle",
     "DisplayString",
     "Brush",
@@ -2028,7 +2035,40 @@ const ART_ENTRIES: [&str; 18] = [
     "MaxScaling",
     "Colorization",
     "Adobe Effect Expand Before Version", // brand-ok: the entry's name in the files
+    "kAIBeautifulStrokesParamsDictKey",
+    "BSWidthSource",
+    "BSAdvStrokeDictionaryVersion",
 ];
+
+/// The width that varies along the path in an Art brush's filter `f`, which the brush follows in
+/// place of its own: `Ok(None)` without one, or with one as wide as the stroke all along. `Err` for
+/// one this doesn't read: a `BSWidthSource` other than 2, another version of the dictionary, an array
+/// that isn't one of the profile's, both the one width of the two sides and a width for each, or
+/// arrays that aren't as long as each other, from 2 to 1024 positions in order from 0 to 1 and widths
+/// of 0 or more.
+fn brush_profile(f: &Filter) -> Result<Option<WidthProfile>, ()> {
+    const AT: &str = "BSVariableWidthTValuesArray";
+    const SIDES: [&str; 3] = ["BSCenteredWidthsArray", "BSLeftWidthsArray", "BSRightWidthsArray"];
+    let (source, version) = (entry(f, "BSWidthSource", Kind::Int)?, entry(f, "BSAdvStrokeDictionaryVersion", Kind::Int)?);
+    if f.arrays.is_empty() && source.is_none() && version.is_none() {
+        return Ok(None);
+    }
+    if source != Some(2.0) || version.is_some_and(|v| v != 1.0) {
+        return Err(());
+    }
+    let at = f.arrays.get(AT).filter(|at| (2..=1024).contains(&at.len())).ok_or(())?;
+    let placed = at.iter().all(|t| (0.0..=1.0).contains(t)) && at.is_sorted();
+    let widths = |key: &&str| f.arrays.get(*key).is_none_or(|w| w.len() == at.len() && w.iter().all(|w| w.is_finite() && *w >= 0.0));
+    let sides = SIDES.map(|key| f.arrays.contains_key(key));
+    if !placed
+        || !SIDES.iter().all(widths)
+        || !matches!(sides, [true, false, false] | [false, true, true])
+        || !f.arrays.keys().all(|k| k == AT || SIDES.contains(&k.as_str()))
+    {
+        return Err(());
+    }
+    Ok(width_profile(&f.arrays))
+}
 
 /// The entries of an Art brush's filter that hold its settings, in the order of
 /// [`super::brush::ArtSettings`], with how each is written and its value when the filter leaves it
@@ -2051,17 +2091,11 @@ const ART_SETTINGS: [(&str, Kind, Option<f64>); 14] = [
 ];
 
 /// An Art brush's filter `f` as the stroke it paints, with its settings: `None` when it isn't a
-/// stroke in a color, names no Art brush, or holds an entry that isn't read or a setting that isn't
-/// a number of its kind: its drawn look stays. Whether the brush draws as these settings is
-/// [`super::brush::draws_as`]'s to say.
+/// stroke in a color, names no Art brush, or holds an entry or a width that isn't read
+/// ([`brush_profile`]) or a setting that isn't a number of its kind: its drawn look stays. Whether a
+/// stroke draws the brush at these settings is [`super::brush::own_settings`]'s to say.
 fn art_stroke(f: &Filter) -> Option<StyleItem> {
-    if !f.paints.0
-        || f.gradient
-        || f.pattern.is_some()
-        || f.repeated
-        || !f.arrays.is_empty()
-        || !f.kinds.keys().all(|k| ART_ENTRIES.contains(&k.as_str()))
-    {
+    if !f.paints.0 || f.gradient || f.pattern.is_some() || f.repeated || !f.kinds.keys().all(|k| ART_ENTRIES.contains(&k.as_str())) {
         return None;
     }
     let (name, plugin) = f.plugin_object.as_ref()?;
@@ -2082,7 +2116,7 @@ fn art_stroke(f: &Filter) -> Option<StyleItem> {
         join: f.join,
         miter: f.miter,
         dash: None,
-        profile: None,
+        profile: brush_profile(f).ok()?,
         align: StrokeAlign::Center,
         brush: Some((name.clone(), PathBrush::Art(settings))),
         arrows: None,
@@ -2182,6 +2216,7 @@ impl Builder<'_> {
         for k in self.children(id) {
             if self.filters[k].name == CONDUIT {
                 contents_at = Some(top_first.len());
+                st.contents_hidden |= !self.filters[k].visible;
                 continue;
             }
             if let Some(item) = self.item(k) {
@@ -2296,7 +2331,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
                     st.looks.push(look);
                 }
             }
-            CONDUIT => {}
+            CONDUIT => st.contents_hidden |= !f.visible,
             // The object's own transparency, which its look carries too.
             BLEND => {
                 if let Some((mode, opacity)) = f.xy {

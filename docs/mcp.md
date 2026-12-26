@@ -3614,7 +3614,8 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
 swatches, brushes, symbols, variables and data sets, and the text values and graph labels of data sets) are read as Windows-1252 unless
 `document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
-unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
+unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest. Where only part of
+the editing data is read (its symbols, brushes, styles or swatches), they leave out the names of gradients and patterns that part doesn't use.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
 
 Opening a PDF (or `.ai`) imports every page as an artboard and layer; `document.open` takes `pages` ("2-3, 5", 1-based),
@@ -3668,6 +3669,18 @@ open in RGB so each draw keeps its transfer function. Images whose soft mask dec
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+A DeviceN image over DeviceCMYK whose color space defines each of its spot inks (a Separation space
+per ink in the `/Colorants` of its attributes) opens as one separated image: a plate for each of its 2 to 32 inks in the
+file's order, a global spot swatch for each spot ink, and its mask (a soft mask without `/Matte`, a stencil mask or a
+color key) as an opacity mask. Its samples can have 8 or 16 bits, a Decode array and any filter other than an image codec.
+The importer keeps the plates only when the tint transform shows each process ink as itself and the inks of each pixel
+printed over one another or added up. It also compares the color the transform gives a spot ink with the ink's own
+definition and with the file's first one, where those are in CMYK, and doesn't keep the plates when they differ. The limits
+below on the space, the samples and the file apply to spaces without those definitions. An image whose space has them can
+have up to 67,108,864 pixels and 536,870,912 ink amounts (its pixels times its inks), its color space array can take up to
+16,384 bytes, and its pixels, at 4 bytes per ink and 8 more each, can take up to 2 GiB (512 MiB in the web app). These
+limits are VectorCraft's own, and an image over one of them gives a warning and uses its alternate appearance, if that can be decoded. What the draw
+needs applies to both, and a page that draws images under a transfer function keeps no plates.
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
@@ -3729,9 +3742,23 @@ area type and type on a path), and what can't be is left out with a warning. Non
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
 as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
 whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
-left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
-content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
-(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. The patterns it paints
+with come in as patterns named `Placed Pattern`, `Placed Pattern 2` and so on, one for each different tile however many
+placed PDFs have it, and its spot inks stay linked to spot swatches: an ink takes the spot swatch of its name when the
+color is the same, else a new one, numbered when its name is taken, and a separated image names its plate after that
+swatch. That holds for placed PDFs on layers and in symbols. When the file opens from its page art, the brushes, graphic
+styles and pattern swatches read from the editing data don't keep the patterns and spot inks of the placed PDFs in them:
+what such a pattern paints is not drawn, and the colors of the inks are not linked. At most 1,024 spot inks of placed
+PDFs are kept, and the colors of the others are not linked, with a warning. A separated image's plate for one of the others gets a
+number when its name is another color's, so it doesn't show in that color. At most 4,096 patterns of placed PDFs are
+kept: what the others paint is not drawn, with a warning, and a symbol with one of them isn't kept. A symbol that holds
+such content also isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past
+its page (its strokes included), holds type, or takes more than the limit for symbols, the tiles of its patterns
+included. What the PDF of a symbol that isn't kept adds to the 1,024 inks and the 4,096 patterns depends on where the
+symbol is left out.
+It adds nothing when the symbol was left out before the PDF is read, when the PDF fails one of these checks, when one of
+its patterns is past the limit, or when its objects take the file past the 4,000,000. It adds both when the symbol is
+left out after the PDF came in. The symbol's instances
 then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
 one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
 appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
@@ -21391,7 +21418,8 @@ documents every field:
   under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
   lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
   is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
-  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. A name longer than 127
+  bytes, the most a PostScript name holds, is shortened with a warning. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
   color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
@@ -23260,7 +23288,10 @@ dictionaries (the standard ones are values in `systemdict`; `dictstack`, `intern
 intervals share storage, resources (categories made from `Generic`, `resourceforall`), executable filters (`cvx exec`
 runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
 more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
-masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures), and type as
+masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures; an image of two or more
+inks in a DeviceN space over DeviceCMYK opens as one separated image with a plate per ink and a swatch per spot ink, or as a CMYK image when
+its inks are all process inks, if its plates fit in the import's memory and its tint transform operates only on its own operands and shows the inks printed over one another or added up, else in RGB; an image
+of one ink opens in RGB; an image whose data source is a DCT filter (a JPEG) opens in the JPEG's own gray, RGB or CMYK colors, whatever its color space, and keeps no plates), and type as
 point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning; a CMap of the file that extends such a predefined CMap (`usecmap`) reads the codes it doesn't map itself by the predefined CMap, whose collection it takes when it gives none, or when it gives Adobe-Identity and the CIDFont's name tells none, and codes from a Unicode CMap such as `UniJIS-UTF16-H` set their characters whatever the collection, except that those from a `UniHojo` or `UniAKR` CMap take the file's notdef mapping, else CID 0, with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`

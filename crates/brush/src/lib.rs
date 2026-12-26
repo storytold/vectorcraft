@@ -25,7 +25,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -1652,6 +1652,77 @@ pub fn stroke_pieces_within_objects(
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
+/// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
+/// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
+/// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
+/// Calligraphic or an Art brush, or an Art brush whose art has strokes that may draw
+/// ([`strokes_draw`]), opacity masks or objects other than paths, compound paths and groups.
+pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
+    use kurbo::PathEl;
+    let brush = with_stroke_settings(brush, stroke);
+    // What each flattened point adds, what each end of a segment and each subpath add besides, and
+    // the tolerance the path is flattened to.
+    let (each, joint, subpath, tol) = match &brush.kind {
+        BrushKind::Calligraphic(c) => {
+            let profile = warp::active_profile(stroke);
+            let samples = if c.uses_pen() || profile.is_some_and(|p| !p.is_even()) { calli::MAX_STEPS as usize } else { 0 };
+            // A width profile's points and its seam are sampled on both sides, and a turn either way
+            // on a closed subpath ([`warp::profile_marks`]).
+            let marks = profile.map_or(0, |p| 3 * (2 * p.points.len() + 2));
+            // Each point, each of up to 19 directions fanned in at a corner and each sample has an
+            // anchor on both sides; the caps have 15 each.
+            let seed = track::seed_of(bp, &brush.name, craft_geom::Vec2::ZERO);
+            (2, 2 * 19, 2 * (samples + marks) + 32, calli::path_tolerance(c, stroke_weight(stroke), stroke, seed))
+        }
+        // The path itself, with the points of a width profile and their copies a turn either way on
+        // each subpath. The art along it is counted below.
+        BrushKind::Art(_) => (1, 0, 3 * stroke.profile.as_ref().map_or(0, |p| p.points.len()), warp::TRACK_TOL),
+        _ => return None,
+    };
+    let fans = matches!(brush.kind, BrushKind::Calligraphic(_));
+    let mut count = 0usize;
+    let mut from = craft_geom::Point::ZERO;
+    let mut start = from;
+    for el in bp.iter() {
+        let mut points = 1usize;
+        // The directions fanned in at the corners a curve has between its ends, where it is flattened to
+        // so few points that it turns sharply at them.
+        let mut fanned = 0usize;
+        let extra = if matches!(el, PathEl::MoveTo(_)) { subpath } else { joint };
+        if matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)) {
+            points = 0;
+            let (mut last, mut along) = (from, None);
+            craft_geom::flatten([PathEl::MoveTo(from), el], tol, |to| {
+                points += 1;
+                if let PathEl::LineTo(p) = to
+                    && fans
+                    && last.distance(p) >= track::SAME_POINT
+                {
+                    let next = track::unit(p - last);
+                    fanned += along.map_or(0, |along| calli::fanned(along, next));
+                    (last, along) = (p, Some(next));
+                }
+            });
+        }
+        count = count.saturating_add((points + fanned).saturating_mul(each)).saturating_add(extra);
+        if count > most {
+            return None;
+        }
+        from = match el {
+            PathEl::MoveTo(p) => {
+                start = p;
+                p
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::ClosePath => start,
+        };
+    }
+    match &brush.kind {
+        BrushKind::Art(a) => Some(count + warp::art_count(a, bp, stroke_weight(stroke), stroke, most - count)?),
+        _ => Some(count),
+    }
+}
+
 /// Whether any track can draw a pattern brush's start or end tile.
 pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     warp::pattern_has_open_tracks(bp)
@@ -2143,6 +2214,23 @@ pub fn node_bezpath(n: &Node) -> Option<BezPath> {
         }
         _ => None,
     }
+}
+
+/// May stroke `s` draw something on a path that is one point: a cap, an arrowhead or a brush's art?
+pub fn marks_a_point(s: &StrokeLayer) -> bool {
+    s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some()
+}
+
+/// Is `n` an object other than a group, such as a path or a compound path, with no length and no
+/// height, which fills nothing?
+pub fn points_alone(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
+}
+
+/// May a stroke of `n` draw something: one with a paint, unless it is plain on a path that is one
+/// point ([`marks_a_point`], [`points_alone`])? A stroke that is hidden in `n` counts too.
+pub fn strokes_draw(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none() && (marks_a_point(s) || !points_alone(n))))
 }
 
 /// Does `n` have a stroke with a brush?

@@ -805,6 +805,36 @@ fn top_level_pattern_replacement_keeps_gradient_stop_swatch() {
     assert!(matches!(doc.swatch("Linked Cyan"), Some(s) if s.global && s.paint == Paint::solid(cyan)));
 }
 
+/// Page art with a spot ink stands in for an unread object beside a placed PDF whose ink has the same
+/// name: it takes that ink's swatch when the colors are the same but for rounding, else one of its own
+/// with a number. The file opens from its layers either way.
+#[test]
+fn page_art_with_the_ink_of_a_placed_pdf_keeps_editing_layers() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf};
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let kept = format!("{}\n{}", square(10, 10), placed_pdf(&pdf, 0.0, 50.0));
+    let unread = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", square_path(50, 10));
+    let art = native(&(layer("Hidden", false, &kept) + &layer("Mixed", true, &unread)));
+    for (color, want, inks) in [(Color::cmyk(0.0, 0.99999, 0.0, 0.0), "Harbor", 1), (Color::cmyk(1.0, 0.0, 0.0, 0.0), "Harbor 2", 2)] {
+        let mut page = pdf_part(50.0, 86.0);
+        page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true });
+        let id = page.layers[0].children().unwrap()[0].id;
+        let paint = Paint::Solid { color, swatch: Some("Harbor".into()), tint: 1.0 };
+        let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
+        page.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() }.into();
+
+        let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{want}: {notes:?}");
+        assert_eq!(names(&doc), ["Hidden", "Mixed"], "{want}");
+        let replacement = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
+        let fill = replacement.appearance.fill().map(|f| &f.paint);
+        assert!(matches!(fill, Some(Paint::Solid { swatch: Some(link), .. }) if link == want), "{want}: {fill:?}");
+        assert_eq!(doc.swatches_iter().filter(|s| s.spot).count(), inks, "{want}");
+    }
+}
+
 /// Two independently imported copies of the same tile have different node IDs.
 fn page_with_named_pattern(native_art: &str, different: bool) -> Document {
     use vectorcraft_color::Paint;
@@ -2184,6 +2214,107 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
     assert!(d.symbols.is_empty(), "{warnings:?}");
 }
 
+/// A symbol library whose symbol holds a placed PDF brings the PDF's pattern, under a name the page's
+/// patterns don't have, and the swatch of its spot ink, which the pattern's tile paints with. The
+/// objects of the tile take ids of the document.
+#[test]
+fn an_ai_symbol_library_brings_the_patterns_and_inks_of_its_placed_pdfs() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf, tiling_pattern};
+    use vectorcraft_color::Paint;
+
+    let tile = tiling_pattern(1, &harbor("0 1 0 0"), "/CS0 cs 1 scn 0 0 1 1 re f 0 0 1 rg 1 0 1 1 re f");
+    let pdf = patterned_pdf(&[&tile], "", "/Pattern cs /P0 scn 1 2 4 6 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let library = format!(
+        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+    );
+    let mut page = pdf_part(10.0, 86.0);
+    page.patterns.push(PatternDef::new("Placed Pattern", vec![]));
+    let (d, warnings, read) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+    assert!(!read, "{warnings:?}");
+    assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+    assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Placed Pattern", "Placed Pattern 2"]);
+    let mut painted = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(&d.symbols[0].art, &mut |paint| {
+        if let Paint::Pattern { pattern, .. } = paint {
+            painted.push(pattern.clone());
+        }
+    });
+    assert_eq!(painted, ["Placed Pattern 2"]);
+    assert_eq!(d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Harbor"]);
+    let mut links = vec![];
+    for n in &d.patterns[1].art {
+        vectorcraft_doc::swatches::visit_node_paints(n, &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), .. } = paint {
+                links.push(link.clone());
+            }
+        });
+    }
+    assert_eq!(links, ["Harbor"]);
+    let mut ids = vec![];
+    for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
+        all_ids(n, &mut ids);
+    }
+    let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
+/// The spot ink of a placed PDF in a symbol library takes the page's spot swatch of its name when the
+/// colors are the same but for rounding, else a swatch with a number.
+#[test]
+fn an_ai_symbol_librarys_placed_ink_takes_the_pages_swatch_of_its_color() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf};
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let library = format!(
+        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+    );
+    for (color, want) in [(Color::cmyk(0.0, 0.99999, 0.0, 0.0), &["Harbor"][..]), (Color::cmyk(1.0, 0.0, 0.0, 0.0), &["Harbor", "Harbor 2"][..])] {
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, want);
+        let mut links = vec![];
+        vectorcraft_doc::swatches::visit_node_paints(&d.symbols[0].art, &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), .. } = paint {
+                links.push(link.clone());
+            }
+        });
+        assert_eq!(links.iter().map(String::as_str).collect::<Vec<_>>(), want[want.len() - 1..]);
+    }
+}
+
+/// A separated image of a placed PDF in a symbol library names its plate after the swatch its ink gets
+/// beside the page's swatch of that name in another color, also when the ink's name is as long as a
+/// plate's can be.
+#[test]
+fn an_ai_symbol_librarys_separated_image_names_its_plate_after_its_swatch() {
+    use super::ai::tests::{placed_pdf, separated_image_pdf_in};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::separated::MAX_NAME;
+
+    let long = "x".repeat(MAX_NAME);
+    for (ink, number) in [("Harbor", "Harbor 2".to_string()), (long.as_str(), super::ai::plates::numbered(&long, 2))] {
+        let defs = symbol_def("Placed", &placed_pdf(&separated_image_pdf_in(ink), -8154.5, 8256.5), 5);
+        let library = format!(
+            "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+        );
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: ink.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, [ink, number.as_str()]);
+        let mut plates = vec![];
+        d.visit_images(|_, image| plates.extend(d.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
+        assert_eq!(plates, [number]);
+    }
+}
+
 /// The export type (1 Graphic, any other number Movie Clip) and 9-slice guides of each symbol, in
 /// a file with layers and in a library: guides that are off are left out even with a grid, and
 /// guides that are on without a usable grid are left out with a warning, a grid with text in place
@@ -2522,6 +2653,45 @@ fn type_in_opacity_masks_comes_in_in_the_masks() {
     // Without a page, the type is made the same way.
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{notes:?}");
+}
+
+/// Area type below a wrap object in an opacity mask's art, or in the art of a symbol that another symbol
+/// holds an instance of, wraps around it as the same art on a layer does.
+#[test]
+fn area_type_in_masks_and_symbols_wraps_as_on_a_layer() {
+    // In a symbol the frame is in the symbol's space: x and y as they are.
+    let in_symbol = area_frame(10.0 - 8141.5, 8241.5 - 40.0, 50.0 - 8141.5, 8241.5 - 20.0);
+    let frames = [area_frame(10.0, 20.0, 50.0, 40.0), area_frame(10.0, 20.0, 50.0, 40.0), in_symbol];
+    let stories = [0, 1, 2].map(|i| story("Area type\\r", &[i], "/0 0", "/1 4.0"));
+    let dict = "/ArtDictionary :\n3 /Real (AI11TextWrapOffset) ,\n0 /Bool (AI11TextWrapInvert) ,\n;\n";
+    let after: String = dict.lines().map(|l| format!("%_{l}\n")).collect();
+    let over = symbol_square(20.0, 28.0, 30.0, 32.0);
+    let card = symbol_area_object(2, (10.0, 20.0, 50.0, 40.0)) + &over + &after;
+    let outer =
+        symbol_square(-6.0, -1.0, 6.0, 1.0) + "/SymbolInstance :\n(Card) /SymbolRef ,\n1 0 0 -1 -8141.5 8241.5 /RTransformMatrix\n;\n9 () XW\n";
+    let defs = symbol_def("Card", &card, 5) + &symbol_def("Outer", &outer, 5);
+    let body = [
+        text_object(0) + &over + &after,
+        masked_by(&(text_object(1) + &over + dict)),
+        "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n".to_string(),
+    ];
+    let art = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body.concat()));
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&art, &document_of(&frames, &stories)))).unwrap();
+    assert_eq!(symbol_names(&d), ["Card", "Outer"], "{notes:?}");
+    let in_mask = mask_texts(&d);
+    let mut in_symbols = vec![];
+    d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut in_symbols));
+    let on_layer = text_of(&d.layers[0]);
+    assert_eq!([on_layer.len(), in_mask.len(), in_symbols.len()], [1, 1, 1], "{notes:?}");
+    for (what, t) in [("layer", on_layer[0]), ("mask", &in_mask[0]), ("symbol", &in_symbols[0])] {
+        let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("{what}: {:?}", t.kind) };
+        assert_eq!(t.wrap.len(), 1, "{what}: {notes:?}");
+        assert_eq!(t.wrap[0].wrap, vectorcraft_doc::TextWrap { offset: 3.0, invert: false }, "{what}");
+        let [f, b] = [frame, &t.wrap[0].path].map(|p| t.xf.transform_rect_bbox(p.bounds().unwrap()));
+        // The wrap object is in the middle of the frame's height, whichever way y goes.
+        let apart = [b.x0 - f.x0 - 10.0, b.y0 - f.y0 - 8.0, f.x1 - b.x1 - 20.0, f.y1 - b.y1 - 8.0];
+        assert!(apart.iter().fold(0.0f64, |m, d| m.max(d.abs())) < 1e-6, "{what}: {f:?} {b:?}");
+    }
 }
 
 /// With type asked for as outlines, type in the opacity mask of an object that shows leaves the layers
@@ -12412,7 +12582,7 @@ fn warped_style(bend: f64, on: WarpOn) -> String {
 
 /// `outline`, a path in the document's coordinates, as filled paths in a 100 × 100 file's art space,
 /// in the red of [`warped_style`].
-fn drawn_as_operators(outline: &kurbo::BezPath) -> String {
+pub(super) fn drawn_as_operators(outline: &kurbo::BezPath) -> String {
     use kurbo::PathEl;
     let mut out = String::from("0 1 1 0 1 0 0 Xa\n");
     let y = |v: f64| 100.0 - v;
@@ -13328,6 +13498,103 @@ fn an_object_in_the_opacity_mask_of_a_compound_paths_part_takes_none_of_the_shar
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), count, "{masks:#?}");
+    }
+}
+
+/// An art style section with a style like [`aligned_dash_style`]'s for each of `styles`: its name, stroke
+/// width and miter limit.
+fn dash_styles(styles: &[(&str, f64, f64)]) -> String {
+    let (start, end) = ("%AI9_BeginArtStyles\n", "%AI9_EndArtStyles\n");
+    let one = aligned_dash_style();
+    let one = one.strip_prefix(start).and_then(|s| s.strip_suffix(end)).unwrap();
+    let named = |(name, width, miter): &(&str, f64, f64)| {
+        let stroke = one.replace("0 J 0 j 2 w 10 M", &format!("0 J 0 j {width} w {miter} M"));
+        assert!(stroke.contains(&format!("{width} w {miter} M")));
+        stroke.replace("(Dashed)", &format!("({name})"))
+    };
+    format!("{start}{}{end}", styles.iter().map(named).collect::<String>())
+}
+
+/// What a stroke of `width` under a style of [`dash_styles`] draws along a line across the page at height `y`.
+fn dashed_line_look(width: f64, y: f64) -> String {
+    use vectorcraft_doc::{Dash, LineCap, LineJoin, StrokeLayer};
+    let mut path = kurbo::BezPath::new();
+    path.move_to((10.0, y));
+    path.line_to((90.0, y));
+    let mut stroke = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), width);
+    (stroke.cap, stroke.join, stroke.miter_limit) = (LineCap::Butt, LineJoin::Miter, 10.0);
+    stroke.dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
+    let outline = vectorcraft_effects::stroke::line_outline(&path, &stroke, width, 0.01);
+    assert!(!outline.elements().is_empty());
+    drawn_as_operators(&outline).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa")
+}
+
+/// A line across the page at height `y` under style `style` of [`dash_styles`], with the look that its stroke
+/// of `width` draws.
+fn dashed_line(style: &str, width: f64, y: f64) -> String {
+    let (look, at) = (dashed_line_look(width, y), 100.0 - y);
+    format!("u\n{look}\nU\n9 () XW\n%_0 0 0 1 0 0 0 XA\n%_{width} w\n%_10 {at} m\n%_90 {at} L\n%_S\n1 ({style}) XW\n")
+}
+
+/// A compound path whose parts each draw as their looks paints them all with one appearance. It stays where
+/// that draws as the looks together, and else those come in, with the note on drawn looks. Parts painted
+/// alike take no check but their own; any others take one more, and past the checks the looks come in.
+#[test]
+fn a_compound_path_that_draws_apart_from_the_looks_of_its_parts_comes_in_as_them() {
+    // GUARDS: each part was compared alone, so a line drawn four times as wide in the compound path stayed.
+    let styles = dash_styles(&[("Thin", 2.0, 10.0), ("Wide", 8.0, 10.0), ("Mitered", 8.0, 4.0)]);
+    let compound = |first: &str, width: f64, second: &str| format!("*u\n{}{}*U\n", dashed_line(first, width, 20.0), dashed_line(second, 8.0, 70.0));
+    let alike = compound("Wide", 8.0, "Wide");
+    let most = crate::import::ai::MAX_DASH_CHECKS;
+    for (what, before, last, stays, checks) in [
+        ("painted alike", 0, alike.clone(), true, 2),
+        ("another miter limit, which a line doesn't show", 0, compound("Mitered", 8.0, "Wide"), true, 3),
+        ("another width", 0, compound("Thin", 2.0, "Wide"), false, 3),
+        ("no check left", most / 2 - 1, compound("Mitered", 8.0, "Wide"), false, most),
+    ] {
+        let art = alike.repeat(before) + &last;
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&native(&(styles.clone() + &layer("Art", true, &art))))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), checks as u64, "{what}");
+        let made = d.layers[0].children().unwrap();
+        assert_eq!(made.len(), before + 1, "{what}");
+        let last = &made[before];
+        assert_eq!(matches!(last.kind, NodeKind::Compound { .. }), stays, "{what}: {last:#?}");
+        assert_eq!(matches!(last.kind, NodeKind::Group { .. }), !stays, "{what}: {last:#?}");
+        assert_eq!(last.children().map(Vec::len), Some(2), "{what}: {last:#?}");
+        assert_eq!(notes.iter().any(|n| n.contains("came in as their drawn look (1)")), !stays, "{what}: {notes:?}");
+    }
+}
+
+/// A compound path in an opacity mask takes of the page's share what it differs by from the looks of its
+/// parts together, as in [`objects_in_opacity_masks_share_what_the_page_allows`]: the third comes in as those.
+#[test]
+fn compound_paths_in_opacity_masks_share_what_the_page_allows() {
+    // GUARDS: the parts' looks were dropped, so what the compound path differed by never counted.
+    let styles = dash_styles(&[("Wide", 4.0, 10.0)]);
+    let line = |y: f64| dashed_line("Wide", 4.0, y).replace("%_", "");
+    let masked = masked_by(&format!("*u\n{}{}*U\n", with_corner_box(&line(20.0), 1.0, 4.5), line(70.0)));
+    let (masks, notes) = object_masks(&styles, &masked.repeat(3));
+    let live: Vec<bool> = masks.iter().map(|m| matches!(m.kind, NodeKind::Compound { .. })).collect();
+    assert_eq!(live, [true, true, false], "{masks:#?}");
+    assert_eq!(notes, masked_looks_noted(1));
+    assert_eq!(masks[2].children().map(Vec::len), Some(2), "{masks:#?}");
+}
+
+/// In an opacity mask the marker after a compound path says that it has a drawn look and a style of its own.
+/// It has that style then, also where its parts' looks took its place when it ended.
+#[test]
+fn a_compound_path_in_an_opacity_mask_keeps_a_style_of_its_own() {
+    // GUARDS: the group of its parts' looks took no stroke, so the drawn look came in.
+    let styles = dash_styles(&[("Thin", 2.0, 10.0), ("Wide", 8.0, 10.0)]);
+    let parts = (dashed_line("Thin", 2.0, 20.0) + &dashed_line("Wide", 8.0, 70.0)).replace("%_", "");
+    let look = dashed_line_look(8.0, 20.0) + &dashed_line_look(8.0, 70.0);
+    let own = format!("u\n{look}\nU\n9 () XW\n*u\n{parts}*U\n1 (Wide) XW\n");
+    for (art, stays) in [(own, true), (format!("*u\n{parts}*U\n"), false)] {
+        let (masks, notes) = object_masks(&styles, &masked_by(&art));
+        let live: Vec<bool> = masks.iter().map(|m| matches!(m.kind, NodeKind::Compound { .. })).collect();
+        assert_eq!(live, [stays], "{masks:#?}");
+        assert_eq!(notes, masked_looks_noted(0));
     }
 }
 

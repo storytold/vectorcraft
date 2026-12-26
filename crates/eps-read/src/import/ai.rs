@@ -29,6 +29,7 @@ mod mesh;
 mod obj;
 mod paint;
 mod palette;
+pub(crate) mod plates;
 mod read;
 mod style;
 mod type_paint;
@@ -51,13 +52,12 @@ pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use brush::{PAINTED_VISITS, use_test_look_comparisons};
+pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
-pub(crate) use envelope::MAX_DASH_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
@@ -65,6 +65,7 @@ pub use envelope::{
 };
 pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, clipped_box, undrawn};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
+pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
@@ -93,7 +94,10 @@ pub use read::{
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
-pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane};
+pub(crate) use read::{
+    default_black, free_swatch_name, join_and, listed_inks, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame,
+    slot_of, take_plane,
+};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
