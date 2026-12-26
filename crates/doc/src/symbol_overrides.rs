@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 use crate::pattern::MaskScope;
-use crate::{AppearanceItem, Effect, ImageMarks, Node, NodeKind};
+use crate::{Appearance, AppearanceItem, Effect, ImageMarks, Node, NodeKind};
 
 /// Deepest object an override may name: groups nested this deep in the symbol's art.
 pub const MAX_PATH_DEPTH: usize = 64;
@@ -447,11 +447,17 @@ fn has_instance_row_effects(inst: &Node) -> bool {
         || inst.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && s.effects.iter().any(|e| e.visible))
 }
 
-/// Can `n` place images through its instance art or a visible effect on the object or any fill or stroke?
+/// Can `n` place images through its instance art or a visible effect on the object, on any fill or
+/// stroke, or on the painted frame or path of type ([`Node::type_path_shape`])?
 fn places_images(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        || n.appearance.effects.iter().any(|e| e.visible)
-        || n.appearance.items.iter().any(|item| item.effects().iter().any(|e| e.visible))
+    let has_effects = |a: &Appearance| a.effects.iter().any(|e| e.visible) || a.items.iter().any(|item| item.effects().iter().any(|e| e.visible));
+    has_effects(&n.appearance)
+        || match &n.kind {
+            NodeKind::SymbolInstance { .. } => true,
+            // Type in perspective draws no frame.
+            NodeKind::Text(t) => n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(has_effects),
+            _ => false,
+        }
 }
 
 /// Does `n` hold an object that [`places_images`], in it or in the opacity masks in it?
@@ -708,7 +714,7 @@ pub fn retain_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, NodeId};
+    use crate::NodeId;
     use craft_geom::{Rect, shapes};
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and

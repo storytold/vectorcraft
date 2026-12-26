@@ -1465,6 +1465,43 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
     }
 }
 
+/// The images that the effects of a painted type frame, or of its fill, place in the art of a symbol
+/// instance count those of the instance: 1001 × 4 draws fit in the limit and 1001 × 5 do not.
+#[test]
+fn images_of_a_type_frame_share_the_outer_image_limit() {
+    use vectorcraft_doc::symbol_overrides::{counts_images, instance_art};
+    use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let (outer, _) = instance(1, vec![rasterize(), copies(1000)]);
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+    let places_image = |text: &Node| {
+        let frame = text.type_path_shape().expect("a painted frame");
+        crate::rasterize_stage(&frame).is_some() || crate::item_image_group(&frame).is_some()
+    };
+
+    for on_fill in [false, true] {
+        for (inner_copies, fits) in [(3, true), (4, false)] {
+            let what = format!("effects on the fill: {on_fill}, 1001 outer places times {} inner places", inner_copies + 1);
+            let effects = vec![rasterize(), copies(inner_copies)];
+            let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            if on_fill {
+                paint.fill_mut().unwrap().effects = effects;
+            } else {
+                paint.effects = effects;
+            }
+            let mut area = TextObject::point(Point::ZERO, "", CharStyle::default());
+            area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)) };
+            area.type_path_paint = Some(Box::new(paint));
+            let text = Node::new(NodeId(2), NodeKind::Text(Box::new(area)));
+            assert!(places_image(&text), "{what}: alone it places an image");
+            assert!(counts_images(&text, &stage), "{what}: the art is not shared");
+            assert_eq!(places_image(&instance_art(&text, &stage)), fits, "{what}");
+        }
+    }
+}
+
 /// Images from a nested instance's fill effects share the draw limit with the outer instance's images.
 #[test]
 fn images_from_a_nested_instances_fill_effects_share_the_outer_image_limit() {
