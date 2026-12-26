@@ -585,11 +585,13 @@ pub(in super::super) fn filled_areas(pd: &PathData, rule: FillRule, keep_apart: 
     if nests.len() > 1
         && let Ok(areas) = nests.iter().map(simple).collect::<std::result::Result<Vec<_>, _>>()
     {
-        // Areas that overlap add up to more than the whole.
+        // All of them run one way, which tells a hole from a piece with the same outline at the next cut.
+        let areas: Vec<PathData> = areas.into_iter().filter(|a| !a.is_empty()).map(|a| running_like(a, &whole)).collect();
+        // Areas that overlap add up to more than the whole. A small overlap in large art shows in the fill only.
         let total: f64 = areas.iter().map(|a| signed_area(a).abs()).sum();
-        if (total - signed_area(&whole).abs()).abs() <= 1e-4 * outline_length(&whole) {
-            // All of them run one way, which tells a hole from a piece with the same outline at the next cut.
-            return Ok(areas.into_iter().filter(|a| !a.is_empty()).map(|a| running_like(a, &whole)).collect());
+        let together = PathData::new(areas.iter().flat_map(|a| &a.subpaths).cloned().collect());
+        if (total - signed_area(&whole).abs()).abs() <= 1e-4 * outline_length(&whole) && fills_alike(&together, &whole).is_ok_and(|same| same) {
+            return Ok(areas);
         }
     }
     Ok(components(&whole))
@@ -637,13 +639,17 @@ fn keeps_compound_fill(
     others.retain(|sp| PathData::single(sp.clone()).bounds().is_some_and(|b| b.overlaps(reach)));
     let before = PathData::new(others.iter().chain(&pd.subpaths).cloned().collect());
     let after = PathData::new(others.iter().chain(pieces.iter().flat_map(|p| &p.subpaths)).cloned().collect());
-    let changed =
-        po::try_boolean(&before, FillRule::NonZero, &after, FillRule::NonZero, BoolOp::Xor, po::DEFAULT_PRECISION).map_err(|e| e.to_string())?;
-    // Rounding leaves only slivers along the edges, each thinner than the precision.
-    if components(&changed).iter().any(|area| signed_area(area).abs() > po::DEFAULT_PRECISION * outline_length(area)) {
+    if !fills_alike(&before, &after)? {
         return Err("the cut would change what the compound path fills".into());
     }
     Ok(())
+}
+
+/// Whether `a` and `b` fill the same area under the non-zero rule.
+fn fills_alike(a: &PathData, b: &PathData) -> std::result::Result<bool, String> {
+    let changed = po::try_boolean(a, FillRule::NonZero, b, FillRule::NonZero, BoolOp::Xor, po::DEFAULT_PRECISION).map_err(|e| e.to_string())?;
+    // Rounding leaves only slivers along the edges, each thinner than the precision.
+    Ok(components(&changed).iter().all(|area| signed_area(area).abs() <= po::DEFAULT_PRECISION * outline_length(area)))
 }
 
 /// The contours of `pd` grouped into outer contours with the holes directly in them, for contours that do not cross.
