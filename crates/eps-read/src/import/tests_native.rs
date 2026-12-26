@@ -9126,6 +9126,54 @@ fn wrap_area_after_open() {
     assert!(area_text(&wrapped_area("", "", Some(&wrap_bar(true)))).wrap.is_empty());
 }
 
+/// Area type in the version 7 form (§15.5.3) from (x0, y0) to (x1, y1) that says `word` many times.
+fn legacy_area([x0, y0, x1, y1]: [u32; 4], word: &str) -> String {
+    let story = format!("{word} ").repeat(60);
+    format!(
+        "1 To\n1 0 0 1 0 0 0 Tp\n{x0} {y0} m\n{x0} {y1} L\n{x1} {y1} L\n{x1} {y0} L\n{x0} {y0} L\nn\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 6 Tf\n({story}) Tx\nTO\n"
+    )
+}
+
+/// A yellow bar across the height of the art from x `x0` to `x1`.
+fn legacy_bar(x0: u32, x1: u32) -> String {
+    format!("0 0 1 0 k\n{x0} 0 m\n{x0} 100 L\n{x1} 100 L\n{x1} 0 L\nf\n")
+}
+
+/// Area type in wraparound text (§15.4.2) that is in other wraparound text flows around the objects
+/// above it in its own group and in the groups around that one. The outer type flows around the inner
+/// group, whose type counts too, as one object.
+#[test]
+fn legacy_area_type_in_nested_wraparound_text_flows_around_its_own_objects() {
+    let innermost = format!("*w\n{}{}*W\n", legacy_area([66, 10, 96, 40], "c"), legacy_bar(76, 78));
+    let inner = format!("*w\n{}{}{innermost}*W\n", legacy_area([40, 5, 96, 95], "b"), legacy_bar(60, 64));
+    let art = format!("*w\n{}{inner}{}*W\n", legacy_area([5, 10, 90, 90], "a"), legacy_bar(86, 88));
+    let (d, notes) = crate::ai_alone(&private(&native(&layer("Art", true, &art)))).unwrap();
+    assert!(!notes.iter().any(|n| n.contains("couldn't be read")), "{notes:?}");
+    // The spans of the lines of each text object across the page, by its word.
+    let mut spans = std::collections::BTreeMap::new();
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let across = |x: f64, y: f64| (t.xf * craft_geom::Point::new(x, y)).x;
+            let lines: Vec<(f64, f64)> = lay.lines.iter().map(|l| (across(l.avail.0, l.baseline), across(l.avail.1, l.baseline))).collect();
+            spans.insert(t.plain_text().chars().next(), (t.wrap.len(), lines));
+        }
+    });
+    // The wrap objects above each, and the gaps between them that its lines keep to: the bars of its
+    // own group and of the groups around it, and the box of the inner group's art for the outer type.
+    type Case<'a> = (char, usize, &'a [(f64, f64)]);
+    let cases: [Case; 3] =
+        [('a', 2, &[(5.0, 40.0)]), ('b', 3, &[(40.0, 60.0), (64.0, 86.0), (88.0, 96.0)]), ('c', 2, &[(66.0, 76.0), (78.0, 86.0), (88.0, 96.0)])];
+    for (word, wraps, gaps) in cases {
+        let (found, lines) = &spans[&Some(word)];
+        assert_eq!(*found, wraps, "{word}");
+        assert!(!lines.is_empty(), "{word}");
+        for (from, to) in lines {
+            assert!(gaps.iter().any(|(a, b)| *from >= a - 1e-6 && *to <= b + 1e-6), "{word}: {from} to {to}");
+        }
+    }
+}
+
 #[test]
 fn no_wrap_metadata_unchanged() {
     let d = wrapped_area("", &wrap_bar(false), None);

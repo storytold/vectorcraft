@@ -539,7 +539,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let final_name = new_name.clone().unwrap_or_else(|| name.clone());
     // Values the symbol already has leave the document as it is, and no undo step is added.
-    crate::cmd::colorcmds::edit_if_changed(s, "Symbol Options", |before, d| {
+    let warning = crate::cmd::colorcmds::edit_if_changed(s, "Symbol Options", |before, d| {
         if let Some(ref n) = new_name
             && n != &name
         {
@@ -576,12 +576,13 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(g) = nine {
             d.set_symbol_nine_slice(&final_name, g);
         }
+        let mut wrap = WrapRefreshBudget::new();
         if let Some(dynamic) = dynamic
             && let Some(sym) = d.symbols.iter_mut().find(|x| x.name == final_name)
         {
             // A static symbol's instances drop their own appearance changes and replaced nested symbols.
             sym.dynamic = dynamic;
-            super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
+            super::variants::derive_variants(d, &mut wrap)?;
             fit_overrides(d, &instances_of(d, Some(&final_name)));
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
@@ -589,8 +590,11 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(on) = pixel {
             d.set_symbol_pixel_aligned(&final_name, on);
         }
-        Ok(((), before != &*d))
+        Ok((wrap.warning(), before != &*d))
     })?;
+    if let Some(warning) = warning {
+        s.note_settled_warning(warning);
+    }
     Ok(options_json(&s.doc()?.doc, &final_name))
 }
 
@@ -989,7 +993,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         Some(se) => se.back_isolation,
         None => s.doc()?.isolation,
     };
-    let id = crate::cmd::symboledit::edit_out(s, editing, "Redefine Symbol", |d, sel| {
+    let (id, warning) = crate::cmd::symboledit::edit_out(s, editing, "Redefine Symbol", |d, sel| {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
@@ -1005,8 +1009,9 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
                 *xf *= fix;
             }
         }
+        let mut wrap = WrapRefreshBudget::new();
         // A nested symbol replaced for one instance stays replaced while the new art has it.
-        super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
+        super::variants::derive_variants(d, &mut wrap)?;
         // Each instance keeps its appearance changes to the objects the new art still has.
         fit_overrides(d, &instances);
         if keep_art {
@@ -1014,13 +1019,16 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             // locked, in a hidden or locked group or layer, or on a locked artboard.
             let locks = d.locked_artboards();
             sel.set(ids.iter().copied().filter(|i| crate::cmd::select::is_selectable(d, iso, &locks, *i)));
-            return Ok(None);
+            return Ok((None, wrap.warning()));
         }
         let reg = d.symbol_registration(&name);
         let id = instance_in_place(d, &ids, &name, place_xf(c + reg.offset_from_center(size.0, size.1), size, reg))?;
         sel.set([id]);
-        Ok(Some(id))
+        Ok((Some(id), wrap.warning()))
     })?;
+    if let Some(warning) = warning {
+        s.note_settled_warning(warning);
+    }
     if let Some(se) = &session {
         crate::cmd::symboledit::leave_editing(s, se)?;
     }

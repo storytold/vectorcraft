@@ -580,6 +580,28 @@ fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
     }
 }
 
+/// In a group with a text wrap of its own, a word with a text wrap stays type when the area type below it
+/// in the group does, and becomes outlines when it is below that type.
+#[test]
+fn type_with_a_text_wrap_in_a_wrapped_group_stays_type_above_area_type_that_does() {
+    for above in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut objects = wrapped_card(&mut d, true, true);
+        let word = objects[2].id;
+        if !above {
+            objects.swap(1, 2);
+        }
+        let mut art = group(&mut d, objects);
+        art.extras_mut().wrap = Some(TextWrap::default());
+        add(&mut d, art);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, |n| n.id == word && is_type(n)), usize::from(above), "above: {above}");
+        assert_eq!(count(&out, is_area_type), 1, "above: {above}");
+        assert_eq!(warnings, [HELD], "above: {above}");
+    }
+}
+
 /// Two words with a text wrap and the same id, one of them alone in a layer above, stay type when the
 /// area type below the other one does.
 #[test]

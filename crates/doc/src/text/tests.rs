@@ -1679,6 +1679,111 @@ fn a_bounded_wrap_refresh_reflows_type_when_its_wrap_object_moves_or_goes() {
     assert!(wrap_of(&d).is_empty());
 }
 
+/// The overlap of a clipping path in a group with wrap options is charged once, for the area type of the
+/// group and for the type below the group together, so both flow around the shape itself.
+#[test]
+fn an_overlap_in_a_wrap_group_is_charged_once() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let mut clipped = clipped_row(110, 775);
+    clipped.extras_mut().wrap = Some(TextWrap::default());
+    let mut group = Node::group(NodeId(20), vec![Arc::new(text(22)), Arc::new(clipped)]);
+    group.extras_mut().wrap = Some(TextWrap::default());
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    for n in [text(10), group] {
+        d.insert(layer, usize::MAX, n).unwrap();
+    }
+    // The four anchors of the rectangle count too. The limit has room for one such overlap.
+    let once = wrap::overlap_work(4 * 775 + 4);
+    assert!((wrap::MAX_OVERLAP_WORK / 2 + 1..wrap::MAX_OVERLAP_WORK).contains(&once), "{once}");
+    assert!((once + 1..2 * once).contains(&wrap_work(&d)), "{} for overlaps of {once}", wrap_work(&d));
+    resolve_wrap(None, &mut d);
+    let contours = |id: u64| wrap_shapes(&d, NodeId(id)).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>();
+    // Five squares, and for the lower type the frame of the type in the group too.
+    assert_eq!((contours(22), contours(10)), (vec![5], vec![6]));
+}
+
+/// Area type 10 below a group with wrap options, 20, and a wrap object, 30. In the group, bottom
+/// first: a wrap object, 21, area type, 22, a group with wrap options that holds area type, 24, below
+/// a wrap object, 25, and a wrap object, 26. The shapes are resolved.
+fn wrap_group_with_type() -> crate::Document {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let wrap = |mut n: Node| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    };
+    let square = |id: u64| wrap(clip_member(id, Rect::new(id as f64, 40.0, id as f64 + 10.0, 60.0)));
+    let group = |id: u64, members: Vec<Node>| wrap(Node::group(NodeId(id), members.into_iter().map(Arc::new).collect()));
+    let inner = group(23, vec![text(24), square(25)]);
+    let outer = group(20, vec![square(21), text(22), inner, square(26)]);
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    for n in [text(10), outer, square(30)] {
+        d.insert(layer, usize::MAX, n).unwrap();
+    }
+    resolve_wrap(None, &mut d);
+    d
+}
+
+/// Area type in a group with wrap options flows around the wrap objects above it in the group and
+/// above the group, not around the group. The type below the group flows around the group as one
+/// object, and not once more around the wrap objects in it.
+#[test]
+fn area_type_in_a_wrap_group_flows_around_the_objects_above_it() {
+    let d = wrap_group_with_type();
+    let mut found = vec![];
+    wrap_sources(&d, |n, sources, shapes| found.push((n.id.0, sources.iter().map(|s| s.id.0).collect::<Vec<_>>(), shapes.len())));
+    assert_eq!(found, [(24, vec![25, 26, 30], 3), (22, vec![23, 26, 30], 3), (10, vec![20, 30], 2)]);
+    assert_eq!([10, 22, 24].map(|id| wrap_shapes(&d, crate::NodeId(id)).len()), [2, 3, 3]);
+    // A square counts 5: four anchors and the shape. The inner group holds two boxes and counts 11
+    // with a boundary for each, and the outer one holds five and counts 26.
+    assert_eq!(wrap_work(&d), (5 + 5 + 5) + (11 + 5 + 5) + (26 + 5));
+}
+
+/// A wrap object has type below it only where that type flows around it: one in a group with wrap
+/// options has none when all the type of the group is above it.
+#[test]
+fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
+    let d = wrap_group_with_type();
+    let below = [20, 21, 23, 25, 26, 30].map(|id| has_area_type_below(&d, &[crate::NodeId(id)]));
+    assert_eq!(below, [true, false, true, true, true, true]);
+}
+
+/// An edit of a layer with type in a group with wrap options gives the shapes that resolving the
+/// whole document gives: with the options of the group released, with a wrap object above it or in it
+/// gone, and with one in it moved.
+#[test]
+fn a_bounded_wrap_refresh_follows_edits_around_type_in_a_wrap_group() {
+    use crate::{Document, NodeId};
+
+    type Edit = fn(&mut Document);
+    let edits: [(&str, Edit, [usize; 3]); 4] = [
+        ("release the group", |d| d.node_mut(NodeId(20)).unwrap().extras_mut().wrap = None, [4, 3, 3]),
+        ("remove the object above the group", |d| drop(d.remove(NodeId(30)).unwrap()), [1, 2, 2]),
+        ("remove an object in the group", |d| drop(d.remove(NodeId(26)).unwrap()), [2, 2, 2]),
+        ("move an object in the group", |d| d.node_mut(NodeId(25)).unwrap().transform(Affine::translate((5.0, 0.0)), false), [2, 3, 3]),
+    ];
+    let shapes = |d: &Document| [10, 22, 24].map(|id| wrap_shapes(d, NodeId(id)));
+    for (case, edit, counts) in edits {
+        let before = wrap_group_with_type();
+        let mut d = before.clone();
+        edit(&mut d);
+        let mut full = d.clone();
+        resolve_wrap(None, &mut full);
+        let mut work = MAX_WRAP_WORK;
+        assert!(resolve_wrap_bounded(&before, &mut d, &mut work).is_some(), "{case}");
+        let resolved = shapes(&d);
+        assert_eq!(resolved.each_ref().map(Vec::len), counts, "{case}");
+        assert_eq!(resolved, shapes(&full), "{case}");
+    }
+}
+
 #[test]
 fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     use crate::{Appearance, Document, Node, NodeKind};
