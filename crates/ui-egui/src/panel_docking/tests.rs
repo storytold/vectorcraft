@@ -11,6 +11,7 @@ use super::*;
 use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
+mod bar_popovers;
 mod color_flyout;
 mod font_menu;
 mod layers_keys;

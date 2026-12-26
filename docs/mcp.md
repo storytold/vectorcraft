@@ -9652,7 +9652,9 @@ already walks Image Trace. Short agent entry points:
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
   an empty group. The editable shape keeps all its effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
-  with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  with "the compound shape is too complex to expand". When a visible geometry effect on the shape or one of its
+  members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
+  brushed stroke that draws brush art is refused before any edit: turn that effect off first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
   Visible painted brush rows must all be above or all below the other painting rows. The generated
@@ -10051,16 +10053,18 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 11, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 12, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with a step whose `dialog` is true use version 11, so older builds refuse the file.
+  (`ui.action.stepDialogs`). Files with an `object.*` step whose `repeaterExtentDefault` (without
+  `repeaterExtent`), `resizeChangesCount`, `resizeChangesCountDefault` or `data.geometry.resizeChangesCount` is non-null
+  use version 12, so older builds refuse the file instead of ignoring the choice. Other files with a step whose `dialog` is true use version 11, so older builds refuse the file.
   Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Versions 9 and 10 count excluded steps and steps inside `command.batch` or `action.batch`.
+  use version 9. Versions 9, 10 and 12 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -10069,7 +10073,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 11, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -13053,10 +13057,29 @@ VectorCraft's own rules.
 Scaling a Repeater scales its shapes, boundary, cells and spacing together, so its copies stretch and their count stays.
 With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
 `object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary; with
-`repeaterExtent: false` it scales the whole Repeater. Without the param, a new transform follows the preference
-`repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count), and Transform Again
-follows the choice recorded with the transform it repeats. A
-stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
+`repeaterExtent: false` it scales the whole Repeater. Without the param, each Repeater follows its own
+`resizeChangesCount` option (Repeater panel › Resize Changes Copy Count), which `object.repeater.make` and
+`object.repeater.options` set, `object.repeater.info` reports and the file keeps. A stretch that scales a Repeat also
+scales the Repeaters in the art it repeats whole, whatever `repeaterExtent` or their own option says; a stretch that
+resizes only a Repeater's boundary leaves them at their size. Transform Again defaults to the
+`repeaterExtent` given to the transform it repeats, else to each Repeater's option.
+A saved step without `repeaterExtent` follows each Repeater's own option, while a filter plug-in's Transform Again
+uses the live default when the plug-in run is replayed.
+A new Repeater whose call and starting settings do not give the option starts with the preference
+`repeaterResizeChangesCount`, except in a saved step or a call from a running filter plug-in. These do not read the
+preference, and leave the new Repeater without the option when neither `resizeChangesCount` nor `data` gives it. A
+Repeater from a file saved before the option existed has none either. A Repeater without the option follows that
+preference, and `info` reports the preference, until a change gives it an option of its own in the same undo step. An
+explicit `resizeChangesCount`, or pasted or applied geometry that holds the option, gives it that value. Any other
+changed option or geometry, and the first stretch that follows the preference, give it the preference's value. A
+stretch while it has another geometry or a template, a stretch with `repeaterExtent`, one with
+`object.setBounds` to 0, and `object.setLength` leave it without one. The transform commands take
+`repeaterExtentDefault`, and `object.repeater.options` and the geometry apply and paste commands take
+`resizeChangesCountDefault`, in place of the preference for such a Repeater, and the journal records them. A replayed
+step, or a stretch that a running filter plug-in calls, with neither `repeaterExtent` nor `repeaterExtentDefault` scales
+such a Repeater whole and leaves it without the option. With `repeaterExtent: true` it resizes the boundary, as in any
+other call. A replayed or plug-in change of its options or geometry without `resizeChangesCountDefault` also leaves it
+without the option, unless the change brings one. A stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
@@ -13067,8 +13090,7 @@ geometry or of a Template Repeater. Transforming a graph also scales the Repeate
 `artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
 An `object.setBounds` request also scales the whole Repeater if it asks for 0 on a nonzero side after proportional sizing is resolved.
 With `objects: false` no boundary resizes,
-so `repeaterExtent` does not apply. The journal and Transform Again keep
-`repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
+so `repeaterExtent` does not apply. With Clipped Content
 off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
 box, `object.setBounds` doubles the boundary scale up to the original size. It keeps a larger sample only if
 both it and the next sample draw the same width and height. If the original size matches, it keeps that size.
@@ -13260,7 +13282,7 @@ the PDF copy in the file lacks them.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
 `fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
-`fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
+`fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
@@ -17307,7 +17329,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
   `templateId`, the make falls back to Grid with the other settings if no shape with positive width and height has a
   name that matches a template area. The width and height are measured along the Repeater's own axes, at the call's
-  `angle` when it gives one. The settings are those Copy Repeater Geometry copies. A Repeater counts as
+  `angle` when it gives one. The settings are those Copy Repeater Geometry copies, except `resizeChangesCount`, which
+  starts as `repeaterResizeChangesCount` says. A Repeater counts as
   made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
   `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
   A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is
@@ -17340,12 +17363,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
-- `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
-  the default of the `repeaterExtent` param of new transforms. On, a stretch of a Repeater with Grid geometry and no
-  template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies and its own
-  strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the whole
-  Repeater scales, copies included. A `repeaterExtent` given to a command takes precedence either way, and Transform
-  Again defaults to the recorded choice.
+- `repeaterResizeChangesCount` (Repeater panel › Resize Changes Copy Count with no Repeater selected, off by default):
+  what new Repeaters start with as their own `resizeChangesCount` option, which the same checkbox changes for a selected
+  Repeater. A Repeater that a saved step or a running filter plug-in makes starts without the option unless the call
+  gives `resizeChangesCount` or its `data` holds the option. Such a Repeater, or one saved before the option existed,
+  follows the preference until a change gives it an option of its own (see `object.repeater.make`). On, a stretch of a
+  Repeater with Grid geometry and no template, along the page's axes or a turned bounding box's, resizes only its
+  boundary, so its copies and its own strokes and effects keep their size and more or fewer copies fit (see
+  `object.repeater.make`). Off, the whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
+  the window, closes it and opens the Repeater panel.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the
@@ -20387,13 +20413,22 @@ radial gradient at their angle, in their two colors or one color shaded or tinte
 and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
 than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
 2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
-text and multiline text point type, named blocks symbols
+text and multiline text point type (multiline text keeps its own line breaks, not the ones a drawing adds to fit it in a
+width, with a warning when a line comes in wider than that; up to 1 MB of such text is measured in all, and a drawing
+with more gets a warning), named blocks symbols
 (one per look when their art takes colour "by block"; one per insert scale when they draw dashes or wide polylines,
 which scale with the insert; and one per depth or set of ancestors when the nesting limit or a block placing one of its
 own ancestors changes the art they draw), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
-(smoothed meshes draw their surface's vertices). Indexed colours
+(smoothed meshes draw their surface's vertices). Points become the mark the drawing shows them with (`$PDMODE` and
+`$PDSIZE`: a dot, a plus, a cross or a tick, with a circle or a square around it); a mark sized relative to a view is a
+dot in a block, in a paper layout and where the drawing stores no view, with a warning. Leaders and multileaders become
+their lines and arrowheads, multileaders with their text or block; multilines their lines with the cuts in them and
+their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
+group; once the drawing has 2,000,000 objects, they stay separate, with a warning. Points, leaders and multilines past
+4,000,000 path points in all are left out, with a warning. Both limits are VectorCraft's own. A block shows the text of
+its constant attributes, and an insert's attribute that repeats one adds nothing. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
@@ -20557,13 +20592,13 @@ result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entr
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
 embeddedImages, repeats), `fonts` (the fonts the document's type uses, the type in opacity masks and in the art of
-its symbols and pattern swatches included, type in a composite font giving the fonts of the parts its characters fall
-in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
+its symbols, pattern swatches and graph designs included, type in a composite font giving the fonts of the parts its
+characters fall in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
 `fontUses` (`[{font, type, uses}]`: each font of `fonts`, in order, as the fonts
 category's rows give it, such as `TrueType; 2 uses`: `type` is `truetype` or `opentype` by the outlines of the face
 the type is drawn in (`glyf`, or `CFF` or `CFF2`), `unknown` for a font not installed in the family and style it
 names; `uses` is the number of text objects set in the font, each counted once however many of its runs use it, the
-type in a mask or in a symbol's or pattern's art once however many objects show it), `fontDetails`
+type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it), `fontDetails`
 (`[{font, match, family, style, file, embedding}]`: each font of `fonts`, in order, as the fontDetails category's rows give it: `match` is `exact`, `style` (a style the family lacks, shown in
 `family` `style`), `missingWithFallback` (not installed, shown in `family` `style`) or `missing`; `file` is the face's
 file name, null for a built-in face; `embedding` is `allowed`, `editing`, `previewPrint` or `forbidden`, null when no
@@ -20958,7 +20993,14 @@ documents every field:
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint knocks out the process inks
-  below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
+  below it, with a warning. A placed DCS file is one image in the process inks and the spot inks of its plates (a DeviceN
+  color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
+  document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
+  whose ink is not converted, every spot plate of the image prints in process colors, with a warning, in these cases: at
+  Level 2, which has no DeviceN spaces; when more than 28 of its plates have such a swatch; when the image is too large
+  for the page in its spot inks but fits it in process colors; and when such a swatch is named `[Registration]`.
+  When the plates can't be read, the file's composite prints in process colors if it can be read, with the same warning
+  when a plate name that can still be read has such a swatch. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -26298,8 +26340,8 @@ parameters it opens Type › Compare Fonts….
 {"name":"run_command","arguments":{"command":"text.rescanFonts","params":{}}}
 ```
 
-`text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols and its pattern
-swatches, the type in opacity masks included, and that aren't available as named:
+`text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
+swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
 `{fonts: [{family, style, status, resolved}], count, fontsNextToDocument?}`. `status` is `missing` or `substitute`, as
 in `text.fonts`. CSS generic families such as `sans-serif`, which no font file provides, and names
 longer than 256 bytes are left out. `fontsNextToDocument` is the `Fonts` folder next to the saved document
@@ -27745,7 +27787,8 @@ characters read as a number). It comes in only when it has exactly the values li
 and a value in the range given. Otherwise it is left out, and no value is filled in. Any step, with or without
 recorded values, that opens its dialog during playback (`/showDialog 1`) is left out, because its command would run
 without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
-`repeaterExtent`, so it plays with both off, whatever the General preferences say.
+`repeaterExtentDefault`, so it plays with both off, whatever the preferences are. A Repeater with its own
+`resizeChangesCount` follows it.
 
 | Step | Recorded values | Comes in as |
 |---|---|---|
@@ -27918,8 +27961,8 @@ lands where it was drawn.
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
-  type in the art of the document's symbols and pattern swatches and in opacity masks is replaced too, including
-  hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
+  type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
+  including hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
   includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and
@@ -28927,6 +28970,9 @@ Direct Selection detaches that end. Deleting a target leaves its endpoint where 
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
 released artwork. The connector reroutes when a retained port moves.
+Placing a file as editable art and Break Link keep a connector attached to the placed copies of its shapes,
+with the drawn route it has in the file. An end whose shape was not placed stays where it is, attached to nothing.
+Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
 to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
