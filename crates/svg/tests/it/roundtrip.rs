@@ -760,6 +760,12 @@ fn options_decimals_minify_responsive_artboard() {
     // All art bounds: the rectangle and half its 1 pt stroke (right-angle miters stay inside).
     let s = export(&d, &ExportOptions { artboard: None, ..Default::default() });
     assert!(s.contains("viewBox=\"0 0 40.877 31\""), "{s}");
+    // The bounds the caller measured size a file without an artboard, and no other.
+    let measured = Some(Rect::new(100.0, 110.0, 160.0, 160.0));
+    let s = export(&d, &ExportOptions { artboard: None, art_bounds: measured, ..Default::default() });
+    assert!(s.contains("viewBox=\"0 0 60 50\"") && s.contains("<rect x=\"10.123\" y=\"10\""), "{s}");
+    let s = export(&d, &ExportOptions { art_bounds: measured, ..Default::default() });
+    assert!(s.contains("viewBox=\"0 0 200 100\""), "{s}");
     let s = export(&d, &ExportOptions { object_ids: ObjectIds::Minimal, ..Default::default() });
     assert!(!s.contains("id=\"Layer_1\""));
 }

@@ -2096,10 +2096,63 @@ fn the_document_check_keeps_its_color_context() {
     cms::with_active(context(DISPLAY_P3), || pump(&mut app));
     assert_eq!(jobs.count(), 1);
     cms::with_active(context(SRGB), || jobs.run_all());
-    pump(&mut app);
+    // The settings the check started with are in use again, in a context of their own: its result still counts.
+    cms::with_active(context(DISPLAY_P3), || pump(&mut app));
 
     let text = summary(&app);
     assert!(text.lines().any(|line| line.contains(missing) && line.contains(DISPLAY_P3)), "{text}");
+}
+
+/// Color settings that change without the document changing, here from another session in the process, make the
+/// warnings stale. The shown Summary and `ui.pdfSummary.save` then name the working space in use now, and a check still
+/// running for the settings before is dropped.
+#[test]
+fn the_summary_follows_the_color_settings_in_use() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_summary_follows_the_color_settings_in_use") {
+        return;
+    }
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB};
+
+    let (mut app, written) = app();
+    let missing = "Unavailable PDF Summary Test Profile";
+    app.session
+        .edit("Assign profile", |doc, _| {
+            doc.color_profiles.rgb = Some(missing.into());
+            Ok(())
+        })
+        .unwrap();
+    let use_rgb = |name: &str| drop(Session::new().execute("edit.colorSettings", &json!({ "rgb": name })).unwrap());
+    // The end of the installed fonts scan also makes a check stale, so it ends first.
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    let names = |text: &str, space: &str| text.lines().any(|line| line.contains(missing) && line.contains(space));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    settle(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, SRGB) && !names(&text, DISPLAY_P3), "{text}");
+
+    use_rgb(DISPLAY_P3);
+    settle(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, DISPLAY_P3) && !names(&text, SRGB), "the shown Summary: {text}");
+
+    use_rgb(SRGB);
+    let text = save_summary_to(&mut app, &written, "/tmp/color-settings-summary.txt");
+    assert!(names(&text, SRGB) && !names(&text, DISPLAY_P3), "the saved Summary: {text}");
+
+    // The settings change while a check runs.
+    let jobs = holding_jobs(&mut app);
+    set_field(&app, "thumbnails", json!(true));
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1);
+    use_rgb(DISPLAY_P3);
+    jobs.run_all();
+    pump(&mut app);
+    assert!(!names(&summary(&app), SRGB), "the result for the settings before is dropped");
+    jobs.run_all();
+    pump(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, DISPLAY_P3) && !names(&text, SRGB), "the Summary after the change: {text}");
 }
 
 /// A worker canceled before it starts reports cancellation before the encoder checks the artboard range.

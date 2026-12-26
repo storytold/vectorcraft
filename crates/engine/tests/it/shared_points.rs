@@ -313,6 +313,19 @@ fn a_second_click_on_a_shared_corner_makes_no_key_anchor() {
     assert_eq!(picked(&s, &ids), [[(0, 2)], [(0, 3)], [(0, 1)]]);
 }
 
+/// So does a click whose press enters an edit first, such as a value typed in a panel.
+#[test]
+fn a_second_click_that_enters_an_edit_makes_no_key_anchor() {
+    let (mut s, ids) = map();
+    click(&mut s, (200.0, 200.0), Mods::default());
+    let shown = s.shown_document();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    s.set_press_shown(shown);
+    click(&mut s, (200.0, 200.0), Mods::default());
+    assert_eq!(s.doc().unwrap().selection.key_anchor, None);
+    assert_eq!(picked(&s, &ids), [[(0, 2)], [(0, 3)], [(0, 1)]]);
+}
+
 /// The source of an envelope isn't drawn where its anchors are, so it doesn't move with them.
 #[test]
 fn the_source_of_an_envelope_stays() {

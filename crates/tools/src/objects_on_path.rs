@@ -805,6 +805,37 @@ impl WidgetDrag {
             .or_else(|| MoveAllDrag::hit_in(cx, &g, ev).map(Self::MoveAll))
             .or_else(|| MemberDrag::hit_in(cx, &g, ev).map(Self::Member))
     }
+
+    /// The drag of the same widget of the group as it is `now`, for a press `ev` that also resized it
+    /// ([`crate::Tool::press_shown`]), and how far the widget lies from where the press found it, which the pointer's
+    /// positions given to the drag count.
+    pub fn on_resized(self, now: &ToolContext, ev: &PointerEvent) -> (Self, Vec2) {
+        self.resized(now, ev).unwrap_or((self, Vec2::ZERO))
+    }
+
+    fn resized(&self, now: &ToolContext, ev: &PointerEvent) -> Option<(Self, Vec2)> {
+        let g = one_group(now.doc, now.selection, now.zoom)?;
+        let press = |offset: Vec2| PointerEvent { pos: ev.pos + offset, ..*ev };
+        Some(match self {
+            Self::RotateAll(d) => {
+                let offset = RotateAllWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::RotateAll(RotateAllDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::Space(d) => {
+                let offset = SpaceWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::Space(SpaceDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::MoveAll(d) => {
+                let offset = MoveAllWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::MoveAll(MoveAllDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::Member(d) => {
+                let widget = MemberWidget::in_group(now.doc, now.selection, &g).find(|w| w.member == d.widget.member)?;
+                let offset = widget.at - d.widget.at;
+                (Self::Member(MemberDrag::on(now, &g, widget, &press(offset))?), offset)
+            }
+        })
+    }
 }
 
 /// Dragging a Select/Move widget: the object goes to the place along the path nearest the
@@ -851,7 +882,11 @@ impl MemberDrag {
 
     /// [`MemberDrag::hit`] on the group `g` of `cx`.
     fn hit_in(cx: &ToolContext, g: &Group, ev: &PointerEvent) -> Option<Self> {
-        let widget = MemberWidget::at_point(cx, g, ev.pos)?;
+        Self::on(cx, g, MemberWidget::at_point(cx, g, ev.pos)?, ev)
+    }
+
+    /// The drag of the `widget` of the group `g` of `cx` that the press `ev` starts.
+    fn on(cx: &ToolContext, g: &Group, widget: MemberWidget, ev: &PointerEvent) -> Option<Self> {
         let rec = g.rec;
         let (len, closed) = (g.measured.length(), g.measured.closed());
         let count = rec.members.len();

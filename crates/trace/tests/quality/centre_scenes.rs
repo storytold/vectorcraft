@@ -319,6 +319,7 @@ pub fn dashed(w: f64) -> Scene {
         let a: f64 = f64::to_radians(ang);
         let dir = P::new(a.cos(), a.sin());
         let mut t = -50.0;
+        #[allow(clippy::while_float, reason = "a dash and its gap are at least 9 px of a 100 px line")]
         while t + dash <= 50.0 {
             s.line(&[c + dir * t, c + dir * (t + dash)], w);
             // The visible gap is `gap`: the round caps reach w/2 past each dash's ends.

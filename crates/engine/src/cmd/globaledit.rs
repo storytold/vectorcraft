@@ -1234,7 +1234,7 @@ fn group_holds_expanded(n: &Node, session_id: u64) -> bool {
 pub(crate) enum MeshEffect<'a> {
     None,
     Create { settings: super::live::MeshCreate, requested: &'a [NodeId] },
-    Expand(&'a std::cell::Cell<super::live::MeshBudget>),
+    Expand(&'a super::live::MeshExpansion),
     Transform(&'a MeshTransform<'a>),
     Distort(&'a MeshTransform<'a>),
     RecordedTransforms(&'a MeshTransform<'a>),
@@ -1362,9 +1362,9 @@ impl GiveContext<'_> {
                 self.convert_mesh_peer(settings, after, peer);
                 Some(true)
             }
-            MeshEffect::Expand(budget) if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
+            MeshEffect::Expand(expansion) if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
                 if matches!(peer.kind, NodeKind::Mesh(_)) {
-                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)), budget)?;
+                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)), expansion)?;
                     Some(true)
                 } else if expansion_model(peer, self.session_id) == Some(peer.id)
                     && self.before.node(peer.id).is_some_and(|p| matches!(p.kind, NodeKind::Mesh(_)))

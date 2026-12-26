@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arrange in Grid",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{layout?: \"grid\" (rows and columns) | \"row\" (one row) | \"column\" (one column), columns?: 1..10000 (grid; default ⌈√count⌉; never more than the count), gapX?: pt −1000000..1000000 (10), gapY?: pt −1000000..1000000 (gapX), centerOnArtboard?: false (true: the grid is centred on the artboard under the selection's centre, else the first; false: it starts at the selection's top-left), symbolArtStrokes?: bool (has no effect on moves)} lay the selected objects (the top-level ones) out in their stacking order from the back, left to right and top to bottom, as one undo step. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, each object is centred in its cell, and everything is measured by visual bounds (strokes and effects as drawn) → {count}",
+            "{layout?: \"grid\" (rows and columns) | \"row\" (one row) | \"column\" (one column), columns?: 1..10000 (grid; default ⌈√count⌉; never more than the count), gapX?: pt −1000000..1000000 (10), gapY?: pt −1000000..1000000 (gapX), centerOnArtboard?: false (true: the grid is centred on the artboard under the selection's centre, else the first; false: it starts at the selection's top-left), symbolArtStrokes?: bool (has no effect on moves), patterns?: the Transform Pattern Tiles preference} lay the selected objects (the top-level ones) out in their stacking order from the back, left to right and top to bottom, as one undo step. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, each object is centred in its cell, and everything is measured by visual bounds (strokes and effects as drawn) → {count}",
             has_selection,
             grid
         ),
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way), symbolArtStrokes?: bool (has no effect on moves)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
+            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way), symbolArtStrokes?: bool (has no effect on moves), patterns?: the Transform Pattern Tiles preference} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
             has_multi,
             offset
         ),
@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swap Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{size?: false (true: each also takes the other's width and height), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference} swap the places (bounds centres) of the two selected objects, measured as object.setBounds measures them (Use Preview Bounds), as one undo step. Off unless exactly two objects are selected",
+            "{size?: false (true: each also takes the other's width and height), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference} swap the places (bounds centres) of the two selected objects, measured as object.setBounds measures them (Use Preview Bounds), as one undo step. Off unless exactly two objects are selected",
             exactly_two,
             swap
         ),
@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace with Top Object",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit → {ids}",
+            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit → {ids}",
             has_multi,
             replace
         ),
@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Size of Each",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{width?: pt, height?: pt (at least one; each 0.001..1000000), proportional?: false (with only one of them given, the other follows in proportion; else it stays), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the centre: the point of each object that stays put), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference} give each selected object (the top-level ones) that width and height, measured as object.setBounds measures them (Use Preview Bounds), as one undo step → {count}",
+            "{width?: pt, height?: pt (at least one; each 0.001..1000000), proportional?: false (with only one of them given, the other follows in proportion; else it stays), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the centre: the point of each object that stays put), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference} give each selected object (the top-level ones) that width and height, measured as object.setBounds measures them (Use Preview Bounds), as one undo step → {count}",
             has_selection,
             size
         ),
@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{by?: \"width\" | \"height\" | \"area\" (width × height) | \"x\" (left edge) | \"y\" (top edge) | \"opacity\" (%) | \"stacking\" (stacking order, from the back) (\"area\"), apply?: one of the same (\"stacking\"), order?: \"ascending\" (small to large) | \"descending\" (large to small) | \"random\" (\"ascending\"), distribute?: false (true: the values step evenly from the smallest to the largest; false: the objects trade the values they have), seed?: whole number (0; the order \"random\" picks), scaleStrokes?: the Scale Strokes & Effects preference (width, height and area), symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, ids?: [id…] (default: the selection)} sort the selected objects (the top-level ones, at most 20000) by the attribute `by` and give them the values of `apply` in that order, as one undo step: the first in order gets the smallest value. Sizes and places are measured and set as object.setBounds measures them (Use Preview Bounds), a width, height or area about each object's centre (an area in proportion); stacking order always trades places, and only among the objects in the same layer or group. With apply \"opacity\", on paths directly in a graph series whose opacity changes, the graph stores the opacity and blend mode of the frontmost of them for its next redraw, and on a series group, the group's own (docs/mcp.md). A run that changes nothing makes no step → {count}",
+            "{by?: \"width\" | \"height\" | \"area\" (width × height) | \"x\" (left edge) | \"y\" (top edge) | \"opacity\" (%) | \"stacking\" (stacking order, from the back) (\"area\"), apply?: one of the same (\"stacking\"), order?: \"ascending\" (small to large) | \"descending\" (large to small) | \"random\" (\"ascending\"), distribute?: false (true: the values step evenly from the smallest to the largest; false: the objects trade the values they have), seed?: whole number (0; the order \"random\" picks), scaleStrokes?: the Scale Strokes & Effects preference (width, height and area), symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, ids?: [id…] (default: the selection)} sort the selected objects (the top-level ones, at most 20000) by the attribute `by` and give them the values of `apply` in that order, as one undo step: the first in order gets the smallest value. Sizes and places are measured and set as object.setBounds measures them (Use Preview Bounds), a width, height or area about each object's centre (an area in proportion); stacking order always trades places, and only among the objects in the same layer or group. With apply \"opacity\", on paths directly in a graph series whose opacity changes, the graph stores the opacity and blend mode of the frontmost of them for its next redraw, and on a series group, the group's own (docs/mcp.md). A run that changes nothing makes no step → {count}",
             has_multi,
             sort
         ),
@@ -213,8 +213,8 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
 }
 
 /// The params [`scaling`] and [`transform_patterns`] read: Scale Strokes & Effects `strokes`, Scale
-/// Corners `corners`, and the `patterns` value of the command's params `p`. That one is absent on a
-/// first run, which takes the preference, and present when its journal entry is replayed.
+/// Corners `corners`, and the `patterns` value of the command's params `p`. Without it they take the
+/// preference, and the journal entry records the value, so a replay always has it.
 fn scaling_params(p: &Value, strokes: bool, corners: bool) -> Value {
     let mut q = json!({ "strokes": strokes, "corners": corners });
     if let Some(v) = p.get("patterns").filter(|v| v.is_boolean()) {
@@ -266,7 +266,7 @@ fn no_bounds() -> EngineError {
 
 fn grid(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.grid";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let layout = choice(p, C, "layout", &["grid", "row", "column"])?.unwrap_or("grid");
     let columns = whole_in(p, "columns", (1, MAX_COLUMNS), C)?;
     let gap_x = number_in(p, "gapX", 10.0, (-LIMIT, LIMIT), C)?;
@@ -323,7 +323,7 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.offset";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let row = choice(p, C, "direction", &["row", "column"])?.unwrap_or("row") == "row";
     let gap = number_in(p, "gap", 10.0, (-LIMIT, LIMIT), C)?;
     let by_position = choice(p, C, "order", &["stacking", "position"])?.unwrap_or("stacking") == "position";
@@ -420,7 +420,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.swap";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let size = switch_or(p, "size", false, C)?;
     let strokes = scale_strokes(s, p, C)?;
     let corners = scale_corners(s, p, C)?;
@@ -436,7 +436,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.replace";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let fit = choice(p, C, "fit", &["keep", "bounds", "proportional"])?.unwrap_or("keep");
     let strokes = scale_strokes(s, p, C)?;
     let corners = scale_corners(s, p, C)?;
@@ -485,7 +485,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn size(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.size";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let width = size_param(p, "width", C)?;
     let height = size_param(p, "height", C)?;
     if width.is_none() && height.is_none() {
@@ -536,7 +536,7 @@ fn stacked_above(d: &vectorcraft_doc::Document, source: NodeId, targets: &[NodeI
 
 fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.match";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let size = choice(p, C, "size", &["none", "width", "height", "both"])?.unwrap_or("none");
     let rotate = switch_or(p, "rotate", false, C)?;
     let stacking = switch_or(p, "stacking", false, C)?;
@@ -1088,7 +1088,7 @@ fn attribute(key: &str, o: &Sorted, i: usize) -> f64 {
 
 fn sort(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.sort";
-    check_switches(p, &["symbolArtStrokes"], C)?;
+    check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
     let by = choice(p, C, "by", &SORT_KEYS)?.unwrap_or("area");
     let apply = choice(p, C, "apply", &SORT_KEYS)?.unwrap_or("stacking");
     let order = choice(p, C, "order", &["ascending", "descending", "random"])?.unwrap_or("ascending");

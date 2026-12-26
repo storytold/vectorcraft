@@ -30,6 +30,7 @@ mod cut;
 mod freehand;
 mod quickpen;
 mod smooth;
+mod tip;
 
 pub(super) use anchors::{listed_segments, remove_anchors_following};
 pub use commands::specs;
