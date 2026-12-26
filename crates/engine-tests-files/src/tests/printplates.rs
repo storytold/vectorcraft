@@ -351,12 +351,19 @@ fn overprint_black_applies_with_a_preset_that_drops_overprints() {
     }
 }
 
+/// Makes the art brush Bar of `art` that keeps the art's own colors. The default colorization of an
+/// art brush, Tints, paints its solid colors as tints of the stroke color.
+fn own_colors_brush(s: &mut Session, art: u64) {
+    let params = json!({"colorization": {"method": "none"}});
+    run(s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [art], "params": params}));
+}
+
 /// The art of a brush takes each plate's ink where the stroke is see-through.
 #[test]
 fn a_translucent_brushed_stroke_stays_in_the_ink_of_its_brush() {
     let mut s = session();
     let art = square(&mut s, 0.0, 40.0, red_ink());
-    run(&mut s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [art]}));
+    own_colors_brush(&mut s, art);
     let line = run(&mut s, "shape.line", json!({"x1": 20, "y1": 100, "x2": 180, "y2": 100}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setStroke", json!({"ids": [line], "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
     run(&mut s, "brush.apply", json!({"name": "Bar", "ids": [line]}));
@@ -370,7 +377,7 @@ fn a_translucent_brushed_stroke_stays_in_the_ink_of_its_brush() {
 fn an_overprinting_brush_tint_replaces_the_ink_below_it_where_it_is_flattened() {
     let mut s = session();
     let art = square(&mut s, 0.0, 40.0, json!({"swatch": "Red Ink", "tint": 40}));
-    run(&mut s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [art]}));
+    own_colors_brush(&mut s, art);
     square(&mut s, 50.0, 100.0, red_ink());
     let line = run(&mut s, "shape.line", json!({"x1": 20, "y1": 100, "x2": 180, "y2": 100}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [line], "none": true}));
