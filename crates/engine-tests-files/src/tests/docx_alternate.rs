@@ -265,6 +265,10 @@ fn a_filled_shape_takes_its_text_box_from_a_form_in_a_form() {
         let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
         assert_eq!((t.plain_text(), warnings), (format!("{ART}\nBox"), vec![BOXES.to_string()]), "{later}");
     }
+    // An empty form after the fill doesn't end the search for a text box.
+    let empty = alternate(&[choice("wps", &fill), choice("w16se", ""), fallback(&text_box)]);
+    let (t, warnings) = placed(&paragraph(&run(&empty)), &[]);
+    assert_eq!((t.plain_text(), warnings), (format!("{ART}\nBox"), vec![BOXES.to_string()]));
     let later = nested(&[text("A"), text_box.clone()].concat());
     let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
     assert_eq!((t.plain_text(), warnings), (ART.to_string(), vec![]));

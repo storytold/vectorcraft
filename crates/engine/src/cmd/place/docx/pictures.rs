@@ -1100,7 +1100,8 @@ pub(super) fn decide_references(body: &El) -> bool {
         };
         let mut all = Holds {
             picture: matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"),
-            fill: matches!(n.name.as_str(), "a:blipFill" | "v:fill"),
+            // The theme's fill can be a picture.
+            fill: matches!(n.name.as_str(), "a:blipFill" | "v:fill" | "a:fillRef"),
             ..Holds::default()
         };
         for c in read.into_iter().flat_map(El::elements) {

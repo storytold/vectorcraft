@@ -88,14 +88,30 @@ pub(super) fn can_be_taken(form: &El) -> bool {
     is_read(form) || is_drawn(form)
 }
 
-/// Is `form`, a form of what is inside a run, a form of the drawing that the ones next to it are forms
-/// of? It holds drawings, and nothing else can be placed of it. A form whose namespaces are read and
-/// that holds alternate content with something else is read for itself, since that can be placed. None
-/// when `form` can't be taken.
-fn is_one_drawing(form: &El) -> Option<bool> {
-    let (drawings, only) = held(form);
-    let drawn = drawings.is_some_and(|n| n > 0);
-    if is_read(form) { Some(drawn && only) } else { (is_other(form) && drawn).then_some(true) }
+/// How a form of what is inside a run is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Together with the ones next to it, as a form of the same drawing: it holds drawings, and nothing
+    /// else can be placed of it.
+    Drawing,
+    /// With nothing in it: as the form taken when it is the first, and not at all after a drawing.
+    Empty,
+    /// For itself. A form whose namespaces are read and that holds alternate content with something
+    /// other than a drawing is one, since that can be placed.
+    Content,
+}
+
+impl Form {
+    /// How `form` is read; None when it can't be taken.
+    fn of(form: &El) -> Option<Self> {
+        match held(form) {
+            (Some(1..), _) if is_other(form) => Some(Self::Drawing),
+            _ if !is_read(form) => None,
+            (Some(1..), true) => Some(Self::Drawing),
+            (Some(0), true) => Some(Self::Empty),
+            _ => Some(Self::Content),
+        }
+    }
 }
 
 /// The forms of the alternate content `n`, in a form of a drawing, that are read: those that hold
@@ -155,14 +171,15 @@ impl<'a> Reader<'a> {
         let (mut held, mut first) = (Held::Nothing, None);
         // The drawings of text that isn't shown aren't read.
         let shown = !self.skipped(&chars);
-        // The forms that can be taken, and whether each is a form of one drawing.
-        let one_drawing = |form: &El| if shown { is_one_drawing(form) } else { is_read(form).then_some(false) };
-        let mut forms = forms(n).filter_map(|form| Some((form, one_drawing(form)?))).peekable();
-        while let Some((form, one)) = forms.next() {
+        // The forms that can be taken, and how each is read.
+        let read_as = |form: &El| if shown { Form::of(form) } else { is_read(form).then_some(Form::Content) };
+        let mut forms = forms(n).filter_map(|form| Some((form, read_as(form)?))).peekable();
+        while let Some((form, kind)) = forms.next() {
             // Tells a symbol left out of this form from one before it.
             self.symbols.left_out = false;
-            let read = if one {
-                let rest = std::iter::from_fn(|| forms.next_if(|(_, one)| *one)).map(|(form, _)| form);
+            let read = if kind == Form::Drawing {
+                let next = std::iter::from_fn(|| forms.next_if(|(_, kind)| *kind != Form::Content));
+                let rest = next.filter(|(_, kind)| *kind == Form::Drawing).map(|(form, _)| form);
                 let found = self.pictures.read_forms(std::iter::once(form).chain(rest).collect());
                 self.found(found, chars)
             } else {

@@ -594,6 +594,9 @@ mod tests {
         // It takes the place of a reference in the run.
         assert_eq!(referred(&forms(filled, reference), &image), ([false, false], true));
         assert_eq!(referred(&forms(filled, reference), b"damaged"), ([false, true], true));
+        // So can a picture of the theme, which isn't read here: every reference counts.
+        let styled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:style><a:fillRef idx="1"/></a:style></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+        assert_eq!(referred_when(false, &field.replacen(picture, styled, 1), &image), ([false, true], true));
         let object = format!(r#"<w:object><v:shape><v:imagedata r:id="a"/></v:shape>{}</w:object>"#, forms(boxed, ""));
         assert_eq!(referred(&object, &image), ([false, false], true));
         assert_eq!(referred(&object, b"damaged"), ([true, false], true));
