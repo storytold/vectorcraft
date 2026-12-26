@@ -20919,9 +20919,14 @@ documents every field:
   The art of placed VectorCraft files prints as the document's own art does, also that of files placed in them: on the
   plates of its own inks in separations, and with `overprintBlack` and `settings.advanced.overprints` applied. On an
   In-RIP page its process colors print in CMYK, and its spot colors keep their spot inks unless `spotsToProcess` or the
-  ink's `convertToProcess` converts them. The files do not change, and an opacity mask that places one keeps its
-  colors on a plate. With `simulate` for `settings.advanced.overprints`, opacity masks draw without overprints: the
-  symbols, patterns and placed files in them keep their blending modes, also where the other art uses the same ones.
+  ink's `convertToProcess` converts them. Where the document and a placed file have different swatches of the same
+  name, the document's swatch decides whether a color of the file that is linked to that name prints in a spot ink, in
+  separations too. If the document's swatch is a process color, the file's spot color has no spot ink and prints the
+  color stored in the file in process inks, whatever the two conversion settings say. Art of the file that the job
+  flattens for transparency loses the link to such a swatch and prints in process inks. The files do not change, and an
+  opacity mask that places one keeps its colors on a plate. With `simulate` for `settings.advanced.overprints`, opacity
+  masks draw without overprints: the symbols, patterns and placed files in them keep their blending modes, also where
+  the other art uses the same ones.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
