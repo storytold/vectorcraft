@@ -312,11 +312,7 @@ impl Line {
 
     /// Is shape `pc` in this line's group and image, with its paint and transparency?
     fn paints_like(&self, pc: &Piece) -> bool {
-        pc.parent == self.parent
-            && pc.image == self.image
-            && pc.appearance == self.appearance
-            && pc.opacity == self.opacity
-            && pc.blend == self.blend
+        pc.parent == self.parent && pc.image == self.image && pc.appearance == self.appearance && pc.opacity == self.opacity && pc.blend == self.blend
     }
 
     /// May shape `pc` be a glyph after the last one of this line, by its place alone: is it at most
