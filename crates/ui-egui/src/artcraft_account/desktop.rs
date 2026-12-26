@@ -429,6 +429,8 @@ pub struct Runtime {
     listed: Option<bool>,
     /// The identifier of the account on the shared list when `account` was read.
     listed_id: Option<String>,
+    /// The window got the focus while a reading ran: the shared list is looked at once that is over.
+    look_at_list: bool,
     sign_in: Option<SignIn>,
     /// The person pressed Sign In elsewhere in the window: the page starts the sign-in when it is next drawn.
     sign_in_asked: bool,
@@ -471,6 +473,7 @@ impl Default for Runtime {
             switching: None,
             listed: None,
             listed_id: None,
+            look_at_list: false,
             sign_in: None,
             sign_in_asked: false,
             sign_out: None,
@@ -887,6 +890,8 @@ fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
             runtime.failures = if credits.is_some() { 0 } else { runtime.failures.saturating_add(1) };
             let balance = runtime.balance(&who.id, credits);
             let from_other_app = runtime.from_other_app.as_ref() == Some(&who.id);
+            // The list can have changed since the reading took the account from it.
+            runtime.listed_id = Some(who.id.clone());
             runtime.shown = Some(who.id);
             runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, balance).from_other_app(from_other_app)));
         }
@@ -1294,10 +1299,12 @@ fn clear_copied_link(app: &mut VectorcraftApp) {
 
 /// Forgets the account that was read when the shared list has another one now, or none: until the page reads it again,
 /// the list says whether somebody is signed in ([`access`], [`signed_out`]). An account whose password storage is locked
-/// stays, since reading it again can ask for the password. A job that runs brings its own answer.
+/// stays, since reading it again can ask for the password. A sign-in that runs brings its own answer. A reading that runs
+/// can have loaded the account from before the change, so the list is looked at again after it ([`tick`]).
 fn forget_if_changed(app: &mut VectorcraftApp) {
     let Some(host) = host(app) else { return };
     let runtime = &mut app.artcraft_account;
+    runtime.look_at_list = runtime.read.is_some();
     if runtime.read.is_some() || runtime.sign_in.is_some() || matches!(runtime.account, None | Some(Account::Locked(_))) {
         return;
     }
@@ -1330,6 +1337,9 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
         }
         while let Ok(update) = app.artcraft_account.updates.1.try_recv() {
             take(app, nested.as_deref_mut(), ctx, update);
+        }
+        if app.artcraft_account.look_at_list && app.artcraft_account.read.is_none() {
+            forget_if_changed(app);
         }
         if let Some(action) = app.artcraft_account.wanted.take()
             && let Some(nested) = nested.as_deref_mut()

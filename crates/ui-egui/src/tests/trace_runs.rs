@@ -386,6 +386,26 @@ fn placement_warnings_stay_beside_the_notes_of_a_later_trace() {
     assert_eq!(notes, [status, "a warning".into()]);
 }
 
+/// A trace that starts again with another setting of AI Enlarge shows the warnings of the place with its own notes, also
+/// when the one before it stops in an earlier frame.
+#[test]
+fn placement_warnings_go_on_with_a_trace_that_starts_again() {
+    let mut app = app();
+    app.run("file.place", wide_image()).unwrap();
+    trace_runs::start_placed(&mut app, "imageTrace.make", json!({"preset": "Default"}), vec!["a warning".into()]).unwrap();
+    let doc = app.session.doc().unwrap().uid;
+    let target = vectorcraft_engine::cmd::image_trace_target(&app.session, &json!({})).unwrap();
+    trace_runs::set_enlarge(&mut app, doc, target, true);
+    assert_eq!(app.trace_runs.running.len(), 2);
+    let tracing = app.ui.status.clone();
+    assert!(trace_runs::finish_first(&mut app));
+    assert_eq!((app.trace_runs.running.len(), &app.ui.status), (1, &tracing), "the newer trace still runs");
+    trace_runs::finish_all(&mut app);
+    let (status, notes) = app.ui.status_notes.clone().unwrap();
+    assert_eq!((&app.ui.status, notes[0].as_str()), (&status, "a warning"));
+    assert!(notes[1..].iter().any(|note| note.contains("1501 × 20 pixels")), "{notes:?}");
+}
+
 /// A trace without notes clears the message an earlier trace's notes left, with its hover notes,
 /// and leaves any other message, one with the same text set since included.
 #[test]
