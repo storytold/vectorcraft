@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature",
             [],
             None,
-            "{points: [{x, y, corner?}], closed?, id?} create (or with id: replace) a path curving through the points → {id}",
+            "{points: [{x, y, corner?}], closed?, id?, drawn?: bool (false; true with id: the points are where the canvas shows them, in a blend key that the blend turns too)} create (or with id: replace) a path curving through the points → {id}",
             has_doc,
             curvature
         ),

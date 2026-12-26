@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
-use super::super::create::insert_look;
+use super::super::create::{insert_look, insert_shape};
 use super::super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_selection, number_or, str_param,
     targets,
@@ -219,17 +219,7 @@ fn insert_custom(s: &mut Session, label: &str, live: Option<LiveShape>, cs: Cust
     };
     let kind = NodeKind::Path { path, rule: FillRule::NonZero, live: live.map(Box::new), clipping: false, guide: false };
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    let val = insert_look(s, label, kind, look, None, true)?;
-    if cs.needs_extra_storage()
-        && let Some(raw_id) = val.get("id").and_then(Value::as_u64)
-        && let Ok(st) = s.doc_mut()
-        && let Some(n) = std::sync::Arc::make_mut(&mut st.doc).node_mut(NodeId(raw_id))
-    {
-        cs.write_to_node(n);
-        // A shape drawn pixel-aligned (Align New Objects to Pixel Grid) snaps its stored outline.
-        super::super::object::snap_if_aligned(n);
-    }
-    Ok(val)
+    if cs.needs_extra_storage() { insert_shape(s, label, kind, look, None, &cs) } else { insert_look(s, label, kind, look, None, true) }
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -355,15 +345,7 @@ fn box3d(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let kind = NodeKind::Path { path: cs.to_path(), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    let val = insert_look(s, "3D Box", kind, look, Some("3D Box".into()), true)?;
-    if let Some(raw_id) = val.get("id").and_then(Value::as_u64)
-        && let Ok(st) = s.doc_mut()
-        && let Some(n) = std::sync::Arc::make_mut(&mut st.doc).node_mut(NodeId(raw_id))
-    {
-        cs.write_to_node(n);
-        super::super::object::snap_if_aligned(n);
-    }
-    Ok(val)
+    insert_shape(s, "3D Box", kind, look, Some("3D Box".into()), &cs)
 }
 
 fn configure(s: &mut Session, p: &Value) -> Result<Value> {

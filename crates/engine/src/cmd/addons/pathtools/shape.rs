@@ -14,6 +14,7 @@ use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read
 use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
+use super::super::super::oncanvas::drawing_into;
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
 use crate::{EngineError, Result, Session};
 
@@ -170,16 +171,22 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     // shortcut: always on top of the insertion layer, as Draw Normal; honour Draw Behind/Inside if asked.
-    let id = s.edit(CREATE, |d, sel| {
-        let id = d.alloc_id();
-        let mut n = Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
-        shape_node(&mut n, &shape, path);
-        look.apply(d, &mut n);
-        d.insert(parent, usize::MAX, n)?;
-        sel.set([id]);
-        Ok(id)
+    let id = drawing_into(s, parent, |s, art| {
+        s.edit(CREATE, |d, sel| {
+            let id = d.alloc_id();
+            let mut n =
+                Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+            shape_node(&mut n, &shape, path);
+            look.apply(d, &mut n);
+            art.store(&mut n);
+            d.insert(parent, usize::MAX, n)?;
+            sel.set([id]);
+            Ok(id)
+        })
     })?;
-    Ok(json!({ "id": id.0, "shape": to_json(&shape) }))
+    // The numbers as they are stored, which `addon.pathtools.shape.set` takes.
+    let made = s.doc()?.doc.node(id).and_then(read);
+    Ok(json!({ "id": id.0, "shape": made.map_or(Value::Null, |c| to_json(&c)) }))
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
