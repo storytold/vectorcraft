@@ -1419,9 +1419,9 @@ impl<'a> Printed<'a> {
             self.own
                 && !a.is_moved()
                 && !has_visible_effects(&n.appearance.effects)
-                && !n.appearance.items.iter().any(|i| {
-                    matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.width > 0.0 && has_visible_effects(&s.effects))
-                })
+                && !n.appearance.items.iter().any(
+                    |i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.width > 0.0 && has_visible_effects(&s.effects)),
+                )
         });
         for piece in vectorcraft_brush::node_pieces(self.d, &painted).unwrap_or_default() {
             self.art(&piece, areas);
