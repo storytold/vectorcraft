@@ -4382,6 +4382,24 @@ fn a_path_without_points_gives_a_live_clipping_path_no_paint() {
     }
 }
 
+/// A path at 0% opacity on top in a live clipping path, alone or in a group at 0%, shows nothing, so the
+/// shape has the fill and the opacity of the square below it.
+#[test]
+fn a_fully_transparent_object_gives_a_live_clipping_path_no_paint() {
+    let mut clear = Arc::unwrap_or_clone(sq(2, 100.0, Color::rgb(1.0, 0.0, 0.0)));
+    let mut group = Node::group(NodeId(3), vec![Arc::new(clear.clone())]);
+    (clear.opacity, group.opacity) = (0.0, 0.0);
+    for (what, top) in [("path", clear), ("group", group)] {
+        let mut square = square_at_100();
+        square.opacity = 0.5;
+        let woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(square), Arc::new(top)] });
+        let leaves = member_leaves(None, &clip_group_of(with_effect(woven, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+        assert_eq!((fill, shape.opacity), (Some(&Paint::solid(Color::BLACK)), 0.5), "{what}");
+    }
+}
+
 /// The shape of a repeat of type that clips has the opacity and blend mode of the type, and the opacity
 /// of a repeat around it.
 #[test]
@@ -4455,7 +4473,8 @@ fn envelope_of_type_over(square: Node, fill: Paint) -> Node {
 }
 
 /// The shape of an envelope that clips has the fill of the type on top in it, whose outlines the
-/// envelope bends without paint there. So has that of a repeat of the envelope.
+/// envelope bends without paint there. So has that of a repeat of the envelope, and that of an envelope
+/// with a path at 0% opacity over the type.
 #[test]
 fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
     if skip_without_craft_fonts() {
@@ -4463,7 +4482,10 @@ fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
     }
     let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
     let envelope = envelope_of_type_over(square_at_100(), blue.clone());
-    for (what, clip) in [("envelope", envelope.clone()), ("repeat", one_cell(envelope))] {
+    let mut covered = envelope.clone();
+    let clear = Node { opacity: 0.0, ..Arc::unwrap_or_clone(sq(32, 120.0, Color::BLACK)) };
+    covered.children_mut().unwrap().push(Arc::new(clear));
+    for (what, clip) in [("envelope", envelope.clone()), ("repeat", one_cell(envelope)), ("covered", covered)] {
         let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
         let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
         let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);

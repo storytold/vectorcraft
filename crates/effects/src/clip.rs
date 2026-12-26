@@ -609,7 +609,7 @@ fn keep_clipping_shapes(art: &mut Node, strokes: bool, hooks: vectorcraft_doc::l
                     fills_alone(&mut top.appearance.items);
                 }
                 let one_shape = !matches!(clip.kind, NodeKind::Group { .. }) || clip.is_compound_shape();
-                if paint_topmost(clip, &top.appearance.items) && one_shape {
+                if paint_topmost(clip, &top.appearance.items, false) && one_shape {
                     (clip.opacity, clip.blend) = (top.opacity, top.blend);
                 }
             }
@@ -665,15 +665,16 @@ fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node>
         && type_on_top(n) == Some(true)
         && let Some(top) = n.children().into_iter().flatten().rev().find_map(|c| topmost_paint(c, hooks))
     {
-        paint_topmost(&mut art, &top.appearance.items);
+        paint_topmost(&mut art, &top.appearance.items, true);
     }
     Some(art)
 }
 
 /// Give the topmost visible path or compound path with points, or compound shape, in `art` the fills
-/// and strokes `items`. Returns whether there is one.
-fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
-    if !art.visible || art.extras().raised_copy {
+/// and strokes `items`. With `drawn`, one at 0% opacity, or in a group at 0%, is passed over, as
+/// [`type_on_top`] passes it over. Returns whether there is one.
+fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem], drawn: bool) -> bool {
+    if !art.visible || (drawn && art.opacity <= 0.0) || art.extras().raised_copy {
         return false;
     }
     let path = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
@@ -684,7 +685,7 @@ fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> b
         art.appearance.items = items.to_vec();
         return true;
     }
-    art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), items))
+    art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), items, drawn))
 }
 
 /// Replace each live object that `art` clips by, at any depth, by the group of its art, evaluated with
@@ -713,11 +714,12 @@ fn evaluate_clip_members(art: &mut Node, hooks: vectorcraft_doc::live::Hooks) {
 /// alone, their gradients where it has them, and the opacity and blend mode of the groups around it
 /// added to its own. Type counts as its outlines, which are as transparent as the type, a live object as
 /// the art `hooks` evaluate it to, and a compound shape as the path of its area with its own fills and
-/// strokes. `None` when nothing paints or no more art may be made.
+/// strokes. An object at 0% opacity shows nothing, so it is passed over. `None` when nothing paints or
+/// no more art may be made.
 fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
     use vectorcraft_doc::live;
 
-    if !art.visible || art.extras().raised_copy {
+    if !art.visible || art.opacity <= 0.0 || art.extras().raised_copy {
         return None;
     }
     if let Some(shape) = crate::group::compound_shape_art(None, art, Some(&outline_text)) {
@@ -753,9 +755,9 @@ fn shows_paint(n: &Node) -> bool {
 }
 
 /// Is the topmost visible object that paints in `n`, or in what it is made of, type? `None` when
-/// nothing in it paints.
+/// nothing in it paints. An object at 0% opacity does not count.
 fn type_on_top(n: &Node) -> Option<bool> {
-    if !n.visible {
+    if !n.visible || n.opacity <= 0.0 {
         return None;
     }
     match &n.kind {
