@@ -1,6 +1,21 @@
+use super::document::slot_of;
 use super::{
-    Affine, BlendMode, Dash, FillRule, HAIRLINE, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox, Paint, Rect, V,
+    Affine, Arc, BlendMode, ColorMode, Dash, FillRule, HAIRLINE, HashMap, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj,
+    PageBox, Paint, Rect, V,
 };
+use vectorcraft_color::Color;
+
+#[cfg(test)]
+thread_local! {
+    /// The objects [`UnreadMarks::any_in`] has looked up on this thread: its work.
+    static UNREAD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`UNREAD_LOOKUPS`] of this thread.
+#[cfg(test)]
+pub(crate) fn unread_lookups() -> usize {
+    UNREAD_LOOKUPS.get()
+}
 
 /// Deepest nesting of layers, groups and dictionaries.
 pub(super) const MAX_DEPTH: usize = 256;
@@ -15,7 +30,8 @@ pub(super) const MAX_STACK: usize = 1 << 20;
 pub(crate) const MAX_NODES: usize = 4_000_000;
 
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
-/// live; past it, blends keep their drawn steps.
+/// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
+/// by the type, members and anchors in it.
 pub(crate) const BLEND_BUDGET: usize = 50_000;
 
 /// Most points in one path.
@@ -41,7 +57,7 @@ pub(super) const MAX_SIDE: f64 = 1e6;
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
 
 /// Most patterns read (others can't fill art).
-pub(super) const MAX_PATTERNS: usize = 4096;
+pub(crate) const MAX_PATTERNS: usize = 4096;
 
 /// Most symbol definitions read (instances of others come in as the page draws them).
 pub(crate) const MAX_SYMBOLS: usize = 4096;
@@ -62,6 +78,72 @@ pub(super) const MAX_TAG_TEXT: usize = 64 * 1024;
 
 /// The object tag that holds the object's URL (version 7 specification §7).
 pub(super) const URL_TAG: &str = "AdobeURL";
+
+/// The black of a paint the data gives no color for: a fill or stroke no color operator set, or an
+/// image mask its `N` leaves uncolorized. Whether it is RGB or CMYK black depends on the document's
+/// color mode, which can take every color of the data to tell ([`Reader::color_mode`]), so
+/// [`settle_black`] replaces it once that is known: before the art when the header gives the mode
+/// ([`Reader::set_color_model`]), so that it equals the same black set by the data. Data without
+/// that header is read again in the mode found when any of its art has this black
+/// ([`with_known_black`]). It draws as [`Color::BLACK`] and equals no color the data gives, which
+/// are all from 0 to 1.
+///
+/// [`Reader::color_mode`]: super::Reader::color_mode
+/// [`Reader::set_color_model`]: super::Reader::set_color_model
+/// [`with_known_black`]: super::with_known_black
+pub(super) const UNSET_BLACK: Color = Color::Rgb { r: -f32::MIN_POSITIVE, g: -f32::MIN_POSITIVE, b: -f32::MIN_POSITIVE };
+
+/// The black a document of color mode `mode` paints with when nothing gives a color: black ink
+/// alone in CMYK, RGB black in RGB.
+pub(crate) fn default_black(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
+        ColorMode::Rgb => Color::BLACK,
+    }
+}
+
+/// `black` in place of `paint` when that is [`UNSET_BLACK`]; `None` for every other paint, an RGB
+/// black the data gives included.
+pub(super) fn settle_black(paint: &Paint, black: Color) -> Option<Paint> {
+    (*paint == Paint::solid(UNSET_BLACK)).then(|| Paint::solid(black))
+}
+
+/// The color modes in which clipping paths too many to nest share a fill, some of them waiting for the
+/// mode's black and the others setting it ([`super::Reader::clip_intersection`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SharedIn {
+    cmyk: bool,
+    rgb: bool,
+}
+
+impl SharedIn {
+    pub(super) fn add(&mut self, mode: ColorMode) {
+        match mode {
+            ColorMode::Cmyk => self.cmyk = true,
+            ColorMode::Rgb => self.rgb = true,
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.cmyk |= other.cmyk;
+        self.rgb |= other.rgb;
+    }
+
+    pub(super) fn has(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.cmyk,
+            ColorMode::Rgb => self.rgb,
+        }
+    }
+
+    /// Whether some share their fill only in the mode that isn't `mode`.
+    pub(super) fn has_other(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.rgb,
+            ColorMode::Rgb => self.cmyk,
+        }
+    }
+}
 
 /// What the color in force was set for ([`GState::fill_for`], [`GState::stroke_for`]): one set for a
 /// clipping path stays after the end of its clipping group ([`super::Reader::end_container`]).
@@ -133,7 +215,7 @@ impl GState {
 
 impl Default for GState {
     fn default() -> Self {
-        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let black = Paint::solid(UNSET_BLACK);
         Self {
             fill: black.clone(),
             stroke: black,
@@ -161,6 +243,15 @@ impl Default for GState {
 }
 
 impl GState {
+    /// [`settle_black`] in the fill and the stroke color.
+    pub(super) fn settle_black(&mut self, black: Color) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            if let Some(settled) = settle_black(paint, black) {
+                *paint = settled;
+            }
+        }
+    }
+
     /// The width its stroke draws at (see [`line_width`]).
     pub(crate) fn line_width(&self) -> f64 {
         line_width(self.width)
@@ -212,6 +303,11 @@ pub(super) struct LayerAttrs {
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
     pub(super) color: Option<LayerColor>,
+    /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
+    /// next is the layer's.
+    pub(super) named: bool,
+    /// The XML id (`AI10_ArtUID`) in the layer's dictionary.
+    pub(super) uid: Option<String>,
 }
 
 #[derive(Debug)]
@@ -229,6 +325,27 @@ pub(super) enum Kind {
     Obj(Box<Obj>),
 }
 
+/// An object's transparency (`Xy`): opacity, blending mode, isolation, knockout and knockout shape.
+pub(super) type ObjectState = (f32, BlendMode, bool, Knockout, bool);
+
+/// The transparency that the parts of an object have from it: opacity, blending mode, isolation and knockout shape.
+pub(super) type PartState = (f32, BlendMode, bool, bool);
+
+/// The objects of a container that became those of the compound path around it ([`Reader::add_parts`]).
+#[derive(Debug)]
+pub(super) struct AddedParts {
+    /// The last one.
+    pub(super) last: NodeId,
+    /// The transparency that each has without the container's.
+    pub(super) own: Vec<PartState>,
+    /// Do they have the container's transparency?
+    pub(super) set: bool,
+    /// Does any have an opacity mask without the container's?
+    pub(super) own_mask: bool,
+    /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
+    pub(super) masked: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct Frame {
     pub(super) kind: Kind,
@@ -237,6 +354,12 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::group_ended`] when it opened.
+    pub(super) group_ended: bool,
+    /// [`Reader::look_ended`] when it opened.
+    pub(super) look_ended: Option<NodeId>,
+    /// [`Reader::plugin_group`] when it opened.
+    pub(super) plugin_group: Option<NodeId>,
     /// [`Reader::legacy_apart`] when it opened.
     pub(super) legacy_apart: Option<(NodeId, bool)>,
     /// [`Reader::legacy_clip`] when it opened.
@@ -255,12 +378,187 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
+    /// The objects that the last container in it added to this one.
+    pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
-    pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    pub(super) state: Option<ObjectState>,
+}
+
+/// The marks of the objects that hold something unread, in reading order, each object marked once,
+/// and the objects' ids: art is looked up in those, not in each mark of the file.
+#[derive(Debug, Default)]
+pub(super) struct UnreadMarks {
+    marks: Vec<(NodeId, Vec<String>)>,
+    ids: HashSet<NodeId>,
+    /// Whether an object in a container is marked, for the containers [`Self::any_in`] went through. What
+    /// is in one stays as it is once it is read, but for what a style takes out ([`Self::forget`]).
+    within: HashMap<NodeId, bool>,
+}
+
+impl UnreadMarks {
+    /// Mark object `id`, which holds the unread `kinds`.
+    pub(super) fn push(&mut self, id: NodeId, kinds: Vec<String>) {
+        self.marks.push((id, kinds));
+        self.ids.insert(id);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    /// Is the last mark that of `id`?
+    pub(super) fn last_is(&self, id: NodeId) -> bool {
+        self.marks.last().is_some_and(|(last, _)| *last == id)
+    }
+
+    /// Take the last mark off when it is that of one of `ids`: its kinds.
+    pub(super) fn pop_of(&mut self, ids: &HashSet<NodeId>) -> Option<Vec<String>> {
+        let (id, kinds) = self.marks.pop_if(|(id, _)| ids.contains(id))?;
+        self.ids.remove(&id);
+        Some(kinds)
+    }
+
+    /// The last mark, when it is that of `from`, becomes that of `to`.
+    pub(super) fn move_last(&mut self, from: NodeId, to: NodeId) {
+        if let Some((id, _)) = self.marks.last_mut().filter(|(id, _)| *id == from) {
+            *id = to;
+            self.ids.remove(&from);
+            self.ids.insert(to);
+        }
+    }
+
+    /// Is `n`, or an object in it, marked?
+    pub(super) fn any_in(&mut self, n: &Node) -> bool {
+        if self.ids.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        UNREAD_LOOKUPS.with(|c| c.set(c.get() + 1));
+        if self.ids.contains(&n.id) {
+            return true;
+        }
+        let Some(children) = n.children() else { return false };
+        if let Some(known) = self.within.get(&n.id) {
+            return *known;
+        }
+        let found = children.iter().any(|c| self.any_in(c));
+        self.within.insert(n.id, found);
+        found
+    }
+
+    /// Objects were taken out of `n`, or of the containers in it: [`Self::any_in`] goes through them again.
+    pub(super) fn forget(&mut self, n: &Node) {
+        if !self.within.is_empty() {
+            n.walk(&mut |n| {
+                self.within.remove(&n.id);
+            });
+        }
+    }
+
+    /// The marks, in reading order.
+    pub(super) fn into_marks(self) -> Vec<(NodeId, Vec<String>)> {
+        self.marks
+    }
+}
+
+/// What was found out about the art that blends' records follow. What is in a container stays as it is
+/// once it is read, but for what a style takes out ([`Self::forget`]), so each is gone through once,
+/// however many records follow it and however deep it is in the steps of blends.
+#[derive(Debug, Default)]
+pub(super) struct BlendArt {
+    /// Whether a child of a container is a part of a blend's own art.
+    parts: HashMap<NodeId, bool>,
+    /// Whether a container holds the slot of type that the file's art holds.
+    typed: HashMap<NodeId, bool>,
+    /// The drawn steps of the blends that wait for their type, with the blends' own art.
+    pub(super) waits: HashMap<NodeId, NodeId>,
+    /// The containers with no waiting blend in them.
+    clear: HashSet<NodeId>,
+}
+
+impl BlendArt {
+    /// Is a child of `n` a key object or the spine of a blend (`roles`)?
+    pub(super) fn holds_parts<T>(&mut self, n: &Node, roles: &HashMap<NodeId, T>) -> bool {
+        let part = |k: &Arc<Node>| {
+            #[cfg(test)]
+            note_blend_look();
+            roles.contains_key(&k.id)
+        };
+        n.children().is_some_and(|c| *self.parts.entry(n.id).or_insert_with(|| c.iter().any(part)))
+    }
+
+    /// Is `n` the slot of type, or does it hold one? Not of type that a look draws.
+    pub(super) fn holds_type(&mut self, n: &Node) -> bool {
+        #[cfg(test)]
+        note_blend_look();
+        let name = n.name.as_deref();
+        if slot_of(name).is_some() {
+            return !super::is_look_slot(name);
+        }
+        let Some(children) = n.children() else { return false };
+        if let Some(known) = self.typed.get(&n.id) {
+            return *known;
+        }
+        let found = children.iter().any(|c| self.holds_type(c));
+        self.typed.insert(n.id, found);
+        found
+    }
+
+    /// Objects were taken out of `n`, or of the containers in it: they are gone through again for the
+    /// parts of blends and for type.
+    pub(super) fn forget(&mut self, n: &Node) {
+        if !self.parts.is_empty() || !self.typed.is_empty() {
+            n.walk(&mut |n| {
+                self.parts.remove(&n.id);
+                self.typed.remove(&n.id);
+            });
+        }
+    }
+
+    /// The blends in `n` that wait no longer do: their own art into `gone`, and the containers round
+    /// their steps into `holders`.
+    pub(super) fn take_waiting(&mut self, n: &Node, gone: &mut HashSet<NodeId>, holders: &mut HashSet<NodeId>) {
+        if self.waits.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        note_blend_look();
+        gone.extend(self.waits.remove(&n.id));
+        let Some(children) = n.children() else { return };
+        if !self.clear.insert(n.id) {
+            return;
+        }
+        let before = gone.len();
+        for c in children {
+            self.take_waiting(c, gone, holders);
+        }
+        if gone.len() > before {
+            holders.insert(n.id);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects this thread has looked at to find out what [`BlendArt`] keeps, and to find the
+    /// own art of a blend that a style's marker follows.
+    static BLEND_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`BLEND_LOOKS`] of this thread.
+#[cfg(test)]
+pub(crate) fn blend_looks() -> usize {
+    BLEND_LOOKS.get()
+}
+
+/// Adds one to [`BLEND_LOOKS`].
+#[cfg(test)]
+pub(super) fn note_blend_look() {
+    BLEND_LOOKS.set(BLEND_LOOKS.get() + 1);
 }
 
 /// An envelope whose dictionary was read, waiting for its drawn art and its plugin's `XP` (see
@@ -296,7 +594,16 @@ pub(super) struct PatternHead {
 pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
+    /// Its export type is Graphic ([`crate::symbol_guides`]).
+    pub(super) graphic: bool,
+    /// Its 9-slice guides are on: their grid, when the dictionary has a whole one.
+    pub(super) guides: Option<Option<crate::symbol_guides::Grid>>,
     pub(super) dynamic: bool,
+    /// The base symbol and the replacements that make it a variant, by their names in the file.
+    pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
+    /// The objects of its art that have an id for the instances' changes, with that id
+    /// ([`super::dynamic`]).
+    pub(super) parts: Vec<(NodeId, String)>,
     /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
     pub(super) pattern_space: bool,
     /// Art the reader left out (type it can't place, a placed file, non-native art, an image it
@@ -528,6 +835,10 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
+/// The note for an instance of a dynamic symbol with a change of its own that isn't read
+/// ([`super::dynamic`]).
+pub(crate) const INSTANCE_CHANGES_LEFT_OUT: &str = "changes to instances of dynamic symbols that VectorCraft can't read were left out";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.

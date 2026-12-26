@@ -1,37 +1,53 @@
+use std::cell::LazyCell;
+use std::collections::HashSet;
+
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
+pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
 use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot};
 use super::{
-    Affine, Arc, CharStyle, Color, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, Session, Value, bad,
-    refresh_bounds,
+    Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, Session, Value,
+    bad, default_black, default_white, refresh_bounds,
 };
 
 // ---------- generation ----------
 
-/// Series colours: black, then greys (graphs start in greyscale).
-pub(super) fn default_series_color(i: usize) -> Color {
-    const LEVELS: [f32; 8] = [0.0, 0.55, 0.8, 0.3, 0.68, 0.15, 0.9, 0.42];
-    let l = LEVELS[i % LEVELS.len()];
-    Color::rgb(l, l, l)
-}
-
-pub(super) fn default_series_paint(i: usize) -> Paint {
-    Paint::solid(default_series_color(i))
+pub(super) fn default_series_paint(i: usize, mode: ColorMode) -> Paint {
+    Paint::solid(default_series_color(i, mode))
 }
 
 /// Fill and stroke for one generated mark of series `i`. A stored fill is used only where the
 /// generator paints with the series colour (`series_fill`). A stored stroke replaces that part's
-/// own stroke, so a column's stroke stays a stroke and a line's markers do not repaint its line.
-pub(super) fn series_marks(g: &GraphSpec, i: usize, series_fill: bool, stroke: Paint, width: f64) -> (Paint, Paint, f64) {
+/// own stroke, so a column's stroke stays a stroke and a line's markers do not repaint its line. The
+/// series colour of a series without a stored fill is `mode`'s ([`default_series_color`]).
+pub(super) fn series_marks(g: &GraphSpec, i: usize, series_fill: bool, stroke: Paint, width: f64, mode: ColorMode) -> (Paint, Paint, f64) {
     let slot = g.series_paints.get(i);
-    let fill = if series_fill { slot.and_then(|p| p.fill.clone()).unwrap_or_else(|| default_series_paint(i)) } else { Paint::None };
+    let fill = if series_fill { slot.and_then(|p| p.fill.clone()).unwrap_or_else(|| default_series_paint(i, mode)) } else { Paint::None };
     let stroke = slot.and_then(|p| p.stroke.clone()).unwrap_or(stroke);
     let width = if slot.is_some_and(|p| p.stroke.is_some()) { slot.and_then(|p| p.stroke_width).unwrap_or(width) } else { width };
     (fill, stroke, width)
+}
+
+/// The caps, joins, miter limit and dashes series `i` keeps with its stroke, as its marks are drawn with them
+/// ([`vectorcraft_doc::SeriesPaint::stroke_style`]). `None` when it keeps no stroke or only the default ones.
+pub(super) fn series_stroke_style(g: &GraphSpec, i: usize) -> Option<&SeriesStrokeStyle> {
+    g.series_paints.get(i).filter(|p| p.stroke.is_some())?.stroke_style.as_ref()
+}
+
+/// Give the stroke of `n`, a path drawn for a series, the series' kept `style`. Other art, such as a graph design, keeps
+/// its own strokes.
+pub(super) fn style_series_path(style: &SeriesStrokeStyle, n: &mut Arc<Node>) {
+    if !matches!(n.kind, NodeKind::Path { .. }) || n.appearance.stroke().is_none() {
+        return;
+    }
+    if let Some(st) = Arc::make_mut(n).appearance.stroke_mut() {
+        style.apply(st);
+    }
 }
 
 /// The paths directly inside series `i`'s group (`items`) with the series' kept fill and stroke opacity and blend mode on
@@ -71,6 +87,22 @@ pub(super) fn with_series_opacity(g: &GraphSpec, i: usize, mut items: Vec<Arc<No
             if let Some(b) = slot.stroke_blend {
                 st.blend = b;
             }
+        }
+    }
+    items
+}
+
+/// The paths directly inside series `i`'s group (`items`) with the overprint the series keeps for its fill and stroke on
+/// their topmost fill and stroke. Other art, such as a graph design, keeps its own.
+pub(super) fn with_series_overprint(g: &GraphSpec, i: usize, mut items: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let Some(slot) = g.series_paints.get(i).filter(|slot| slot.fill_overprint || slot.stroke_overprint) else { return items };
+    for item in items.iter_mut().filter(|item| matches!(item.kind, NodeKind::Path { .. })) {
+        let ap = &mut Arc::make_mut(item).appearance;
+        if let Some(f) = ap.fill_mut() {
+            f.overprint = slot.fill_overprint;
+        }
+        if let Some(st) = ap.stroke_mut() {
+            st.overprint = slot.stroke_overprint;
         }
     }
     items
@@ -220,12 +252,21 @@ pub(crate) fn shown_paint(node: &Node, fill: bool) -> (Paint, f64) {
     }
 }
 
-/// Copy the paint of the topmost visible fill (`true`) or stroke (`false`), and a stroke's weight, of generated series
-/// art just edited (`edited`: each object with the kind of row, later entries replacing earlier ones) into that series'
-/// fill or stroke; art left without such a row keeps no paint. Gradients, patterns and swatch links are kept as
-/// [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands stores no stroke: its
-/// bands keep their own outline. Called inside the same document edit, so both undo together. Returns whether a series'
-/// captured fill or stroke changed.
+/// The caps, joins, miter limit and dashes of the topmost visible stroke of `node`, as a graph keeps them for a series:
+/// `None` for the default ones, for a stroke without paint and without such a stroke.
+pub(crate) fn shown_stroke_style(node: &Node) -> Option<SeriesStrokeStyle> {
+    match node.appearance.items.iter().rev().find(|it| !it.is_fill() && it.visible()) {
+        Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if !st.paint.is_none() => SeriesStrokeStyle::of(st),
+        _ => None,
+    }
+}
+
+/// Copy the paint of the topmost visible fill (`true`) or stroke (`false`), and a stroke's weight, caps, joins, miter
+/// limit and dashes, of generated series art just edited (`edited`: each object with the kind of row, later entries
+/// replacing earlier ones) into that series' fill or stroke; art left without such a row keeps no paint. Gradients,
+/// patterns and swatch links are kept as [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands
+/// stores no stroke: its bands keep their own outline. Called inside the same document edit, so both undo together.
+/// Returns whether a series' captured fill or stroke changed.
 pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
     if edited.is_empty() {
         return false;
@@ -259,7 +300,10 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         };
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
-        captures.push((r.graph, r.index, *fill, paint, width, paint_box(node, width)));
+        let style = if *fill { None } else { shown_stroke_style(node) };
+        let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
+        let overprint = row.is_some_and(vectorcraft_doc::AppearanceItem::overprint);
+        captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, overprint, width, style, from: paint_box(node, width) });
     }
     store_series_paints(doc, captures)
 }
@@ -425,17 +469,35 @@ pub(super) fn with_series_gradients(g: &GraphSpec, i: usize, mut items: Vec<Arc<
     items
 }
 
-/// A paint taken from a series mark: graph, series index, fill or stroke, paint, stroke weight and the mark's
-/// [`paint_box`].
-type Capture = (NodeId, usize, bool, Paint, Option<f64>, Option<Rect>);
+/// A paint taken from a mark of series `index` of a graph: its fill's (`fill`), or its stroke's with the stroke's weight
+/// and [`shown_stroke_style`].
+struct Capture {
+    graph: NodeId,
+    index: usize,
+    fill: bool,
+    paint: Paint,
+    /// Whether that fill or stroke overprints.
+    overprint: bool,
+    width: Option<f64>,
+    style: Option<SeriesStrokeStyle>,
+    /// The mark's [`paint_box`].
+    from: Option<Rect>,
+}
+
+/// Does `slot` keep a fill (`fill`) or stroke of None, set by a command, and not just the default of its graph type?
+fn keeps_none(slot: &vectorcraft_doc::SeriesPaint, fill: bool) -> bool {
+    let kept = if fill { &slot.fill } else { &slot.stroke };
+    kept.as_ref().is_some_and(Paint::is_none)
+}
 
 /// Store each capture in its series; a gradient is kept relative to the unit box ([`unit_box_paint`]). Returns whether a
 /// series' captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     let mut before = SeriesPaintsBefore::new();
-    for (graph, index, fill, paint, width, from) in captures {
+    for Capture { graph, index, fill, paint, overprint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
-        before.entry(graph).or_insert_with(|| spec.series_paints.clone());
+        let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
+        let was_none = was.get(index).is_some_and(|slot| keeps_none(slot, fill));
         // `index` is below the graph's series count (`series_members`).
         if spec.series_paints.len() <= index {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
@@ -444,15 +506,22 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
         // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is.
         let drawn = kept_on(slot, fill, from).is_some_and(|kept| same_paint_placed(&kept, &paint));
         let (paint, unit) = unit_box_paint(paint, from);
+        // A fill or stroke set to None takes its overprint with it, and the mark that gives the series its paint again
+        // brings its own overprint along, in place of one set in between on a mark that still showed paint.
+        let first_paint = was_none || keeps_none(slot, fill);
+        let kept_overprint = if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint };
+        *kept_overprint = !paint.is_none() && if first_paint { overprint } else { *kept_overprint };
         if fill {
             if !drawn {
                 (slot.fill, slot.fill_unit_box) = (Some(paint), unit);
             }
         } else {
+            // A stroke drawn on the marks replaces the empty one the series' line had.
+            slot.no_line &= paint.is_none();
             if !drawn {
                 (slot.stroke, slot.stroke_unit_box) = (Some(paint), unit);
             }
-            slot.stroke_width = width;
+            (slot.stroke_width, slot.stroke_style) = (width, style);
         }
     }
     settle_series_paints(doc, before)
@@ -463,6 +532,36 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
 /// without a row of that kind keeps neither. Called inside the same document edit, so both undo together. Returns
 /// whether a series' kept opacity or blend mode changed.
 pub(crate) fn capture_series_opacity(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
+    store_series_rows(doc, edited, |slot, fill, row| {
+        let opacity = row.map(vectorcraft_doc::AppearanceItem::opacity).filter(|o| *o < 1.0);
+        let blend = row.map(vectorcraft_doc::AppearanceItem::blend).filter(|b| *b != BlendMode::Normal);
+        if fill {
+            (slot.fill_opacity, slot.fill_blend) = (opacity, blend);
+        } else {
+            (slot.stroke_opacity, slot.stroke_blend) = (opacity, blend);
+        }
+    })
+}
+
+/// Copy the overprint of the topmost visible fill (`true`) or stroke (`false`) of generated series art just edited
+/// (`edited`: each object with the kind of row) into that series' fill or stroke overprint, as [`capture_series_opacity`]
+/// copies its opacity; art left without a row of that kind, or without paint in it, knocks out. Returns whether a series'
+/// kept overprint changed.
+pub(crate) fn capture_series_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
+    store_series_rows(doc, edited, |slot, fill, row| {
+        let on = row.is_some_and(|it| it.overprint() && !it.paint().is_none());
+        *(if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint }) = on;
+    })
+}
+
+/// For each of `edited` (an object with a kind of row, fill `true` or stroke `false`) that is a path directly in a graph
+/// series group, let `store` write the object's topmost visible row of that kind, or `None` without one, to what the
+/// series keeps. Later entries replace earlier ones. Returns whether what a series keeps changed.
+fn store_series_rows(
+    doc: &mut Document,
+    edited: &[(NodeId, bool)],
+    store: impl Fn(&mut vectorcraft_doc::SeriesPaint, bool, Option<&vectorcraft_doc::AppearanceItem>),
+) -> bool {
     if edited.is_empty() {
         return false;
     }
@@ -477,16 +576,16 @@ pub(crate) fn capture_series_opacity(doc: &mut Document, edited: &[(NodeId, bool
             let r = members.get(id).filter(|r| doc.parent_of(*id) == Some(r.group))?;
             let node = doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Path { .. }))?;
             let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
-            let opacity = row.map_or(1.0, vectorcraft_doc::AppearanceItem::opacity);
-            let blend = row.map_or(BlendMode::Normal, vectorcraft_doc::AppearanceItem::blend);
-            Some((r.graph, r.index, *fill, (opacity < 1.0).then_some(opacity), (blend != BlendMode::Normal).then_some(blend)))
+            Some((r.graph, r.index, *fill, row.cloned()))
         })
         .collect();
     let mut before = SeriesPaintsBefore::new();
-    for (graph, index, fill, kept, blend) in captures {
+    for (graph, index, fill, row) in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
-        // A fully opaque Normal row on a series the graph keeps nothing for leaves the graph as it is.
-        if kept.is_none() && blend.is_none() && spec.series_paints.len() <= index {
+        let mut slot = spec.series_paints.get(index).cloned().unwrap_or_default();
+        store(&mut slot, fill, row.as_ref());
+        // A row like the ones the graph draws, on a series the graph keeps nothing for, leaves the graph as it is.
+        if spec.series_paints.len() <= index && slot == vectorcraft_doc::SeriesPaint::default() {
             continue;
         }
         before.entry(graph).or_insert_with(|| spec.series_paints.clone());
@@ -494,11 +593,8 @@ pub(crate) fn capture_series_opacity(doc: &mut Document, edited: &[(NodeId, bool
         if spec.series_paints.len() <= index {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
         }
-        let Some(slot) = spec.series_paints.get_mut(index) else { continue };
-        if fill {
-            (slot.fill_opacity, slot.fill_blend) = (kept, blend);
-        } else {
-            (slot.stroke_opacity, slot.stroke_blend) = (kept, blend);
+        if let Some(kept) = spec.series_paints.get_mut(index) {
+            *kept = slot;
         }
     }
     settle_series_paints(doc, before)
@@ -694,6 +790,18 @@ pub(crate) fn graph_labels_among(doc: &Document, ids: &[NodeId]) -> std::collect
     ids.iter().copied().filter(|id| graph_label_of(doc, *id, &mut own).is_some()).collect()
 }
 
+/// The paragraph style the graph keeps for the kind of each generated label among `ids` (`None`: the Normal one),
+/// which the label itself may differ from until the graph is drawn again.
+pub(crate) fn kept_label_para_styles(doc: &Document, ids: impl Iterator<Item = NodeId>) -> HashMap<NodeId, Option<String>> {
+    let mut own = HashMap::new();
+    ids.filter_map(|id| {
+        let (graph, role) = graph_label_of(doc, id, &mut own)?;
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        Some((id, label_para(&spec.label_styles, role).style_name))
+    })
+    .collect()
+}
+
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
 /// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
 fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {
@@ -747,7 +855,8 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
 /// paragraph formats the graph keeps for them are dropped, with the mark that its legend labels' fill is their own, and
 /// each label takes its kind's default character style, unscaled (keeping its rotation), and default paragraph
 /// attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
-/// sets it. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
+/// sets it. The labels are RGB black and white until [`plain_label_colors`] gives them those of the document they go
+/// into. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
 /// as they are.
 pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     fn plain(l: &mut vectorcraft_doc::LabelStyles) {
@@ -778,7 +887,7 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
             let plain = vectorcraft_doc::LabelStyles::default();
             let justify = t.para_at(0).justify;
             let text = t.plain_text();
-            t.runs = vec![vectorcraft_doc::TextRun { text, style: label_style(&plain, role), inline: None }];
+            t.runs = vec![vectorcraft_doc::TextRun { text, style: label_style(&plain, role, ColorMode::Rgb), inline: None }];
             let mut para = label_para(&plain, role);
             para.justify = justify;
             t.set_all_paras(para);
@@ -803,14 +912,41 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     for c in n.children_mut().into_iter().flatten() {
         visit(Arc::make_mut(c), &p);
     }
-    set_legend_fills(n, &on_dark);
+    set_legend_fills(n, &on_dark, ColorMode::Rgb, |_, _| true);
 }
 
-/// Give each legend label of graph `n` in `on_dark` white characters (`true`) or black ones.
-fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>) {
+/// Give the labels of each graph in `n` that [`plain_labels`] set the black and white of color mode `mode`, once a paste
+/// has converted the colors of `n`: a label that is still dark takes the black and a light one the white.
+pub(crate) fn plain_label_colors(n: &mut Node, mode: ColorMode) {
+    fn visit(n: &mut Node, labels: &HashSet<NodeId>, mode: ColorMode) {
+        if let NodeKind::Text(t) = &mut n.kind
+            && labels.contains(&n.id)
+        {
+            for r in &mut t.runs {
+                r.style.fill = Paint::solid(if is_dark(&r.style.fill) { default_black(mode) } else { default_white(mode) });
+            }
+            return;
+        }
+        let own: Option<HashSet<NodeId>> = n.extras().graph.as_deref().map(|g| own_labels(n, g).into_iter().map(|(id, _)| id).collect());
+        for c in n.children_mut().into_iter().flatten() {
+            visit(Arc::make_mut(c), own.as_ref().unwrap_or(labels), mode);
+        }
+    }
+    let mut graphs = false;
+    n.walk(&mut |m| graphs |= m.extras().graph.is_some());
+    if graphs {
+        visit(n, &HashSet::new(), mode);
+    }
+}
+
+/// Give each legend label of graph `n` in `on_dark` characters in color mode `mode`'s white (`true`) or black. White ones
+/// knock out, and black ones overprint when the graph keeps that for its legend labels, as a redraw draws them. Only the
+/// characters whose fill, given with whether their label is on a dark wedge, `takes` accepts change.
+fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMode, takes: impl Fn(&Paint, bool) -> bool) {
     if on_dark.is_empty() {
         return;
     }
+    let overprint = n.extras().graph.as_deref().is_some_and(|g| label_style(&g.label_styles, Role::Legend, mode).overprint_fill);
     // The legend labels are in the graph's Legend group.
     for c in n.children_mut().into_iter().flatten() {
         if !c.children().into_iter().flatten().any(|t| on_dark.contains_key(&t.id)) {
@@ -818,20 +954,23 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>) {
         }
         for t in Arc::make_mut(c).children_mut().into_iter().flatten() {
             let Some(dark) = on_dark.get(&t.id) else { continue };
-            let fill = Paint::solid(if *dark { Color::WHITE } else { Color::BLACK });
-            if matches!(&t.kind, NodeKind::Text(text) if text.runs.iter().all(|r| r.style.fill == fill)) {
+            let fill = Paint::solid(if *dark { default_white(mode) } else { default_black(mode) });
+            let changes = |now: &Paint| *now != fill && takes(now, *dark);
+            if !matches!(&t.kind, NodeKind::Text(text) if text.runs.iter().any(|r| changes(&r.style.fill))) {
                 continue;
             }
             if let NodeKind::Text(text) = &mut Arc::make_mut(t).kind {
-                text.runs.iter_mut().for_each(|r| r.style.fill = fill.clone());
+                for r in text.runs.iter_mut().filter(|r| changes(&r.style.fill)) {
+                    (r.style.fill, r.style.overprint_fill) = (fill.clone(), overprint && !dark);
+                }
             }
         }
     }
 }
 
 /// Whether each wedge shows a dark fill, for each pie in `n` (`n` itself or one inside it, opacity-mask art included)
-/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before a
-/// paste links the pie's colors to the document's swatches, for [`follow_wedge_shades`].
+/// with Legends in Wedges whose legend labels' fill is not their own, so a redraw sets it by its wedge. Read before the
+/// colors linked to a swatch change (a paste, a swatch edit), for [`follow_wedge_shades`].
 pub(crate) fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
     let mut out = HashMap::new();
     walk_with_masks(n, &mut |m| {
@@ -848,10 +987,21 @@ pub(crate) fn wedge_shades(n: &Node) -> HashMap<NodeId, Vec<bool>> {
 }
 
 /// Give the legend labels of each pie in `n` that [`wedge_shades`] read as `was` the contrast a redraw sets, where a
-/// wedge now shows a fill of the other darkness: white on a dark wedge, black on a light one. Pies whose wedges all kept
-/// their darkness keep their labels as they are.
-pub(crate) fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>) {
+/// wedge now shows a fill of the other darkness: white on a dark wedge, black on a light one, in color mode `mode`. Pies
+/// whose wedges all kept their darkness keep their labels as they are.
+pub(crate) fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode: ColorMode) {
+    let changed = reshaded_pies(n, was);
+    if !changed.is_empty() {
+        restore_contrast(n, &changed, mode);
+    }
+}
+
+/// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
+fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
     let mut changed = vec![];
+    if was.is_empty() {
+        return changed;
+    }
     walk_with_masks(n, &mut |m| {
         if let Some(before) = was.get(&m.id)
             && pie_wedges(m).iter().map(|w| w.dark).ne(before.iter().copied())
@@ -859,20 +1009,38 @@ pub(crate) fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>
             changed.push(m.id);
         }
     });
-    if !changed.is_empty() {
-        restore_contrast(n, &changed);
+    changed
+}
+
+/// Run `recolor`, which changes paints in the art of `d` and adds, removes or moves no object, then give the legend
+/// labels of each pie in that art ([`Document::art_roots`]) the contrast of its wedges ([`follow_wedge_shades`]). Only
+/// trees holding a pie whose labels change are copied. Returns what `recolor` does, the number of paints it changed.
+pub(crate) fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Document) -> usize) -> usize {
+    let was: Vec<HashMap<NodeId, Vec<bool>>> = d.art_roots().map(|n| wedge_shades(n)).collect();
+    let recolored = recolor(d);
+    if recolored > 0 && was.iter().any(|w| !w.is_empty()) {
+        let mode = d.color_mode;
+        for (n, was) in d.art_roots_mut().zip(&was) {
+            let changed = reshaded_pies(n, was);
+            if !changed.is_empty() {
+                restore_contrast(Arc::make_mut(n), &changed, mode);
+            }
+        }
     }
+    recolored
 }
 
 /// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
-/// sets them on their wedges.
-fn restore_contrast(n: &mut Node, ids: &[NodeId]) {
+/// in a document of color mode `mode` sets them on their wedges. Only black characters on a dark wedge and white ones on
+/// a light wedge change ([`black_or_white`]); characters in another color keep it.
+fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
     if ids.contains(&n.id) {
         let on_dark = match n.extras().graph.as_deref() {
             Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
             None => HashMap::new(),
         };
-        set_legend_fills(n, &on_dark);
+        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+        set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
     }
     let holds = |c: &Node| {
         let mut found = false;
@@ -882,13 +1050,44 @@ fn restore_contrast(n: &mut Node, ids: &[NodeId]) {
     if n.extras().mask.as_ref().is_some_and(|m| holds(&m.art))
         && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
-        restore_contrast(Arc::make_mut(&mut m.art), ids);
+        restore_contrast(Arc::make_mut(&mut m.art), ids, mode);
     }
     for c in n.children_mut().into_iter().flatten() {
         if holds(c) {
-            restore_contrast(Arc::make_mut(c), ids);
+            restore_contrast(Arc::make_mut(c), ids, mode);
         }
     }
+}
+
+/// Whether `fill` is a solid color, linked to a swatch or not, of the black or white a graph draws its legend labels in:
+/// the default black or white of either color mode, however it shows; a near neutral (channels within 0.04 of each
+/// other) that shows with every channel at most 0.2 or at least 0.9, since a color conversion can turn a label's black
+/// into a dark gray with a slight cast; or a color that shows as one of `converted` ([`converted_black_and_white`]) to
+/// within 0.01 in each channel. A dark red or a pale pink is none of these. The limits are VectorCraft's own values.
+fn black_or_white(fill: &Paint, converted: &LazyCell<Vec<[f32; 3]>>) -> bool {
+    fill.color().is_some_and(|c| {
+        if [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| c == default_black(mode) || c == default_white(mode)) {
+            return true;
+        }
+        let shown = c.to_rgb();
+        let [r, g, b] = shown;
+        let (low, high) = (r.min(g).min(b), r.max(g).max(b));
+        (high - low <= 0.04 && (high <= 0.2 || low >= 0.9)) || converted.iter().any(|like| like.iter().zip(shown).all(|(x, y)| (x - y).abs() <= 0.01))
+    })
+}
+
+/// The default black and white of each color mode converted to the other one with every rendering intent through the
+/// active color settings, as they show. Absolute colorimetric conversion gives white the tint of the paper.
+fn converted_black_and_white() -> Vec<[f32; 3]> {
+    use vectorcraft_color::cms::{self, Intent, Model};
+    let settings = cms::active();
+    let mut shown = vec![];
+    for (from, to) in [(ColorMode::Rgb, Model::Cmyk), (ColorMode::Cmyk, Model::Rgb)] {
+        for color in [default_black(from), default_white(from)] {
+            shown.extend(Intent::ALL.map(|intent| settings.convert(&color, to, intent).to_rgb()));
+        }
+    }
+    shown
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
@@ -1293,8 +1492,9 @@ pub(crate) fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], cha
 /// the kept style or that mark changed. With `unless_default`, a kind that keeps no style and that `change` leaves at
 /// the default style keeps none, unless `change` sets the legend fill.
 fn store_label_style(doc: &mut Document, graph: NodeId, role: Role, change: &dyn Fn(&mut CharStyle), unless_default: bool) -> bool {
+    let mode = doc.color_mode;
     let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { return false };
-    let was = label_style(&spec.label_styles, role);
+    let was = label_style(&spec.label_styles, role, mode);
     let mut style = was.clone();
     // The kept fill can already be the one `change` sets (black, the default): `change` sets the fill when it gives one
     // of two different fills something else.
@@ -1347,9 +1547,10 @@ pub(crate) fn capture_label_paragraphs(
     Ok(changed)
 }
 
-/// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity and blend mode of
-/// its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A placed
-/// gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and Normal.
+/// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity, blend mode and
+/// overprint of its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A
+/// placed gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and
+/// Normal.
 pub(crate) fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
     use vectorcraft_doc::AppearanceItem;
     let items = &n.appearance.items;
@@ -1361,10 +1562,12 @@ pub(crate) fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
     let (fill, stroke) = (top(true), top(false));
     if let Some(f) = fill.and_then(|i| items.get(i)) {
         (rows.fill, rows.fill_opacity, rows.fill_blend) = (Some(unplaced(f.paint())), opacity(f.opacity()), blend(f.blend()));
+        rows.fill_overprint = f.overprint();
     }
     if let Some(AppearanceItem::Stroke(st)) = stroke.and_then(|i| items.get(i)) {
         (rows.stroke, rows.stroke_width, rows.stroke_opacity, rows.stroke_blend) =
             (Some(unplaced(&st.paint)), Some(st.width), opacity(st.opacity), blend(st.blend));
+        rows.stroke_overprint = st.overprint;
     }
     let contents = n.appearance.contents_at();
     let below = [fill, stroke].into_iter().flatten().filter(|i| *i < contents).fold(0u8, |k, _| k + 1);
@@ -1487,10 +1690,12 @@ fn keep_rows(kept: vectorcraft_doc::LabelRows, shown: vectorcraft_doc::LabelRows
             }
             if !fill {
                 (r.fill, r.fill_opacity, r.fill_blend, r.fill_unit_box) = (k.fill, k.fill_opacity, k.fill_blend, k.fill_unit_box);
+                r.fill_overprint = k.fill_overprint;
             }
             if !stroke {
                 (r.stroke, r.stroke_width, r.stroke_opacity, r.stroke_blend, r.stroke_unit_box) =
                     (k.stroke, k.stroke_width, k.stroke_opacity, k.stroke_blend, k.stroke_unit_box);
+                r.stroke_overprint = k.stroke_overprint;
             }
             rows
         }
@@ -1498,11 +1703,21 @@ fn keep_rows(kept: vectorcraft_doc::LabelRows, shown: vectorcraft_doc::LabelRows
 }
 
 /// What lines of kind `line` keep (`slot`) after line `n` shows its rows ([`label_rows`]), of which `keep` says what is
-/// taken from the line: `None` when that is how the graph draws them with no kept rows.
-fn line_rows_after(slot: Option<&vectorcraft_doc::LabelRows>, line: Line, n: &Node, keep: Keep) -> Option<vectorcraft_doc::LabelRows> {
+/// taken from the line: `None` when that is how the graph draws them with no kept rows in a document of color mode
+/// `mode`.
+fn line_rows_after(
+    slot: Option<&vectorcraft_doc::LabelRows>,
+    line: Line,
+    n: &Node,
+    keep: Keep,
+    mode: ColorMode,
+) -> Option<vectorcraft_doc::LabelRows> {
     let shown = label_rows(n).unwrap_or_default();
-    let rows = keep_rows(slot.cloned().unwrap_or_else(|| line.default_rows()), shown, keep);
-    (rows != line.default_rows()).then_some(rows)
+    let mut rows = keep_rows(slot.cloned().unwrap_or_else(|| line.default_rows(mode)), shown, keep);
+    if keep != Keep::Object {
+        drop_unpainted_overprint(&mut rows.paint);
+    }
+    (!line.shows_default(&rows)).then_some(rows)
 }
 
 /// Keep the object rows ([`label_rows`]) of the graph lines among `ids` for every line of their kind (axis lines and tick
@@ -1513,7 +1728,7 @@ fn store_line_rows(doc: &mut Document, ids: &[NodeId], keep: Keep) -> bool {
     for (id, graph, line) in lines_of(doc, ids) {
         let Some(spec) = doc.node(graph).and_then(|n| n.extras().graph.as_deref()) else { continue };
         let Some(n) = doc.node(id) else { continue };
-        let kept = line_rows_after(kept_line_rows(&spec.label_styles, line), line, n, keep);
+        let kept = line_rows_after(kept_line_rows(&spec.label_styles, line), line, n, keep, doc.color_mode);
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let slot = line_slot(&mut spec.label_styles, line);
         changed |= *slot != kept;
@@ -1543,6 +1758,7 @@ pub(crate) fn capture_line_fill_stroke_rows(doc: &mut Document, ids: &[NodeId]) 
 /// whether kept rows changed.
 pub(crate) fn capture_line_changes(before: &Document, doc: &mut Document, ids: &[NodeId]) -> bool {
     let mut changed = false;
+    let mode = doc.color_mode;
     for (id, graph, line) in lines_of(doc, ids) {
         let old = before.node(id).and_then(label_rows).unwrap_or_default();
         let new = doc.node(id).and_then(label_rows).unwrap_or_default();
@@ -1551,13 +1767,13 @@ pub(crate) fn capture_line_changes(before: &Document, doc: &mut Document, ids: &
         }
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let slot = line_slot(&mut spec.label_styles, line);
-        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows());
+        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows(mode));
         let was_unpainted = stroke_unpainted(&rows);
         merge_row_edits(&mut rows, &old, &new);
         if old.paint.stroke != new.paint.stroke {
             keep_painted_stroke_weight(&mut rows, was_unpainted, &new.paint);
         }
-        let kept = (rows != line.default_rows()).then_some(rows);
+        let kept = (!line.shows_default(&rows)).then_some(rows);
         changed |= *slot != kept;
         *slot = kept;
     }
@@ -1585,11 +1801,13 @@ pub(crate) struct RowWrites {
     pub opacity: bool,
     /// The row's blend mode.
     pub blend: bool,
+    /// Whether the row overprints.
+    pub overprint: bool,
 }
 
 impl RowWrites {
     /// No attribute.
-    pub const NONE: RowWrites = RowWrites { paint: false, weight: false, opacity: false, blend: false };
+    pub const NONE: RowWrites = RowWrites { paint: false, weight: false, opacity: false, blend: false, overprint: false };
 }
 
 /// [`capture_line_paint_writes`] for the attributes `fill` says of a written fill row and `stroke` says of a written
@@ -1598,6 +1816,7 @@ impl RowWrites {
 pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, usize)], fill: RowWrites, stroke: RowWrites) -> bool {
     let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
     let mut changed = false;
+    let mode = doc.color_mode;
     for (id, graph, line) in lines_of(doc, &ids) {
         let Some(n) = doc.node(id) else { continue };
         let items = &n.appearance.items;
@@ -1610,10 +1829,13 @@ pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, us
         let shown = label_rows(n).unwrap_or_default().paint;
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let slot = line_slot(&mut spec.label_styles, line);
-        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows());
+        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows(mode));
         let was_unpainted = stroke_unpainted(&rows);
         let k = &mut rows.paint;
         if on_fill.paint {
+            if first_paint(&k.fill, &shown.fill) {
+                k.fill_overprint = shown.fill_overprint;
+            }
             k.fill = shown.fill.clone();
         }
         if on_fill.opacity {
@@ -1622,7 +1844,13 @@ pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, us
         if on_fill.blend {
             k.fill_blend = shown.fill_blend;
         }
+        if on_fill.overprint {
+            k.fill_overprint = shown.fill_overprint;
+        }
         if on_stroke.paint {
+            if first_paint(&k.stroke, &shown.stroke) {
+                k.stroke_overprint = shown.stroke_overprint;
+            }
             k.stroke = shown.stroke.clone();
         }
         if on_stroke.weight {
@@ -1634,10 +1862,14 @@ pub(crate) fn capture_line_row_writes(doc: &mut Document, written: &[(NodeId, us
         if on_stroke.blend {
             k.stroke_blend = shown.stroke_blend;
         }
+        if on_stroke.overprint {
+            k.stroke_overprint = shown.stroke_overprint;
+        }
+        drop_unpainted_overprint(k);
         if on_stroke.paint {
             keep_painted_stroke_weight(&mut rows, was_unpainted, &shown);
         }
-        let kept = (rows != line.default_rows()).then_some(rows);
+        let kept = (!line.shows_default(&rows)).then_some(rows);
         changed |= *slot != kept;
         *slot = kept;
     }
@@ -1675,6 +1907,12 @@ fn merge_row_edits(rows: &mut vectorcraft_doc::LabelRows, old: &vectorcraft_doc:
         }
     }
     let (k, o, n) = (&mut rows.paint, &old.paint, &new.paint);
+    if o.fill != n.fill && first_paint(&k.fill, &n.fill) {
+        k.fill_overprint = n.fill_overprint;
+    }
+    if o.stroke != n.stroke && first_paint(&k.stroke, &n.stroke) {
+        k.stroke_overprint = n.stroke_overprint;
+    }
     take(&mut k.fill, &o.fill, &n.fill);
     take(&mut k.stroke, &o.stroke, &n.stroke);
     take(&mut k.stroke_width, &o.stroke_width, &n.stroke_width);
@@ -1682,10 +1920,25 @@ fn merge_row_edits(rows: &mut vectorcraft_doc::LabelRows, old: &vectorcraft_doc:
     take(&mut k.stroke_opacity, &o.stroke_opacity, &n.stroke_opacity);
     take(&mut k.fill_blend, &o.fill_blend, &n.fill_blend);
     take(&mut k.stroke_blend, &o.stroke_blend, &n.stroke_blend);
+    take(&mut k.fill_overprint, &o.fill_overprint, &n.fill_overprint);
+    take(&mut k.stroke_overprint, &o.stroke_overprint, &n.stroke_overprint);
     take(&mut k.opacity, &o.opacity, &n.opacity);
     take(&mut k.blend, &o.blend, &n.blend);
+    drop_unpainted_overprint(k);
     take(&mut rows.below, &old.below, &new.below);
     take(&mut rows.stroke_under, &old.stroke_under, &new.stroke_under);
+}
+
+/// Does `new` give paint to a kept fill or stroke row (`kept`) without any? The overprint of a row without paint is not
+/// kept ([`drop_unpainted_overprint`]), so the first paint brings the row's overprint along.
+fn first_paint(kept: &Option<Paint>, new: &Option<Paint>) -> bool {
+    kept.as_ref().is_none_or(Paint::is_none) && new.as_ref().is_some_and(|p| !p.is_none())
+}
+
+/// Keep no overprint for a kept graph label or line row that has no paint: no edit of the overprint would reach it.
+fn drop_unpainted_overprint(kept: &mut vectorcraft_doc::SeriesPaint) {
+    kept.fill_overprint &= kept.fill.as_ref().is_some_and(|p| !p.is_none());
+    kept.stroke_overprint &= kept.stroke.as_ref().is_some_and(|p| !p.is_none());
 }
 
 /// Would [`store_line_rows`] with [`Keep::Object`] change what a graph keeps for the lines among `ids`? Reads the
@@ -1698,7 +1951,7 @@ fn line_object_opacity_differs(doc: &Document, ids: &[NodeId]) -> bool {
             Some(i) => kept.swap_remove(i).2,
             None => kept_line_rows(&spec.label_styles, line).cloned(),
         };
-        kept.push((graph, line, line_rows_after(slot.as_ref(), line, n, Keep::Object)));
+        kept.push((graph, line, line_rows_after(slot.as_ref(), line, n, Keep::Object, doc.color_mode)));
     }
     kept.into_iter().any(|(graph, line, rows)| {
         doc.node(graph).and_then(|n| n.extras().graph.as_deref()).is_some_and(|spec| kept_line_rows(&spec.label_styles, line) != rows.as_ref())
@@ -1732,6 +1985,232 @@ pub(crate) fn capture_label_kind_rows(doc: &mut Document, ids: &[NodeId], (fill,
 /// [`capture_label_kind_rows`] for the graph lines among `ids` alone.
 pub(crate) fn capture_line_kind_rows(doc: &mut Document, ids: &[NodeId], (fill, stroke): (bool, bool), object: bool) -> bool {
     store_line_rows(doc, ids, Keep::Kinds { fill, stroke, object })
+}
+
+/// Copy the overprint of the topmost visible fill (`true`) or stroke (`false`) row of each graph label in `edited` into the
+/// row of that kind that its kind of label keeps. The paint, weight, opacity and place of the kept row stay, also where the
+/// label shows others until the graph is drawn again, and a kind that keeps no such row still keeps none. Later entries
+/// replace earlier ones. Returns whether what a graph keeps changed.
+pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
+    let mut own = HashMap::new();
+    let captures: Vec<(NodeId, Role, bool, bool)> = edited
+        .iter()
+        .filter_map(|(id, fill)| {
+            let (graph, role) = graph_label_of(doc, *id, &mut own)?;
+            let row = doc.node(*id)?.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible())?;
+            Some((graph, role, *fill, row.overprint()))
+        })
+        .collect();
+    let mut changed = false;
+    for (graph, role, fill, on) in captures {
+        let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        let slot = match role {
+            Role::Value => &mut spec.label_styles.values_rows,
+            Role::Category => &mut spec.label_styles.categories_rows,
+            Role::Legend => &mut spec.label_styles.legend_rows,
+        };
+        let Some(kept) = slot.as_mut().map(|rows| &mut rows.paint) else { continue };
+        let (row, flag) = if fill { (&kept.fill, &mut kept.fill_overprint) } else { (&kept.stroke, &mut kept.stroke_overprint) };
+        // The overprint of a row without paint is not kept ([`drop_unpainted_overprint`]).
+        let on = on && row.as_ref().is_some_and(|p| !p.is_none());
+        if *flag != on {
+            *flag = on;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
+/// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
+/// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
+/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
+/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
+/// counts only when it is what the color settings of `doc` make of RGB black.
+fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
+    if crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) {
+        return true;
+    }
+    let default = match kept {
+        Paint::Solid { color, swatch: None, .. } => rgb_default(color),
+        _ => None,
+    };
+    let Some(default) = default else { return is_converted(kept, shown) };
+    if let Paint::Solid { color: ink @ Color::Cmyk { .. }, swatch: None, .. } = shown
+        && default == Color::BLACK
+    {
+        use vectorcraft_color::cms::{Intent, Model};
+        let cms = crate::cmd::colormgmt::doc_cms(doc);
+        return Intent::ALL.into_iter().any(|intent| near_cmyk(&cms.convert(&default, Model::Cmyk, intent), ink));
+    }
+    // The gray that the ink shows as can be lighter than the gray of the RGB default.
+    if let (Paint::Solid { color: kept, .. }, Paint::Solid { color: Color::Gray { k }, swatch: None, .. }) = (kept, shown)
+        && is_gray_of(kept, *k)
+    {
+        return true;
+    }
+    let default = Paint::solid(default);
+    default == *shown || is_converted(&default, shown)
+}
+
+/// Is `k` the ink that Convert to Grayscale gives `color`?
+fn is_gray_of(color: &Color, k: f32) -> bool {
+    matches!(color.in_model(vectorcraft_color::cms::Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005)
+}
+
+/// The RGB black or gray that a graph draws by default in place of `ink`, one of its default black inks.
+fn rgb_default(ink: &Color) -> Option<Color> {
+    let ring = [ColorMode::Cmyk, ColorMode::Rgb].map(|mode| Line::Ring.default_color(mode));
+    let series = (0..SERIES_GRAYS.len()).map(|i| [ColorMode::Cmyk, ColorMode::Rgb].map(|mode| default_series_color(i, mode)));
+    series.chain([ring]).find(|[cmyk, _]| cmyk == ink).map(|[_, rgb]| rgb)
+}
+
+/// Are `a` and `b` CMYK colors whose inks differ by less than 2% each?
+fn near_cmyk(a: &Color, b: &Color) -> bool {
+    match (a, b) {
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => {
+            [(c, c2), (m, m2), (y, y2), (k, k2)].into_iter().all(|(a, b)| (a - b).abs() < 0.02)
+        }
+        _ => false,
+    }
+}
+
+/// Is `shown` the RGB color `kept` converted to CMYK, through the CMYK profile or on the black plate only, or to grayscale?
+fn is_converted(kept: &Paint, shown: &Paint) -> bool {
+    use vectorcraft_color::cms::{self, Model};
+    // The black ink of a black converted by a color profile is below 100%.
+    const MIN_K: f32 = 0.85;
+    let (Paint::Solid { color: kept @ Color::Rgb { .. }, swatch: None, .. }, Paint::Solid { color: shown, swatch: None, .. }) = (kept, shown) else {
+        return false;
+    };
+    if let Color::Gray { k } = shown {
+        return is_gray_of(kept, *k);
+    }
+    if *kept == Color::BLACK && vectorcraft_doc::overprint::is_black_ink(shown, MIN_K, true) {
+        return true;
+    }
+    let near = |a: &Color| near_cmyk(a, shown);
+    let profiles = cms::active();
+    let intent = profiles.settings().intent;
+    near(&profiles.convert(kept, Model::Cmyk, intent)) || near(&profiles.convert(&profiles.convert(kept, Model::Gray, intent), Model::Cmyk, intent))
+}
+
+/// The `rows` (a mark directly in a graph series group with a kind of row, fill `true` or stroke `false`) whose topmost
+/// visible row of that kind has the paint the series keeps, or whose series keeps none and draws its default one. A mark
+/// that shows another paint, left from before another mark set the kept one, takes the kept paint when the graph is drawn
+/// again. The black outline of a Filled Lines band counts only in a series whose own line is black: the series keeps one
+/// stroke overprint for its outlines and for the line it draws without bands.
+pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, bool)>) -> Vec<(NodeId, bool)> {
+    if rows.is_empty() {
+        return rows;
+    }
+    let members = series_members(doc);
+    // Each series is checked once: the check reads the graph's whole grid.
+    let mut bands: HashMap<(NodeId, usize), bool> = HashMap::new();
+    rows.retain(|(id, fill)| {
+        let Some((r, n)) = members.get(id).zip(doc.node(*id)) else { return false };
+        let Some(g) = doc.node(r.graph).and_then(|g| g.extras().graph.as_deref()) else { return false };
+        let kept = g.series_paints.get(r.index).and_then(|slot| if *fill { slot.fill.clone() } else { slot.stroke.clone() });
+        let banded = !*fill && *bands.entry((r.graph, r.index)).or_insert_with(|| series_draws_bands(g, r.index));
+        // An outline that knocks out takes the kept overprint off, whatever color the line has.
+        if banded && n.appearance.items.iter().rev().find(|it| !it.is_fill() && it.visible()).is_some_and(|it| !it.overprint()) {
+            return true;
+        }
+        let kept = if banded { kept.or_else(|| Some(default_series_paint(r.index, doc.color_mode))) } else { kept };
+        kept.is_none_or(|kept| is_kept_paint(doc, &kept, &shown_paint(n, *fill).0))
+    });
+    rows
+}
+
+/// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the
+/// stroke.
+#[derive(Default)]
+struct StalePaints {
+    /// The paint of the topmost visible object row of that kind.
+    rows: [bool; 2],
+    /// The paint of each run of the characters. The white that a graph gives a legend label itself ([`picks_legend_fill`])
+    /// counts as another fill.
+    runs: Vec<[bool; 2]>,
+}
+
+/// Which paints of graph label or graph line `id` its kind does not keep; a kind that keeps none is drawn with its default
+/// ones. `None`: neither a graph label nor a graph line. `own` holds the labels of the graphs looked at so far.
+fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<StalePaints> {
+    let n = doc.node(id)?;
+    let spec = |graph: NodeId| doc.node(graph).and_then(|g| g.extras().graph.as_deref());
+    let stale_rows = |kept: vectorcraft_doc::LabelRows| {
+        let shown = label_rows(n).unwrap_or_default().paint;
+        [(kept.paint.fill, shown.fill), (kept.paint.stroke, shown.stroke)]
+            .map(|(kept, shown)| !is_kept_paint(doc, kept.as_ref().unwrap_or(&Paint::None), shown.as_ref().unwrap_or(&Paint::None)))
+    };
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let kept = kept_line_rows(&spec(graph)?.label_styles, line).cloned().unwrap_or_else(|| line.default_rows(doc.color_mode));
+        return Some(StalePaints { rows: stale_rows(kept), ..Default::default() });
+    }
+    let (graph, role) = graph_label_of(doc, id, own)?;
+    let g = spec(graph)?;
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let l = &g.label_styles;
+    let rows = match role {
+        Role::Value => &l.values_rows,
+        Role::Category => &l.categories_rows,
+        Role::Legend => &l.legend_rows,
+    };
+    let style = label_style(l, role, doc.color_mode);
+    // White in any color mode: Document Color Mode converts the white the graph gave them.
+    let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
+    let whitens = role == Role::Legend && picks_legend_fill(g);
+    let stale_run =
+        |st: &CharStyle| [!is_kept_paint(doc, &style.fill, &st.fill) || (whitens && white(&st.fill)), !is_kept_paint(doc, &style.stroke, &st.stroke)];
+    let runs = t.runs.iter().map(|r| stale_run(&r.style)).collect();
+    Some(StalePaints { rows: stale_rows(rows.clone().unwrap_or_default()), runs })
+}
+
+/// Keep for every graph label and graph line of their kind the overprint that an edit changed on those among `ids`
+/// (`before`: the document before the edit, which set overprint only). Each fill and stroke, on the characters and on the
+/// object rows, counts only when it shows the paint its kind keeps: another one, left from before the kind took its paint,
+/// would give its overprint to a paint the edit did not look at. On a graph that colors its legend labels itself
+/// ([`picks_legend_fill`]), the fill of the ones it paints white does not count either: those never overprint.
+pub(crate) fn capture_label_overprint_changes(mut before: Document, doc: &mut Document, ids: &[NodeId]) {
+    let mut own = HashMap::new();
+    // The fill of a pie's legend labels is kept only when those of one call have one fill, so each form of the kept fill
+    // (converted or not) goes by itself, and so do the lines and the labels with another fill (`None`).
+    let mut calls: Vec<(Option<Paint>, Vec<NodeId>)> = vec![(None, vec![])];
+    for id in ids {
+        let Some(stale) = stale_paints(doc, *id, &mut own) else { continue };
+        let fill = match doc.node(*id).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) if !stale.runs.iter().any(|[fill, _]| *fill) => t.runs.first().map(|r| r.style.fill.clone()),
+            _ => None,
+        };
+        match calls.iter_mut().find(|(with, _)| *with == fill) {
+            Some((_, labels)) => labels.push(*id),
+            None => calls.push((fill, vec![*id])),
+        }
+        // An overprint that `before` has as well is one the edit left alone.
+        let (true, Some(now)) = (stale.rows.contains(&true) || stale.runs.as_flattened().contains(&true), doc.node(*id)) else { continue };
+        let Some(was) = before.node_mut(*id) else { continue };
+        for (fill, _) in [true, false].into_iter().zip(stale.rows).filter(|(_, stale)| *stale) {
+            let top = |n: &Node| n.appearance.items.iter().rposition(|it| it.is_fill() == fill && it.visible());
+            if let (Some(row), Some(at)) = (top(now).and_then(|i| now.appearance.items.get(i)), top(was))
+                && let Some(kept) = was.appearance.items.get_mut(at)
+            {
+                *kept.overprint_mut() = row.overprint();
+            }
+        }
+        let (NodeKind::Text(now), NodeKind::Text(was)) = (&now.kind, &mut was.kind) else { continue };
+        for ((was, now), [fill, stroke]) in was.runs.iter_mut().zip(&now.runs).zip(&stale.runs) {
+            if *fill {
+                was.style.overprint_fill = now.style.overprint_fill;
+            }
+            if *stroke {
+                was.style.overprint_stroke = now.style.overprint_stroke;
+            }
+        }
+    }
+    for (_, labels) in &calls {
+        capture_label_changes(&before, doc, labels, false, None);
+    }
+    capture_label_overprint(doc, &crate::cmd::appearance::top_overprint_changed(&before, doc, ids));
 }
 
 /// Would [`capture_label_object_opacity`] change what a graph keeps for labels `ids`? Reads the document without copying
@@ -1772,10 +2251,10 @@ fn kept_label_rows(
     rows: Option<vectorcraft_doc::LabelRows>,
     keep: Keep,
 ) -> Option<vectorcraft_doc::LabelRows> {
-    if keep == Keep::All {
-        return rows;
+    let mut kept = keep_rows(slot.clone().unwrap_or_default(), rows.unwrap_or_default(), keep);
+    if keep != Keep::Object {
+        drop_unpainted_overprint(&mut kept.paint);
     }
-    let kept = keep_rows(slot.clone().unwrap_or_default(), rows.unwrap_or_default(), keep);
     (kept != vectorcraft_doc::LabelRows::default()).then_some(kept)
 }
 
@@ -1832,10 +2311,10 @@ pub(crate) fn capture_label_text(
     Ok(changed)
 }
 
-/// The character fill and stroke attributes a kind of graph label keeps when a recolor, or a stroke or gradient edit
-/// aimed at the characters, changes them on its labels ([`capture_label_changes`]). Each entry copies one attribute
-/// from the first style to the second and returns whether they differed.
-const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 8] = [
+/// The character fill and stroke attributes a kind of graph label keeps when a recolor, Overprint Black, or a stroke or
+/// gradient edit aimed at the characters, changes them on its labels ([`capture_label_changes`]). Each entry copies one
+/// attribute from the first style to the second and returns whether they differed.
+const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 10] = [
     |a, b| keep(&a.fill, &mut b.fill),
     |a, b| keep(&a.stroke, &mut b.stroke),
     |a, b| keep(&a.stroke_width, &mut b.stroke_width),
@@ -1844,7 +2323,12 @@ const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 8] = [
     |a, b| keep(&a.stroke_miter_limit, &mut b.stroke_miter_limit),
     |a, b| keep(&a.stroke_dash, &mut b.stroke_dash),
     |a, b| keep(&a.stroke_align, &mut b.stroke_align),
+    |a, b| keep(&a.overprint_fill, &mut b.overprint_fill),
+    |a, b| keep(&a.overprint_stroke, &mut b.overprint_stroke),
 ];
+
+/// The [`RUN_PAINT`] entries of the fill: its paint and its overprint.
+const RUN_FILL: [usize; 2] = [0, 8];
 
 /// Copy `from` to `to`. Returns whether they differed.
 fn keep<T: Clone + PartialEq>(from: &T, to: &mut T) -> bool {
@@ -1857,9 +2341,9 @@ fn keep<T: Clone + PartialEq>(from: &T, to: &mut T) -> bool {
 
 /// The [`RUN_PAINT`] attributes an edit changed on the characters of graph label `now` (`was`: the label before the
 /// edit), as the label's style and the indexes of the changed entries. An attribute counts only when every character
-/// of the label shows it alike, and the fill only when `fill` is set. A placed gradient is kept without its placement,
-/// so it fits each label it lands on. The stroke weight and dashes are kept as the label shows them: the graph draws its
-/// labels again without the label's own scale.
+/// of the label shows it alike, and those of the fill ([`RUN_FILL`]) only when `fill` is set. A placed gradient is kept
+/// without its placement, so it fits each label it lands on. The stroke weight and dashes are kept as the label shows
+/// them: the graph draws its labels again without the label's own scale.
 fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Vec<usize>)> {
     let (NodeKind::Text(was), NodeKind::Text(now)) = (&was.kind, &now.kind) else { return None };
     let first_now = &now.runs.first()?.style;
@@ -1868,7 +2352,7 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
         .iter()
         .enumerate()
         .filter(|(i, copy)| {
-            (fill || *i != 0)
+            (fill || !RUN_FILL.contains(i))
                 && now.runs.iter().all(|r| !copy(first_now, &mut r.style.clone()))
                 && was.runs.iter().any(|r| copy(first_now, &mut r.style.clone()))
         })
@@ -1935,10 +2419,10 @@ pub(crate) fn labels_in(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 /// edit): with `rows`, the object rows ([`capture_label_rows`]) of the labels whose rows changed, and the character fill
 /// and stroke attributes ([`RUN_PAINT`]) that changed on all of a label's characters, on the kind's kept style. The
 /// frontmost label of a kind sets what that kind keeps, whatever order `ids` are in. On a graph that colors its legend
-/// labels itself ([`picks_legend_fill`]), their fill is kept only when the legend labels among `ids` end up with one
-/// fill and the edit named them: with `named`, only a legend label among `named` (an edit that reached the others
-/// through the graph or a group leaves them the graph's black or white); without it, every label in `ids`. The graph
-/// lines among `ids` whose rows changed keep what changed for every line of their kind ([`capture_line_changes`]), with or without
+/// labels itself ([`picks_legend_fill`]), their fill and its overprint are kept only when the legend labels among `ids`
+/// end up with one fill and the edit named them: with `named`, only a legend label among `named` (an edit that reached
+/// the others through the graph or a group leaves them the graph's black or white); without it, every label in `ids`. The
+/// graph lines among `ids` whose rows changed keep what changed for every line of their kind ([`capture_line_changes`]), with or without
 /// `rows`. Called inside the same edit, so they undo together. Returns whether what a graph keeps changed.
 pub(crate) fn capture_label_changes(before: &Document, doc: &mut Document, ids: &[NodeId], rows: bool, named: Option<&[NodeId]>) -> bool {
     let lines = capture_line_changes(before, doc, ids);

@@ -185,6 +185,56 @@ fn export_selection_per_object_preference_and_explicit_override() {
     }
 }
 
+/// Export Selection as Multiple Assets makes one asset of each selected group, in one undo step, and opens the Assets tab
+/// with them checked, whether `exportSelectionPerObject` is saved off or on. Run again on the same art, it opens on
+/// the same assets.
+#[test]
+fn export_selection_as_multiple_assets_makes_one_per_object() {
+    for saved in [false, true] {
+        let (mut app, _, ids) = app(true);
+        let groups = ids.map(|id| {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap()
+        });
+        app.run("select.set", json!({"ids": groups})).unwrap();
+        app.run("prefs.set", json!({"key": "exportSelectionPerObject", "value": saved})).unwrap();
+        assert!(crate::menus::enabled(&app, "file.exportSelectionMultiple"));
+        let reply = app.run("file.exportSelectionMultiple", json!({})).unwrap();
+        let list = assets(&mut app);
+        let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+        assert_eq!(members, groups.map(|id| json!([id])), "saved={saved}: one asset per group");
+        let collected: Vec<Value> = list.iter().map(|asset| asset["id"].clone()).collect();
+        assert_eq!(reply, json!({"assets": collected}));
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
+        assert_eq!((field(&app, "tab"), field(&app, "assets")), (json!("assets"), json!(collected)), "saved={saved}: every asset is checked");
+        cancel(&mut app);
+        assert_eq!(app.run("file.exportSelectionMultiple", json!({})).unwrap(), reply, "saved={saved}: the same assets");
+        assert_eq!(field(&app, "assets"), json!(collected));
+        cancel(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(assets(&mut app).is_empty(), "saved={saved}: the assets are one undo step");
+    }
+}
+
+/// With one object selected, Export Selection as Multiple Assets makes one asset. With nothing selected it is dimmed, as
+/// Export Selection is, and gives the same error; with a param it is refused. Neither makes an asset or opens a dialog.
+#[test]
+fn export_selection_as_multiple_assets_needs_a_selection_and_takes_no_params() {
+    let (mut app, _, [first, _]) = app(true);
+    let error = app.run("file.exportSelectionMultiple", json!({"multiple": false})).unwrap_err();
+    assert_eq!(error, "file.exportSelectionMultiple takes no parameters");
+    app.run("select.none", json!({})).unwrap();
+    assert!(!crate::menus::enabled(&app, "file.exportSelectionMultiple"));
+    let error = app.run("file.exportSelectionMultiple", json!({})).unwrap_err();
+    assert_eq!(error, app.run("file.exportSelection", json!({})).unwrap_err());
+    assert!(assets(&mut app).is_empty());
+    assert_eq!(kind(&app), None);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("file.exportSelectionMultiple", Value::Null).unwrap();
+    let members: Vec<Value> = assets(&mut app).iter().map(|asset| asset["nodes"].clone()).collect();
+    assert_eq!(members, [json!([first])]);
+}
+
 /// Changing the preference through the registry affects the next export and survives saving and
 /// restoring preferences in another app.
 #[test]

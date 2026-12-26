@@ -36,28 +36,31 @@ pub(super) struct Headers {
     /// The shape anchors of the header document: each one's CP there and its place in the text, or
     /// None when it is in a story that is not placed.
     pub(super) anchors: Vec<(u32, Option<usize>)>,
-    /// The document holds headers or footers that no section uses.
+    /// The document holds headers or footers with text that no section uses.
     pub(super) unused: bool,
 }
 
 /// Adds the text of each header and footer the sections use to `text`, once: section after section,
 /// each one where its own text is stored. The WordDocument stream is `wd`, and the tables are in the
 /// stream `table`. None, and `text` as it was, when the headers and footers are damaged or the
-/// `sections` can't be read.
-/// The characters of `text` and the header document together may be [`text::MAX_TEXT`].
+/// `sections` can't all be read. The characters of the header document, also of headers and footers
+/// that are not placed, are added to `stored`, which may be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
     sections: Option<&Sections>,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<Option<Headers>> {
     let [footnotes, len, ..] = fib.stories;
     if len == 0 {
         return Ok(Some(Headers::default()));
     }
-    let Some(sections) = sections.map(|s| &s.list) else { return Ok(None) };
+    // A property a section lost can be the one that gives its first page its own header and footer.
+    let sections = sections.map(|s| &s.list).filter(|list| list.iter().all(|s| !s.cut_short));
+    let Some(sections) = sections else { return Ok(None) };
     let Some(cps) = listed(table, len, sections.len(), fib, cmd) else { return Ok(None) };
     let end = cps.last().copied().unwrap_or_default();
     let facing = match fib.part(table, DOP, cmd) {
@@ -69,8 +72,8 @@ pub(super) fn append(
     }
     let start = fib.ccp_text.checked_add(footnotes).filter(|s| s.checked_add(len).is_some_and(|e| pieces.last().is_some_and(|p| p.end >= e)));
     let Some(start) = start else { return Ok(None) };
-    let used: usize = text.iter().map(|c| c.0.len_utf16()).sum();
-    if used.saturating_add(end as usize) > text::MAX_TEXT {
+    *stored = stored.saturating_add(end as usize);
+    if *stored > text::MAX_TEXT {
         return Err(too_long(cmd));
     }
     let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { return Ok(None) };

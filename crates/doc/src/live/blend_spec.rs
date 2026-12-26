@@ -339,6 +339,11 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
+    /// Whether the steps turn with the spine they sit on.
+    pub(crate) fn turns_steps(&self) -> bool {
+        self.spine.is_some() && self.orientation == BlendOrientation::AlignToPath
+    }
+
     /// The start anchor of key `i` (see [`Self::starts`]).
     pub fn start(&self, i: usize) -> Option<usize> {
         self.starts.get(i).copied().flatten().map(|a| a as usize)

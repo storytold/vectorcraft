@@ -276,8 +276,11 @@ fn write_package(
     let prepared = task.clone();
     let (rules, create) = (asking.rules(), app.services.write_new.clone());
     let work = move |write: Writer| {
+        // Drop the font holder after releasing the staging lock.
+        let _document_fonts;
         let mut work = prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(package) = work.package.take() {
+            _document_fonts = package.document_fonts();
             let (reply, destinations) = package
                 .asking(None)
                 .write_with_destinations(&mut |path, bytes| work.batch.push(path, bytes).map_err(EngineError::Other))

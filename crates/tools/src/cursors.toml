@@ -28,6 +28,7 @@ shown_when = [
     "The Selection tool over empty canvas or over an unselected object (no Alt).",
     "Dragging with the Selection tool (a move), with Direct Selection (an anchor, a segment or a handle), or with a shape tool (from the selection's centre point).",
     "Any tool with no cursor of its own (Touch Type, Rotate View).",
+    "A Type tool over the in port or the out port of selected area type or type on a path (a click loads its text), away from a character there that a click edits instead.",
     "The resting state of Reshape (away from a path), Free Transform, Puppet Warp and Crop Image (nothing selected or outside the box), the Perspective Grid (locked or away from handles) and Perspective Selection.",
 ]
 hotspot = "The arrow's tip."
@@ -191,7 +192,7 @@ look = "Arrow with a type badge (a letter T)."
 id = "LoadedText"
 group = "Selection"
 shown_when = [
-    "The Selection tool after a click on the out port or the in port of selected area type or type on a path, threaded, overflowing or not: the pointer carries that text until a click threads it into a closed path, area type or type on a path, a click on empty canvas makes a new frame of the same kind and shape there, or a drag draws the new frame; from the in port the frame placed comes before the clicked one. Escape or another tool drops it.",
+    "The Selection tool or a Type tool after a click on the out port or the in port of selected area type or type on a path, threaded, overflowing or not: the pointer carries that text until a click threads it into a closed path, area type or type on a path, a click on empty canvas makes a new frame of the same kind and shape there, or a drag draws the new frame; from the in port the frame placed comes before the clicked one. Escape or another tool drops it.",
 ]
 hotspot = "Where the new frame's top-left corner goes (the click), or the path clicked."
 look = "A small block of text lines: the overflow text the pointer carries."
@@ -200,7 +201,7 @@ look = "A small block of text lines: the overflow text the pointer carries."
 id = "LoadedTextLink"
 group = "Selection"
 shown_when = [
-    "The Selection tool loaded with text from a port, over a closed path, area type or type on a path that a click threads the text into: not the frame the text came from, not a frame already in a thread and not a path inside a compound path. Over empty canvas or other art the pointer stays the loaded text, and a click there makes a new frame.",
+    "The Selection tool or a Type tool loaded with text from a port, over a closed path, area type or type on a path that a click threads the text into: not the frame the text came from, not a frame already in a thread and not a path inside a compound path. Over empty canvas or other art the pointer stays the loaded text, and a click there makes a new frame.",
 ]
 hotspot = "The point of the object's path the click threads the text into."
 look = "The loaded text's block of lines with two linked chain rings below right."
@@ -292,8 +293,8 @@ shown_when = [
     "The Anchor Point tool, except over a segment (ReshapeSegment shows there).",
     "The Pen with Alt held, over an anchor or a handle end of a selected path.",
 ]
-hotspot = "The anchor mark at the caret's apex."
-look = "A caret (an upside-down V) with a small anchor square at its apex."
+hotspot = "The glyph's tip: the top edge of the anchor square."
+look = "A caret (an upside-down V) with a small hollow anchor square at its apex."
 
 [[cursor]]
 id = "Curvature"
@@ -311,7 +312,7 @@ look = "The Pen nib with a curve badge."
 id = "Text"
 group = "Type"
 shown_when = [
-    "Every horizontal type tool: Type, Area Type and Type on a Path, away from a path a click would set type in or along (TypeArea, TypeOnPath).",
+    "Every horizontal type tool: Type, Area Type and Type on a Path, away from a path a click would set type in or along (TypeArea, TypeOnPath) and from the ports of selected type (Arrow), except over a character there that a click edits.",
 ]
 hotspot = "The I-beam's centre."
 look = "An I-beam with a short crossbar marking the baseline."
@@ -319,7 +320,7 @@ look = "An I-beam with a short crossbar marking the baseline."
 [[cursor]]
 id = "TypeVertical"
 group = "Type"
-shown_when = ["The vertical type tools: Vertical Type, Vertical Area Type and Vertical Type on a Path, away from a path a click would set type in or along (TypeAreaVertical, TypeOnPathVertical)."]
+shown_when = ["The vertical type tools: Vertical Type, Vertical Area Type and Vertical Type on a Path, away from a path a click would set type in or along (TypeAreaVertical, TypeOnPathVertical) and from the ports of selected type (Arrow), except over a character there that a click edits."]
 hotspot = "The I-beam's centre."
 look = "The Text I-beam turned a quarter turn."
 
@@ -357,7 +358,7 @@ look = "TypeOnPath turned a quarter turn."
 id = "Crosshair"
 group = "Transform and resize"
 shown_when = [
-    "The generic drawing cursor: all shape, line, grid, flare, cut, graph and liquify tools, and Place.",
+    "The generic drawing cursor: the shape, flare, cut, graph and liquify tools, and Place.",
     "The Rotate, Reflect, Scale and Shear tools with a selection (Reflect, Scale and Shear even mid-drag).",
     "The Artboard tool outside every artboard; the Gradient tool away from the annotator; Free Transform corners in Distort or Perspective mode.",
     "With Use Precise Cursors on, it replaces the drawing tools' cursors: the Pen's, the Pencil's, the brushes', the Eyedropper's, the Slice, Blend and Shape Builder tools' and the rest of `Cursor::precise`.",
@@ -832,6 +833,48 @@ hotspot = "The nib's tip."
 look = "The Pen nib with a four-pointed sparkle badge."
 
 [[cursor]]
+id = "LineSegment"
+group = "Drawing and editing tools"
+shown_when = ["The Line Segment tool: a drag draws a straight line."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair, unchanged, with a small slanted line at its lower right. Arc, ThreePointArc, Spiral, RectangularGrid and PolarGrid are the same crosshair with a small picture of what the tool draws."
+
+[[cursor]]
+id = "Arc"
+group = "Drawing and editing tools"
+shown_when = ["The Arc tool: a drag draws an arc."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small curve."
+
+[[cursor]]
+id = "ThreePointArc"
+group = "Drawing and editing tools"
+shown_when = ["The Three-Point Arc tool: an arc through three points."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small curve through three rings."
+
+[[cursor]]
+id = "Spiral"
+group = "Drawing and editing tools"
+shown_when = ["The Spiral tool: a drag draws a spiral."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small spiral."
+
+[[cursor]]
+id = "RectangularGrid"
+group = "Drawing and editing tools"
+shown_when = ["The Rectangular Grid tool: a drag draws a grid of rows and columns."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small grid of nine squares, white inside."
+
+[[cursor]]
+id = "PolarGrid"
+group = "Drawing and editing tools"
+shown_when = ["The Polar Grid tool: a drag draws a grid of rings and spokes."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with two small rings and a cross, white inside."
+
+[[cursor]]
 id = "PrintTiling"
 group = "Drawing and editing tools"
 shown_when = ["The Print Tiling tool: a drag moves the printable page area over the artboard (it snaps to the artboard's edges)."]
@@ -938,5 +981,5 @@ what = "Liquify tools (Warp, Twirl, Pucker, Bloat, Scallop, Crystallize, Wrinkle
 why = "They show the Crosshair, and the app draws the brush's real size and tilt as an outline; a fixed-size cursor would disagree with it."
 
 [[not_needed]]
-what = "Shape, line, grid, flare, graph, cut and gradient tools"
+what = "Shape, flare, graph, cut and gradient tools"
 why = "The generic Crosshair is the intended drawing cursor for them."
