@@ -879,12 +879,10 @@ impl FontDb {
         accepts: &dyn Fn(&FontFace) -> bool,
     ) -> Option<Arc<FontFace>> {
         let faces = self.read_faces().clone();
-        let mut families: Vec<&str> = Vec::new();
-        for f in faces.iter().filter(|f| f.id != exclude && f.covers(c)) {
-            if !families.iter().any(|fam| fam.eq_ignore_ascii_case(&f.family)) {
-                families.push(&f.family);
-            }
-        }
+        // Each family once, whatever the case of its name.
+        let mut seen = std::collections::HashSet::new();
+        let covering = faces.iter().filter(|f| f.id != exclude && f.covers(c)).map(|f| f.family.as_str());
+        let mut families: Vec<&str> = covering.filter(|fam| seen.insert(fam.to_ascii_lowercase())).collect();
         // Stable: the fallback family first, the others in load order.
         families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
         families.into_iter().find_map(|fam| {
