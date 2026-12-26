@@ -486,7 +486,9 @@ struct ApartRepeat {
     /// The sources. While these point to them, they are not changed in place, and no other node takes
     /// their addresses.
     sources: Vec<Weak<Node>>,
-    boxes: Vec<(RepeatKind, ApartBox)>,
+    /// The kinds are shared, as [`Document::symbol_boxes_from_kept`] copies the boxes and a Template can
+    /// have many areas.
+    boxes: Vec<(Arc<RepeatKind>, ApartBox)>,
 }
 
 /// How many Repeats with the same sources [`SymbolBoxes::repeat_measured_apart`] keeps the boxes of.
@@ -995,7 +997,7 @@ impl<'a> SymbolBoxes<'a> {
     /// it for the next ones.
     pub(crate) fn repeat_measured_apart(&self, r: &RepeatSpec, measure: impl FnOnce(&SymbolBoxes<'a>) -> Option<Rect>) -> Option<ApartBox> {
         let key: Vec<usize> = r.source.iter().map(|n| Arc::as_ptr(n) as usize).collect();
-        let kept = self.apart_repeats.borrow().get(&key).and_then(|same| Some(same.boxes.iter().find(|(kind, _)| *kind == r.kind)?.1));
+        let kept = self.apart_repeats.borrow().get(&key).and_then(|same| Some(same.boxes.iter().find(|(kind, _)| **kind == r.kind)?.1));
         if let Some(kept) = kept {
             self.note(Reads::Symbols);
             return Some(kept);
@@ -1009,7 +1011,7 @@ impl<'a> SymbolBoxes<'a> {
             same.boxes.clear();
         }
         if same.boxes.len() < KEPT_REPEATS {
-            same.boxes.push((r.kind.clone(), measured));
+            same.boxes.push((Arc::new(r.kind.clone()), measured));
         }
         Some(measured)
     }
@@ -1405,7 +1407,7 @@ impl<'a> SymbolBoxes<'a> {
         let measured = cached.unwrap_or_else(|| {
             let measured = self
                 .measure_art(name, |art| {
-                    self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+                    self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
                     // Overrides use member positions in the whole art, and slicing uses its bounds.
                     let art = crate::symbol_overrides::dynamic_art(art, inst);
                     // The pieces of art placed through 9-slice guides are charged too.
@@ -1747,7 +1749,7 @@ impl<'a> SymbolBoxes<'a> {
         // its geometric box is measured through the guides too.
         let map = (visual || self.art(name).is_some_and(|a| a.geometric != a.frame)).then(|| self.slice_map(name, xf)).flatten();
         let art = if map.is_some() { Arc::clone(art) } else { self.drawn_art(name, art) };
-        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.charges_repeats()))?;
         if visual || map.is_some() {
             self.measure_rebuilt(&art, map, xf, axes, visual)
         } else if axes == Affine::IDENTITY {
@@ -1766,7 +1768,7 @@ impl<'a> SymbolBoxes<'a> {
     /// Reserve the work of copying and measuring a group of symbol art that an override shows.
     fn charge_group(&self, group: &Node) -> Option<()> {
         self.geometric_work.get()?;
-        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
+        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.charges_repeats()))
     }
 
     /// Whether [`Self::measuring_frames`] runs.
@@ -1940,7 +1942,7 @@ impl<'a> SymbolBoxes<'a> {
         if self.charges_repeats() { self.charge_geometric_work(work) } else { Some(()) }
     }
 
-    /// Whether measuring Repeats takes work from these boxes.
+    /// Whether measuring Repeats, and the path points of placed symbol art, takes work from these boxes.
     fn charges_repeats(&self) -> bool {
         self.exact_geometry || self.layout_charged.get()
     }
@@ -2597,7 +2599,7 @@ impl<'a> SymbolBoxes<'a> {
                 self.charge_geometric_work(most)?;
                 let whole = self.in_art(|| map.place_with(art, self));
                 placed = pruned_drawn_art(&whole).unwrap_or(whole);
-                self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
+                self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
                 &placed
             }
             // The placement cache handles translation outside this measurement.
@@ -2791,7 +2793,7 @@ impl<'a> SymbolBoxes<'a> {
     fn measure_overlap(&self, mask: &Node, map: &NineSliceMap, to_axes: Affine) -> Option<Rect> {
         self.charge_geometric_work(self.in_art(|| map.most_placed_with(mask, self)))?;
         let placed = self.in_art(|| map.place_with(mask, self));
-        self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
+        self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
         placed.bounds_in_frame(self, to_axes, false)
     }
 
@@ -6735,11 +6737,19 @@ mod tests {
     }
 
     /// A Repeater centers a turned symbol instance by placing its art. The boxes that ask for that pay
-    /// for it, whether or not they measure exactly, and their box depends on the work they share.
+    /// for it, whether or not they measure exactly, and their box depends on the work they share. Exact
+    /// ones pay for the points of its paths too.
     #[test]
     fn centering_a_turned_symbol_instance_takes_the_work_of_the_boxes_that_ask() {
         let mut d = Document::new(200.0, 200.0);
-        let members: Vec<_> = (0..100).map(|i| Arc::new(rect(&mut d, Rect::new(f64::from(i), 0.0, f64::from(i) + 5.0, 5.0), 0.0))).collect();
+        let mut members: Vec<_> = (0..100).map(|i| Arc::new(rect(&mut d, Rect::new(f64::from(i), 0.0, f64::from(i) + 5.0, 5.0), 0.0))).collect();
+        let mut dense = craft_geom::BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..5000 {
+            dense.line_to((f64::from(i) / 100.0, f64::from(i % 2)));
+        }
+        let dense = craft_geom::PathData::from_bezpath(&dense);
+        members.push(Arc::new(Node::path(d.alloc_id(), dense, Appearance::default())));
         let art = Arc::new(Node::group(d.alloc_id(), members));
         d.symbols.push(Symbol { dynamic: false, name: "Row".into(), art });
         let source = instance(&mut d, "Row", Affine::IDENTITY);
@@ -6757,7 +6767,8 @@ mod tests {
             assert_eq!(reads, Reads::SharedWork, "exact: {exact}");
             assert_eq!(layout.geometric_work.get(), own, "the layout keeps its own work");
             let used = MAX_SYMBOL_NODES - symbols.geometric_work.get().unwrap();
-            assert!(used >= 100, "{used} for 100 objects, exact: {exact}");
+            let least = if exact { 5000 } else { 100 };
+            assert!(used >= least, "{used} for 101 objects with 5,400 points, exact: {exact}");
 
             let limited = boxes();
             limited.geometric_work.set(Some(used - 1));
