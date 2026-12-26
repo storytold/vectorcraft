@@ -242,9 +242,19 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Did the multi-layer mask start outside the opacity mask whose art is being read? The layers in
+    /// that art are then none of those it covers.
+    fn multi_mask_around_opacity_mask(&self) -> bool {
+        let opacity_mask = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Mask));
+        matches!((&self.multi_mask, opacity_mask), (Some(m), Some(at)) if m.depth <= at)
+    }
+
     /// `%AI5_BeginLayer` in a multi-layer mask, before the layer opens: the objects masked so far
     /// in the frame around it are grouped, and the mask goes on in the new layer.
     pub(super) fn multi_mask_layer_starts(&mut self) -> Result<(), String> {
+        if self.multi_mask_around_opacity_mask() {
+            return Ok(());
+        }
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
         if m.depth != 0 {
             if m.mask.is_none() {
@@ -258,6 +268,9 @@ impl Reader<'_> {
     /// A layer opened or closed in a multi-layer mask: the masked objects go on in the frame now
     /// innermost.
     pub(super) fn multi_mask_go_on(&mut self) {
+        if self.multi_mask_around_opacity_mask() {
+            return;
+        }
         let depth = self.frames.len();
         let (start, clips) = self.frames.last().map_or((0, 0), masked_from);
         if let Some(m) = self.multi_mask.as_mut() {
@@ -267,6 +280,9 @@ impl Reader<'_> {
 
     /// `LB` in a multi-layer mask, before the layer closes: its masked objects are grouped.
     fn multi_mask_layer_ends(&mut self) -> Result<(), String> {
+        if self.multi_mask_around_opacity_mask() {
+            return Ok(());
+        }
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
         if m.mask.is_none() {
             return Err("a multi-layer mask's operators are out of order".into());
