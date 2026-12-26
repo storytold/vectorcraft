@@ -3159,8 +3159,7 @@ fn a_blend_of_compound_shapes_whose_key_makes_copies_is_counted_once() {
     }
 }
 
-/// A blend whose steps exhaust the copy room and then exceed the generation limit still bakes the
-/// Transform copy of its key.
+/// A blend whose steps exhaust the copy room still bakes the Transform copy of its key.
 #[test]
 fn discarded_blend_steps_leave_copy_room_for_the_keys() {
     let copied = with_effects(blue_square(820, 10.0), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
@@ -3169,8 +3168,7 @@ fn discarded_blend_steps_leave_copy_room_for_the_keys() {
     let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
     let n = Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(copied), Arc::new(marked)], spec: Box::new(spec) });
     let d = doc_with(n);
-    // The two keys and five steps fit the generation limit, but the baked crop marks add objects. The
-    // copy room holds four of the steps.
+    // The copy room holds four of the five steps, so all of them are dropped.
     let (out, copies) = with_copied_anchor_limit(room, || with_repeater_allowance(8, || bake(&d, None).unwrap()));
     let [first, _] = out.node(NodeId(810)).unwrap().children().unwrap().as_slice() else { panic!("two baked keys") };
     assert!(first.geometric_bounds().unwrap().height() > 60.0, "{first:?}");
