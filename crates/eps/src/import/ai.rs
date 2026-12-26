@@ -41,7 +41,7 @@ pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
-pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads};
+pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, laid_cost, nested_cost};
 #[cfg(test)]
 pub(crate) use brush::PAINTED_VISITS;
 pub(crate) use brush::{

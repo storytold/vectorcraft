@@ -694,6 +694,12 @@ pub(super) struct Writer<'a> {
     /// those key objects hold: the reader makes so many of each live
     /// ([`crate::import::MAX_TYPED_BLENDS`], [`crate::import::MAX_KEY_SLOTS`]).
     typed_blends: (usize, usize),
+    /// The blends in the key objects of the blend being written, as they are to be written
+    /// ([`blends::LiveBlend::inner`]).
+    planned_blends: HashMap<NodeId, blends::LiveBlend>,
+    /// A blend in a key object of the blend being written couldn't be written live, so neither can
+    /// the blend around it.
+    key_blend_lost: bool,
     /// Has an object of the document text wrap options? Looked for with the first blend of area type.
     has_text_wrap: Option<bool>,
     /// The blends that area type wraps around. Looked for with the first blend of type.
@@ -896,6 +902,8 @@ impl<'a> Writer<'a> {
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
+            planned_blends: HashMap::new(),
+            key_blend_lost: false,
             has_text_wrap: None,
             wrapped_blends: None,
             threaded_frames: None,

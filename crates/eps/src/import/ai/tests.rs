@@ -17473,6 +17473,21 @@ fn blends_in_the_steps_of_others_are_gone_through_once() {
     }
 }
 
+/// Blends in the key objects of others are read to the depth that groups are: each opens a group for
+/// its own art inside the one around it, and a file of 300 levels is refused before the innermost is
+/// read.
+#[test]
+fn blends_nested_in_key_objects_past_the_depth_limit_are_refused() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true);
+    let hidden: String = blend.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let (outer, inner) = (blend.split_once(&red).unwrap(), hidden.split_once(&red).unwrap());
+    let nested = |levels: usize| layer(&[outer.0, &inner.0.repeat(levels - 1), &red, &inner.1.repeat(levels - 1), outer.1].concat());
+    assert_eq!(nested(3).matches(" XP\n").count(), 3);
+    read_ok(&nested(3));
+    assert!(read(stream(&nested(300)).as_bytes()).unwrap_err().contains("nested too deeply"));
+}
+
 /// The groups before a run of blends' records are looked at once for the parts of a blend, however many
 /// records follow, and a blend that a style's marker follows is found from the end of its container.
 #[test]

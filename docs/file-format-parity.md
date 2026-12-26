@@ -285,18 +285,18 @@ private editing data. VectorCraft:
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
   lays out the same steps. Key objects can be point type, area type and type on a path, alone, in groups or blended
-  with paths, and open as type. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend
-  Stroke Edges,
-  with effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths and
-  groups, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
+  with paths, and open as type. A key object can also be a blend, or a group that holds one, and opens as a live blend
+  in the blend around it. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend Stroke Edges,
+  with effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths,
+  groups and blends, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
   type blended with a filled or stroked path does, whose steps have the path's fill or stroke over their characters, and
   area type blended with any path, whose steps are stretched), of area type in a document whose objects have text
   wrap options, blends of type with text wrap options, or in a group with them, in a document with area type, blends of
   type past 256 or past 1,000 text objects in their key objects, blends of type in a graph, blends of clipping groups whose clipping object is
   hidden or isn't a path or compound path, of more than 62 key
-  objects, with a hidden key object, holding another blend, of key
-  objects with geometry or Pathfinder effects or a group's own fills and strokes, of key objects the editing copy
+  objects, with a hidden key object, with a key object that holds a blend of type or a blend that is itself written as
+  its steps, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, of key objects the editing copy
   would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or
   strokes, strokes a plain line can't draw, dashes of
   more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with

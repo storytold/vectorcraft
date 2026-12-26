@@ -2045,21 +2045,28 @@ fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
 
 /// A blend whose own art and steps don't all fit within the object limit is written as its steps,
 /// as many as fit, with the limit's warning and the blends warning; it writes no part of its own
-/// art or its record.
+/// art or its record. Neither does a blend whose key objects are blends, wherever in them the room
+/// ends.
 #[test]
 fn a_blend_past_the_object_limit_is_written_as_its_steps() {
-    let doc = blend_doc();
-    let all = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(String::from_utf8_lossy(&all.program).contains("ShapeBlendPathType"), "written live with room");
-    let read = crate::import::objects_read(&all.program).unwrap();
-    for max in 1..read {
-        let out = export_within(&doc, &opts(), max).unwrap();
-        let text = String::from_utf8_lossy(&out.program);
-        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
-        assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "room for {max}: {:?}", out.warnings);
-        assert!(!text.contains("ShapeBlendPathType") && !text.contains("Path Blends)"), "room for {max}: {text}");
-        let (back, _) = crate::ai_alone(&out.program).unwrap();
-        assert!(!back.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Blend { .. })), "room for {max}");
+    let mut nested = Document::new(400.0, 100.0);
+    let keys = [20.0, 220.0].map(|x| pair_blend(&mut nested, x, 20.0, Color::rgb(1.0, 0.0, 0.0), BlendSpacing::Steps(1)));
+    let n = blend_of(&mut nested, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    put(&mut nested, n);
+    for (what, doc) in [("a blend", blend_doc()), ("a blend of blends", nested)] {
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(String::from_utf8_lossy(&all.program).contains("ShapeBlendPathType"), "{what}: written live with room");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        for max in 1..read {
+            let what = format!("{what}, room for {max}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program);
+            assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
+            assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{what}: {:?}", out.warnings);
+            assert!(!text.contains("ShapeBlendPathType") && !text.contains("Path Blends)"), "{what}: {text}");
+            let (back, _) = crate::ai_alone(&out.program).unwrap();
+            assert!(!back.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Blend { .. })), "{what}");
+        }
     }
 }
 
@@ -17288,6 +17295,28 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
             assert_eq!((!warned(writer::BLENDS), blends_in(&back).len() == 1), (live, live), "blend from {from:?} in {mode:?}: {:?}", out.warnings);
             assert_eq!((!warned(writer::MESHES), holds_a_mesh(&back)), (live, live), "mesh from {from:?} in {mode:?}: {:?}", out.warnings);
         }
+        // Two such blends as the key objects of another, or in groups that are: the steps of the outer
+        // one hold the inner ones' steps, whose colors decide.
+        for grouped in [false, true] {
+            let mut doc = Document::new(400.0, 400.0);
+            let steps = |n: u32| BlendSpec { spacing: BlendSpacing::Steps(n), ..BlendSpec::default() };
+            let mut keys: Vec<Arc<Node>> = vec![];
+            for x in [20.0, 220.0] {
+                let squares = vec![key_square(&mut doc, x, 20.0, 10.0, from), key_square(&mut doc, x + 60.0, 20.0, 10.0, to)];
+                let inner = Arc::new(blend_of(&mut doc, squares, steps(3)));
+                keys.push(if grouped { Arc::new(Node::group(doc.alloc_id(), vec![inner])) } else { inner });
+            }
+            let blend = blend_of(&mut doc, keys, steps(1));
+            put(&mut doc, blend);
+            for (mode, live) in [(ColorMode::Rgb, true), (ColorMode::Cmyk, live)] {
+                doc.color_mode = mode;
+                let out = export_ai_editing(&doc, &opts()).unwrap();
+                let warned = out.warnings.iter().any(|w| w == writer::BLENDS);
+                let mut blends = 0;
+                read_back(&doc).walk(|n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+                assert_eq!((!warned, blends), (live, if live { 3 } else { 0 }), "grouped: {grouped}, from {from:?} in {mode:?}: {:?}", out.warnings);
+            }
+        }
     }
 
     let mut spec = sample::spec(GraphKind::Line);
@@ -27364,6 +27393,143 @@ fn blends_of_type_are_read_back_live() {
     }
 }
 
+/// A blend of two 10 pt squares, from color `c` at (x, y) to blue 40 pt to its right, spaced by
+/// `spacing`.
+fn pair_blend(doc: &mut Document, x: f64, y: f64, c: Color, spacing: BlendSpacing) -> Arc<Node> {
+    let keys = vec![key_square(doc, x, y, 10.0, c), key_square(doc, x + 40.0, y, 10.0, Color::rgb(0.0, 0.0, 1.0))];
+    Arc::new(blend_of(doc, keys, BlendSpec { spacing, ..BlendSpec::default() }))
+}
+
+/// Blends with a blend in their key objects, each with how many blends are written for it: two
+/// blends as keys, the first named and at half opacity; the same aligned to the path; blends beside
+/// squares in groups; a blend of blends as a key; blends in Specified Distance, in Smooth Color and
+/// along a curved spine as keys; and blends beside type in groups.
+fn nested_blends(doc: &mut Document) -> Vec<(&'static str, usize, Node)> {
+    let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let steps = |n: u32| BlendSpec { spacing: BlendSpacing::Steps(n), ..BlendSpec::default() };
+    let pair =
+        |doc: &mut Document, spacing: BlendSpacing| vec![pair_blend(doc, 20.0, 20.0, red, spacing), pair_blend(doc, 220.0, 120.0, green, spacing)];
+    let mut out = vec![];
+    let mut keys = pair(doc, BlendSpacing::Steps(2));
+    let first = Arc::make_mut(&mut keys[0]);
+    (first.name, first.opacity) = (Some("Inner".into()), 0.5);
+    out.push(("two blends", 3, blend_of(doc, keys, steps(3))));
+    let keys = pair(doc, BlendSpacing::Steps(2));
+    out.push(("two blends along the path", 3, blend_of(doc, keys, BlendSpec { orientation: BlendOrientation::AlignToPath, ..steps(3) })));
+    let groups = [20.0, 220.0].map(|x| {
+        let members = vec![key_square(doc, x, 20.0, 10.0, red), pair_blend(doc, x, 40.0, green, BlendSpacing::Steps(1))];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    });
+    out.push(("blends in groups", 3, blend_of(doc, groups.to_vec(), steps(2))));
+    let middle = pair(doc, BlendSpacing::Steps(1));
+    let middle = Arc::new(blend_of(doc, middle, steps(1)));
+    let end = key_square(doc, 320.0, 20.0, 20.0, blue);
+    out.push(("a blend of blends", 4, blend_of(doc, vec![middle, end], steps(2))));
+    let keys = pair(doc, BlendSpacing::Distance(15.0));
+    out.push(("Specified Distance", 3, blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Distance(60.0), ..BlendSpec::default() })));
+    let keys = [20.0, 220.0].map(|x| pair_blend(doc, x, 20.0, Color::rgb(0.0, 0.0, 0.8), BlendSpacing::SmoothColor));
+    out.push(("Smooth Color", 3, blend_of(doc, keys.to_vec(), steps(1))));
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 130.0).into()),
+        kurbo::PathEl::CurveTo((60.0, 80.0).into(), (100.0, 80.0).into(), (130.0, 130.0).into()),
+    ]));
+    let keys = vec![key_square(doc, 20.0, 120.0, 20.0, red), key_square(doc, 120.0, 120.0, 20.0, blue)];
+    let curved = Arc::new(blend_of(doc, keys, BlendSpec { spine: Some(curve), ..steps(3) }));
+    let end = key_square(doc, 320.0, 120.0, 40.0, green);
+    out.push(("a curved spine", 2, blend_of(doc, vec![curved, end], steps(2))));
+    let typed = [20.0, 220.0].map(|x| {
+        let word = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 90.0), "Word", style(16.0, red));
+        let members = vec![pair_blend(doc, x, 20.0, green, BlendSpacing::Steps(1)), type_key(doc, word)];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    });
+    out.push(("beside type in groups", 3, blend_of(doc, typed.to_vec(), steps(2))));
+    out
+}
+
+/// Is `got` the same kind of object as `want`, with the same in it: a blend with its name, opacity,
+/// spacing, orientation, key objects and steps (each centered within half a point), a group with the
+/// same members?
+fn assert_same_nested(got: &Node, want: &Node, what: &str) {
+    assert_eq!(std::mem::discriminant(&got.kind), std::mem::discriminant(&want.kind), "{what}: {got:#?}");
+    if let (NodeKind::Blend { children: a, spec: sa }, NodeKind::Blend { children: b, spec: sb }) = (&got.kind, &want.kind) {
+        assert_eq!((&got.name, got.opacity, got.visible), (&want.name, want.opacity, want.visible), "{what}");
+        assert_eq!((sa.spacing, sa.orientation, sa.spine.is_some()), (sb.spacing, sb.orientation, sb.spine.is_some()), "{what}");
+        let centers = |keys: &[Arc<Node>], spec: &BlendSpec| -> Vec<craft_geom::Point> {
+            vectorcraft_doc::blend::blend_expand(keys, spec).iter().map(|n| n.geometric_bounds().map(|b| b.center()).unwrap()).collect()
+        };
+        let (laid, wanted) = (centers(a, sa), centers(b, sb));
+        assert_eq!(laid.len(), wanted.len(), "{what}");
+        for (i, (g, w)) in laid.iter().zip(&wanted).enumerate() {
+            assert!((*g - *w).hypot() <= 0.5, "{what}, step {i}: {g:?} for {w:?}");
+        }
+    }
+    let members = |n: &Node| n.children().cloned().unwrap_or_default();
+    let (a, b) = (members(got), members(want));
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+        assert_same_nested(a, b, &format!("{what}, member {i}"));
+    }
+}
+
+/// A blend whose key objects hold blends comes back as one live blend with live blends in its key
+/// objects, at each level, laying out the same steps, and again when saved as it opened. From the
+/// editing data alone and beside the page.
+#[test]
+fn nested_blends_are_read_back_live() {
+    let cases = nested_blends(&mut Document::new(400.0, 200.0));
+    assert_eq!(cases.len(), 8);
+    for (what, blends, first) in cases {
+        let mut blend = first.clone();
+        for round in ["saved", "saved again"] {
+            let what = format!("{what}, {round}");
+            let mut doc = Document::new(400.0, 200.0);
+            put(&mut doc, blend.clone());
+            let text = program(&doc);
+            assert_eq!(text.matches("(Adobe Path Blends) 1 0 ").count(), blends, "{what}"); // brand-ok: the plugin name the files use
+            assert_eq!(text.matches("\n%_%44434241").count(), blends - 1, "{what}: the records of the inner blends are on hidden lines");
+            let (paged, warnings, notes) = read_with_page(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::BLENDS), "{what}: {warnings:?}");
+            let alone = read_back(&doc).layers[0].children().cloned().unwrap_or_default();
+            for (route, top) in [("alone", alone), ("beside its page", paged)] {
+                let what = format!("{what}, {route}");
+                let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+                assert_same_nested(back, &first, &what);
+                blend = (**back).clone();
+            }
+        }
+    }
+}
+
+/// The dictionary after an inner blend's record names the key object that the blend is in the blend
+/// around it, by that blend's id for it.
+#[test]
+fn an_inner_blend_keeps_its_place_in_the_outer_one() {
+    let mut doc = Document::new(400.0, 200.0);
+    let keys = [20.0, 220.0].map(|x| pair_blend(&mut doc, x, 20.0, Color::rgb(1.0, 0.0, 0.0), BlendSpacing::Steps(1)));
+    let n = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    put(&mut doc, n);
+    let text = program(&doc);
+    let after: Vec<Option<&str>> =
+        text.split("\n%_(Adobe Path Blends) 1 0 ").skip(1).map(|t| t.lines().find(|l| l.ends_with("(ShapeBlendPathID) ,"))).collect(); // brand-ok: the plugin name the files use
+    assert_eq!(after, [Some("%_(A) /String (ShapeBlendPathID) ,"), Some("%_(B) /String (ShapeBlendPathID) ,")]);
+}
+
+/// Nested blends whose steps in every step of the blend around them would pass the 50,000 objects
+/// that the reader lays out are written as their steps, and none of those steps is laid out to
+/// check them: only the inner blends are, once per orientation (162 objects each).
+#[test]
+fn nested_blends_past_the_readers_budget_are_written_as_their_steps() {
+    let mut doc = Document::new(400.0, 200.0);
+    let keys = [20.0, 220.0].map(|x| pair_blend(&mut doc, x, 20.0, Color::rgb(1.0, 0.0, 0.0), BlendSpacing::Steps(160)));
+    let n = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(160), ..BlendSpec::default() });
+    put(&mut doc, n);
+    let before = crate::import::blend_work().0;
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(crate::import::blend_work().0 - before, 2 * 2 * 162);
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    assert!(!String::from_utf8_lossy(&out.program).contains("ShapeBlendPathType"));
+}
+
 /// A blend whose key or step can't be type in the editing data is written as its steps and leaves
 /// no story behind: point type and area type blended to a blue square. A fill blended with no fill is
 /// kept at every step, so the step nearer the type has the square's fill over its characters, and
@@ -27394,7 +27560,8 @@ fn a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys() {
 }
 
 /// A blend of type in a graph written with its records is written as its steps, with the warning: the
-/// reader doesn't wait for its type there. A blend of paths beside it stays live.
+/// reader doesn't wait for its type there. A blend of paths beside it stays live, and the graph opens
+/// as a graph either way.
 #[test]
 fn a_blend_of_type_in_a_graph_is_written_as_its_steps() {
     use crate::ai_graph::sample;
@@ -27412,6 +27579,8 @@ fn a_blend_of_type_in_a_graph_is_written_as_its_steps() {
         let text = program(&doc);
         assert_eq!(text.matches("%_Gs\n").count(), 1, "typed {typed}: {text}");
         assert_eq!(text.contains("ShapeBlendPathType"), !typed, "{text}");
+        let back = read_back(&doc);
+        assert_eq!((blends_in(&back).len(), sample::graphs(&back).len()), (usize::from(!typed), 1), "typed {typed}");
     }
 }
 
@@ -27742,7 +27911,9 @@ fn blends_write_the_same_bytes_again() {
 /// otherwise); a clipping group key that clips by a group; clipping group keys of which one
 /// clipping path is filled and the other has a fill of no paint; a clipping group and a path,
 /// each alone or in a group, with a step that has the clipping group with the path's fill (with no
-/// such step, they come back live); a hidden key; a key holding a blend; keys with gradient fills
+/// such step, they come back live); a hidden key; a key that is a blend with easing or a blend of
+/// type, and keys that are blends whose copy in a step has a step count on the edge of rounding (a key
+/// that is another blend comes back live); keys with gradient fills
 /// (whose steps the reader can't compare); more than 62 keys; a spine of two parts; and step counts
 /// on the edge of rounding (Smooth Color of one color with
 /// edges four and a half key widths apart, Specified Distance of two and a half steps, and 0.03 pt
@@ -27878,12 +28049,47 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             })),
         ),
         (
-            "nested blend",
+            "live",
             Box::new(with_keys(|doc| {
-                let inner =
-                    vec![key_square(doc, 20.0, 20.0, 10.0, Color::rgb(1.0, 0.0, 0.0)), key_square(doc, 40.0, 20.0, 10.0, Color::rgb(0.0, 1.0, 0.0))];
-                let inner = blend_of(doc, inner, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+                let inner = pair_blend(doc, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0), BlendSpacing::Steps(1));
+                vec![inner, key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0))]
+            })),
+        ),
+        (
+            "key that is a blend with easing",
+            Box::new(with_keys(|doc| {
+                let mut inner = pair_blend(doc, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0), BlendSpacing::Steps(1));
+                if let NodeKind::Blend { spec, .. } = &mut Arc::make_mut(&mut inner).kind {
+                    spec.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+                }
+                vec![key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0)), inner]
+            })),
+        ),
+        (
+            "key that is a blend of type",
+            Box::new(with_keys(|doc| {
+                let words = [20.0, 80.0].map(|x| {
+                    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 60.0), "A", style(12.0, Color::BLACK));
+                    type_key(doc, t)
+                });
+                let inner = blend_of(doc, words.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
                 vec![Arc::new(inner), key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0))]
+            })),
+        ),
+        (
+            // Centers 30 and 50 pt apart in the keys, 1.8 and 3 times the distance, and 2.5 times it in
+            // the step between them, which is 5/6 as wide as the second key.
+            "keys that are blends in Specified Distance whose copy has a count on the edge of rounding",
+            Box::new(with_keys(|doc| {
+                [(20.0, 30.0), (120.0, 50.0)]
+                    .map(|(x, apart)| {
+                        let keys = vec![
+                            key_square(doc, x, 20.0, 10.0, Color::rgb(1.0, 0.0, 0.0)),
+                            key_square(doc, x + apart, 20.0, 10.0, Color::rgb(0.0, 0.0, 1.0)),
+                        ];
+                        Arc::new(blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Distance(50.0 / 3.0), ..BlendSpec::default() }))
+                    })
+                    .to_vec()
             })),
         ),
         (
