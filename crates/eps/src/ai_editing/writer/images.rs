@@ -847,9 +847,10 @@ impl Writer<'_> {
         false
     }
 
-    /// The copy `w`, written as a window, written whole in its place, with fresh samples; its
-    /// window's samples are emptied. False, changing nothing, where the whole copy would go past the
-    /// limit on image data ([`Self::image_data_fits`]).
+    /// Replace the window `w` with the whole image and empty the window's samples.
+    /// Return false if the whole copy exceeds the image data limit. [`Self::image_data_fits`] counts
+    /// one missing image object and the additional bytes. The caller discards the window and
+    /// counts its bytes and clipping objects with [`Self::discard_image_window`].
     pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
         let window = self.payloads.get(w.payload).map_or(0, Vec::len);
         let samples = &w.samples.0;

@@ -2639,4 +2639,52 @@ mod tests {
         w.replaced_since(start);
         assert_eq!(w.missing_since(start), ImageRoom::default());
     }
+
+    #[test]
+    fn discarding_an_image_window_counts_the_whole_copy_as_missing() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        use vectorcraft_doc::OpacityMask;
+
+        use super::super::images::IMAGE_DATA_LIMIT;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let red = Image::from_raw(8, 8, ChannelLayout::Rgb, SampleType::U8, [255, 0, 0].repeat(8 * 8)).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::png(encode(&red, Format::Png, &EncodeOptions::default()).unwrap());
+        let key = blob.content_key();
+        doc.images.insert(key.clone(), blob);
+        let im = ImageObject { key, width: 8, height: 8, xf: kurbo::Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let plain = Node::new(NodeId(7), NodeKind::Image(Box::new(im)));
+        // The mask's 2 by 1 bounds leave a 4 by 3 pixel window with the sampling margin.
+        let square = |id, x| {
+            let path = PathData::from_bezpath(&Rect::new(x, 0.0, x + 1.0, 1.0).to_path(0.1));
+            let fill = FillLayer::new(Paint::solid(vectorcraft_color::Color::WHITE));
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+            Arc::new(Node::path(NodeId(id), path, appearance))
+        };
+        let art = Node::group(NodeId(9), vec![square(10, 0.0), square(11, 1.0)]);
+        let mut masked = plain.clone();
+        masked.id = NodeId(8);
+        masked.extras_mut().mask = Some(OpacityMask::new(art, true).into());
+        let clip = PathData::from_bezpath(&Rect::new(0.0, 0.0, 8.0, 8.0).to_path(0.1));
+
+        for (clip, image_objects) in [(None, 1), (Some(clip), 3)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.node(&plain);
+            let whole = w.payload_bytes;
+            assert!(whole > 0);
+            let objects = w.objects;
+            let start = w.charges();
+            w.clip = clip;
+            w.max_objects = objects + image_objects;
+            IMAGE_DATA_LIMIT.with(|limit| {
+                let previous = limit.replace(2 * whole - 1);
+                w.node(&masked);
+                limit.set(previous);
+            });
+
+            assert_eq!(w.payload_bytes, whole);
+            assert_eq!(w.objects, objects);
+            assert_eq!(w.missing_since(start), ImageRoom { objects: 2 + image_objects, bytes: whole });
+        }
+    }
 }

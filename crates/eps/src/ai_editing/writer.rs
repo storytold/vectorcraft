@@ -1161,6 +1161,17 @@ impl<'a> Writer<'a> {
         ImageRoom { objects, bytes: self.image_bytes_left_out - c.image_bytes_left_out }
     }
 
+    /// Discard the image window and count its bytes and clipping objects as missing.
+    /// [`Self::write_whole`] counts the image object and the additional bytes the whole copy needs.
+    fn discard_image_window(&mut self, c: Charges, lines: &str) {
+        let before = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+        self.give_back(c, lines);
+        let after = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+        let returned = before.less(after);
+        self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(returned.bytes);
+        self.objects_left_out = self.objects_left_out.saturating_add(returned.objects.saturating_sub(1));
+    }
+
     /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
     /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
     /// written another way, but nothing stands in the panel for it.
@@ -1766,7 +1777,7 @@ impl<'a> Writer<'a> {
                 && !self.write_whole(w)
             {
                 let lines = self.body.split_off(start);
-                self.give_back(charged, &lines);
+                self.discard_image_window(charged, &lines);
                 self.bound.truncate(bound);
                 self.assets_back(assets);
                 self.gs = None;

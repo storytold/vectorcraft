@@ -3393,7 +3393,7 @@ mod tests {
         // Transform, and the other geometry effects.
         let still = ("Adobe Punk and Bloat", "0 /Real (d_factor) ,\n");
         let transform = ("Adobe Transform", "5 /Real (moveH_Pts) ,\n0.5 /Real (rotate_Radians) ,\n0 /Bool (transformPatterns) ,\n");
-        let others: [(&[(&str, &str)], &str); 8] = [
+        let others: [(&[(&str, &str)], &str); _] = [
             (&[warp], "0 1"),
             (&[transform], "0 1"),
             (&[warp, still], "0 0"),
@@ -3450,7 +3450,7 @@ mod tests {
         let still = format!("{narrowed}0 /Bool (transformObjects) ,\n");
         let [halved, mirrored, narrowed, still] = [&halved, &mirrored, &narrowed, &still].map(|keys| ("Adobe Transform", keys.as_str()));
         let b = "blur.gaussian";
-        let cases: [(Filters, &[&str], bool); 19] = [
+        let cases: [(Filters, &[&str], bool); _] = [
             (&[blur, moved], &[b, t], false),
             (&[blur, copied], &[b, t], false),
             (&[blur, halved, moved], &[b, t, t], false),
