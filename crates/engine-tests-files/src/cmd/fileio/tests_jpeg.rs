@@ -175,7 +175,7 @@ fn an_image_map_area_covers_a_line_with_an_anchor_in_the_middle() {
     let mut s = session();
     s.edit("Insert", |d, _| {
         let mut path = shapes::line(Point::new(5.0, 5.0), Point::new(15.0, 5.0));
-        let middle = shapes::line(Point::new(10.0, 5.0), Point::new(15.0, 5.0)).subpaths[0].anchors[0].clone();
+        let middle = shapes::line(Point::new(10.0, 5.0), Point::new(15.0, 5.0)).subpaths[0].anchors[0];
         path.subpaths[0].anchors.insert(1, middle);
         path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
         let mut node = Node::path(d.alloc_id(), path, Appearance::default_art());
