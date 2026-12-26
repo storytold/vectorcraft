@@ -2086,6 +2086,63 @@ fn discarded_glyph_clips_warn_past_the_tracking_limit() {
     }
 }
 
+/// A glyph clip past the tracking limit, made in a pattern's cell that is drawn again and not used,
+/// warns when a graphics state object keeps it: the program can still draw in it.
+#[test]
+fn an_untracked_glyph_clip_kept_from_a_cell_not_used_warns() {
+    let font = |size: f64| format!("/X /78-RKSJ-H [/Ryumin-Light] composefont {size} scalefont setfont");
+    for (keep, warns) in [("", false), ("userdict /GS gstate put", true)] {
+        let r = super::tests::read(&format!(
+            "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image \
+             runs 2 eq {{ {} newpath 0 0 moveto <93fa> false charpath clip newpath {keep} stop }} if }} >> def \
+             {} 10 20 moveto <93fa> false charpath 4096 {{ gsave clip grestore }} repeat newpath \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+            font(1.0),
+            font(20.0)
+        ));
+        assert_eq!(r.document.patterns.len(), 1, "the second cell isn't used: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w == super::text::NEAR_CMAP), warns, "{keep}: {:?}", r.warnings);
+    }
+}
+
+/// A mesh pattern paints fills. It paints no stroke and no type set in a font the file only names, so
+/// their characters are not in the document.
+#[test]
+fn characters_a_mesh_pattern_does_not_paint_are_only_measured() {
+    let mesh = "<< /PatternType 2 /Shading << /ShadingType 4 /ColorSpace /DeviceRGB \
+                /DataSource [0 0 0 1 0 0  0 90 0 0 1 0  0 0 90 0 0 1] >> >> matrix makepattern setpattern";
+    let named = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for (set, hex, _, warning) in unsure_fonts() {
+        for (used, painted) in [
+            (format!("<{hex}> false charpath stroke"), false),
+            (format!("{{0 0 90 90 setbbox 10 20 moveto <{hex}> false charpath}} ustroke"), false),
+            (format!("<{hex}> false charpath fill"), true),
+        ] {
+            let r = super::tests::read(&format!("{set} {mesh} {used}"));
+            let expected = if painted { warning } else { super::text::UNSHOWN_CMAP };
+            assert!(r.warnings.iter().any(|w| w == expected), "{used}: {:?}", r.warnings);
+            assert_eq!(r.warnings.iter().any(|w| w == warning), painted, "{used}: {:?}", r.warnings);
+        }
+    }
+    let r = super::tests::read(&format!("{named} {mesh} <93fa> show"));
+    assert_eq!(plain_texts(&r), Vec::<String>::new());
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNSHOWN_CMAP], "{:?}", r.warnings);
+}
+
+/// A space that the moves of a show put apart from the other characters is in no text object, so it
+/// gives no warning about them.
+#[test]
+fn a_space_left_out_of_placed_type_is_only_measured() {
+    let cmap = extending_cmap("Own-H", "78-RKSJ-H", "1 begincidchar <42> 3722 endcidchar");
+    let set = format!("{cmap}/X /Own-H [/NotInFile] composefont 20 scalefont setfont 10 20 moveto");
+    for (used, warning) in [("<2042> [5 5] yshow", super::text::UNSHOWN_CMAP), ("<2093fa> [5 5] yshow", super::text::NEAR_CMAP)] {
+        let r = super::tests::read(&format!("{set} {used}"));
+        assert_eq!(plain_texts(&r).len(), 1, "{used}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{used}: {:?}", r.warnings);
+    }
+}
+
 /// Spaces in a named CIDFont are measured and produce no text objects or outlines.
 #[test]
 fn spaces_in_a_cmap_vectorcraft_lacks_are_only_measured() {

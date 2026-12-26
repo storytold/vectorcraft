@@ -497,12 +497,12 @@ impl Interp<'_> {
                 self.clip_with(bp, FillRule::NonZero);
             }
             Fill | EoFill => {
-                self.path_painted();
+                self.path_painted(false);
                 let bp = self.take_path();
                 self.fill_path(bp, if op == EoFill { FillRule::EvenOdd } else { FillRule::NonZero })?;
             }
             Stroke => {
-                self.path_painted();
+                self.path_painted(true);
                 let bp = self.take_path();
                 self.stroke_path(bp)?;
             }

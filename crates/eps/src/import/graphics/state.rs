@@ -246,6 +246,8 @@ pub(crate) struct Out {
     next_clip: u32,
     /// The clips made of the outlines of characters that may differ from the file's, by id.
     unsure_clips: HashMap<u32, Unsure>,
+    /// The same of the clips made once that map was full, together.
+    untracked_clips: Unsure,
     /// The groups open (outermost first), and how many more opened past [`MAX_NEST`] (their art
     /// goes in the innermost group kept).
     pub(super) groups: Vec<Arc<Clip>>,
@@ -317,6 +319,7 @@ pub(super) struct OutMark {
     listed: usize,
     spots: usize,
     gstates_made: u64,
+    untracked_clips: Unsure,
 }
 
 /// What art warned of ([`Out::swap_warnings`]).
@@ -488,6 +491,7 @@ impl Out {
             frame,
             next_clip: 0,
             unsure_clips: HashMap::new(),
+            untracked_clips: Unsure::default(),
             groups: vec![],
             too_deep: 0,
             elements: 0,
@@ -533,6 +537,7 @@ impl Out {
             listed: self.listed.len(),
             spots: self.spots.len(),
             gstates_made: self.gstates_made,
+            untracked_clips: self.untracked_clips,
         }
     }
 
@@ -583,8 +588,11 @@ impl Out {
             self.in_swatches = mark.in_swatches;
             self.swatch_colors = mark.swatch_colors;
             self.doc.patterns.truncate(mark.patterns);
+            self.untracked_clips = mark.untracked_clips;
         } else {
             self.warn_in_swatches(&warned.swatches);
+            // A graphics state kept from the art can still have a clip that isn't tracked.
+            self.warn_unsure(self.untracked_clips);
         }
         self.count_colors_once(mark);
         self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
@@ -646,6 +654,7 @@ impl Out {
     pub(super) fn unsure_clip(&mut self, c: &Clip, unsure: Unsure) {
         if unsure != Unsure::default() {
             if self.unsure_clips.len() >= MAX_UNSURE_CLIPS {
+                self.untracked_clips.include(unsure);
                 self.warn_unsure(unsure);
             } else {
                 self.unsure_clips.insert(c.id, unsure);

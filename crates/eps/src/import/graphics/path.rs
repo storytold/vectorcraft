@@ -524,7 +524,7 @@ impl Interp<'_> {
             if let Some(m) = m {
                 self.g.ctm *= m;
             }
-            self.path_painted();
+            self.path_painted(op == Op::UStroke);
             let bp = self.take_path();
             match op {
                 Op::UStroke => self.stroke_path(bp),
@@ -582,12 +582,19 @@ impl Interp<'_> {
 
     /// Does painting put art in the document?
     pub(in super::super) fn paints(&self) -> bool {
-        !self.g.null && (!self.g.paint.is_none() || self.g.mesh.is_some())
+        self.strokes() || (!self.g.null && self.g.mesh.is_some())
     }
 
-    /// The current path is painted: the outlines of characters in it are in the document.
-    pub(super) fn path_painted(&mut self) {
-        if self.paints() {
+    /// Does a stroke put art in the document? A mesh pattern paints only fills.
+    pub(super) fn strokes(&self) -> bool {
+        !self.g.null && !self.g.paint.is_none()
+    }
+
+    /// The current path is painted, as a line when `stroke`: the outlines of characters in it are in
+    /// the document.
+    pub(super) fn path_painted(&mut self, stroke: bool) {
+        let painted = if stroke { self.strokes() } else { self.paints() };
+        if painted {
             self.out.warn_unsure(self.g.path_unsure);
         }
     }
