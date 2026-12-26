@@ -2220,8 +2220,9 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
     extras.trace = None;
     extras.wrap = None;
     extras.graph = None;
-    // The group keeps the URL (one link around the pieces).
+    // The group keeps the URL (one link around the pieces) and the slice options (one slice).
     extras.attrs = None;
+    extras.slice = None;
     drop(extras);
     out
 }

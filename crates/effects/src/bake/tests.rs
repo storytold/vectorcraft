@@ -1057,6 +1057,49 @@ fn reshaped_images_and_instances_keep_their_attributes() {
     }
 }
 
+/// The copies that a Transform effect makes of a group or clip group with a shadow leave the
+/// group's attributes and slice options on the group around them.
+#[test]
+fn a_groups_copies_leave_its_attributes_on_the_group() {
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    for clip in [false, true] {
+        let mut first = square(51, if clip { Appearance::default() } else { Appearance::default_art() });
+        first.set_clipping_path(clip);
+        let children = vec![Arc::new(first), Arc::new(square(52, Appearance::default_art()))];
+        let mut n = Node::new(NodeId(50), NodeKind::Group { children, clip });
+        n.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 60, "copies": 2}))];
+        n.edit_attrs(|a| {
+            a.svg_id = Some("sun".into());
+            a.events = vec![("onclick".into(), "hit()".into())];
+        });
+        n.extras_mut().slice = Some(Box::default());
+        let baked = bake_document(&doc_with(n.clone())).unwrap();
+        let out = baked.node(NodeId(50)).unwrap();
+        assert_eq!(out.children().unwrap().len(), 3, "clip {clip}: the original and two copies");
+        assert_eq!((&out.extras().attrs, &out.extras().slice), (&n.extras().attrs, &n.extras().slice), "clip {clip}");
+        let (mut attrs, mut slices) = (0, 0);
+        out.walk(&mut |c| {
+            attrs += usize::from(c.extras().attrs.is_some());
+            slices += usize::from(c.extras().slice.is_some());
+        });
+        assert_eq!((attrs, slices), (1, 1), "clip {clip}");
+    }
+}
+
+/// The fills and strokes that Expand Appearance makes objects of leave the path's slice options on
+/// their group.
+#[test]
+fn expanded_fills_and_strokes_leave_the_slice_on_their_group() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    n.extras_mut().slice = Some(Box::default());
+    let mut d = doc_with(n.clone());
+    let out = expand_leaf(&mut d, &n, &mut |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| None).unwrap();
+    assert_eq!(out.children().unwrap().len(), 2, "the fill and the stroke");
+    let mut holders = vec![];
+    out.walk(&mut |c| holders.extend(c.extras().slice.is_some().then_some(c.id)));
+    assert_eq!(holders, [NodeId(50)]);
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {
