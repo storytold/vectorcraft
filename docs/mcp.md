@@ -8405,7 +8405,9 @@ steps of a blend that fades, nest no masks in each other. Where partly transpare
 most eight masks nest; past those, the lowest elements hide too much of the art under their partly transparent parts, and
 the export reports a warning. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that has
 more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
-warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
+warning. In a knockout clip group, the fill of the clipping path is the lowest element in SVG. When the masks have no room
+for it, the fill shows through the elements above it, and the export reports a warning.
+An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
 one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
 a group's masks draw count toward that group's 65,536 objects.

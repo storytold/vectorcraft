@@ -2426,6 +2426,164 @@ fn a_pattern_shared_with_a_knockout_group_draws_whole_outside_it() {
     assert_squares_show_through(&d, 45);
 }
 
+/// A knockout clip group of `members`, clipped by a red square named Clip that is 5 in from the edges
+/// of a 40 × 40 page.
+fn red_clip_group(d: &mut Document, members: Vec<Node>) -> Node {
+    let mut clip = rect(d, Rect::new(5.0, 5.0, 35.0, 35.0), [200, 0, 0]);
+    clip.name = Some("Clip".into());
+    let children = std::iter::once(clip).chain(members).map(std::sync::Arc::new).collect();
+    let mut group = Node::group(d.alloc_id(), children);
+    group.set_clips(true);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    group
+}
+
+/// A blue rectangle over the left half of [`red_clip_group`]'s page.
+fn blue_member(d: &mut Document, opacity: f32) -> Node {
+    let mut member = rect(d, Rect::new(0.0, 0.0, 20.0, 40.0), [0, 0, 200]);
+    member.opacity = opacity;
+    member
+}
+
+/// The fill of a clipping path is the lowest element of the knockout group in the clip: a member that
+/// is translucent or blends replaces it, on the canvas, in the file and in the file opened again.
+#[test]
+fn members_of_a_knockout_clip_group_knock_out_the_fill_of_the_clipping_path() {
+    // The color under the member, that of the fill beside it, and the masks in the file.
+    for (case, member, fill, masks) in [
+        // Half white, half blue.
+        ("plain", [128, 128, 228], [200, 0, 0], 1),
+        ("isolated", [128, 128, 228], [200, 0, 0], 1),
+        ("stroked", [128, 128, 228], [200, 0, 0], 1),
+        ("page", [128, 128, 228], [200, 0, 0], 1),
+        // Half of the yellow below the clip group, half blue.
+        ("nested", [115, 100, 125], [200, 0, 0], 1),
+        // The whole group at half opacity.
+        ("faded", [191, 191, 241], [228, 128, 128], 1),
+        // Multiply with the white page, in an isolated group instead of a mask.
+        ("blending", [0, 0, 200], [200, 0, 0], 0),
+    ] {
+        let mut d = Document::new(40.0, 40.0);
+        let mut blue = blue_member(&mut d, if case == "blending" { 1.0 } else { 0.5 });
+        if case == "blending" {
+            blue.blend = BlendMode::Multiply;
+        }
+        let mut group = red_clip_group(&mut d, vec![blue]);
+        match case {
+            "isolated" => group.isolate = true,
+            "stroked" => {
+                let clip = std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+                clip.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), Paint::solid(Color::BLACK), 4.0).into();
+            }
+            "page" => (d.page_knockout, group.knockout) = (true, vectorcraft_doc::Knockout::Neutral),
+            "nested" => {
+                group.knockout = vectorcraft_doc::Knockout::Neutral;
+                let yellow = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), [230, 200, 50]);
+                group = Node::group(d.alloc_id(), vec![yellow.into(), group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+            "faded" => group.opacity = 0.5,
+            _ => {}
+        }
+        add(&mut d, group);
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<mask ").count(), masks, "{case}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 40, 40)), ("reopened", render_artboard(&back))] {
+            for (x, want) in [(13, member), (28, fill)] {
+                let got = image.over_white(x, 20);
+                assert!(within(got, want, 4), "{case}, {what} at {x}: {got:?}, want {want:?}\n{svg}");
+            }
+            // The stroke stays over the clipped art.
+            if case == "stroked" {
+                assert_eq!(image.over_white(5, 20), [0; 3], "{what}: {svg}");
+            }
+        }
+    }
+}
+
+/// Opaque members that don't blend cover what they knock out of the fill, so the group is written as
+/// one without Knockout Group.
+#[test]
+fn a_knockout_clip_group_of_opaque_members_keeps_its_fill_without_masks() {
+    let file = |knockout: vectorcraft_doc::Knockout| {
+        let mut d = Document::new(40.0, 40.0);
+        let blue = blue_member(&mut d, 1.0);
+        let mut group = red_clip_group(&mut d, vec![blue]);
+        (group.knockout, group.isolate) = (knockout, true);
+        add(&mut d, group);
+        export(&d, &ExportOptions::default())
+    };
+    let svg = file(vectorcraft_doc::Knockout::On);
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(svg, file(vectorcraft_doc::Knockout::Off));
+}
+
+/// A hidden member between the fill of the clipping path and a translucent member is written between
+/// them, outside the mask of the fill.
+#[test]
+fn a_hidden_member_stays_over_the_fill_of_the_clipping_path() {
+    let mut d = Document::new(40.0, 40.0);
+    let mut hidden = blue_member(&mut d, 1.0);
+    (hidden.name, hidden.visible) = (Some("Mid".into()), false);
+    let mut top = blue_member(&mut d, 0.5);
+    top.name = Some("Top".into());
+    let group = red_clip_group(&mut d, vec![hidden, top]);
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+    let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let mut found: Vec<(usize, &str, usize)> = ["Clip", "Mid", "Top"]
+        .into_iter()
+        .filter_map(|name| {
+            let member = xml.descendants().find(|n| n.attribute("id") == Some(name))?;
+            Some((member.range().start, name, member.ancestors().filter(|a| a.has_attribute("mask")).count()))
+        })
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found.into_iter().map(|(_, name, masks)| (name, masks)).collect::<Vec<_>>(), [("Clip", 1), ("Mid", 0), ("Top", 0)], "{svg}");
+}
+
+/// The fill and the stroke of a clipping path with an opacity mask still share one copy of that mask
+/// when the fill is in a knockout mask too.
+#[test]
+fn a_knocked_out_fill_shares_the_opacity_mask_of_its_clipping_path() {
+    let mut d = Document::new(40.0, 40.0);
+    let blue = blue_member(&mut d, 0.5);
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [255; 3]);
+    let mut group = red_clip_group(&mut d, vec![blue]);
+    let clip = std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+    clip.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), Paint::solid(Color::BLACK), 4.0).into();
+    clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    assert_sound_ids(&svg);
+    // The opacity mask, and the knockout mask of the fill.
+    assert_eq!(svg.matches("<mask ").count(), 2, "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 40, 40), render_artboard(&d));
+    for (x, y, want) in [(13, 12, [128, 128, 228]), (28, 12, [200, 0, 0]), (13, 28, [128, 128, 228]), (28, 28, [255; 3])] {
+        for (what, image) in [("file", &file), ("canvas", &canvas)] {
+            let got = image.over_white(x, y);
+            assert!(within(got, want, 4), "{what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
+/// When the masks have no room for the fill of the clipping path, the members still knock each other
+/// out, and the export says that the fill shows through them.
+#[test]
+fn a_fill_that_the_knockout_masks_have_no_room_for_is_written_below_them() {
+    // The masks of 362 squares that all overlap hold 65,341 shapes, and that of the fill 362 more.
+    let mut d = knockout_squares(362, false);
+    let clip = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), [200, 0, 0]);
+    let group = d.layers[0].children().and_then(|c| c.last()).unwrap().id;
+    let group = d.node_mut(group).unwrap();
+    group.children_mut().unwrap().insert(0, clip.into());
+    group.set_clips(true);
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert_eq!(warnings, ["the fill of a clipping path shows through a knockout group with too many overlapping elements to mask"]);
+    assert_eq!(svg.matches("<mask ").count(), 361);
+}
+
 /// The knockout shape of a nested knockout group covers what the group paints: where the outer
 /// squares pass under it, only the group itself shows, at its own opacity, as on the canvas.
 #[test]

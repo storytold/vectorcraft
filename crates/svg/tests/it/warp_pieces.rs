@@ -3,9 +3,12 @@
 
 use craft_geom::{Affine, Point};
 use craft_svg::tree::draw::resvg;
+use craft_svg::tree::usvg::roxmltree;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::mesh_warp_image;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind};
 use vectorcraft_svg::{ExportOptions, export_full};
+use vectorcraft_testkit::raster::{Image, render_artboard};
 
 /// A 100 × 100 pt page holding a 4 × 4 px red image at half alpha over (10, 10)–(90, 90), pushed
 /// through `f` as 4 × 4 cells (with `masked`, as Preserve Shape Using Transparency cuts it).
@@ -271,6 +274,63 @@ fn a_distorted_image_in_a_scaled_instance_is_cut_as_finely_as_one_placed_directl
     let (want, unscaled, scaled) = (pieces(&direct), pieces(&in_instance(1.0)), pieces(&in_instance(4.0)));
     assert!(scaled > unscaled, "{scaled} {unscaled}");
     assert!(scaled.abs_diff(want) * 10 <= want, "{scaled} against {want}");
+}
+
+/// The pieces of a half transparent image knock out the fill of the clipping path that they are in
+/// over their whole triangles, on the canvas and in the file, also with another object beside them.
+/// Pieces that paint as their shape leave the fill visible through their alpha. Those of an opaque
+/// image cover it and need no mask.
+#[test]
+fn warp_pieces_knock_out_the_fill_of_their_clipping_path() {
+    let same = |p: Point| p;
+    // The image's alpha, whether another object is beside the pieces, whether the pieces paint as
+    // their shape, the color over the pieces, and the masks around the fill.
+    for (alpha, beside, as_shape, want, masks) in [
+        (128, false, false, [255, 127, 127], 1),
+        (128, true, false, [255, 127, 127], 1),
+        (255, false, false, [255, 0, 0], 0),
+        (255, true, false, [255, 0, 0], 0),
+        (128, true, true, [128, 80, 0], 0),
+    ] {
+        let mut d = warped_pixels(&same, false, [255, 0, 0, alpha], |_| {});
+        let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
+        let clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), green);
+        let id = d.alloc_id();
+        let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 200)), Paint::None, 0.0);
+        let corner = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(94.0, 94.0, 98.0, 98.0)), blue);
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let mut pieces = layer.remove(0);
+        // The pieces of a plain group are the elements of the knockout group around it.
+        let group = std::sync::Arc::make_mut(&mut pieces);
+        group.knockout = Knockout::Neutral;
+        for piece in group.children_mut().unwrap() {
+            std::sync::Arc::make_mut(piece).knockout_shape = as_shape;
+        }
+        let mut children = vec![clip.into(), pieces];
+        if beside {
+            children.push(corner.into());
+        }
+        let mut group = Node::group(id, children);
+        (group.knockout, group.isolate) = (Knockout::On, true);
+        group.set_clips(true);
+        layer.insert(0, group.into());
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let fill = xml.descendants().find(|n| n.attribute("fill").is_some_and(|f| f == "#00a000")).unwrap();
+        assert_eq!(fill.ancestors().filter(|a| a.has_attribute("mask")).count(), masks, "alpha {alpha}, shape {as_shape}: {svg}");
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+        pixmap.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let file = Image { width: 100, height: 100, rgba: pixmap.data().to_vec() };
+        for (what, image) in [("file", &file), ("canvas", &render_artboard(&d))] {
+            for (x, y, want) in [(36, 40, want), (5, 5, [0, 160, 0])] {
+                let got = image.over_white(x, y);
+                let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                assert!(off <= Some(3), "alpha {alpha}, shape {as_shape}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
 }
 
 /// Pieces of an opaque image are drawn one over another without knockout masks; a colorize paint
