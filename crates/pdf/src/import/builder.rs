@@ -1335,16 +1335,27 @@ impl<'p> Builder<'p> {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
+    /// Does the soft mask of the graphics state show art at part of its strength?
+    fn mask_shows_below(&self) -> bool {
+        match self.mask.as_deref() {
+            Some(MaskSpec::Opacity(a)) => *a > 0.0 && *a < 0.999,
+            Some(MaskSpec::Mask(_)) => self.gray_mask().is_some(),
+            None => false,
+        }
+    }
+
     /// The text-showing operator of a glyph drawn now. With text knockout off, its glyphs are elements of
     /// their own when what is below them shows, through the fill or the stroke: an opaque fill is part of
     /// the element that a see-through stroke is in.
     pub(super) fn glyph_text(&self) -> GlyphText {
         let Some(&(show, operator, object)) = self.shown.open.last() else { return GlyphText::default() };
-        let shows_below = [show.fill, show.stroke].into_iter().flatten().any(|opacity| self.composites(opacity));
+        let least = [show.fill, show.stroke].into_iter().flatten().reduce(f32::min);
         GlyphText {
             operator,
             object: show.knockout.then_some(object),
-            apart: !show.knockout && shows_below,
+            apart: !show.knockout && least.is_some_and(|opacity| self.composites(opacity)),
+            see_through: !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0)
+                && least.is_some_and(|opacity| opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below()),
             fill_stroke: show.fill.is_some() && show.stroke.is_some(),
         }
     }
@@ -1705,21 +1716,31 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// The warning that the `glyphs` of a line of type (`over_fill`: strokes over glyphs filled on another
-    /// line, [`TextLine::over_fill`]) are kept as outlines because they show through each other where they
-    /// overlap, which one type object can't draw. With text knockout off each composites with those below it
-    /// (ISO 32000-1, 9.3.8), but not straight in a knockout group of the file, where each replaces them. The
-    /// strokes of an operator that fills too go with its fills: as outlines when those are kept so, else as
-    /// type, with a warning when they overlap or that can't be told, because each would show the fill of its
-    /// own glyph if they came in as outlines alone. The fills were compared when their own line ended.
+    /// Return a warning when the `glyphs` of a line need outlines to show through each other
+    /// where they overlap. With text knockout off each glyph composites with those below it,
+    /// and with it on with those of other text objects (ISO 32000-1, 9.3.8). In a knockout group
+    /// of the file each replaces them instead.
+    /// Strokes over outlined fills (`over_fill`, [`TextLine::over_fill`]) that share their element
+    /// use the last outlined line's warning, or the overlap warning if none is available.
+    /// Otherwise, strokes of an operator that also fills with text knockout off stay type and
+    /// warn when they overlap or the overlap check is inconclusive. Outlining those strokes
+    /// alone would show each glyph's own fill through its stroke. The overlap check for fills
+    /// runs when their line ends.
     fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool) -> Option<&'static str> {
-        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.apart) {
+        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.apart || g.text.see_through) {
+            return None;
+        }
+        let kept = &self.glyphs;
+        let with_kept_fill = |g: &GlyphRun| kept.filled_apart(g).or_else(|| kept.filled(g)).is_some();
+        if over_fill && !kept.elements.is_empty() && glyphs.iter().any(with_kept_fill) {
+            return Some(kept.outline_note.unwrap_or(OVERLAPPING_GLYPHS_NOTE));
+        }
+        // The glyphs of one text object are one element with text knockout on.
+        let object = glyphs.first()?.text.object;
+        if !glyphs.iter().any(|g| g.text.apart || g.text.object != object) {
             return None;
         }
         let with_fills = over_fill && glyphs.iter().any(|g| g.text.apart && g.text.fill_stroke);
-        if with_fills && glyphs.iter().any(|g| self.glyphs.filled_apart(g).is_some()) {
-            return Some(OVERLAPPING_GLYPHS_NOTE);
-        }
         let note = match paint_over_each_other(glyphs, with_fills, &mut self.overlap_work_left) {
             Some(false) => return None,
             Some(true) => OVERLAPPING_GLYPHS_NOTE,
@@ -1837,9 +1858,9 @@ impl<'p> Builder<'p> {
     }
 
     /// Keep the `glyphs` of a line of type as outlines, one element of the page for each text object
-    /// they are of, and add `note` to the warnings. A line that strokes glyphs kept before it, which the
-    /// reader filled in the same operator, is one element with them.
-    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
+    /// they belong to. Record `note` for matching strokes and add it to the warnings. A line that
+    /// strokes glyphs kept before it can share their element.
+    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &'static str) {
         let mut started = false;
         for g in glyphs {
             if g.text.apart {
@@ -1859,6 +1880,7 @@ impl<'p> Builder<'p> {
             }
             self.join_glyphs(g, composites);
         }
+        self.glyphs.outline_note = Some(note);
         self.warn(note);
     }
 

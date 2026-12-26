@@ -1,12 +1,13 @@
 //! Whether glyphs of a line of type paint over each other. With text knockout off each glyph
-//! composites with those it overlaps (ISO 32000-1, 9.3.8), where one type object draws them all as one.
+//! composites with those it overlaps, and with it on with those of other text objects (ISO 32000-1,
+//! 9.3.8), where one type object draws them all as one.
 //! The boxes of neighboring letters often overlap when their ink does not, so glyphs whose boxes do are
 //! compared along rows across the area that both boxes cover.
 
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Rect, Shape};
 
 use super::StrokeProps;
-use super::state::{GlyphRun, stroke_outline};
+use super::state::{GlyphRun, GlyphText, stroke_outline};
 
 /// The most steps one import takes to tell whether glyphs overlap: the glyphs compared by their boxes,
 /// the chords made of outlines, and the rows, chords and crossings looked at. A pair of letters takes some
@@ -50,12 +51,11 @@ fn spend(work: &mut usize, steps: usize) -> Option<()> {
     left.map(|_| ())
 }
 
-/// Do two of `glyphs` paint over each other, one of them an element of its own
-/// ([`GlyphText::apart`](super::state::GlyphText::apart))? A stroke over the fill of the same outline does
-/// not count when one operator does both. `with_fills`: they are strokes, and the fills of the same outlines
-/// are below them. Without them, glyphs with zero opacity do not count; with them they do, as such a stroke
-/// still knocks out its own fill. `work`: the steps left ([`MAX_OVERLAP_WORK`]), less those this takes.
-/// `None`: the work or memory limits prevent a decision.
+/// Do two of `glyphs` that composite ([`GlyphText::composites_with`]) paint over each other? A stroke over
+/// the fill of the same outline does not count when one operator does both. `with_fills`: they are strokes,
+/// and the fills of the same outlines are below them. Without them, glyphs with zero opacity do not count;
+/// with them they do, as such a stroke still knocks out its own fill. `work`: the steps left
+/// ([`MAX_OVERLAP_WORK`]), less those this takes. `None`: the work or memory limits prevent a decision.
 pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work: &mut usize) -> Option<bool> {
     if glyphs.len() < 2 {
         return Some(false);
@@ -77,7 +77,7 @@ pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work:
         });
         spend(work, open.len())?;
         for o in &mut open {
-            if (o.apart || ink.apart) && o.overlaps(&mut ink, work, &mut edges_left)? {
+            if o.text.composites_with(ink.text) && o.overlaps(&mut ink, work, &mut edges_left)? {
                 return Some(true);
             }
         }
@@ -100,10 +100,8 @@ struct Ink<'a> {
     edges: Option<Vec<Edge>>,
     /// How far those edges may be from its outline, in points.
     error: Option<f64>,
-    /// Its glyph is an element of its own.
-    apart: bool,
-    /// The number of the operator that shows its glyph.
-    operator: usize,
+    /// The operator that shows its glyph.
+    text: GlyphText,
 }
 
 impl<'a> Ink<'a> {
@@ -114,13 +112,13 @@ impl<'a> Ink<'a> {
     /// The fill of the outline of `g`, also when `g` is a stroke.
     fn of_fill(g: &'a GlyphRun) -> Self {
         let (path, bounds) = (&g.path, g.path.bounding_box());
-        Self { path, line: None, line_path: None, bounds, edges: None, error: None, apart: g.text.apart, operator: g.text.operator }
+        Self { path, line: None, line_path: None, bounds, edges: None, error: None, text: g.text }
     }
 
     /// Does this paint where `other` does? `None`: the work or memory limits prevent a decision.
     fn overlaps(&mut self, other: &mut Self, work: &mut usize, edges_left: &mut usize) -> Option<bool> {
         let Some((_, least)) = self.shared_area(other) else { return Some(false) };
-        if self.operator == other.operator && self.line.is_some() != other.line.is_some() && self.path == other.path {
+        if self.text.operator == other.text.operator && self.line.is_some() != other.line.is_some() && self.path == other.path {
             return Some(false);
         }
         // One for both, so that a curve which is a side of both has the same chords in both. A power of two, so
@@ -429,6 +427,26 @@ mod tests {
                 glyph.text.apart = false;
             }
             assert_eq!(overlaps(&glyphs), over, "{x}");
+        }
+    }
+
+    /// With text knockout on, glyphs that overlap count when they are of two text objects and one of the two
+    /// is see-through.
+    #[test]
+    fn see_through_glyphs_of_two_text_objects_overlap() {
+        for (objects, see_through, x, over) in [
+            ([1, 1], [true, true], 5.0, false),
+            ([1, 2], [true, true], 5.0, true),
+            ([1, 2], [true, false], 5.0, true),
+            ([1, 2], [false, true], 5.0, true),
+            ([1, 2], [false, false], 5.0, false),
+            ([1, 2], [true, true], 12.0, false),
+        ] {
+            let mut glyphs = [0.0, x].map(|x| glyph(square(x, 0.0, 10.0), None));
+            for (glyph, (object, see_through)) in glyphs.iter_mut().zip(objects.into_iter().zip(see_through)) {
+                glyph.text = GlyphText { object: Some(object), see_through, ..GlyphText::default() };
+            }
+            assert_eq!(overlaps(&glyphs), over, "{objects:?} {see_through:?} {x}");
         }
     }
 

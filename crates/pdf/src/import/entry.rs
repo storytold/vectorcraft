@@ -311,7 +311,8 @@ pub const CONFLICTING_GLYPHS_NOTE: &str =
     "text that uses a different glyph for a character than the rest of its font (such as an alternate letter) was kept as outlines";
 
 /// Warning: see-through, blended or masked type whose glyphs overlap and show through each other (text
-/// knockout off, ISO 32000-1, 9.3.8) was kept as outlines: one type object draws its glyphs as one.
+/// knockout off, or glyphs of two text objects, ISO 32000-1, 9.3.8) was kept as outlines: one type object
+/// draws its glyphs as one.
 pub const OVERLAPPING_GLYPHS_NOTE: &str = "text whose overlapping letters show through each other was kept as outlines";
 
 /// [`OVERLAPPING_GLYPHS_NOTE`] where the steps to tell whether the glyphs overlap ran out

@@ -455,6 +455,20 @@ fn outlined_translucent_glyphs_filled_and_stroked_do_not_show_the_fill_through_t
     }
 }
 
+/// See-through strokes that match outlined fills in the same text object use the fill line's warning.
+#[test]
+fn translucent_strokes_use_the_reshaping_warning_of_their_fills() {
+    let ops = |id: &dyn Fn(char) -> String| {
+        let ka = id(KA);
+        let sign = id(SIGN_I);
+        format!("ET 1 0 0 rg 0 0 1 RG 4 w /G gs {BEGIN} [{ka}{ka}{sign}] TJ 1 0 0 1 20 100 Tm 1 Tr [{ka}{ka}] TJ")
+    };
+    let report = open(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 0.5 >> >>", &[], None));
+    assert!(texts(&report.document).is_empty());
+    assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
 /// An operator whose kerning goes back far draws two lines, and strokes both after it filled both:
 /// the fills and the strokes of the two are one knockout group.
 #[test]
@@ -489,13 +503,13 @@ fn outlined_translucent_text_stroked_in_another_text_object_composites() {
     }
 }
 
-/// With text knockout off, a see-through stroke is one element with the glyph below it only when one
-/// operator draws both. Stroked by an operator of its own it goes over the glyphs drawn since the fill,
-/// whether another operator of the page fills and strokes or not, also where that one draws the same
-/// glyph in the same place.
+/// With text knockout off, a stroke, see-through or opaque, is one element with the see-through fill below
+/// it only when one operator draws both. Stroked by an operator of its own it goes over the glyphs drawn
+/// since the fill, whether another operator of the page fills and strokes or not, also where that one
+/// draws the same glyph in the same place.
 #[test]
 fn a_stroke_with_text_knockout_off_goes_over_the_fill_of_its_own_operator_only() {
-    // `ka` at 20 pt filled, then another glyph 8 pt after it, then `ka` stroked where it was filled.
+    // `ka` filled at x 20, then another glyph 8 pt right of it, then `ka` stroked where it was filled.
     let apart = "0 Tr <ka> Tj 1 0 0 1 28 100 Tm 0 0.5 0 rg <ka> Tj 1 0 0 1 20 100 Tm 1 Tr <ka> Tj";
     let group = (BlendMode::Normal, false, 2);
     for (content, paths, groups) in [
@@ -510,23 +524,51 @@ fn a_stroke_with_text_knockout_off_goes_over_the_fill_of_its_own_operator_only()
         ("2 Tr 0 0 <ka> \"".into(), 2, vec![group]),
     ] {
         let ops = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg 0 0 1 RG 4 w /G gs {BEGIN} {}", content.replace("<ka>", &id(KA)));
-        let [_, d] = both_ways(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 0.5 /TK false >> >>", &[], None));
-        assert_eq!((outlines(&d), knockout_groups(&d)), (paths, groups), "{content}");
+        for stroke in ["0.5", "1"] {
+            let state = format!("/ExtGState << /G << /ca 0.5 /CA {stroke} /TK false >> >>");
+            let [_, d] = both_ways(&page_with(ops, &state, &[], None));
+            assert_eq!((outlines(&d), knockout_groups(&d)), (paths, groups.clone()), "/CA {stroke}: {content}");
+        }
     }
 }
 
 /// See-through glyphs drawn alike in two text objects show through each other where they overlap, with
-/// text knockout on too and no path between the objects. Those of one text object do not.
+/// text knockout on too and no path between the objects. On one line of type they come in as outlines for
+/// that, with the note. Those of one text object do not show through, and opaque ones or ones side by side
+/// stay type.
 #[test]
 fn translucent_glyphs_drawn_alike_in_two_text_objects_show_through_each_other() {
-    for (between, paths) in [("", 1), ("ET BT /F1 40 Tf 28 100 Td", 2)] {
-        // The second starts 8 pt after the first, over it.
-        let next = if between.is_empty() { "8 0 Td" } else { between };
+    // The second starts 8 pt after the first, over it, or where the first one's advance ends.
+    let (one, two, beside) = ("8 0 Td", "ET BT /F1 40 Tf 28 100 Td", "ET BT /F1 40 Tf <beside> 100 Td");
+    // Whether the two show through each other, and the paths they are as outlines.
+    for (state, next, shows, paths) in [
+        ("/ca 0.5", one, false, 1),
+        ("/ca 0.5", two, true, 2),
+        ("/ca 0.5", beside, false, 2),
+        ("/BM /Multiply", one, false, 1),
+        ("/BM /Multiply", two, true, 2),
+        ("/ca 1", two, false, 1),
+    ] {
         for ops in ["<text> Tj <next> <text> Tj", "<text> Tj <next> <text> '"] {
-            let ops = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg /G gs {BEGIN} {}", ops.replace("<text>", &id(KA)).replace("<next>", next));
-            let [_, d] = both_ways(&page_with(ops, "/ExtGState << /G << /ca 0.5 >> >>", &[], None));
-            assert_eq!((outlines(&d), knockout_groups(&d)), (paths, vec![]), "{next}");
-            assert_eq!(twice_covered(&d) > 0, paths > 1, "{next}");
+            let ops = |id: &dyn Fn(char) -> String| {
+                let beside = 20.0 + TestFont::matra().glyph(KA).1 * 0.04;
+                let shown = ops.replace("<text>", &id(KA)).replace("<next>", next).replace("<beside>", &beside.to_string());
+                format!("ET 1 0 0 rg /G gs {BEGIN} {shown}")
+            };
+            let bytes = page_with(ops, &format!("/ExtGState << /G << {state} >> >>"), &[], None);
+            let report = open(&bytes);
+            let as_type = &report.document;
+            let want = if shows { (vec![], 2) } else { (vec![format!("{KA}{KA}")], 0) };
+            assert_eq!((texts(as_type), outlines(as_type)), want, "{state} {next}");
+            assert_eq!(report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), shows, "{state} {next}: {:?}", report.warnings);
+            let [_, as_outlines] = both_ways(&bytes);
+            assert_eq!(outlines(&as_outlines), paths, "{state} {next}");
+            for d in [as_type, &as_outlines] {
+                assert_eq!(knockout_groups(d), [], "{state} {next}");
+                if state == "/ca 0.5" {
+                    assert_eq!(twice_covered(d) > 0, shows, "{state} {next}: darker where they overlap");
+                }
+            }
         }
     }
 }
@@ -619,7 +661,7 @@ const PATH: &str = "200 60 5 5 re f";
 /// for `<glyphs>` in it. `/A` and `/K` are see-through with text knockout off and on, `/O` is opaque
 /// with it off. The form `/Fm2` draws `/A`, a path, `/K` and a path. The pages have what
 /// [`SKIPPED_FORM`], [`SHADINGS`] and the art in
-/// [`see_through_text_keeps_its_knockout_after_art_that_is_counted_alike`] refer to.
+/// [`see_through_text_keeps_its_knockout_after_other_art`] refer to.
 fn pages_of_text_and_paths(pages: &[&[&str]]) -> Vec<u8> {
     let font = TestFont::matra();
     FontDb::global().add_font(font.program.clone());
@@ -711,7 +753,7 @@ fn see_through_text_after_skipped_art_does_not_take_the_knockout_of_other_text()
 /// nothing, the art of a Type 3 glyph, of a pattern's cell and of a soft mask's group, and a form that is
 /// drawn.
 #[test]
-fn see_through_text_keeps_its_knockout_after_art_that_is_counted_alike() {
+fn see_through_text_keeps_its_knockout_after_other_art() {
     for art in [
         "",
         "/OC /MC0 BDC 230 10 5 5 re f EMC",

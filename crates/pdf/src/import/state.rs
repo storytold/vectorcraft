@@ -293,11 +293,20 @@ pub(super) struct GlyphText {
     /// Each of its glyphs is an element of its own, its fill and stroke together: text knockout is
     /// off, and what is below its fill or its stroke shows.
     pub(super) apart: bool,
+    /// Its fill or stroke composites with what is below it through opacity, blend mode, or a
+    /// partially transparent soft mask, regardless of text knockout. A constant zero mask draws nothing.
+    pub(super) see_through: bool,
     /// It both fills and strokes its glyphs.
     pub(super) fill_stroke: bool,
 }
 
 impl GlyphText {
+    /// Does a glyph of this operator composite with one of `other` where they overlap? With text
+    /// knockout off each glyph does, and with it on those of two text objects do (ISO 32000-1, 9.3.8).
+    pub(super) fn composites_with(self, other: Self) -> bool {
+        self.apart || other.apart || (self.object != other.object && (self.see_through || other.see_through))
+    }
+
     /// Is a stroke of this operator over a `fill` of the same outline one element with it? It is when
     /// one operator does both (ISO 32000-1, 11.7.4.4) and where their text object is one element.
     fn strokes(self, fill: Self) -> bool {
@@ -388,6 +397,8 @@ struct Fill {
 #[derive(Default)]
 pub(super) struct KeptGlyphs {
     pub(super) elements: Vec<TextElement>,
+    /// The warning for the last line of type kept as outlines.
+    pub(super) outline_note: Option<&'static str>,
     /// The number the next element started has: at least two more than the last one's, so that a part of
     /// that one has a number between the two.
     started: usize,
@@ -1283,7 +1294,7 @@ mod glyph_run_tests {
     fn a_stroke_is_matched_to_a_fill_of_its_operator_or_of_its_text_object() {
         let of = |operator, object, stroke| {
             let mut g = glyph_of(operator, 0.0, stroke);
-            g.text = GlyphText { operator, object, apart: false, fill_stroke: false };
+            g.text = GlyphText { operator, object, ..GlyphText::default() };
             g
         };
         let stroke = |operator, object| of(operator, object, Some(StrokeProps::default()));
