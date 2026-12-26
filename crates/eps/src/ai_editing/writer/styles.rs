@@ -1454,7 +1454,7 @@ impl Writer<'_> {
             });
             self.hidden -= 1;
             // A plain group of several objects, or of none, isn't written itself ([`Self::mask`]).
-            let ungrouped = matches!(&mask.art.kind, NodeKind::Group { children, clip: false } if children.len() != 1);
+            let ungrouped = self.plain_mask_group(&mask.art) && mask.art.children().is_some_and(|c| c.len() != 1);
             room = room.less(ImageRoom { objects: usize::from(ungrouped), bytes: 0 });
         }
         room
@@ -1479,7 +1479,7 @@ impl Writer<'_> {
     /// Without that room it is written as its drawn look, where what doesn't fit is left out as in
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
-        if self.image_effects != ImageEffects::All || (self.in_graph && self.hidden == 0) {
+        if !self.image_effects.shapes() || (self.in_graph && self.hidden == 0) {
             return false;
         }
         let Some((objects, images)) = look_size(n) else { return false };

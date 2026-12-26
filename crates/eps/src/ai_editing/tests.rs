@@ -19455,6 +19455,27 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
     }
 }
 
+/// An image keeps its Transform where applying it would make room for the shadow of the image above it
+/// but leave a path above them out: the shadow is left out alone, with the warning.
+#[test]
+fn a_transform_stays_live_where_a_shadow_would_cost_a_path() {
+    let mut doc = Document::new(200.0, 100.0);
+    for effects in [vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}))], vec![drop_shadow()]] {
+        let photo = warped_photo(&mut doc, effects);
+        put(&mut doc, photo);
+    }
+    let path = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), SKY);
+    put(&mut doc, path);
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    // The shadow takes two objects, and the Transform with its copy one.
+    let out = export_within(&doc, &opts(), all - 2).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [1, 0, 0], "{:#?}", lines(&back));
+}
+
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,
 /// whose opacity mask takes the room, the first of two images in it and an image in that one's own mask
 /// too, or would cost it a shadow of its own.

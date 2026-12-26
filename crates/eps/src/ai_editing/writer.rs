@@ -283,10 +283,22 @@ struct EnvelopeContents {
 pub(super) enum ImageEffects {
     /// Those with shadows, glows, feathers, blurs and Transforms, and with a Warp beside the others.
     All,
+    /// Those with shadows, glows, feathers and blurs alone, for one of them that the others left no
+    /// room for its effects ([`Writer::image_effects_short`]).
+    RasterTried,
+    /// The same as [`Self::All`], where [`Self::RasterTried`] left other art without room.
+    AllAgain,
     /// Those with shadows, glows, feathers and blurs alone.
     Raster,
     /// None.
     None,
+}
+
+impl ImageEffects {
+    /// Whether images with Transforms, or with a Warp and other effects, may keep them.
+    fn shapes(self) -> bool {
+        matches!(self, Self::All | Self::AllAgain)
+    }
 }
 
 /// Room within the object limit and the limit on image data.
@@ -1068,8 +1080,12 @@ impl<'a> Writer<'a> {
 
     /// The images that may keep their effects when the data is written again, fewer than now
     /// ([`Self::image_effects`]): Transforms and Warps are given up before the shadows, glows, feathers
-    /// and blurs of images without them. `None` when no image was written with effects.
+    /// and blurs of images without them. Where they were given up only for such an effect of another
+    /// image, they are kept instead. `None` when no image was written with effects.
     fn fewer_image_effects(&self) -> Option<ImageEffects> {
+        if self.image_effects == ImageEffects::RasterTried {
+            return Some(ImageEffects::AllAgain);
+        }
         if self.image_shapes_written {
             return Some(ImageEffects::Raster);
         }
@@ -1091,9 +1107,11 @@ impl<'a> Writer<'a> {
     /// ([`Self::image_effects_short`]), unless an image with Transforms or a Warp has such effects too,
     /// which it would lose.
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
-        let left_out = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
+        if self.left_out.saturating_sub(self.replaced) > self.missing_anchors {
+            return self.fewer_image_effects();
+        }
         let short = self.image_shapes_written && self.image_effects_short > 0 && self.shaped_effects == 0;
-        self.fewer_image_effects().filter(|_| left_out || short)
+        (short && self.image_effects == ImageEffects::All).then_some(ImageEffects::RasterTried)
     }
 
     /// Whether `more` would fit within the limits if the images with Transforms or a Warp written so far
@@ -2172,13 +2190,7 @@ impl<'a> Writer<'a> {
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object, and so is one that
         // is written with the style of what its applied Pathfinder effects leave.
-        let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(&art) == Xy::PLAIN
-            && art.visible
-            && !art.locked
-            && art.name.as_deref().is_none_or(str::is_empty)
-            && art.extras().mask.is_none()
-            && !self.styled.contains_key(&art.id);
+        let plain = self.plain_mask_group(&art);
         let applied = plain && !self.in_look && self.applied_style(&art).is_some();
         let plain = plain && !applied;
         let members = match art.children() {
@@ -2233,6 +2245,17 @@ impl<'a> Writer<'a> {
         // The dictionary ends with the state before it, except the transparency its art set last.
         (self.state, self.gs, self.clip, self.block_end) = (state, None, clip, usize::MAX);
         true
+    }
+
+    /// Whether `art`, the art of an opacity mask, is a group with nothing of its own to write
+    /// ([`Self::mask`]).
+    fn plain_mask_group(&self, art: &Node) -> bool {
+        matches!(art.kind, NodeKind::Group { clip: false, .. })
+            && Xy::of(art) == Xy::PLAIN
+            && !art.locked
+            && art.name.as_deref().is_none_or(str::is_empty)
+            && art.extras().mask.is_none()
+            && !self.styled.contains_key(&art.id)
     }
 
     /// Warn that art is cut to clipping object `first` when it isn't a path or compound path (a path
