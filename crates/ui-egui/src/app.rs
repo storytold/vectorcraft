@@ -82,6 +82,7 @@ impl VectorcraftApp {
         session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
+        super::dialogs::install_catalogs();
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
@@ -209,7 +210,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
-                typed_first_text: false,
+                typed_first_text: None,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -310,6 +311,7 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
@@ -329,6 +331,7 @@ impl VectorcraftApp {
             recovery: Default::default(),
             closing: None,
             close_waits: Default::default(),
+            closed_docs: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -649,7 +652,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            self.canvas.typed_first_text = false;
+            self.canvas.typed_first_text = None;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
@@ -785,6 +788,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -1151,6 +1155,7 @@ impl VectorcraftApp {
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }

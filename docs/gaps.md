@@ -696,7 +696,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   are. Estimate unchanged.
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
-  Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
+  Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Bulgarian, Turkish and
+  Russian have break points, and German, Polish, Portuguese and
   Italian have them in builds that embed their patterns; other languages break at the patterns of their
   installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
   Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
@@ -709,7 +710,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** 2 Preferences options stored but not acted on (#394), each waiting on a subsystem of its own:
   Plug-ins & Scratch Disks › Primary and Secondary (documents are kept in memory; nothing pages to
   disk), and Clipboard Handling › Legacy vector clipboard with its Preserve Paths / Preserve Appearance and
-  Overprints choice (Illustrator's own clipboard flavour, which has no public specification). The Preferences
+  Overprints choice. Windows Copy and Cut offer [simple legacy paths](progress/windows-clipboard-paths.md)
+  independently of these choices. The Preferences
   window does not show them, and its Reset Section leaves them as they are; `prefs.set` and `prefs.get` still
   read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
   scratch disk choices `Startup` and `None` (a folder path there is an error). Also the
@@ -1166,8 +1168,9 @@ darker one (Reverse Traps: the other way, but not a rich black), with Thickness,
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
 step and groups the traps above the topmost selected object, or inside the clip group or see-through group that holds
 the art they trap. Effect › Pathfinder is complete (13/13); the Live
-vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Left: gradient and pattern fills don't
-trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
+vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Gradient and pattern fills trap too, by
+VectorCraft's own rules (`docs/mcp.md`). Left: freeform and contour gradients don't trap, and
+the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine-tests-files/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.
 
 ## Revision history

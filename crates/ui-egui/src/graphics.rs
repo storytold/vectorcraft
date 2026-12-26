@@ -16,7 +16,6 @@
 //!   driver layer (#6374).
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use craft::theme::ModeChoice;
@@ -44,16 +43,7 @@ impl GraphicsLoss {
     }
 }
 
-/// A number naming egui context `ctx`, the same every call and different from every other
-/// context's.
-pub(crate) fn context_tag(ctx: &egui::Context) -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = egui::Id::unique("vectorcraft-context-tag");
-    if let Some(tag) = ctx.data(|d| d.get_temp::<u64>(id)) {
-        return tag;
-    }
-    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
-}
+pub(crate) use vectorcraft_ui_dialogs::host::context_tag;
 
 thread_local! {
     /// Bumped when the UI moves to a new egui context: [`TexCache`]s made before are emptied.
