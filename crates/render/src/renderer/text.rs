@@ -73,10 +73,13 @@ impl Renderer {
     /// placed again when the fonts or the hyphenation exceptions change.
     pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, stroke_scale: Option<f64>, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
-        // An instance with appearance changes of its own, or that scales the strokes in its art,
-        // isn't kept: the key doesn't tell them apart.
+        // An instance with appearance changes of its own, that scales the strokes in its art, or whose
+        // art counts the images around it, isn't kept: the key doesn't tell them apart.
         let overridden = inst.is_some_and(|i| {
-            !i.extras().symbol_overrides.is_empty() || i.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+            !i.extras().symbol_overrides.is_empty()
+                || i.extras().repeater_color.is_some()
+                || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+                || vectorcraft_doc::symbol_overrides::counts_images(art, i)
         });
         if !kept_kind || overridden || fx::has_object_fx(art) {
             return (place(art, xf, stroke_scale, inst), false);
@@ -123,7 +126,8 @@ impl Renderer {
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
             || inst.extras().repeater_color.is_some()
-            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst);
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst)
+            || vectorcraft_doc::symbol_overrides::counts_images(art, inst);
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)

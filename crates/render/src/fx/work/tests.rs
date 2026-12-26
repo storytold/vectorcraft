@@ -6,7 +6,7 @@ use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
 
 use crate::fx::renderer::silhouettes;
-use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
+use crate::renderer::{BAND_EXTRA_SYMBOL_START, REPEAT_SYMBOL_START, SYMBOL_START};
 use crate::{RenderOptions, Rendered, Renderer};
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -346,6 +346,131 @@ fn a_reused_banded_raster_charges_its_repeated_bands_again() {
     assert_eq!(cold_from_frame, 1, "the second image draws at frame resolution");
     assert_eq!(warm_from_frame, cold_from_frame, "the reused image leaves the second one the same allowance");
     assert!(warm.pixels == cold.pixels);
+}
+
+/// A shadow with Darkness draws an image of its own of the Rasterize image before it. The bands of both
+/// images count toward the frame's extra symbol allowance, and the symbols in them are charged once.
+#[test]
+fn the_bands_of_a_darkened_image_of_a_symbol_instance_are_counted() {
+    use crate::fx::raster::RASTERIZE_BUDGET;
+
+    let darkened = ("stylize.dropShadow", json!({"shade": "darkness", "darkness": 25, "x": 2, "y": 2, "blur": 2, "opacity": 75}));
+    // The image of about 40 by 40 pixels takes several bands.
+    let budget = RASTERIZE_BUDGET.replace(800.0);
+    let opts = RenderOptions { rasterize_bands: true, ..plain() };
+    let work = [shadow(), darkened].map(|last| {
+        let mut d = doc();
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(inner)]));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::translate((10.0, 10.0)) });
+        n.appearance.effects = [rasterize(), last].into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        let layer = Some(d.layers[0].id);
+        d.insert(layer, 0, n).unwrap();
+        let mut r = Renderer::new();
+        draw(&mut r, &d, 1_000, &opts);
+        (r.symbol_nodes - (MAX_SYMBOL_NODES - 1_000), r.band_extra_symbol_nodes, r.repeat_symbol_nodes)
+    });
+    RASTERIZE_BUDGET.set(budget);
+    let [(one_charge, one_image, one_repeats), (two_charge, two_images, two_repeats)] = work;
+    assert_eq!((one_charge, two_charge), (3, 3), "a group, the instance in it and the square it shows");
+    assert!(one_image > 0, "the image draws its nested instance in several bands");
+    assert!(two_images > one_image, "the darkened image counts its bands too: {two_images} after {one_image}");
+    // Repeat work counts every band of the darkened image. Band work counts only the extra bands.
+    let (bands, repeats) = (two_images - one_image, two_repeats - one_repeats);
+    assert!(repeats > bands, "every band of the darkened image is a repeated draw: {repeats} objects, {bands} in band work");
+}
+
+/// The bands of an image each start from the same repeat charges. A drawn image keeps the largest of
+/// them, and a discarded one leaves them as they were.
+#[test]
+fn rasterize_bands_keep_the_largest_repeat_charges_only_when_admitted() {
+    use crate::fx::raster::{RASTERIZE_BUDGET, image_bands};
+    use crate::fx::tests::with_small_banded_rasterize;
+    use vectorcraft_effects::{PixelSpace, pixel::Channels};
+
+    with_small_banded_rasterize(|f, effect| {
+        let rect = f.visible;
+        let space = PixelSpace {
+            to_doc: Affine::IDENTITY,
+            px: 1.0,
+            center: rect.center(),
+            size: rect.size().to_vec2(),
+            channels: Channels::Rgb,
+            line: 1.0,
+            extent: 0.0,
+        };
+        let bands = image_bands(rect, 1.0, space.to_doc, (12, 12), 72.0).unwrap();
+        for extra_room in [2, 0] {
+            let mut r = Renderer::new();
+            r.band_extra_symbol_nodes = MAX_SYMBOL_NODES - extra_room;
+            r.repeat_charge.most = 2;
+            r.repeat_charge.past_limit = 1;
+            let mut data = vec![0; 12 * 12 * 4];
+            let mut draws = [(5, 2), (3, 4)].into_iter();
+            let mut starts = Vec::new();
+            let budget = RASTERIZE_BUDGET.replace(72.0);
+            let composed = r.rasterize_bands(f, &effect, rect, &bands, (&mut data, 12, &space), &mut |r, _, _| {
+                starts.push((r.repeat_charge.most, r.repeat_charge.past_limit));
+                let (nested, fallback) = draws.next().unwrap();
+                r.repeat_charge.most = r.repeat_charge.most.max(nested);
+                r.repeat_charge.past_limit += fallback;
+                r.symbol_nodes += fallback;
+            });
+            RASTERIZE_BUDGET.set(budget);
+
+            assert_eq!(starts, [(2, 1), (2, 1)], "both bands start with the same repeat charges");
+            let charge = (r.repeat_charge.most, r.repeat_charge.past_limit);
+            if extra_room > 0 {
+                assert!(composed, "the smaller band fits in the extra allowance");
+                assert_eq!(charge, (5, 5), "each field keeps its largest band charge");
+            } else {
+                assert!(!composed, "the smaller band exceeds the extra allowance");
+                assert_eq!(charge, (2, 1), "a discarded image restores the starting charges");
+            }
+        }
+    });
+}
+
+/// A cached raster charges the symbol draws its shadows repeat. It is redrawn when the repeat
+/// allowance changes which draws are charged to the frame.
+#[test]
+fn a_reused_raster_counts_the_repeated_draws_in_it_again() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[blur()]);
+    let layer = Some(d.layers[0].id);
+    let group = Arc::make_mut(&mut d.children_mut(layer).unwrap()[0]);
+    let instance = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+    instance.appearance.effects = [shadow(), shadow()].into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    let mut r = Renderer::new();
+    let mut counted = |repeats: u64| {
+        let start = REPEAT_SYMBOL_START.replace(MAX_SYMBOL_NODES - repeats);
+        draw(&mut r, &d, 1_000, &plain());
+        REPEAT_SYMBOL_START.set(start);
+        (r.symbol_nodes - (MAX_SYMBOL_NODES - 1_000), r.repeat_symbol_nodes - (MAX_SYMBOL_NODES - repeats))
+    };
+    assert_eq!(counted(1_000), (1, 2), "each shadow draws the square again");
+    let before = silhouettes();
+    assert_eq!(counted(1_000), (1, 2), "the reused raster counts the same");
+    assert_eq!(silhouettes(), before, "the second frame reuses the raster");
+    assert_eq!(counted(0), (3, 0), "without room for repeated draws, the frame is charged for them");
+    assert_eq!(counted(1_000), (1, 2), "with room again, they are counted apart");
+}
+
+/// A repeated draw needs room for the instance and its nested symbols, and counts the instance alone
+/// before it draws.
+#[test]
+fn a_repeat_checks_room_for_nested_objects_before_charging_its_own() {
+    let mut r = Renderer::new();
+    r.repeat_symbol_nodes = MAX_SYMBOL_NODES - 5;
+
+    assert!(r.hold_symbol_repeat(2, 3));
+    assert_eq!(r.repeat_symbol_nodes, MAX_SYMBOL_NODES - 3);
+    assert_eq!(r.work_asked.most.repeat_symbols, MAX_SYMBOL_NODES);
+
+    assert!(!r.hold_symbol_repeat(2, 3));
+    assert_eq!(r.repeat_symbol_nodes, MAX_SYMBOL_NODES - 3);
+    assert!(r.work_asked.left_out);
 }
 
 /// A frame that moves a kept raster with its object charges its symbols once: the drawing that

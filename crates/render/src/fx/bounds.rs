@@ -39,6 +39,9 @@ struct SymbolExtentKey {
     source: *const Node,
     // Unmodified instances share source bounds; overrides keep their authored instance key.
     instance: Option<vectorcraft_doc::NodeId>,
+    // An instance in symbol art scales its strokes and counts the images around it as the outer
+    // instance that shows it does: its stroke scale, and the draws and the images it is in.
+    shown_by: (u64, usize, usize),
     placed_depth: usize,
     placed_prefix: String,
     after_reshape: bool,
@@ -161,13 +164,13 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path, compound path, type or image whose own Rasterize effect is followed by Transform
-/// effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
+/// `n`, a path, compound path, type, image or symbol instance whose own Rasterize effect is followed
+/// by Transform effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
 /// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
 /// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
 /// any other object, when a path without those Transform effects is drawn through its art
 /// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
-/// type and images that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// type, images and instances that [`effects::art_stage_maps`] gives no places, and when the art before the
 /// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
     let art = stages_art(n);
@@ -193,14 +196,14 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// Is `n` type or an image, whose Rasterize image ([`rasterize_stage`]) is made of its art
-/// ([`Renderer::fx_art`]) instead of a path?
+/// Is `n` type, an image or a symbol instance, whose Rasterize image ([`rasterize_stage`]) is made of
+/// its art ([`Renderer::fx_art`]) instead of a path?
 pub(super) fn stages_art(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_))
+    effects::places_art_images(n)
 }
 
 /// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
-/// type or an image, with its fill rule.
+/// type, an image or a symbol instance, with its fill rule.
 fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
     if stages_art(stage) {
         return effects::clip_outline_for_output(&Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false));
@@ -208,8 +211,8 @@ fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
     effects::clip_outline_for_output(stage)
 }
 
-/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type or
-/// image, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
+/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type, image or
+/// symbol instance, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
 /// outline of the art in the image, in every place the Transform effects after it put the image.
 /// `None` when no Rasterize effect on white is listed and no Transform effect moves the image, so
 /// that they clip to the art.
@@ -1990,6 +1993,12 @@ fn measured_cull_bounds_in(
         {
             children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
         }
+        // Measured as [`stages_art`] below: the arms for instances measure the art the Transform effects move.
+        NodeKind::SymbolInstance { .. }
+            if let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
+        {
+            b
+        }
         // External art has its own Pathfinder operations. Filter after the instance's geometry
         // runs so Transform keeps the same reference box for painted and unpainted pieces.
         NodeKind::SymbolInstance { symbol, xf }
@@ -2104,7 +2113,7 @@ fn measured_cull_bounds_in(
     }
 }
 
-/// How far type or an image `n` reaches with its Rasterize image in the places that the Transform
+/// How far type, an image or a symbol instance `n` reaches with its Rasterize image in the places that the Transform
 /// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
 /// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
 /// `None` when no Transform effect places an image of `n`.
@@ -2339,7 +2348,8 @@ fn placed_fallback_bounds(
 }
 
 /// Symbol fallback keeps loaded placements in its art too. Unmodified instances share native
-/// source bounds; overrides and scaled art strokes keep separate measurements. Each placement maps those bounds afresh.
+/// source bounds; overrides, scaled art strokes and the images around an instance whose art can place
+/// images keep separate measurements. Each placement maps those bounds afresh.
 fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, work: &OutputWork) -> Option<Rect> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let reach = art_effects_reach(symbols, n, true).max(placed_type_reach(symbols, n));
@@ -2351,10 +2361,15 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         .and_then(|(guides, art)| vectorcraft_doc::NineSliceMap::new(guides, art, symbols.document().symbol_natural_xf(symbol), *xf));
     let extent = symbols
         .measure_art(symbol, |source| {
+            let counts = vectorcraft_doc::symbol_overrides::counts_images(source, n);
+            let changed = !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n) || counts;
+            let extras = n.extras();
+            let (draws, images) = extras.image_marks.as_deref().filter(|_| counts).map_or((1, 0), |marks| (marks.draws, marks.images));
             let key = SymbolExtentKey {
                 document: std::ptr::from_ref(symbols.document()),
                 source: Arc::as_ptr(source),
-                instance: (!n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)).then_some(n.id),
+                instance: changed.then_some(n.id),
+                shown_by: (n.art_stroke_scale().to_bits(), draws, images),
                 placed_depth: work.depth.get(),
                 placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,
@@ -4180,6 +4195,41 @@ mod tests {
         *children = vec![shape(81, 0.0, clear), shape(82, 500.0, black)];
         (*clip, *preview) = (true, false);
         layer
+    }
+
+    /// A nested symbol instance that two outer instances show, with strokes scaled by different amounts or
+    /// in different numbers of images, has the same id in both and keeps a measurement for each.
+    #[test]
+    fn a_nested_instance_keeps_a_measurement_for_each_way_it_is_shown() {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = Appearance::basic(vectorcraft_color::Paint::None, black, 2.0);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), stroke);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stroked".into(), art: Arc::new(art.clone()) });
+        art.appearance.effects.push(shadow(20.0));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shadowed".into(), art: Arc::new(art) });
+        let symbols = doc.symbol_boxes();
+        let instance = |symbol: &str| Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+
+        let scaled = |k: f64, work: &OutputWork| {
+            let mut n = instance("Stroked");
+            n.extras_mut().art_stroke_scale = Some(k);
+            symbol_fallback_bounds(&symbols, &n, false, false, work).unwrap()
+        };
+        let work = OutputWork::new(0);
+        let wide = scaled(10.0, &work);
+        let narrow = scaled(2.0, &work);
+        let alone = scaled(2.0, &OutputWork::new(0));
+        assert_eq!(narrow, alone);
+        assert!(narrow.width() < wide.width(), "{narrow:?} {wide:?}");
+
+        let work = OutputWork::new(0);
+        for (draws, images) in [(2, 1), (4, 1), (4, 2)] {
+            let mut n = instance("Shadowed");
+            n.extras_mut().image_marks = Some(Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
+            assert!(symbol_fallback_bounds(&symbols, &n, false, false, &work).is_some());
+        }
+        assert_eq!(work.symbols.borrow().len(), 3);
     }
 
     /// The box of what a live object draws takes in the art that a layer in it whose Preview is off
