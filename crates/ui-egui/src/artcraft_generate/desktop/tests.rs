@@ -722,6 +722,25 @@ fn a_second_try_for_a_picture_does_not_replace_the_one_that_runs() {
 }
 
 #[test]
+fn a_failed_download_retry_for_the_front_picture_is_reported_with_artcraft_off() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let runtime = &mut rig.app.artcraft_generate;
+    let open = runtime.open.as_mut().unwrap();
+    open.list.jobs[0].state = JobState::Finished { why: Some(SaveProblem::Disk) };
+    let job = open.list.jobs[0].clone();
+    open.again.insert(job.id.clone(), Again::Download);
+    turn(&mut rig, false);
+    assert!(rig.app.artcraft_generate.front == Front::Job(job.id.clone()));
+
+    let notices = rig.app.ui.status_sets;
+    take_retried(&mut rig.app, &ctx, &job.id, Again::Download, Err(Error::new(ErrorKind::Storage, "disk full")));
+    assert_eq!(rig.app.ui.status, "The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.");
+    take_job(&mut rig.app, &ctx, job);
+    assert_eq!(rig.app.ui.status_sets, notices + 1);
+}
+
+#[test]
 fn the_connection_is_tried_again_also_without_a_price_to_ask_for() {
     let mut rig = Rig::ready();
     rig.app.artcraft_generate.draft.model = Some(ModelKey::new("gone"));

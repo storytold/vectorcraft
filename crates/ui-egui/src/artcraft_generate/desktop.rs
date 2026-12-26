@@ -1383,10 +1383,13 @@ fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
     tell_when_hidden(app, ctx, text.to_owned());
 }
 
-/// Says `text` in the status bar when the person does not see the panel, which shows no pictures while ArtCraft is turned
-/// off. The account page shows none either.
+fn panel_shown(app: &VectorcraftApp) -> bool {
+    host(app).is_some() && crate::panel_docking::visible(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
+}
+
+/// Says `text` in the status bar when the panel is hidden.
 fn tell_when_hidden(app: &mut VectorcraftApp, ctx: &Context, text: String) -> bool {
-    if host(app).is_none() || !crate::panel_docking::visible(app, ID) || (app.artcraft_generate.open.is_some() && shown_open(app).is_none()) {
+    if !panel_shown(app) {
         tell(app, ctx, text);
         return true;
     }
@@ -1424,7 +1427,7 @@ fn try_again(app: &mut VectorcraftApp, ctx: &Context, id: JobId, again: Again, f
 }
 
 fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Again, result: Result<Job, Error>) {
-    let shown = app.artcraft_generate.front == Front::Job(id.clone());
+    let shown = app.artcraft_generate.front == Front::Job(id.clone()) && panel_shown(app);
     let Some(open) = &mut app.artcraft_generate.open else { return };
     open.again.remove(id);
     match result {
@@ -1441,7 +1444,14 @@ fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Agai
             match (again, error.kind) {
                 (Again::Private, ErrorKind::RateLimited) => app.status(tl!("ArtCraft is busy. The app tries again to make the picture private.")),
                 (Again::Private, _) => app.status(tl!("The picture could not be made private now.")),
-                (Again::Download, _) if !shown => app.status(tl!("The picture could not be downloaded.")),
+                (Again::Download, _) if !shown => {
+                    let text = if host(app).is_some() {
+                        tl!("The picture could not be downloaded.")
+                    } else {
+                        tl!("The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.")
+                    };
+                    tell(app, ctx, text.to_owned());
+                }
                 _ => {}
             }
         }
