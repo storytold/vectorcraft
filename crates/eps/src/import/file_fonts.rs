@@ -86,10 +86,11 @@ impl FileFontGlyphs {
         f.glyphs.len().saturating_add(new.len()) <= MAX_FILE_GLYPHS && self.count.saturating_add(new.len()) <= MAX_GLYPHS
     }
 
-    /// Gather `glyph` for font `font`, unless it already has one for its character or is full.
-    pub fn add(&mut self, font: usize, glyph: FileGlyph) {
+    /// Gather `glyph` for font `font`, unless it already has one for its character or is full:
+    /// whether it was gathered.
+    pub fn add(&mut self, font: usize, glyph: FileGlyph) -> bool {
         if self.count >= MAX_GLYPHS {
-            return;
+            return false;
         }
         if let Some(f) = self.fonts.get_mut(font)
             && f.glyphs.len() < MAX_FILE_GLYPHS
@@ -98,7 +99,15 @@ impl FileFontGlyphs {
             f.chars.insert(glyph.ch, f.glyphs.len());
             f.glyphs.push(glyph);
             self.count += 1;
+            return true;
         }
+        false
+    }
+
+    /// The bytes of the outlines gathered.
+    #[cfg(test)]
+    pub fn outline_bytes(&self) -> usize {
+        self.fonts.iter().flat_map(|f| &f.glyphs).map(|g| std::mem::size_of_val(g.outline.elements())).sum()
     }
 
     /// The fonts built from the glyphs gathered, stored in `images` under their content keys:

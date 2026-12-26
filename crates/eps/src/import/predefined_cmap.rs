@@ -295,6 +295,14 @@ fn stand_in(stem: &str) -> Option<Option<(&'static str, bool)>> {
     })
 }
 
+/// Whether [`codes`] reads predefined CMap `cmap` with a carried CMap that has other characters, or
+/// other forms of them, for some codes: a [`stand_in`] other than the EUC form of the same codes. A
+/// vertical CMap read with its own horizontal one gives the same characters.
+pub(super) fn read_by_near(cmap: &str) -> bool {
+    let stem = cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V"));
+    matches!(stem.and_then(stand_in), Some(Some((_, false))))
+}
+
 /// Predefined CMap `cmap`'s codes to CIDs, and its character collection's CID → Unicode CMap. A
 /// vertical CMap's codes are read with its horizontal CMap when VectorCraft carries that: the two
 /// differ only in the CIDs of vertical glyph forms. A CMap VectorCraft doesn't carry is read with

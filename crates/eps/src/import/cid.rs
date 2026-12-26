@@ -23,6 +23,8 @@ use skrifa::raw::{FontData, FontRead};
 use super::interp::{Interp, matrix_obj};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
 use super::predefined_cmap::ParentCMap;
+use super::text::Draw;
+use super::type1::Embedded;
 
 /// Most codespace ranges, character and notdef mappings a CMap may hold.
 const MAX_RANGES: usize = 1 << 16;
@@ -846,7 +848,7 @@ impl Interp<'_> {
     /// there, or `None` when the font has no glyph for it (or isn't a CIDFont with glyphs). Each call
     /// makes the outline again and counts its elements against the operation budget, also when the
     /// caller only asks whether the font has the glyph.
-    pub(super) fn cid_glyph(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
+    pub(super) fn cid_glyph(&mut self, font: &DictRef, cid: u32, draw: Draw) -> Res<Option<(BezPath, f64)>> {
         let (kind, count) = {
             let f = font.borrow();
             let num = |k: &str| f.get(&Key::name(k)).and_then(Obj::as_num);
@@ -854,7 +856,7 @@ impl Interp<'_> {
         };
         let glyph = match kind {
             _ if count.is_some_and(|c| f64::from(cid) >= c) => None,
-            Some(2.0) => self.cid_type2(font, cid)?,
+            Some(2.0) => self.cid_type2(font, cid, draw)?,
             Some(0.0) => self.cid_type0(font, cid)?,
             _ => None,
         };
@@ -886,7 +888,7 @@ impl Interp<'_> {
     /// Glyph `cid` of a Type 2 CIDFont: the TrueType glyph its `CIDMap` gives it (a string, or
     /// strings, of `GDBytes`-byte glyph indices by CID; a dictionary; or an integer added to the
     /// CID: PLRM 3rd ed., §5.11.3), its width in ems.
-    fn cid_type2(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
+    fn cid_type2(&mut self, font: &DictRef, cid: u32, draw: Draw) -> Res<Option<(BezPath, f64)>> {
         let Some(data) = self.type42_data(font)? else { return Ok(None) };
         let gid = {
             let f = font.borrow();
@@ -920,10 +922,10 @@ impl Interp<'_> {
             }
         };
         let Some(gid) = gid.and_then(|g| u32::try_from(g).ok()).filter(|g| *g <= u32::from(u16::MAX)) else { return Ok(None) };
-        if gid == 0 && cid != 0 {
+        if (gid == 0 && cid != 0) || data.is_past_end(gid) {
             return Ok(None);
         }
-        Ok(super::type42::glyph(&data.data, gid))
+        self.carried_glyph(&Embedded::TrueType(data), gid, draw)
     }
 
     /// Glyph `cid` of a Type 0 CIDFont: the Type 1 charstring its `GlyphDirectory` entry or

@@ -68,6 +68,8 @@ mod tests_fontnames;
 #[cfg(test)]
 mod tests_generators;
 #[cfg(test)]
+mod tests_glyph_data;
+#[cfg(test)]
 mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;

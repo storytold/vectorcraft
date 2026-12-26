@@ -274,12 +274,16 @@ fn usecmap_takes_the_parents_mappings() {
 
 /// A Type 2 CIDFont with Source Sans 3's glyphs: CIDs 1 and 2 are H and I.
 fn cid2_font(cid_map: &str) -> String {
+    cid2_font_of(&sfnts(), cid_map)
+}
+
+/// [`cid2_font`] around the TrueType font of `sfnts` strings.
+pub(super) fn cid2_font_of(sfnts: &str, cid_map: &str) -> String {
     format!(
         "20 dict begin /CIDFontName /TestCID2 def /CIDFontType 2 def /FontType 11 def /FontMatrix [1 0 0 1 0 0] def\n\
          /CIDSystemInfo 3 dict dup begin /Registry (Test) def /Ordering (Latin) def /Supplement 0 def end def\n\
          /FontBBox [0 0 1 1] def /CIDCount 3 def /GDBytes 2 def /CIDMap {cid_map} def\n\
-         /sfnts [\n{}] def CIDFontName currentdict end /CIDFont defineresource pop\n",
-        sfnts()
+         /sfnts [\n{sfnts}] def CIDFontName currentdict end /CIDFont defineresource pop\n"
     )
 }
 
@@ -296,6 +300,30 @@ fn type2_cidfonts_draw_their_truetype_glyphs_through_cidmap() {
         let (bh, bi) = (p[0], p[1]);
         assert!(bh.x0 > 10.0 && bh.x0 < 18.0 && bh.height() > 25.0 && bh.height() < 40.0, "{bh:?}");
         assert!(bi.x0 > 10.0 + 50.0 * wh - 1.0 && bi.x1 < 10.0 + 50.0 * (wh + wi), "{bi:?}");
+    }
+}
+
+/// A CID whose `CIDMap` entry is past the font's last glyph has no glyph: CID 0's is shown, or, when
+/// CID 0 has none either, nothing, an em wide, with a warning.
+#[test]
+fn cids_mapped_past_the_last_glyph_take_cid_0() {
+    let (h, _) = glyph('H');
+    let count = skrifa::raw::TableProvider::maxp(&skrifa::FontRef::new(FONT).unwrap()).unwrap().num_glyphs();
+    for past in [count, 0xffff] {
+        let shown = |cid_map: &str, codes: &str| {
+            let font = cid2_font(cid_map);
+            let r = super::tests::read(&format!("{font}/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont 10 20 moveto <{codes}> show"));
+            (paths(&r), super::tests::program_warnings(&r.warnings).into_iter().cloned().collect::<Vec<_>>())
+        };
+        let map = format!("<{h:04x}{past:04x}{h:04x}>");
+        let (missing, warnings) = shown(&map, "00010002");
+        assert_eq!(missing.len(), 2, "{past}: {missing:?}");
+        assert_eq!(missing, shown(&map, "00000002").0, "{past}");
+        assert_eq!(warnings, [""; 0], "{past}");
+        let (none, warnings) = shown(&format!("<{past:04x}{past:04x}{h:04x}>"), "00010002");
+        assert_eq!(warnings, [super::text::NO_NOTDEF], "{past}");
+        assert_eq!(none.len(), 1, "{past}: {none:?}");
+        assert!(none[0].x0 > 60.0 && none[0].x0 < 70.0, "{past}: {none:?}");
     }
 }
 
@@ -657,6 +685,31 @@ fn named_cidfonts_over_predefined_cmaps_set_their_characters_as_type() {
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "日");
     // The point moves past the type, along the line.
     check("/Ryumin-Light-90ms-RKSJ-H findfont 20 scalefont setfont <93fa967b> stringwidth abs 0.01 lt exch dup 5 gt exch 60 lt and and");
+}
+
+/// Type directly over a predefined CMap that is read with the nearest carried one warns, once for a
+/// font shown twice, that it may show other characters, as type over a CMap that extends it does.
+/// The EUC form of the same codes, a vertical CMap read with its own horizontal one, a Unicode CMap
+/// and control codes give the same characters, without a warning.
+#[test]
+fn type_directly_over_a_cmap_read_with_the_nearest_one_warns_once() {
+    let (near, none): (&[&str], &[&str]) = (&[super::text::NEAR_CMAP], &[]);
+    for (cmap, hex, want, warnings) in [
+        ("78-RKSJ-H", "93fa", "日", near),
+        ("RKSJ-V", "93fa", "日", near),
+        ("B5-H", "a4a4", "中", near),
+        // Only control codes.
+        ("78-RKSJ-H", "0d", "", none),
+        ("GB-H", "5650", "中", none),
+        ("90ms-RKSJ-H", "93fa", "日", none),
+        ("90ms-RKSJ-V", "93fa", "日", none),
+        ("UniJIS2004-UTF16-H", "65e5", "日", none),
+    ] {
+        let shown = format!("10 20 moveto <{hex}> show ");
+        let r = super::tests::read(&format!("/X /{cmap} [/Ryumin-Light] composefont 20 scalefont setfont {}", shown.repeat(2)));
+        assert_eq!(plain_texts(&r).concat(), want.repeat(2), "{cmap}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings).as_slice(), warnings, "{cmap}: {:?}", r.warnings);
+    }
 }
 
 /// Type in a CID-keyed font over a predefined CMap, its CIDFont only named, shown with `ashow`,
@@ -1760,14 +1813,15 @@ fn plain_type42() -> String {
     )
 }
 
-/// Every time a character's glyph is read from a Type 2 CIDFont, its outline counts against the
-/// operation budget once: where only its presence decides whether the notdef mapping's font is used,
-/// and where it is measured. Over a base font for notdefs the glyph is read twice; over a CIDFont the
-/// file only names, whose type is looked at first, three times.
+/// Every time a character's glyph is read from a Type 2 CIDFont, its data and its outline count
+/// against the operation budget once: where only its presence decides whether the notdef mapping's
+/// font is used, and where it is measured. Over a base font for notdefs the glyph is read twice;
+/// over a CIDFont the file only names, whose type is looked at first, three times.
 #[test]
 fn glyphs_read_for_a_notdef_mapping_count_against_the_budget() {
     let gid = glyph('@').0;
-    let read = super::type42::glyph(FONT, gid).unwrap().0.elements().len() as u64 + 16;
+    let outline = super::type42::glyph(FONT, gid).unwrap().0.elements().len() as u64 + 16;
+    let read = super::type42::glyph_ops(FONT, gid, u64::MAX) + outline;
     let fonts = cid2_font(&format!("<0000{gid:04x}>")) + &plain_type42();
     let named = format!("[ {} {} ]", system_info("Identity"), system_info("Japan1"));
     for (info, notdef_font, notdef, reads) in [("[null null]", "Plain42", 1, 2), (named.as_str(), "NotInFile", 3284, 3)] {
