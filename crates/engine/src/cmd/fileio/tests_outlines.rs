@@ -632,6 +632,34 @@ fn wrapped_type_with_a_repeated_id_stays_type_beside_area_type_that_does() {
     assert_eq!(warnings, [HELD]);
 }
 
+/// A word with a text wrap stays type when the area type below it does, and so does all the type of an
+/// envelope that is a clipping path and holds a word with the same id, whichever comes first.
+#[test]
+fn wrapped_type_with_the_id_of_type_in_a_clipping_envelope_keeps_the_envelope() {
+    for envelope_first in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let objects = wrapped_card(&mut d, true, true);
+        let mut twin = label(&mut d, "HO", (10.0, 90.0), Color::BLACK);
+        twin.id = objects[2].id;
+        let word = label(&mut d, "HI", (10.0, 40.0), Color::BLACK);
+        let words = group(&mut d, vec![word, twin]);
+        let mut clip = bent(&mut d, words);
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let mut clipped = group(&mut d, vec![clip, block]);
+        clipped.set_clips(true);
+        let card = group(&mut d, objects);
+        for n in if envelope_first { [clipped, card] } else { [card, clipped] } {
+            add(&mut d, n);
+        }
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), 4, "the envelope first: {envelope_first}");
+        assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), 1, "the envelope first: {envelope_first}");
+        assert_eq!(warnings, [HELD], "the envelope first: {envelope_first}");
+    }
+}
+
 /// Type stays type when another object with its id does, whichever comes first, on the page and in an
 /// opacity mask: outlining finds one of them by the id. So it does when the other object is no type, and
 /// when the first one, with crop marks, clips, where it could become a region. Two words that can both
@@ -763,10 +791,12 @@ fn type_past_the_graphics_limit_leaves_the_limit_to_other_type() {
 
 /// Type with inline graphics in an opacity mask that does not show takes no objects from the limit of the
 /// type that shows: the mask of a hidden object, of an object in a hidden group, and of an object in the
-/// mask of a hidden object, and a disabled mask. The type in the mask after it becomes outlines.
+/// mask of a hidden object, those of such objects at 0% opacity, and a disabled mask. The type in the
+/// mask after it becomes outlines.
 #[test]
 fn type_in_masks_that_do_not_show_leaves_the_graphics_limit_to_type_that_does() {
-    for case in ["object", "group", "mask in a mask", "disabled mask"] {
+    let at_no_opacity = ["object at 0%", "group at 0%", "mask in a mask at 0%"];
+    for case in ["object", "group", "mask in a mask", "disabled mask"].into_iter().chain(at_no_opacity) {
         let mut d = Document::new(200.0, 200.0);
         let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         add_symbol(&mut d, "Dot", dot);
@@ -781,15 +811,17 @@ fn type_in_masks_that_do_not_show_leaves_the_graphics_limit_to_type_that_does() 
 
         let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
         let mut unseen = masked(block, large);
-        if case == "mask in a mask" {
+        if case.starts_with("mask in a mask") {
             let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
             unseen = masked(block, unseen);
         }
-        if case == "group" {
+        if case.starts_with("group") {
             unseen = group(&mut d, vec![unseen]);
         }
         if case == "disabled mask" {
             unseen.extras_mut().mask.as_mut().unwrap().disabled = true;
+        } else if at_no_opacity.contains(&case) {
+            unseen.opacity = 0.0;
         } else {
             unseen.visible = false;
         }
@@ -831,6 +863,42 @@ fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows()
         super::outlines::TypeOutliner::with_graphics(vectorcraft_doc::MAX_SYMBOL_NODES, 0).document(&mut out);
         assert_eq!(count(&d, is_type), 1, "{case}");
         assert_eq!(count(&out, is_type), 0, "{case}");
+    }
+}
+
+/// The opacity mask of an object at 0% opacity, or of an object in a group that is, takes from the limit of
+/// the type that shows only where the mask still changes the page. On a knockout page and in a knockout
+/// group, a group at 0% opacity removes the art below it as the masks of its members shape it, and an
+/// object without its own mask. The fill of a group takes the shapes of its members without their masks.
+/// With no objects left in that limit, the type stays type.
+#[test]
+fn type_in_masks_at_no_opacity_shows_where_the_masks_change_the_page() {
+    let cases = [("a plain group", [0, 0]), ("a knockout page", [0, 1]), ("a knockout group", [0, 1]), ("a filled group", [0, 0])];
+    for (case, of_member, stays) in cases.into_iter().flat_map(|(case, [own, member])| [(case, false, own), (case, true, member)]) {
+        let mut d = Document::new(200.0, 200.0);
+        d.page_knockout = case == "a knockout page";
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let word = turned_on_a_plane(with_graphics(word, &["Dot"]));
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let look = block.appearance.clone();
+        let mut unseen = masked(block, word);
+        if of_member {
+            unseen = group(&mut d, vec![unseen]);
+        }
+        unseen.opacity = 0.0;
+        let mut around = group(&mut d, vec![unseen]);
+        match case {
+            "a knockout group" => around.knockout = vectorcraft_doc::Knockout::On,
+            "a filled group" => around.appearance = look,
+            _ => {}
+        }
+        add(&mut d, around);
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(0, vectorcraft_doc::MAX_SYMBOL_NODES).document(&mut out);
+        assert_eq!(count(&out, is_type), stays, "{case}, the mask of a member: {of_member}");
     }
 }
 
