@@ -1446,6 +1446,27 @@ fn the_keys_of_a_moved_blend_are_hit_where_they_are_drawn_and_edited_where_they_
     assert_eq!(locked_objects_at(&d, Point::new(25.0, 25.0), isolated), [key]);
 }
 
+/// The place of a mesh that its own effect draws elsewhere counts outside the mask of an isolated clip
+/// group for the selection tools, which edit what the mask hides there, and for nothing else.
+#[test]
+fn the_grid_of_a_moved_mesh_is_found_outside_the_mask_of_an_isolated_clip_group() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mesh = live_object(&mut d, "mesh");
+    let id = mesh.id;
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 50.0)), Appearance::default());
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(mesh)]);
+    group.set_clips(true);
+    let scope = Some(d.insert(Some(l), 0, group).unwrap());
+    let at = |x: f64, opt| hits_without_own_effects(&d, id, Point::new(x, 25.0), opt);
+    let (opt, tools) = (HitOptions::default(), HitOptions { clip_outlines: true, ..HitOptions::default() });
+    assert_eq!(at(40.0, HitOptions { scope, ..tools }), Some(true), "isolated, outside the mask");
+    assert_eq!(at(60.0, HitOptions { scope, ..tools }), Some(false), "isolated, off the grid");
+    assert_eq!(at(40.0, HitOptions { scope, ..opt }), Some(false), "a tool that keeps to the mask");
+    assert_eq!(at(40.0, tools), Some(false), "not isolated");
+    assert_eq!(at(10.0, tools), Some(true), "inside the mask");
+}
+
 /// A layer whose own geometry effect moves its art is clicked and marqueed where the art is
 /// drawn. With the layer's Preview off, its art is clicked at its own place, in outline.
 #[test]
@@ -2190,6 +2211,51 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
         assert_eq!(marquee(&d, r, None, false), vec![id]);
         assert_eq!(marquee(&d, r, None, true), vec![id]);
     }
+}
+
+/// A blend and a repeat of objects that a geometry effect moves are clicked where their keys, steps
+/// and copies are drawn, past their own box. The pointer moving over them evaluates their art and
+/// measures its box once.
+#[test]
+fn blends_and_repeats_are_hit_where_effects_draw_their_objects() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    // Each draws 100 pt to the right of its own place.
+    let shifted = |id, y: f64| {
+        let mut n = Node::path(id, shapes::rectangle(Rect::new(0.0, y, 20.0, y + 20.0)), Appearance::default_art());
+        n.appearance.effects.push(effect("test.shift"));
+        Arc::new(n)
+    };
+    let (blend, first, last) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    let keys = vec![shifted(first, 0.0), shifted(last, 80.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    let (repeat, source) = (d.alloc_id(), d.alloc_id());
+    // Copies at 0..20 and 40..60.
+    let kind = crate::pattern::RepeatKind::Grid {
+        h_spacing: 20.0,
+        v_spacing: 20.0,
+        rows: 1,
+        cols: 2,
+        grid_type: crate::pattern::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    d.insert(Some(l), 1, Node::new(repeat, NodeKind::Repeat(crate::pattern::RepeatSpec { kind, source: vec![shifted(source, 200.0)] }))).unwrap();
+    let hit = |x, y| hit_at(&d, x, y, HitOptions::default());
+    for (what, y, id) in [("the first key", 10.0, first), ("the step", 50.0, blend), ("the last key", 90.0, last)] {
+        assert_eq!(hit(110.0, y), Some((id, HitKind::Fill)), "{what}");
+    }
+    assert_eq!(hit(110.0, 30.0), None, "between the first key and the step");
+    assert_eq!(hit(150.0, 210.0), Some((repeat, HitKind::Fill)), "the second copy");
+    assert_eq!(hit(170.0, 210.0), None, "past the copies");
+    let evaluated = || LIVE_EVALUATED.with(std::cell::Cell::get);
+    let before = evaluated();
+    for y in 0..10 {
+        assert_eq!(hit(250.0, 30.0 * f64::from(y)), None, "beside them");
+    }
+    assert_eq!(evaluated(), before, "their boxes are kept");
 }
 
 /// Path Only and Outline select evaluated blend/envelope art, not their broad bounds.

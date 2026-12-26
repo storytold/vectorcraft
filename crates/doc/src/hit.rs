@@ -1211,7 +1211,9 @@ pub fn hits_without_own_effects(doc: &Document, id: NodeId, p: Point, opt: HitOp
     let chain = doc.ancestry(id)?;
     let nodes: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
     let opt = path_options(&nodes, &chain, opt).filter(|o| !o.outline)?;
-    if !AncestorClips::as_drawn(doc, id, opt).contains_inclusive(p) {
+    // The selection tools in isolation mode within a clip group take what its mask hides too.
+    let clips = |holder: &Node| !(opt.clip_outlines && edits_inside(holder, opt.scope));
+    if !AncestorClips::as_drawn_where(doc, id, opt, clips).contains_inclusive(p) {
         return Some(false);
     }
     let _walk = ArtWalk::open();
@@ -1226,13 +1228,13 @@ fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Nod
     if !edits_sources(n, opt.scope) && draws_art(symbols, n, opt.outline) { None } else { placed_keys(n) }
 }
 
-/// Does a visible Transform effect of `n` make copies? The box round the art `n` then draws takes in the
-/// empty space between the copies, so clicks and marquees test the art itself. With Transform Objects off
-/// (`objects`) the effect makes none.
+/// Does a visible Transform effect of `n` make copies, as one does unless its Transform Objects option is
+/// off? The box round the art `n` then draws takes in the empty space between the copies, so clicks and
+/// marquees test the art itself.
 fn draws_copies(n: &Node) -> bool {
     let copies = |e: &crate::Effect| {
-        let moves_objects = e.params.get("objects").and_then(serde_json::Value::as_bool).unwrap_or(true);
-        moves_objects && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
+        crate::random_transform::flag(&e.params, "objects", true)
+            && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
     };
     n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && copies(e))
 }
@@ -1260,7 +1262,8 @@ fn drawn_reach(symbols: &SymbolBoxes, n: &Node, base: Option<Rect>) -> Option<Re
 
 /// The box round the art that the geometry effects in `n` draw: that of its own art ([`drawn`])
 /// when it is evaluated ([`evaluates`]), else the union of its members' in a group, layer or
-/// Intertwine group. `None` when
+/// Intertwine group, and the box round the keys, steps or copies of a blend, repeat or envelope
+/// with effects in it ([`live_reach`]). `None` when
 /// no geometry effect changes what it draws, and while a [`DrawnOff`] guard lives. Type also
 /// includes the reach of the geometry effects on its frame or path paint.
 fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
@@ -1281,8 +1284,41 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
             children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, effects_reach(symbols, c)))
         }
+        NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Envelope { .. } => live_reach(symbols, n),
         _ => None,
     }
+}
+
+/// The box round the evaluated art of blend, repeat or envelope `n` ([`live_art`]) and, in a blend,
+/// its keys where it draws them ([`placed_keys`]), each with the art its geometry effects draw
+/// ([`cull_reach`]). `None`, without evaluating `n`, when no geometry effect changes what the objects
+/// it is made of draw. The boxes of the latest [`LIVE_REACH_KEPT`] objects are kept, and measured
+/// again when what [`live_art`] reads has changed.
+fn live_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !n.children().into_iter().flatten().any(|c| effects_reach(symbols, c).is_some()) {
+        return None;
+    }
+    let (doc, inputs) = (symbols.document(), live_inputs());
+    if let Some(reach) = kept(&LIVE_REACH, doc, n, inputs) {
+        return *reach;
+    }
+    let union = |acc, c: &Node| craft_geom::union_opt(acc, cull_reach(c, symbols));
+    let mut reach = live_art(doc, n, false).iter().fold(None, union);
+    if matches!(n.kind, NodeKind::Blend { .. }) {
+        let placed = placed_keys(n);
+        reach = placed.as_deref().unwrap_or(n).children().into_iter().flatten().fold(reach, |acc, c| union(acc, c));
+    }
+    keep(&LIVE_REACH, doc, n, inputs, &Rc::new(reach), art_size(std::slice::from_ref(n)), LIVE_REACH_KEPT);
+    reach
+}
+
+/// How many boxes [`live_reach`] keeps on each thread: every pointer move measures every blend,
+/// repeat and envelope with geometry effects in it that it passes.
+const LIVE_REACH_KEPT: usize = 256;
+
+thread_local! {
+    /// The boxes [`live_reach`] keeps, the latest first.
+    static LIVE_REACH: RefCell<Vec<Evaluated<Option<Rect>>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Topmost editable object under `p`.
@@ -2971,6 +3007,11 @@ impl AncestorClips {
 
     /// The clipping ancestors of `id`, each where the blends around it draw it.
     pub fn as_drawn(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
+        Self::as_drawn_where(doc, id, opt, |_| true)
+    }
+
+    /// [`Self::as_drawn`] with only the masks of the containers that `counts` holds for.
+    fn as_drawn_where(doc: &Document, id: NodeId, opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
         let nodes = lineage(doc, id).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
         if !holders.iter().any(|n| n.clips()) {
@@ -2978,9 +3019,9 @@ impl AncestorClips {
         } else if holders.iter().any(|n| places_keys(n)) {
             let placed = placed_chain(&nodes);
             let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-            Self::of_lineage(&shown, opt)
+            Self::of_lineage_where(&shown, opt, counts)
         } else {
-            Self::of_lineage(&nodes, opt)
+            Self::of_lineage_where(&nodes, opt, counts)
         }
     }
 

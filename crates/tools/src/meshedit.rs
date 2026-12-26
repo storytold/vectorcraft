@@ -223,8 +223,8 @@ pub fn moved_grid_at(
 ) -> Option<NodeId> {
     let takes = |id: &NodeId| {
         doc.node(*id).is_some_and(counts)
-            && in_isolation(doc, opt.scope, *id)
             && doc.is_editable(*id)
+            && in_isolation(doc, opt.scope, *id)
             && hits_without_own_effects(doc, *id, p, opt) == Some(true)
     };
     let found: Vec<NodeId> = selection.objects.iter().copied().filter(takes).collect();
@@ -1366,6 +1366,9 @@ mod tests {
             let at = |counts| moved_grid_at(&d, &s, Point::new(125.0, 125.0), HitOptions::default(), None, counts);
             assert_eq!(at(may_have_grid), Some(envelope), "{order:?}");
             assert_eq!(at(is_gradient_mesh), Some(mesh), "{order:?}");
+            // Isolation mode leaves out a selected object outside the isolated one.
+            let isolated = HitOptions { scope: Some(mesh), ..HitOptions::default() };
+            assert_eq!(moved_grid_at(&d, &s, Point::new(125.0, 125.0), isolated, None, may_have_grid), Some(mesh), "{order:?}: isolated");
         }
     }
 
