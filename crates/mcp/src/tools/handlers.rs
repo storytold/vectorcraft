@@ -359,12 +359,15 @@ fn may_nest(b: &mut dyn Backend, selection: &Value) -> Result<bool, String> {
 /// Finds the [`PageCenter`] of the selection. A drag or dialog can preview an upright box.
 /// Check both before trusting the reported rotation. Apps through v0.24 lack `info.readout`.
 /// For a turned box, use its geometric bounds only if the app confirms they match the transform
-/// bounds. Selected guides or anchors and the preview and glyph bounds preferences can affect that match.
+/// bounds. Selected guides, anchors or blends and the preview and glyph bounds preferences can affect
+/// that match.
 fn page_center(b: &mut dyn Backend) -> Result<PageCenter, String> {
     let doc = b.call("document.inspect", json!({"depth": 0}))?;
     let shown = exec(b, "info.readout", json!({}))?;
-    // Between drags only the Paintbrush has a readout.
-    if shown.get("readout").is_some_and(|r| r["kind"] != "brush") {
+    // Between drags only the Paintbrush has a readout. A Free Transform drag has none, and neither has
+    // a resize or a rotation at the bounding box, which no reply of an older app tells of.
+    let dragging = shown["tool"] == "freeTransform" || shown.get("readout").is_some_and(|r| r["kind"] != "brush");
+    if dragging || shown["boundsApproximate"] == true {
         return Ok(PageCenter::Unknown);
     }
     if b.has_ui() && !b.call("ui.inspect", json!({}))?["dialogs"].as_array().is_some_and(Vec::is_empty) {
@@ -372,6 +375,11 @@ fn page_center(b: &mut dyn Backend) -> Result<PageCenter, String> {
     }
     if doc["selectionRotation"].as_f64() == Some(0.0) && !may_nest(b, &doc["selection"])? {
         return Ok(PageCenter::Own);
+    }
+    // A blend can draw its key objects away from where they are stored, which `selectionBounds` measures.
+    let blends = b.call("document.inspect", json!({"ids": doc["selection"], "kind": "Blend", "limit": 1, "depth": 0}))?;
+    if !blends["nodes"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(PageCenter::Unknown);
     }
     let guides = exec(b, "guide.list", json!({}))?;
     let Some(guides) = guides.as_array() else { return Ok(PageCenter::Unknown) };

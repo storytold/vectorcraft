@@ -1505,11 +1505,13 @@ fn percentage_scaling_of_a_turned_selection_keeps_the_page_reference_point() {
     app.ui.transform_panel.reference_point = 0;
     let before = app.selection_page_box().unwrap().rect;
     app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "uniform", json!(false));
     set_dialog_field(&mut app, "sx", json!(200));
     confirm_dialog(&mut app);
     let after = app.selection_page_box().unwrap().rect;
     assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "{before:?} became {after:?}");
     assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.height() - before.height()).abs() < 1e-6, "{before:?} became {after:?}");
 }
 
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:

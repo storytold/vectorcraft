@@ -17,6 +17,8 @@ struct Older {
     app: Headless,
     asked: Asked,
     before_basis: bool,
+    /// The app is an open window.
+    window: bool,
     dialog_open: bool,
     failed_probe: Option<&'static str>,
     malformed_guides: bool,
@@ -33,8 +35,8 @@ impl Backend for Older {
         if self.malformed_guides && probe == "guide.list" {
             return Ok(json!({}));
         }
-        if self.dialog_open && method == "ui.inspect" {
-            return Ok(json!({"dialogs": [{"key": "addon.arrange.offset"}]}));
+        if self.has_ui() && method == "ui.inspect" {
+            return Ok(if self.dialog_open { json!({"dialogs": [{"key": "addon.arrange.offset"}]}) } else { json!({"dialogs": []}) });
         }
         if self.dialog_open && method == "document.inspect" {
             let mut doc = self.app.call(method, request)?;
@@ -60,7 +62,7 @@ impl Backend for Older {
         self.app.call(method, request)
     }
     fn has_ui(&self) -> bool {
-        self.dialog_open || self.failed_probe == Some("ui.inspect")
+        self.window || self.dialog_open || self.failed_probe == Some("ui.inspect")
     }
     fn describe(&self) -> String {
         "older app".into()
@@ -77,6 +79,7 @@ fn older_with(configure: impl FnOnce(&mut Older)) -> (Server, Asked) {
         app: Headless::with_document(),
         asked: asked.clone(),
         before_basis: false,
+        window: false,
         dialog_open: false,
         failed_probe: None,
         malformed_guides: false,
@@ -130,7 +133,7 @@ fn a_transform_in_an_older_app_acts_about_the_page_center() {
         (json!({"scaleX": 200}), false, vec!["object.scale"]),
         (json!({"rotate": 20, "scale": 50, "reflect": "horizontal"}), false, vec!["object.scale", "object.reflect"]),
     ] {
-        let (mut old, asked) = older();
+        let (mut old, asked) = older_with(|app| app.window = true);
         let mut new = server();
         triangle(&mut old, 30.0);
         triangle(&mut new, 30.0);
@@ -200,13 +203,14 @@ fn a_group_named_with_its_member_flips_about_the_page_center_in_an_older_app() {
 }
 
 /// The older app keeps its own center where that is the page center already, or where the bounds it
-/// reports are not what it transforms about: a box that is not turned, a guide or an anchor selected,
-/// Use Preview Bounds or Measure Type by Glyph Bounds, or a drag in progress. The scale runs once
-/// after the refusal, with no `origin`, and the answer warns of the center unless the box is not turned.
+/// reports are not what it transforms about: a box that is not turned, a guide, an anchor or a
+/// blend selected, Use Preview Bounds or Measure Type by Glyph Bounds, a drag in progress, or Free
+/// Transform, whose drags cannot be told. The scale runs once after the refusal, with no `origin`, and
+/// the answer warns of the center unless the box is not turned.
 #[test]
 fn an_older_app_keeps_its_own_center_when_the_reported_bounds_do_not_give_it() {
     type Prepare = fn(&mut Server, u64);
-    let cases: [(&str, f64, Prepare); 6] = [
+    let cases: [(&str, f64, Prepare); _] = [
         ("not turned", 0.0, |_, _| {}),
         ("a guide", 30.0, |s, id| {
             run(s, "guide.add", json!({"vertical": true, "pos": 300}));
@@ -214,6 +218,11 @@ fn an_older_app_keeps_its_own_center_when_the_reported_bounds_do_not_give_it() {
             run(s, "guide.select", json!({"indexes": [0], "toggle": true}));
         }),
         ("an anchor", 30.0, |s, id| run(s, "select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"}))),
+        ("a blend", 30.0, |s, id| {
+            let other = id_of(&call(s, 61, "draw_path", json!({"d": "M150 200 L170 200 L170 270 Z"})));
+            run(s, "object.blend.make", json!({"ids": [id, other]}));
+            run(s, "object.rotate", json!({"angle": 30}));
+        }),
         ("preview bounds", 30.0, |s, _| run(s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}))),
         ("glyph bounds", 30.0, |s, _| run(s, "prefs.set", json!({"key": "typeGlyphBounds", "value": true}))),
         ("a drag", 30.0, |s, _| {
@@ -222,6 +231,10 @@ fn an_older_app_keeps_its_own_center_when_the_reported_bounds_do_not_give_it() {
             assert_eq!(r["isError"], false, "{r}");
             let shown = call(s, 52, "run_command", json!({"command": "info.readout"}));
             assert!(text_of(&shown).contains("\"drag\""), "the triangle is being dragged: {shown}");
+        }),
+        ("Free Transform", 30.0, |s, _| {
+            let r = call(s, 51, "select_tool", json!({"tool": "freeTransform"}));
+            assert_eq!(r["isError"], false, "{r}");
         }),
     ];
     for (case, angle, prepare) in cases {
@@ -256,18 +269,22 @@ fn an_older_app_keeps_its_own_center_with_a_dialog_open() {
 /// each, and the answer warns of the center.
 #[test]
 fn an_older_app_scales_once_when_the_center_probe_fails() {
+    let mut app = server();
+    triangle(&mut app, 30.0);
+    run(&mut app, "object.move", json!({"dx": 20, "dy": 0}));
+    run(&mut app, "object.scale", json!({"sx": 50, "sy": 50, "basis": "page", "pivot": "box"}));
+    let want = bounds(&mut app);
     for probe in [Some("document.inspect"), Some("guide.list"), Some("prefs.get"), Some("info.readout"), Some("ui.inspect"), None] {
         let (mut s, _) = older_with(|app| {
             app.failed_probe = probe;
             app.malformed_guides = probe.is_none();
         });
         triangle(&mut s, 30.0);
-        let [_, _, width, height] = bounds(&mut s);
         let warnings = transform(&mut s, &json!({"dx": 20, "scale": 50}));
         assert_eq!(warnings.len(), 1, "{probe:?}: {warnings:?}");
         assert!(warnings[0].contains("that app's own center"), "{probe:?}: {warnings:?}");
-        let [_, _, scaled_width, scaled_height] = bounds(&mut s);
-        assert!((scaled_width - width / 2.0).abs() < 1e-6 && (scaled_height - height / 2.0).abs() < 1e-6, "{probe:?}");
+        let got = bounds(&mut s);
+        assert!(near(got, want), "{probe:?}: {got:?}, want {want:?}");
     }
 }
 
