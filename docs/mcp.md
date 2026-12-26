@@ -12485,7 +12485,9 @@ file as it was, the session keeps the library as it was, and its next change wri
 first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
 whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
 file of `to` is known to be flushed: when its folder can't be or does not answer within two seconds, the error says that
-the items were not moved, the file they are in is not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+the items were not moved, the file they are in is not written and the new items are taken out of `to` again. If the
+system cannot start a thread for the flush, the move waits for as long as the flush takes. If taking the new items out
+of `to` fails too, both libraries keep them. In both cases
 that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
 not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
 from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
@@ -13123,7 +13125,8 @@ A Boundary guide whose lobes cancel in signed area can use its original outline,
 
 Template (`geometry: "template"`) repeats named areas from a group. Pass the group's `templateId` to
 `object.repeater.make` with the source artwork and a boundary. Each area fits the first source object with the same
-name into its bounds. A symbol instance without a name uses its symbol definition's name. The template group stays
+name into its bounds. A symbol instance without a name uses the name of its symbol. That is
+the name the Symbols panel lists, also after a nested symbol was replaced in that instance only. The template group stays
 editable in the document. Use `object.repeater.options {templateId}` to replace a Repeater's saved template areas.
 The Repeater panel can make a Template Repeater from a selected group, matching artwork and boundary, or use a selected
 group to update an existing Repeater. When `object.setBounds` fits a new size, it measures an unclipped Template by the
@@ -13188,8 +13191,8 @@ Taking that source apart is refused in the same way when nothing left in its pla
 `addon.type.releasePath`, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and the release commands of
 compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace, Intertwine and Shaper
 Groups. So are `addon.arrange.replace` and `symbol.replace` when what takes the source's place has another name.
-`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path that the Repeater
-places by name, unless what is left has that name. Deleting the source is allowed, and the Repeater then draws no copies.
+`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless clip group that the Repeater places by name and whose
+art would be left, and a needless group or compound path that it places by name, unless what is left has that name. Deleting the source is allowed, and the Repeater then draws no copies.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -27711,7 +27714,8 @@ clip group in it counts by the region it shows, with the effects on its clipping
 Both leave an object alone when it holds a clip group whose clipping path has type, a blend or effects in it, inside a
 symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. `needlessClipGroups` and
 `needlessGroups` leave clipping paths and the objects in them alone, and `needlessCompounds` leaves empty compound
-paths there.
+paths there. A clipping group with a rectangle round all its art stays while a Template Repeater around it places it by
+name: the Repeater fits it by its clipping path.
 
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the

@@ -10,7 +10,7 @@ use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::is_live;
-use vectorcraft_doc::repeater_template::template_name;
+use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, RepeatKind, Selection, SymbolBoxes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -142,16 +142,22 @@ impl Kind {
     }
 }
 
-/// Is `n` a shape that the Template Repeater around it places by name, with no object of that name
-/// it could place in `left`, what unwrapping it leaves? Such an object is not needless.
+/// Is `n` a shape that the Template Repeater around it places by name, and either a clip group or one
+/// with no object of that name it could place in `left`, what unwrapping it leaves? Such an object is
+/// not needless.
 fn unwrapping_loses_source(cx: &Context, n: &Node, left: &[Node]) -> bool {
-    let Some(name) = template_name(n) else { return false };
+    let Some(name) = template_name_in(n, Some(cx.d)) else { return false };
     let Some(NodeKind::Repeat(spec)) = cx.d.parent_of(n.id).and_then(|p| cx.d.node(p)).map(|p| &p.kind) else { return false };
     let RepeatKind::Repeater(grid) = &spec.kind else { return false };
     if !spec.template_layout() || !grid.template.as_deref().is_some_and(|t| t.areas().iter().any(|area| area.name == name)) {
         return false;
     }
-    let named: Vec<Arc<Node>> = left.iter().filter(|l| template_name(l) == Some(name)).cloned().map(Arc::new).collect();
+    // The Repeater places one object for an area, and fits a clip group by its clipping path: the art
+    // on its own would lose members or change its size in every copy.
+    if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+        return true;
+    }
+    let named: Vec<Arc<Node>> = left.iter().filter(|l| template_name_in(l, Some(cx.d)) == Some(name)).cloned().map(Arc::new).collect();
     !spec.could_place(&named, &cx.symbols)
 }
 

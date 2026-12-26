@@ -479,6 +479,37 @@ fn a_needless_group_is_told_by_the_repeaters_own_axes() {
     }
 }
 
+/// A Template Repeater fits a clip group by its clipping path and places all its art, which the one
+/// member that has the area's name does not stand in for.
+#[test]
+fn a_clip_group_that_a_template_places_is_not_needless() {
+    for members in [1, 2] {
+        for placed in [false, true] {
+            let mut s = session();
+            let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+            name(&mut s, art, "Tile");
+            let beside = rect(&mut s, 212.0, 0.0, 5.0, 5.0);
+            let mask = rect(&mut s, 195.0, -5.0, 30.0, 30.0);
+            let mut ids = vec![art.0, mask.0];
+            ids.extend((members == 2).then_some(beside.0));
+            let clip = id_of(&s.execute("object.clippingMask.make", &json!({"ids": ids})).unwrap());
+            name(&mut s, clip, "Tile");
+            s.edit("Unpaint the clipping path", |doc, _| {
+                doc.node_mut(mask).unwrap().appearance.items.clear();
+                Ok(())
+            })
+            .unwrap();
+            if placed {
+                tile_repeater(&mut s, &[clip]);
+            }
+            select(&mut s, &[clip]);
+            let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "selection"})).unwrap();
+            assert_eq!(fixed["total"], u64::from(!placed), "{members} members, in a Repeater: {placed}");
+            assert_eq!(s.doc().unwrap().doc.node(clip).is_some(), placed, "{members} members, in a Repeater: {placed}");
+        }
+    }
+}
+
 #[test]
 fn cleanup_deletes_a_templates_only_source_after_an_ungroup_beside_it() {
     let mut s = session();
