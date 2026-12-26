@@ -554,9 +554,10 @@ impl PerspectiveGrid {
     /// quarter cell of a gridline moves onto it. The art was drawn along the page's axes turned by
     /// `rotation` (degrees, clockwise on the page), and is scaled along the plane's axes turned by
     /// as much the same way, as [`Self::attach_homography`] scales a box with these two corners.
-    /// A run level or upright along its axes lies along the plane's: `p` stays, and the other end
-    /// is as far along that axis as `q`. `None` when `p` and `q` are the same point (within a
-    /// millionth of a point), or an end is beyond the plane's horizon.
+    /// A run level or upright on the page that is so along its axes too lies along the plane's: `p`
+    /// stays, and the other end is as far along that axis as `q`. Any other run along one of the
+    /// turned axes is a straight line, turned and scaled to keep both ends. `None` when `p` and `q`
+    /// are the same point (within a millionth of a point), or an end is beyond the plane's horizon.
     pub fn attach_ends_homography(&self, plane: Plane, [p, q]: [Point; 2], rotation: f64, snap: bool) -> Option<Homography> {
         let h = self.homography(plane)?;
         let hi = h.inverse()?;
@@ -568,11 +569,18 @@ impl PerspectiveGrid {
         let upright = craft_geom::rotate_deg(-rotation);
         let run = upright * (q - p).to_point();
         let to = craft_geom::rotate_deg(-on_plane) * (c - a).to_point();
+        let (page, flat) = (q - p, c - a);
+        let slanted = page.x.abs() > 1e-6 && page.y.abs() > 1e-6;
         let (sx, sy) = match (run.x.abs() > 1e-6, run.y.abs() > 1e-6) {
             (true, true) => (to.x / run.x, to.y / run.y),
+            (false, false) => return None,
+            _ if slanted => {
+                let (cos, sin) = (page.dot(flat) / page.hypot2(), page.cross(flat) / page.hypot2());
+                let m = Affine::translate(a.to_vec2()) * Affine::new([cos, sin, -sin, cos, 0.0, 0.0]) * Affine::translate(-p.to_vec2());
+                return h.checked_then_after(&Homography::from_affine(m));
+            }
             (true, false) => (to.x / run.x, to.x / run.x),
             (false, true) => (to.y / run.y, to.y / run.y),
-            (false, false) => return None,
         };
         let m = Affine::translate(a.to_vec2())
             * craft_geom::rotate_deg(on_plane)
@@ -1172,7 +1180,22 @@ mod tests {
                 }
             }
         }
+        // A run along one of the turned axes keeps its ends as well, unless it is level or upright
+        // on the page.
         let p = Point::new(300.0, 420.0);
+        for (d, rotation) in [(Vec2::new(40.0, 40.0), 45.0), (Vec2::new(40.0, 40.0), -45.0), (Vec2::new(40.0, -40.0), 45.0)] {
+            let q = p + d;
+            let h = g.attach_ends_homography(Plane::Left, [p, q], rotation, false).unwrap();
+            let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+            assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "{d:?} {rotation}: {hp:?} {hq:?}");
+        }
+        for rotation in [0.0, 90.0] {
+            let q = p + Vec2::new(40.0, 0.0);
+            let h = g.attach_ends_homography(Plane::Left, [p, q], rotation, false).unwrap();
+            let flat = |z: Point| g.to_plane(Plane::Left, h.apply(z).unwrap()).unwrap();
+            let run = flat(q) - flat(p);
+            assert!(run.y.abs() < 1e-6 && run.x.abs() > 1.0, "{rotation}: a level run lies along the plane's axis: {run:?}");
+        }
         assert!(g.attach_ends_homography(Plane::Left, [p, p], 0.0, false).is_none(), "one point has no direction");
         assert!(g.attach_ends_homography(Plane::Ground, [p, Point::new(300.0, 100.0)], 0.0, false).is_none(), "beyond the horizon");
     }

@@ -950,6 +950,21 @@ fn an_arc_drawn_in_perspective_follows_the_plane_turned_by_the_constrain_angle()
     }
 }
 
+/// An arc dragged along one of the axes that a Constrain Angle of 45° turns is a straight line, and
+/// runs from the press to the pointer too, on every plane.
+#[test]
+fn an_arc_drawn_in_perspective_along_a_turned_axis_ends_at_the_pointer() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in [Vec2::new(40.0, 40.0), Vec2::new(-40.0, 40.0), Vec2::new(-40.0, -40.0), Vec2::new(40.0, -40.0)] {
+            let mut s = on_unsnapped_plane(plane);
+            s.execute("prefs.set", &json!({"key": "constrainAngle", "value": 45})).unwrap();
+            let to = from + d;
+            let arc = drag_on_plane(&mut s, "arc", from, to);
+            assert!(runs_between(&arc, from, to), "{plane:?} by {d:?}: {arc:?}");
+        }
+    }
+}
+
 /// With Snap to Grid, each end of a line dragged up and to the right moves onto the gridlines
 /// within a quarter cell of it, and stays put on an axis with none that near.
 #[test]
