@@ -2679,7 +2679,7 @@ fn row_copies_fit(parts: &[&[AppearanceItem]], glyphs: &kurbo::BezPath, boundary
         .fold(0, usize::saturating_add);
     // No outline is left out past the limit, so the evaluation does not count one as cut.
     copied <= crate::distort::MAX_COPY_ANCHORS
-        && vectorcraft_doc::live::dropping_unused_copies(|| vectorcraft_doc::live::copies_fit(copied).then_some(())).is_some()
+        && vectorcraft_doc::live::dropping_unused_copies(|| vectorcraft_doc::live::EffectCopies::default().take(copied).then_some(())).is_some()
 }
 
 fn type_row_split(appearance: &Appearance) -> (usize, usize) {
