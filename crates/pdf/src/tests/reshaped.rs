@@ -929,9 +929,8 @@ fn opaque_glyphs_opened_as_outlines_are_knocked_out_by_see_through_ones_of_their
 #[test]
 fn a_see_through_glyph_replaces_the_opaque_one_of_its_text_object_drawn_like_the_object_before() {
     for (over, groups) in [("", 0), ("8 0 Td /G gs 0 0 1 rg <ka> Tj", 1)] {
-        let ops = |id: &dyn Fn(char) -> String| {
-            format!("ET 1 0 0 rg {BEGIN} <ka> Tj ET BT /F1 40 Tf 20 40 Td <ka> Tj {over}").replace("<ka>", &id(KA))
-        };
+        let ops =
+            |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg {BEGIN} <ka> Tj ET BT /F1 40 Tf 20 40 Td <ka> Tj {over}").replace("<ka>", &id(KA));
         let [_, d] = both_ways(&page_with(ops, "/ExtGState << /G << /ca 0.5 >> >>", &[], None));
         assert_eq!((outlines(&d), knockout_groups(&d)), (1 + 2 * groups, vec![(BlendMode::Normal, false, 2); groups]), "{over}");
     }

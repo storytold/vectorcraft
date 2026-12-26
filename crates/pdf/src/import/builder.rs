@@ -14,10 +14,9 @@ use super::state::{
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
     FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId,
-    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
-    TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint,
-    gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading,
-    shading_gradient,
+    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine,
+    TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape,
+    gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::{LineFacts, in_reading_order, outlines_glyph};
@@ -1352,8 +1351,8 @@ impl<'p> Builder<'p> {
         let Some(&(show, operator, object)) = self.shown.open.last() else { return GlyphText::default() };
         let least = [show.fill, show.stroke].into_iter().flatten().reduce(f32::min);
         let blended = self.blend != BlendMode::Normal || self.mask_shows_below();
-        let see_through = !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0)
-            && least.is_some_and(|opacity| opacity < 0.999 || blended);
+        let see_through =
+            !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0) && least.is_some_and(|opacity| opacity < 0.999 || blended);
         GlyphText {
             operator,
             object: show.knockout.then_some(object),
