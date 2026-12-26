@@ -40,7 +40,8 @@
 //! [`spread_stack`]). [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry, 3D and
 //! raster effects and trimmed strokes, and the other instances in it are measured without them.
-//! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]).
+//! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]),
+//! and the art of a Rasterize image counts once for all the places of the image ([`Drawn::staged_paint`]).
 //! Evaluating the blends, envelopes and repeats in one object for the raster effects in them makes at
 //! most 131,072 objects, and past that the others are measured without those effects. Those with a
 //! geometry or 3D effect or a perspective of their own do not count. The passes that measure an
@@ -1096,6 +1097,12 @@ struct InstanceCount {
 
 impl InstanceCount {
     const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
+
+    /// The count after two measurements of the same instances that began with the same count: the
+    /// instances count once, as many as in the measurement that counted more.
+    fn once_with(self, other: Self) -> Self {
+        Self { left: self.left.min(other.left), paid: self.paid.min(other.paid), counted: self.counted.max(other.counted) }
+    }
 }
 
 /// An object whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
@@ -2019,12 +2026,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let (sources, live_objects) = (self.instances.replace(before.0), self.live_objects.replace(before.1));
         reach = reach.max(self.members_reach(n, self.outlined_type.get()));
         self.live_objects.set(self.live_objects.get().min(live_objects));
-        let members = self.instances.get();
-        self.instances.set(InstanceCount {
-            left: sources.left.min(members.left),
-            paid: sources.paid.min(members.paid),
-            counted: sources.counted.max(members.counted),
-        });
+        self.instances.set(sources.once_with(self.instances.get()));
         reach.max(self.steps_reach(n))
     }
 
@@ -2535,18 +2537,28 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// The paint of a staged Rasterize in each later Transform placement. Each place is measured in its
     /// own frame, and they share the stage, what is made of it and what it measures on the document's
-    /// grid ([`Self::placing`]).
+    /// grid ([`Self::placing`]). The instances and the live objects in the stage count once, as many as
+    /// in the place that counts most: the renderer draws them in one image.
     fn staged_paint(&self, n: &Node, a: Affine) -> Option<Option<Rect>> {
         let stage = self.raster_stage(n)?;
         let RasterStage { node, maps } = &*stage;
+        let before = (self.instances.get(), self.live_objects.get());
+        let mut left = before;
         let place = |m: &Affine| {
             #[cfg(test)]
             STAGED_PAINTS.set(STAGED_PAINTS.get() + 1);
+            self.instances.set(before.0);
+            self.live_objects.set(before.1);
             let frame = a * *m;
             let measure = |c: &Node| self.bounds_in(c, frame);
-            self.paint(node, frame, &mut || measure(node), &measure, true).bounds
+            let bounds = self.paint(node, frame, &mut || measure(node), &measure, true).bounds;
+            left = (left.0.once_with(self.instances.get()), left.1.min(self.live_objects.get()));
+            bounds
         };
-        Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
+        let bounds = self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y)));
+        self.instances.set(left.0);
+        self.live_objects.set(left.1);
+        Some(bounds)
     }
 
     /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
@@ -4046,6 +4058,55 @@ mod tests {
         assert!(measured(true, &no_live_objects) && measured(true, &no_instances), "the same object");
         assert!(!measured(false, &no_live_objects), "live objects of another object");
         assert!(!measured(false, &no_instances), "instances of another object");
+    }
+
+    /// The instances and the live objects in the art of a Rasterize image count once for all the
+    /// places that a Transform effect turns or scales the image to, so the shadows in it keep their
+    /// reach in every place.
+    #[test]
+    fn the_places_of_an_image_count_what_is_in_its_symbol_art_once() {
+        use craft_geom::shapes;
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, RepeatSpec, Symbol};
+
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let mut doc = Document::new(400.0, 300.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        square.appearance.effects.push(effect("stylize.dropShadow", json!({"x": 0, "y": 40, "blur": 0})));
+        let grid = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square)], 10.0, 10.0)));
+        // Two sizes of the nested symbol, which do not share their measurements.
+        let nested = |id, scale| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::scale(scale) });
+        let art = Node::group(NodeId(5), vec![Arc::new(nested(3, 1.0)), Arc::new(nested(4, 2.0))]);
+        for (name, art) in [("Grid", grid), ("Art", art)] {
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let symbols = doc.symbol_boxes();
+        for more in [json!({"rotate": 10}), json!({"scaleH": 90, "scaleV": 90}), json!({"rotate": 10, "reflectX": true})] {
+            // The paint of the image in the places that `copies` copies give it, what is left of the
+            // allowances `left`, and whether they were enough.
+            let measured = |copies: u32, left: (usize, usize)| {
+                let mut params = more.clone();
+                params["copies"] = json!(copies);
+                let mut instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 100.0)) });
+                let image = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"});
+                instance.appearance.effects = vec![effect("rasterize", image), effect("distort.transform", params)];
+                let drawn = Drawn::new(&symbols);
+                drawn.instances.set(InstanceCount { left: left.0, ..InstanceCount::FULL });
+                drawn.live_objects.set(left.1);
+                let bounds = drawn.staged_paint(&instance, Affine::IDENTITY).flatten().unwrap();
+                (bounds, (drawn.instances.get().left, drawn.live_objects.get()), !drawn.ran_out.get())
+            };
+            let (_, left, enough) = measured(1, (MAX_INSTANCES, MAX_LIVE_OBJECTS));
+            let used = (MAX_INSTANCES - left.0, MAX_LIVE_OBJECTS - left.1);
+            // The instance and the two in its art.
+            assert!(enough && used.0 == 3 && used.1 > 0, "{more}: {used:?}");
+            let (whole, left, enough) = measured(10, (MAX_INSTANCES, MAX_LIVE_OBJECTS));
+            assert_eq!((MAX_INSTANCES - left.0, MAX_LIVE_OBJECTS - left.1, enough), (used.0, used.1, true), "{more}");
+            // What two places take is enough for eleven.
+            assert_eq!(measured(10, used), (whole, (0, 0), true), "{more}");
+        }
     }
 
     /// An envelope measures the art of a symbol instance as the instance draws it and as the envelope
