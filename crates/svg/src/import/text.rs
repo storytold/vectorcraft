@@ -1311,6 +1311,16 @@ impl Ctx {
         {
             st.kerning = Some(v / size * 1000.0);
         }
+        // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
+            "none" => Some(false),
+            "auto" | "normal" | "initial" => Some(true),
+            _ => None,
+        };
+        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+            st.kerning = Some(0.0);
+        }
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");
