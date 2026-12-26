@@ -28199,8 +28199,9 @@ fn a_graph_keeps_a_radial_gradient_on_columns_of_different_heights() {
                 placed.rebase(GraphicStyle::UNIT_BOX, *on);
                 let want = shape(drawn.geom.unwrap());
                 for got in [shape(reopened.geom.unwrap()), shape(placed)] {
-                    let far = want.iter().zip(got).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-                    assert!(far < 0.01, "{what}: {got:?} instead of {want:?}");
+                    for (a, b) in want.iter().zip(got) {
+                        assert!((a - b).abs() < 0.01, "{what}: {got:?} instead of {want:?}");
+                    }
                 }
             }
         }
