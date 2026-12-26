@@ -3235,6 +3235,13 @@ fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     let both = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
     assert_eq!((both.0, both.1), (half, vec![plain]));
     assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
+    // In an opacity mask it has the note where the mask is enabled.
+    let mask = mask_dictionary(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    for (dictionary, noted) in [(mask.clone(), true), (disabled_mask(&mask), false)] {
+        let r = read_ok(&layer(&format!("{square}{}", on_hidden_lines(&dictionary))));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("transparency of its own")), noted, "{dictionary}: {:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -7025,6 +7032,20 @@ fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
         assert!(matches!(clip.kind, NodeKind::Text(_)), "{before}{block}: {clip:?}");
         assert_eq!((clip.opacity, rest[0].opacity), (opacity, 1.0), "{before}{block}");
     }
+    // A knockout shape setting of its own is a transparency too, for the path and for the type. One current before the
+    // text isn't its own, and a compound path of type takes the one after it.
+    let knocks = "0 1 0 0 1 Xy\n";
+    for (before, block, look) in [
+        ("", format!("{knocks}{clipper}"), (1.0, true)),
+        ("", format!("{knocks}{text}"), (1.0, true)),
+        (knocks, clipper.clone(), (0.5, false)),
+        (knocks, text.clone(), (0.5, false)),
+        ("", format!("*u\n{knocks}{text}*U\n"), (0.5, false)),
+    ] {
+        let a = art(&read_ok(&layer(&format!("q\n{before}{}{after}{square}Q\n", never_updated(&block)))).doc);
+        let clip = &a[0].children().unwrap()[0];
+        assert_eq!((clip.opacity, clip.knockout_shape), look, "{before}{block}");
+    }
 }
 
 /// Such text in the opacity mask between that path and its transparency isn't what the
@@ -10205,7 +10226,7 @@ fn legacy_type_with_transparency_draws_as_type_set_to_it() {
 #[test]
 fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_characters() {
     const LEFT_OUT: &str = "type whose transparency changes inside a text object opens with that of its first characters";
-    let (half, full) = ("0 0.5 0 0 0 Xy\n", "0 1 0 0 0 Xy\n");
+    let (half, full, zero) = ("0 0.5 0 0 0 Xy\n", "0 1 0 0 0 Xy\n", "0 0 0 0 0 Xy\n");
     for (body, opacity, notes) in [
         (format!("( ) Tx\n{half}(A) Tx\n"), 0.5, vec![]),
         (format!("3 Tr\n(A) Tx\n0 Tr\n{half}(B) Tx\n"), 0.5, vec![]),
@@ -10223,16 +10244,33 @@ fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_charac
         (format!("{half}(-) Tx\nT-\n"), 0.5, vec![]),
         // One that stays printed counts.
         (format!("{half}(-) Tx\n{full}(A) Tx\n"), 0.5, vec![LEFT_OUT]),
+        // Characters at 0% don't show: the first ones after them that do count. With none, the type stays at 0%.
+        (format!("{zero}(A) Tx\n{half}(B) Tx\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{zero}(A) Tx\n{half}(B) Tx\n{full}(C) Tx\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{half}(A) Tx\n{zero}(B) Tx\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{zero}(A) Tx\n{full}(-) Tx\nT-\n{half}(B) Tx\n"), 0.5, vec![LEFT_OUT]),
+        (format!("{zero}(A) Tx\n{full}(-) Tx\nT-\n"), 0.0, vec![]),
+        (format!("{zero}(A) Tx\n{full}( ) Tx\n"), 0.0, vec![]),
     ] {
         let text = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n{body}TO\n");
         let r = legacy_read(&text);
         assert_eq!(transparencies(&r.doc), [(true, opacity, BlendMode::Normal, false)], "{body}");
         assert_eq!(r.warnings, notes, "{body}");
     }
-    // An opacity mask's art is on `%_` lines and shapes what shows, so it has the note too. A copy on them has none.
+    // An opacity mask's art is on `%_` lines and shapes what shows, so it has the note too, unless the mask is disabled,
+    // which its dictionary says after the art. A copy on them has none.
     let changing = point_type("", &format!("A) Tx\n{half}(B"));
     let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 50.0, 40.0));
-    for (hidden, noted) in [(mask_dictionary(&changing), true), (changing, false)] {
+    let mask = mask_dictionary(&changing);
+    let nested = mask_dictionary(&format!("{square}{mask}"));
+    for (hidden, noted) in [
+        (mask.clone(), true),
+        (disabled_mask(&mask), false),
+        (nested.clone(), true),
+        (disabled_mask(&nested), false),
+        (mask_dictionary(&format!("{square}{}", disabled_mask(&mask))), false),
+        (changing, false),
+    ] {
         let r = legacy_read(&format!("{square}{}", on_hidden_lines(&hidden)));
         assert_eq!(r.warnings.iter().any(|w| w == LEFT_OUT), noted, "{hidden}: {:?}", r.warnings);
     }
@@ -10425,6 +10463,12 @@ fn linked_areas(areas: usize, dict: &str) -> String {
 /// The dictionary of an object whose opacity mask's art is `art`.
 fn mask_dictionary(art: &str) -> String {
     format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+}
+
+/// The dictionary `mask` ([`mask_dictionary`]) with its opacity mask disabled, which it says after the mask's art.
+fn disabled_mask(mask: &str) -> String {
+    let Some(start) = mask.strip_suffix("; (AI9_Mask) ,\n;\n") else { panic!("a mask's dictionary: {mask}") };
+    format!("{start}1 /Bool (Disabled) ,\n; (AI9_Mask) ,\n;\n")
 }
 
 /// What the dictionary after linked area type puts on its frames counts toward the objects read for each frame after the

@@ -73,6 +73,7 @@ impl<'a> Reader<'a> {
             parts: None,
             compound_members: false,
             unread: Vec::new(),
+            notes: Vec::new(),
             state: None,
         });
         self.after_object = false;
@@ -2119,7 +2120,7 @@ impl<'a> Reader<'a> {
         if o.art.replace(art).is_some() {
             return Err("a mask has more than one art block".into());
         }
-        o.unread = f.unread;
+        (o.unread, o.notes) = (f.unread, f.notes);
         Ok(())
     }
 
@@ -2314,6 +2315,15 @@ impl<'a> Reader<'a> {
             f.unread.push(what.into());
         }
         true
+    }
+
+    /// Give the warning `note` about art just read. In an opacity mask's art it stays with the mask, until its
+    /// dictionary says whether the mask is enabled: a disabled one shapes nothing that shows.
+    pub(super) fn warn_once_shown(&mut self, note: &'static str) {
+        let Some(f) = self.frames.iter_mut().rev().find(|f| matches!(f.kind, Kind::Mask)) else { return self.warn(note) };
+        if !f.notes.contains(&note) {
+            f.notes.push(note);
+        }
     }
 
     /// Mark the first object container below the innermost layer.
@@ -3072,7 +3082,12 @@ impl PaintedSlots {
     /// `n` with the slots painted in the opacity masks on it and on the objects in it, and in mask art
     /// (`in_mask`) its own and those of the objects in it; `None` when there are none.
     fn masks_in(&mut self, n: &Node, in_mask: bool) -> Option<Node> {
+        let differs = self.differs;
         let mask = n.extras().mask.as_deref().and_then(|m| self.mask_art(&m.art));
+        if n.extras().mask.as_deref().is_some_and(|m| m.disabled) {
+            // A disabled mask shapes nothing that shows, so how a frame in it draws has no note.
+            self.differs = differs;
+        }
         let mut changed = vec![];
         for (i, c) in n.children().into_iter().flatten().enumerate() {
             changed.extend(self.masks_in(c, in_mask).map(|c| (i, Arc::new(c))));

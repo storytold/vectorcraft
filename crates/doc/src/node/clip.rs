@@ -388,6 +388,7 @@ impl Node {
                 frame.opacity = self.opacity;
                 frame.blend = self.blend;
                 frame.isolate = self.isolate;
+                frame.knockout_shape = self.knockout_shape;
                 frame.locked = self.locked;
                 frame.extras_mut().mask = self.extras().mask.clone();
                 // With no character artwork, this is the only surviving owner of the

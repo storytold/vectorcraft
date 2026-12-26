@@ -203,9 +203,10 @@ pub(super) struct LegacyText {
     painted: bool,
     /// Others after them have another opacity, blending mode or knockout shape.
     transparency_changes: bool,
-    /// `painted` and `transparency_changes` as they were before the last character, where that is a printed
-    /// hyphen: a `T-` after it makes it a soft hyphen, which doesn't show ([`Reader::discretionary_hyphen`]).
-    before_hyphen: (bool, bool),
+    /// `painted`, `transparency_changes` and the opacity, blending mode and knockout shape as they were before the
+    /// last character, where that is a printed hyphen: a `T-` after it makes it a soft hyphen, which doesn't show
+    /// ([`Reader::discretionary_hyphen`]).
+    before_hyphen: (bool, bool, (f32, BlendMode, bool)),
     /// The state when it began (lock, visibility), with the transparency at its first painted
     /// characters ([`Self::take_transparency`]), and whether it began on a `%_` line.
     gs: GState,
@@ -242,16 +243,30 @@ impl LegacyText {
     /// Characters are added while `gs` is in force, `painted` when they show their fill or stroke. The
     /// text object takes the opacity, blending mode and knockout shape of its first painted ones, as a
     /// path takes those it is painted with. A text object with none has those of its last characters,
-    /// or of its frame ([`Self::keep_frame_transparency`]).
+    /// or of its frame ([`Self::keep_frame_transparency`]). Painted ones at 0% don't show, so those of the first
+    /// one after them that isn't at 0% take the place of theirs.
     /// The format's description doesn't say which count: this is VectorCraft's own rule.
     fn take_transparency(&mut self, gs: &GState, painted: bool) {
         let now = (gs.opacity, gs.blend, gs.knockout_shape);
-        if self.painted {
-            self.transparency_changes |= painted && now != (self.gs.opacity, self.gs.blend, self.gs.knockout_shape);
-        } else {
-            (self.gs.opacity, self.gs.blend, self.gs.knockout_shape) = now;
+        if !self.painted {
+            self.set_look(now);
             self.painted = painted;
+        } else if painted && now != self.look() {
+            self.transparency_changes = true;
+            if self.gs.opacity <= 0.0 && now.0 > 0.0 {
+                self.set_look(now);
+            }
         }
+    }
+
+    /// Its opacity, blending mode and knockout shape so far.
+    fn look(&self) -> (f32, BlendMode, bool) {
+        (self.gs.opacity, self.gs.blend, self.gs.knockout_shape)
+    }
+
+    /// Give it the opacity, blending mode and knockout shape `look`.
+    fn set_look(&mut self, look: (f32, BlendMode, bool)) {
+        (self.gs.opacity, self.gs.blend, self.gs.knockout_shape) = look;
     }
 
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
@@ -1492,7 +1507,11 @@ impl Reader<'_> {
             last.text.pop();
             last.text.push(SOFT_HYPHEN);
             // The character no longer shows, so the type doesn't take its transparency.
-            (t.painted, t.transparency_changes) = t.before_hyphen;
+            let (painted, changes, look) = t.before_hyphen;
+            (t.painted, t.transparency_changes) = (painted, changes);
+            if painted {
+                t.set_look(look);
+            }
             return;
         }
         self.add_chars(false, SOFT_HYPHEN.to_string());
@@ -1547,7 +1566,7 @@ impl Reader<'_> {
             if !before.is_empty() {
                 t.take_transparency(gs, painted(before));
             }
-            t.before_hyphen = (t.painted, t.transparency_changes);
+            t.before_hyphen = (t.painted, t.transparency_changes, t.look());
         }
         t.take_transparency(gs, painted(&decoded));
         // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
@@ -1664,7 +1683,8 @@ impl Reader<'_> {
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows, but an opacity mask's art on them shapes what shows.
+        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
+        // what shows.
         if !(t.hidden || hidden) || self.in_mask() {
             let notes = [
                 (self.type_state.line_breaking, LINE_BREAKING_LEFT_OUT),
@@ -1673,7 +1693,7 @@ impl Reader<'_> {
                 (frame_differs, FRAME_TRANSPARENCY),
             ];
             for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
-                self.warn(note);
+                self.warn_once_shown(note);
             }
         }
         let mut paras = std::mem::take(&mut t.paras);

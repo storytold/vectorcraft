@@ -1743,6 +1743,13 @@ fn review6_clip_frame_paint_splits_once() {
         let NodeKind::Text(t) = &part.kind else { panic!("expected text") };
         assert!(t.type_path_paint.is_none());
     }
+    // Each part has the type's knockout shape setting, its frame included.
+    for shape in [true, false] {
+        n.knockout_shape = shape;
+        let painted = n.clip_paint();
+        let parts = [painted.background, painted.fill, painted.stroke].map(|part| part.unwrap().knockout_shape);
+        assert_eq!(parts, [shape; 3]);
+    }
     let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
     for run in &mut t.runs {
         run.style.stroke = Paint::None;

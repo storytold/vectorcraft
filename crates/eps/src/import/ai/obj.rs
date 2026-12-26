@@ -484,6 +484,8 @@ pub(super) struct Obj {
     pub art: Option<std::sync::Arc<vectorcraft_doc::Node>>,
     /// What that art has that isn't read, reported once the mask is known to be enabled.
     pub unread: Vec<String>,
+    /// The warnings about that art, given once the mask is known to be enabled.
+    pub notes: Vec<&'static str>,
 }
 
 impl Obj {
