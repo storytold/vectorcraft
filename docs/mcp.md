@@ -14369,8 +14369,8 @@ the file the document was opened from and the file a revert reads each need it, 
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
 For these three commands, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the loss of those files
 alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and without links or
-`..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path, and any
-other spelling does not count.
+`..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path. The
+real path of another hard link to the file counts too, and any other spelling does not.
 
 ## SVG interactivity
 
