@@ -2094,7 +2094,7 @@ mod tests {
             d.symbols.push(Symbol { name: "Raised".into(), art, dynamic: false });
             let id = d.alloc_id();
             let mut inst = Node::new(id, NodeKind::SymbolInstance { symbol: "Raised".into(), xf: Affine::IDENTITY });
-            inst.appearance = look();
+            inst.appearance = look().into();
             let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
             inst.appearance.items.first_mut().unwrap().effects_mut().push(moved);
             let mut holder = Node::group(d.alloc_id(), vec![Arc::new(inst)]);
