@@ -1422,6 +1422,7 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
+#[cfg(test)]
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     object_label_and_count(app).0
 }
