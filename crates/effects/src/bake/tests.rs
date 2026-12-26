@@ -3934,6 +3934,36 @@ fn a_groups_own_gradient_counts_its_lines_for_each_shape() {
     assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2 * 4 * 4 + 3 * 10);
 }
 
+/// A group's own fill and stroke each count the glyph outlines of area or point type. The text
+/// bytes and any area frame count once.
+#[test]
+fn a_groups_own_paint_counts_the_outlines_of_type_for_each_paint() {
+    let text = "Café menu";
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let point = TextObject::point(Point::new(20.0, 60.0), text, style);
+    let mut area = point.clone();
+    area.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)) };
+    for (type_object, frame_anchors) in [(area, 4), (point, 0)] {
+        let member = Node::new(NodeId(71), NodeKind::Text(Box::new(type_object)));
+        let mut group = Node::group(NodeId(70), vec![Arc::new(member)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 1.0).into();
+        let doc = doc_with(group.clone());
+        let outlines = crate::group::member_shapes(Some(&doc), &group);
+        let anchors: usize = outlines.iter().map(|(path, _)| path.anchor_count()).sum();
+        assert!(anchors > 0);
+        let written = crate::written_anchors(&doc, &group, &HashSet::new(), usize::MAX);
+        // GUARDS: each paint row counts the glyph outlines, and the text bytes and frame count once.
+        assert_eq!(written, text.len() + frame_anchors + 2 * anchors);
+
+        let square = Node::path(NodeId(72), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+        group.children_mut().unwrap().push(Arc::new(square));
+        let doc = doc_with(group.clone());
+        let instances = HashSet::from([NodeId(72)]);
+        // GUARDS: the group's paint skips the shape of art that replaces an instance.
+        assert_eq!(crate::written_anchors(&doc, &group, &instances, usize::MAX), written);
+    }
+}
+
 /// A gradient that repeats across a group counts, for each shape of the group, the runs that cross it.
 #[test]
 fn a_groups_own_repeating_gradient_counts_the_runs_over_each_shape() {

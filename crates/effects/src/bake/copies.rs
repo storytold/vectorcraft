@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::PathData;
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::live::{
     gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room,
@@ -216,25 +217,27 @@ impl Spent {
     }
 }
 
-/// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
+/// The anchors that `n`, art of `doc`, holds after a writer evaluates the live objects left in it,
 /// such as those in its opacity masks: a placed document holds none before. The text of its type and the
 /// lines of its gradients count as anchors ([`own_anchors`]). A gradient mesh stays one. Each fill and
 /// stroke that a group such as a blend's step has of its own ([`has_plain_group_paint`]) counts as many
 /// again as the shapes it paints hold, and the lines of its gradient once for each shape: a writer makes
-/// art in the shape of the group's members of it ([`crate::group::member_shapes`]). Opacity masks, the
-/// paint that groups among the members have of their own and what a clip group shows inside its clipping
-/// path are not part of those shapes. The copies that those live objects make are left out, as the writer
-/// counts them when it evaluates the objects, and so is the art in place of the symbol instances with the
-/// ids `instances`. Art that holds more than `most` isn't counted further.
+/// art in the shape of the group's members ([`crate::group::member_shapes`]). The shape of type is its
+/// glyph outlines, and its text counts once. Opacity masks, the paint that groups among the members
+/// have of their own and what a clip group shows inside its clipping path are not part of those
+/// shapes. The copies that those live objects make are left out, as the writer counts them when it
+/// evaluates the objects, and so is the art in place of the symbol instances with the ids `instances`.
+/// Art that holds more than `most` isn't counted further.
 pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
     /// Adds the anchors of `n` to `total`. The anchors of the shapes that a group around `n` paints of
-    /// it, and how many shapes those are, are given back.
-    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) -> (usize, usize) {
+    /// it, and how many shapes those are, are given back. `painted` is true if an enclosing group
+    /// has a fill or stroke of its own.
+    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize, painted: bool) -> (usize, usize) {
         if *total > most {
             return (0, 0);
         }
         if let Some(m) = n.extras().mask.as_deref() {
-            add(doc, &m.art, instances, most, total);
+            add(doc, &m.art, instances, most, total, false);
         }
         if replaces_instance(n, instances) {
             return (0, 0);
@@ -245,23 +248,32 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         let own = own_anchors(art);
         *total = total.saturating_add(own);
         // A shape painted anew holds none of the lines of the gradients of what it is the shape of.
-        let (mut shape, clips) = (own.saturating_sub(paint_lines(art)), art.clips());
+        let mut shape = match &art.kind {
+            NodeKind::Text(t) if painted && art.visible && *total <= most => {
+                PathData::from_bezpath(&crate::reshape::glyph_outlines(t).1).anchor_count()
+            }
+            NodeKind::Text(_) => 0,
+            _ => own.saturating_sub(paint_lines(art)),
+        };
+        let clips = art.clips();
         // A path, a compound path with its members, a compound shape and type are one shape each.
         let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
         let mut shapes = usize::from(whole);
+        let group_paint = has_plain_group_paint(art);
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            let before = *total;
-            let (member, members) = add(doc, c, instances, most, total);
-            *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
             // A clip group's shape is that of its clipping path, its first member.
-            if !clips || i == 0 {
+            let shown = !clips || i == 0;
+            let before = *total;
+            let (member, members) = add(doc, c, instances, most, total, (painted || group_paint) && shown);
+            *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
+            if shown {
                 shape = shape.saturating_add(member);
                 if !whole {
                     shapes = shapes.saturating_add(members);
                 }
             }
         }
-        if *total <= most && has_plain_group_paint(art) {
+        if *total <= most && group_paint {
             // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
             // that cross the shape.
             let mut geometry = None;
@@ -285,7 +297,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         if unpainted { (0, 0) } else { (shape, shapes) }
     }
     let mut total = 0;
-    add(doc, n, instances, most, &mut total);
+    add(doc, n, instances, most, &mut total, false);
     total
 }
 
