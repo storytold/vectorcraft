@@ -362,10 +362,12 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]), marked
-/// when `from` is type ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines.
+/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
+/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
+/// clipping path, which clips by flat outlines.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
-    let art = carry_look(from, art);
+    let mut art = carry_look(from, art);
+    art.stand_in_for(from);
     if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
 }
 
@@ -437,16 +439,18 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
 }
 
 /// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
-/// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
-/// effects that a Repeater's group keeps from its boundary. In a clipping path they reshape the region
-/// it clips to, and the frame that a placed document clips by has them already.
+/// with `n`'s attributes ([`Node::stand_in_for`]) and `n`'s own effects that go on its pieces
+/// ([`Node::add_effects_on_pieces`]), which run on the bent art as those of type and symbol instances
+/// do ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// boundary. In a clipping path they reshape the region it clips to, and the frame that a placed
+/// document clips by has them already.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     let framed = hooks.clipping && matches!(n.kind, NodeKind::PlacedDocument(_));
     if !framed && !n.appearance.effects.is_empty() {
         group.add_effects_on_pieces(n);
     }
+    group.stand_in_for(n);
     group
 }
 
@@ -512,8 +516,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.distort_appearance
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
+        && let Some(mut o) = w.hooks.appearance.and_then(|h| h(n))
     {
+        if is_live(n) {
+            o.stand_in_for(n);
+        }
         return d.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -1539,7 +1546,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
 /// [`Hooks::live_member`] gives as the art they draw with them, or [`Hooks::clip_region`] as the
-/// region they clip to.
+/// region they clip to. The art of a live object inside `n` has its attributes and its mode in a
+/// compound shape ([`Node::stand_in_for`]); those of `n` itself are left to the caller.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1608,10 +1616,11 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 let gives_region = is_live(c) || matches!(c.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
                 let clips_by = hooks.clipping && gives_region && (c.visible || index < geometry_children) && !hooks.skips(c);
                 let region = hooks.clip_region.filter(|_| clips_by).and_then(|h| h(c));
-                let art = region.or_else(|| live_member_art(c, hooks)).unwrap_or_else(|| {
+                let mut art = region.or_else(|| live_member_art(c, hooks)).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted)
                 });
+                art.stand_in_for(c);
                 *c = Arc::new(art);
             }
         }

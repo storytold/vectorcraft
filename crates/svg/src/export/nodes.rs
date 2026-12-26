@@ -3007,7 +3007,8 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                let mut g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                g.stand_in_for(n);
                 self.wrapped = isolated;
                 self.node_body(&g);
             }
