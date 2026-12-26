@@ -428,4 +428,23 @@ mod tests {
         assert_eq!(boundary.winding(kurbo::Point::new(4.0, 8.0)), 0, "the counter stays open");
         assert_ne!(boundary.winding(kurbo::Point::new(15.0, 8.0)), 0, "the overlap stays filled");
     }
+
+    #[test]
+    fn stroke_boundary_keeps_contours_that_enclose_nothing() {
+        let mut original =
+            glyph([(Rect::new(0.0, 0.0, 20.0, 20.0), false), (Rect::new(10.0, 0.0, 30.0, 20.0), false), (Rect::new(40.0, 0.0, 50.0, 20.0), false)]);
+        let (dot, inner, from, to) = ((15.0, 30.0), (15.0, 10.0), (0.0, 40.0), (30.0, 40.0));
+        for point in [dot, inner] {
+            original.move_to(point);
+            original.close_path();
+        }
+        original.move_to(from);
+        original.line_to(to);
+        original.close_path();
+        let boundary = PathData::from_bezpath(&stroke_boundary(&original).expect("the first two contours overlap"));
+        let points: Vec<Vec<_>> = boundary.subpaths.iter().map(|part| part.anchors.iter().map(|a| (a.p.x, a.p.y)).collect()).collect();
+        assert_eq!(points.len(), 5, "the outside of two contours, the third contour, two points and a line: {points:?}");
+        assert_eq!(points[2..], [vec![dot], vec![inner], vec![from, to]]);
+        assert!(boundary.subpaths.iter().all(|part| part.closed));
+    }
 }

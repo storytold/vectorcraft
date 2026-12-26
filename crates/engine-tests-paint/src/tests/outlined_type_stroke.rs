@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, Node, NodeKind, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, LineCap, Node, NodeKind, StrokeLayer, TextObject};
 use vectorcraft_engine_test_support::adding_fonts;
 use vectorcraft_testkit::raster::render_artboard;
 
@@ -182,6 +182,134 @@ fn a_letter_crossed_by_one_that_runs_against_it_fills_as_on_the_canvas() {
             }
         }
     }
+}
+
+/// How many type objects `d` holds.
+fn types(d: &Document) -> usize {
+    let mut types = 0;
+    d.walk(|n| types += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    types
+}
+
+/// Give the selected object of `s` a Transform effect that moves it 20 pt to the right.
+fn move_live(s: &mut Session) {
+    let open = s.doc_mut().unwrap();
+    let id = open.selection.objects[0];
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true };
+    Arc::make_mut(&mut open.doc).node_mut(id).unwrap().appearance.effects.push(moved);
+}
+
+/// Crossed type that a Transform effect moves fills as it does without the effect, in its new place.
+#[test]
+fn crossed_type_that_an_effect_moves_fills_as_on_the_canvas() {
+    let _adding = adding_fonts();
+    let (filled, open) = (83, 93);
+    for stroke_of in [StrokeOf::Characters, StrokeOf::Object] {
+        let moved = || {
+            let mut s = crossed(stroke_of, 1.0);
+            move_live(&mut s);
+            s
+        };
+        let live = moved().doc().unwrap().doc.clone();
+        assert_crossed(&live, filled, open, &format!("{stroke_of:?}, the canvas"));
+        for (format, read) in files(&live) {
+            assert_crossed(&read, filled, open, &format!("{stroke_of:?}, {format}"));
+        }
+        let mut s = moved();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_crossed(&s.doc().unwrap().doc, filled, open, &format!("{stroke_of:?}, expanded"));
+    }
+    let mut s = crossed(StrokeOf::Object, 1.0);
+    move_live(&mut s);
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    assert_crossed(d, filled, open, "outlined");
+}
+
+/// Stroked clipping type that a Transform effect moves shows the art where its fonts' contours fill
+/// and hides it where they do not.
+#[test]
+fn crossed_clipping_type_that_an_effect_moves_clips_by_its_contours() {
+    let _adding = adding_fonts();
+    let mut stroked = style(StrokeOf::Characters);
+    stroked.fill = Paint::None;
+    let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    move_live(&mut s);
+    let open = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut open.doc);
+    let (group, art) = (d.alloc_id(), d.alloc_id());
+    let art = Node::path(art, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(fill(), Paint::None, 0.0));
+    let text = d.node_mut(open.selection.objects[0]).unwrap();
+    *text = Node::new(group, NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(art)], clip: true });
+    open.selection.objects = vec![group];
+    let (filled, open) = (83, 93);
+    let live = s.doc().unwrap().doc.clone();
+    assert_crossed(&live, filled, open, "the canvas");
+    for (format, read) in files(&live) {
+        assert_crossed(&read, filled, open, format);
+    }
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    assert_crossed(d, filled, open, "outlined");
+}
+
+/// Outline Stroke on the group that forms the clipping path follows the moved letters' outer
+/// edges at the type's stroke width, live and after Create Outlines.
+#[test]
+fn moved_crossed_type_clips_by_its_stroke_under_a_group_outline_stroke() {
+    let _adding = adding_fonts();
+    let stroked = CharStyle { stroke_width: 6.0, ..style(StrokeOf::Characters) };
+    let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    move_live(&mut s);
+    let open = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut open.doc);
+    let (group, mask, art) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let art = Node::path(art, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(fill(), Paint::None, 0.0));
+    let text = d.node_mut(open.selection.objects[0]).unwrap();
+    let mut mask = Node::group(mask, vec![Arc::new(text.clone())]);
+    mask.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+    *text = Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    open.selection.objects = vec![group];
+
+    let check = |d: &Document, what: &str| {
+        let image = render_artboard(d);
+        // The right edge of the moved left stem is at x = 85.2 above the crossing bar.
+        let [red, _, blue] = image.over_white(87, 80);
+        assert!(red > 200 && blue < 150, "{what}: the full stroke width reveals the art at the moved stem");
+        // The crossbar's end inside the stem and the stem's original position show the page.
+        assert!(image.over_white(80, 108)[2] > 240, "{what}: the crossbar's end stays open");
+        assert!(image.over_white(48, 80)[2] > 240, "{what}: the original position stays open");
+    };
+    check(&s.doc().unwrap().doc, "live");
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    check(d, "outlined");
+}
+
+/// A round cap draws a dot on a contour of one point, in a letter with contours that overlap too,
+/// on the canvas and in outlined type.
+#[test]
+fn a_round_cap_draws_the_dot_of_a_letter_whose_contours_overlap() {
+    let _adding = adding_fonts();
+    let round = CharStyle { stroke_width: 10.0, stroke_cap: LineCap::Round, ..style(StrokeOf::Characters) };
+    let text = vectorcraft_text::test_fonts::overlap_type(ORIGIN, "j", round).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    let assert_dot = |d: &Document, what: &str| {
+        let image = render_artboard(d);
+        let (dot, gap) = (image.over_white(57, 66)[0], image.over_white(57, 78)[0]);
+        assert!(dot < 60, "{what}: no dot over the stem: {dot}");
+        assert!(gap > 200, "{what}: the dot is apart from the stem: {gap}");
+    };
+    assert_dot(&s.doc().unwrap().doc, "the canvas");
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    assert_dot(d, "outlined");
 }
 
 /// Unite gives the result the fill and the stroke of the front object, the type.

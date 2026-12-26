@@ -362,6 +362,30 @@ fn a_fill_keeps_its_contours_where_opposite_letters_overlap() {
         assert_eq!(painted(art.children().unwrap()), [(2, vec![true, false])], "{id}");
     }
     assert_eq!(solids::solid_paints(&n).len(), 2, "the fill and the stroke of the characters");
+    // A Transform effect moves two paths alike, unless it makes copies or another effect reshapes them.
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    let moved = transform(serde_json::json!({"moveH": 30.0, "rotate": 20.0}));
+    let offset = Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2.0}), visible: true };
+    let (apart, together) = (vec![(4, vec![true]), (2, vec![false])], vec![(2, vec![true, false])]);
+    for (what, effects, want) in [
+        ("moved", vec![moved.clone()], &apart),
+        ("copied", vec![transform(serde_json::json!({"moveH": 30.0, "copies": 1}))], &together),
+        ("moved, then offset", vec![moved, offset], &together),
+    ] {
+        n.appearance.effects = effects;
+        let art = outline_text_to_paint(&n).unwrap();
+        assert_eq!(&painted(art.children().unwrap()), want, "{what}");
+        if want == &apart {
+            // An effect gives a compound path, whose paths have no fills and strokes of their own.
+            let mut reshaped = Painted::new();
+            crate::reshape(None, &n, None).unwrap().walk(&mut |piece| {
+                if let NodeKind::Compound { children, .. } = &piece.kind {
+                    reshaped.push((children.len(), piece.appearance.items.iter().map(AppearanceItem::is_fill).collect()));
+                }
+            });
+            assert_eq!(&reshaped, want, "{what}, with its effects applied");
+        }
+    }
     n.appearance.effects.clear();
     // An effect on a group around the type reshapes one path, from which Outline Stroke takes the
     // stroke of the letters.

@@ -32,7 +32,7 @@ use vectorcraft_doc::{
 };
 
 use crate::live::separate_type_paint;
-use crate::type_paths::{TypeOnOnePath, TypePaths, reads_sibling_rows, takes_member_paths};
+use crate::type_paths::{TypeOnOnePath, TypePaths, effects_take_paths, reads_sibling_rows, takes_member_paths};
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_one, is_geometry, merged_params};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
@@ -914,7 +914,9 @@ thread_local! {
 /// Until it is dropped, the members drawn with their own effects are those of a group, layer or live
 /// object with an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill
 /// becomes keep the path's stroke for that effect ([`keep_outlined_stroke`]). In one with any
-/// geometry effect, type keeps its fill and stroke on one path.
+/// geometry effect, type keeps its fill and stroke on one path. The outlines of type under effects of
+/// its own count too, where a Transform effect that makes no copies leaves them on two paths
+/// ([`effects_take_paths`]).
 pub(crate) struct OutlinedMembers {
     /// What [`Self::on`] was before.
     was: bool,
@@ -924,8 +926,23 @@ pub(crate) struct OutlinedMembers {
 impl OutlinedMembers {
     /// Draw the members of an object with `effects`, in the ones that already count.
     pub(crate) fn enter(effects: &[Effect]) -> Self {
-        let was = OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlines_stroke(effects));
-        Self { was, _shapes: TypeOnOnePath::when(crate::has_geometry(effects)) }
+        Self::when(outlines_stroke(effects), crate::has_geometry(effects))
+    }
+
+    /// Draw the members of `owner`, or the outlines of type `owner`, in the ones that already count.
+    pub(crate) fn enter_node(owner: &Node) -> Self {
+        Self::when(outlines_stroke(&owner.appearance.effects), effects_take_paths(owner))
+    }
+
+    /// The enclosing Outline Stroke scope stays off until this guard drops.
+    pub(crate) fn suspend() -> Self {
+        Self { was: OUTLINED_MEMBERS.replace(false), _shapes: TypeOnOnePath::when(false) }
+    }
+
+    /// Draw members that an Outline Stroke effect takes when `outlined`, with type on one path when
+    /// `one_path`.
+    fn when(outlined: bool, one_path: bool) -> Self {
+        Self { was: OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlined), _shapes: TypeOnOnePath::when(one_path) }
     }
 
     /// Are such members being drawn?
@@ -996,7 +1013,8 @@ impl Drop for PaintedType {
 #[derive(Clone, Copy, PartialEq)]
 enum OutlineUse {
     /// A region to clip by, without what type draws beside its glyph outlines: its painted frame and
-    /// the art of its colour glyphs.
+    /// the art of its colour glyphs. It has the contours of the fonts, or where an Outline Stroke
+    /// effect of the type or of an object around it takes them, the paths that strokes follow.
     Region,
     /// Shapes for an operation, an effect or an envelope: one path for each run and one for the
     /// object's fills and strokes below the characters or above them.
@@ -1536,7 +1554,9 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
 /// components before running the Boolean sweep. Keep the exact original if the sweep fails or
 /// yields no boundary. Equal signed areas can still enclose different outlines. The boundary runs
 /// the way the glyph's contours do, so dashes run the same way along every letter of a font, and a
-/// letter that overlaps the next one in the same path doesn't cut a hole in it.
+/// letter that overlaps the next one in the same path doesn't cut a hole in it. Contours of one point
+/// or one straight line enclose nothing and follow the boundary as they are: a round or projecting cap
+/// draws a dot on the point, and any stroke draws the line.
 pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     use craft_geom::Shape;
 
@@ -1560,12 +1580,20 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     if !overlaps {
         return None;
     }
-    let boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
+    let mut boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
     if boundary.elements().is_empty() {
         return None;
     }
     let direction: f64 = contours.iter().map(|(area, _)| area).sum();
-    Some(if boundary.area() * direction < 0.0 { boundary.reverse_subpaths() } else { boundary })
+    if boundary.area() * direction < 0.0 {
+        boundary = boundary.reverse_subpaths();
+    }
+    // A point or a line, there and back, encloses nothing and is no part of the boundary.
+    let straight = |a: &craft_geom::Anchor| a.h_in == a.p && a.h_out == a.p;
+    for part in path.subpaths.iter().filter(|part| part.anchors.len() <= 2 && part.anchors.iter().all(straight)) {
+        part.to_bezpath_into(&mut boundary);
+    }
+    Some(boundary)
 }
 
 /// `glyph`, a glyph or bar of laid-out type, as the outline to paint it on. A `stroked` one whose
@@ -2591,8 +2619,11 @@ fn outline_text_art<E>(
     let layout = vectorcraft_text::layout(db, t);
     // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
     let hidden = n.extras().hidden_text_strokes;
-    let stroked = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
-    let (runs, all) = collect_glyph_outlines(t, db, &layout, (stroked, paints_a_stroke(&n.appearance.items)), &reserve)?;
+    // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its letters.
+    let outside = drawn || hidden || outlines_stroke(&n.appearance.effects) || OutlinedMembers::on();
+    let stroked = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
+    let all_stroked = outside && paints_a_stroke(&n.appearance.items);
+    let (runs, all) = collect_glyph_outlines(t, db, &layout, (stroked, all_stroked), &reserve)?;
     let bounds = layout.bounds;
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
     let object = ShapeSources::next_object();
@@ -3473,6 +3504,21 @@ pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     Some(Node { visible: t.visible, ..o })
 }
 
+/// What `outline` gives for clipping type in object `holder` of `doc`, for the effects of the holder
+/// and the objects around it to reshape: where one of them is Outline Stroke, the paths are those that
+/// strokes follow. An overlap group takes the intersection before those effects apply.
+pub fn outlining_clip_in<T>(doc: &Document, holder: Option<NodeId>, outline: impl FnOnce() -> T) -> T {
+    let around = holder.and_then(|id| doc.ancestry(id)).unwrap_or_default();
+    let outlined = around
+        .into_iter()
+        .rev()
+        .filter_map(|id| doc.node(id))
+        .take_while(|n| !n.clips_by_overlap())
+        .any(|n| outlines_stroke(&n.appearance.effects));
+    let _outlined = OutlinedMembers::when(outlined, false);
+    outline()
+}
+
 /// The type's flat outlines before its own geometry effects reshape its clipping region.
 pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
@@ -3482,6 +3528,17 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     let mut glyphs = n.clone();
     clear_clipping_text_paint(&mut glyphs);
     outline_text_with_frame(&glyphs, false)
+}
+
+/// The run paths of clipping type with their paint removed. Outline Stroke takes the paths
+/// the strokes follow and their settings from hidden strokes, including under an ancestor effect.
+pub fn unpainted_clipping_text_runs(n: &Node) -> Option<Node> {
+    let mut runs = if OutlinedMembers::on() { clipping_text_runs(n) } else { clipping_text_runs(&n.only_fills()) }?;
+    for_each_leaf(&mut runs, &mut |path| {
+        path.appearance.items.retain(|i| !i.is_fill());
+        hide_stroke_items(&mut path.appearance.items);
+    });
+    Some(runs)
 }
 
 /// [`clipping_text_runs`] for the clipping path of evaluated art. When the type has an Outline

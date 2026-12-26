@@ -2478,12 +2478,13 @@ fn add_contour_font<const N: usize>(family: &str, glyphs: [(char, kurbo::BezPath
     crate::build_file_font(&info, &glyphs).is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
 }
 
-/// Point type at `origin` that shows `text` in `style`, in a font of four characters drawn with
+/// Point type at `origin` that shows `text` in `style`, in a font of five characters drawn with
 /// rectangles, its layout bounds kept. In units of 1/1000 em, the crossbar of `H` (170 to 530
 /// across, 280 to 420 up) ends inside its two stems (80 to 210 and 490 to 620 across, 0 to 700
-/// up). `O` has a counter, and the stem and the dot of `i` are apart. `x` is a bar (140 to 340
-/// across an `H` before it, 200 to 500 up) that runs against the others. The font goes into
-/// [`crate::FontDb::global`]. `None` when it can't be built.
+/// up). `O` has a counter, and the stem and the dot of `i` are apart. `j` is a stem crossed by a bar
+/// under a contour of one point (145 across, 700 up). `x` is a bar (140 to 340 across an `H` before
+/// it, 200 to 500 up) that runs against the others. The font goes into [`crate::FontDb::global`].
+/// `None` when it can't be built.
 pub fn overlap_type(origin: craft_geom::Point, text: &str, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
     use kurbo::{Rect, Shape};
 
@@ -2494,7 +2495,12 @@ pub fn overlap_type(origin: craft_geom::Point, text: &str, style: vectorcraft_do
         let mut o = bars(&[Rect::new(80.0, 0.0, 620.0, 700.0)]);
         o.extend(bars(&[Rect::new(210.0, 130.0, 490.0, 570.0)]).reverse_subpaths());
         let i = bars(&[Rect::new(80.0, 0.0, 210.0, 500.0), Rect::new(80.0, 570.0, 210.0, 700.0)]);
-        add_contour_font(OVERLAP_FAMILY, [('H', h, 700.0), ('O', o, 700.0), ('i', i, 290.0), ('x', crossing_bar(), 700.0)])
+        let mut j = bars(&[Rect::new(80.0, 0.0, 210.0, 500.0), Rect::new(40.0, 340.0, 250.0, 420.0)]);
+        // The font builder keeps a contour with a segment, and the font stores this one as one point.
+        j.move_to((145.0, 700.0));
+        j.line_to((145.0, 700.0));
+        j.close_path();
+        add_contour_font(OVERLAP_FAMILY, [('H', h, 700.0), ('O', o, 700.0), ('i', i, 290.0), ('j', j, 290.0), ('x', crossing_bar(), 700.0)])
     });
     let style = vectorcraft_doc::CharStyle { font_family: OVERLAP_FAMILY.into(), ..style };
     let mut t = vectorcraft_doc::TextObject::point(origin, text, style);

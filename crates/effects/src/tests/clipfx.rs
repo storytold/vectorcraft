@@ -1927,6 +1927,78 @@ fn exported_clip(clip: &Node) -> (Document, Arc<Node>) {
     (baked, baked_clip(&d))
 }
 
+/// The letter `H` crossed by a bar that runs against it, filled and stroked, with `effects`.
+fn crossed_clip(effects: Vec<Effect>) -> Node {
+    use vectorcraft_doc::text::CharStyle;
+    let style = CharStyle { size: 100.0, fill: blue(), stroke: green(), stroke_width: 4.0, ..Default::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(craft_geom::Point::new(20.0, 100.0), false, style).expect("the test font builds");
+    let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    n.appearance.effects = effects;
+    n
+}
+
+/// Stroked type clips by the contours of its fonts with geometry effects as without: where two
+/// contours of the letter lie under the bar the region is filled, and where one does it is open.
+#[test]
+fn stroked_clipping_type_under_an_effect_clips_by_the_contours_of_its_fonts() {
+    for (what, effects, dx) in [
+        ("no effect", vec![], 0.0),
+        ("a move", vec![fx("distort.transform", json!({"moveH": 60}))], 60.0),
+        ("an outline of the object", vec![fx("path.outlineObject", json!({}))], 0.0),
+    ] {
+        let (region, _) = clip_outline(&crossed_clip(effects)).expect("a region");
+        assert_ne!(region.winding((39.0 + dx, 65.0).into()), 0, "{what}: the crossbar's end in the stem");
+        assert_eq!(region.winding((47.0 + dx, 65.0).into()), 0, "{what}: the crossbar beside the stem");
+    }
+}
+
+/// An Outline Stroke effect takes the outside of the letters of clipping type, its own as on an
+/// object around the type. Other effects take the contours of the fonts, as does a group that
+/// intersects its members before Outline Stroke reshapes the result.
+#[test]
+fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
+    let contours = |runs: Option<Node>| {
+        let mut parts = vec![];
+        runs.expect("the type has outlines").walk(&mut |n| parts.extend(n.path_data().map(|p| p.subpaths.len())));
+        parts
+    };
+    let outline_stroke = || vec![fx("path.outlineStroke", json!({}))];
+    let moved = || vec![fx("distort.transform", json!({"moveH": 60}))];
+    assert_eq!(contours(crate::clipping_text_runs(&crossed_clip(moved()))), [4], "its own move");
+    assert_eq!(contours(crate::clipping_text_runs(&crossed_clip(outline_stroke()))), [2], "its own Outline Stroke");
+    let clip = crossed_clip(vec![]);
+    for (what, effects, want) in [("a move", moved(), 4), ("Outline Stroke", outline_stroke(), 2)] {
+        let mut group = clip_group(10, clip.clone());
+        group.appearance.effects = effects;
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
+        assert_eq!(contours(runs), [want], "{what} on the clip group");
+    }
+
+    let square = Node::path(NodeId(12), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+    let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone()), Arc::new(square)]);
+    overlap.extras_mut().clip_intersect = true;
+    overlap.appearance.effects = outline_stroke();
+    let mut group = clip_group(10, overlap);
+    group.appearance.effects = outline_stroke();
+    let mut outer = Node::group(NodeId(13), vec![Arc::new(group)]);
+    outer.appearance.effects = outline_stroke();
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, outer).unwrap();
+    let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip));
+    assert_eq!(contours(runs), [4], "Outline Stroke on the finished intersection");
+
+    // The stroke follows the outside of the moved letters and skips the crossbar's end inside the stem.
+    let mut group = Node::group(NodeId(10), vec![Arc::new(crossed_clip(moved()))]);
+    group.appearance.effects = outline_stroke();
+    let (region, _) = clip_outline(&group).expect("a region");
+    assert_ne!(region.winding((101.0, 90.0).into()), 0, "the right side of the stem");
+    assert_eq!(region.winding((98.0, 65.0).into()), 0, "the crossbar's end inside the stem");
+}
+
 /// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.
 fn overlapping_squares() -> Node {
     let square = |id: u64, x: f64, color: Color| {
