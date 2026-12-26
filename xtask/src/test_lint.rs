@@ -852,7 +852,9 @@ fn base_hits(paths: BTreeSet<&str>, read: &dyn Fn(&str) -> Option<String>, ctx: 
 fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Option<Vec<Hit>>>) -> bool {
     let Some((path, (first, last))) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
-    hits.iter().any(|h| h.rule == hit.rule && (*first..=*last).contains(&h.line) && (h.fails() || hit.report_only))
+    // One line can give several parameters, which the note names.
+    let same = |h: &Hit| h.rule == hit.rule && (h.rule != Rule::UnlistedParam || h.note == hit.note);
+    hits.iter().any(|h| same(h) && (*first..=*last).contains(&h.line) && (h.fails() || hit.report_only))
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].

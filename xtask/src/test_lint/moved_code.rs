@@ -214,6 +214,12 @@ impl<'a> Side<'a> {
         (item.first..=item.last).filter(|line| self.keys[line - 1].is_some()).collect()
     }
 
+    /// The `use` declarations in `item`, without whitespace and the comma before a `}`.
+    fn imports(&self, item: &Item) -> String {
+        let lines = (item.first..=item.last).filter(|line| self.keys[line - 1].is_none()).map(|line| self.lines[line - 1]);
+        lines.flat_map(str::chars).filter(|c| !c.is_whitespace()).collect::<String>().replace(",}", "}")
+    }
+
     fn is_comment(&self, line: usize) -> bool {
         inert_deleted_line(self.lines[line - 1])
     }
@@ -325,7 +331,7 @@ fn starts_group(m: &[u8], last: usize) -> bool {
         b'>' => last > 0 && matches!(m[last - 1], b'-' | b'='),
         b')' | b']' | b'}' | b'!' | b'?' => false,
         c if is_ident(c) || c >= 0x80 => {
-            [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where"].contains(&word_before(m, last))
+            [&b"let"[..], b"for", b"in", b"if", b"while", b"match", b"return", b"break", b"as", b"where", b"mut"].contains(&word_before(m, last))
         }
         _ => true,
     }
@@ -731,6 +737,10 @@ impl<'a> Pairs<'a> {
                 continue;
             }
             let Some((old_side, new_side)) = self.sides(o, n) else { continue };
+            // Another import can change what an item that did not move does.
+            if of == nf && self.keeps_head(o, n) && old_side.imports(before) != new_side.imports(after) {
+                continue;
+            }
             let compared = compare(old_side, before, new_side, after);
             moves.gone.entry(from.path.to_owned()).or_default().extend(before.first..=before.last);
             moves.from.entry(to.path.to_owned()).or_default().extend(compared.same.iter().map(|&(line, lines)| (line, (of, lines))));
@@ -938,6 +948,13 @@ mod tests {
         assert_eq!(since(&[(A, checks)], &[(B, &lost)]), [(B.to_owned(), 2, "no-assertion")], "a line taken out");
         let fresh = format!("{WAITS}\n{}", WAITS.replace("waits", "fresh").replace("start()", "begin()"));
         assert_eq!(since(&[(A, WAITS)], &[(B, &fresh)]), [sleep(B, 11)], "a new test beside it");
+        let imports = |name: &str| format!("#[test]\nfn reads() {{\n    use crate::{name} as run;\n    run();\n}}\n");
+        let (first, second) = (imports("first"), imports("second"));
+        assert_eq!(since(&[(A, &first)], &[(A, &second)]), [(A.to_owned(), 2, "no-assertion")], "another import in place");
+        assert_eq!(since(&[(A, &first)], &[(B, &second)]), [], "another import with the move");
+        let listed = first.replace("first as run", "{first as run, last}");
+        let broken = first.replace("first as run", "{\n        first as run,\n        last,\n    }");
+        assert_eq!(since(&[(A, &listed)], &[(A, &broken)]), [], "an import with other line breaks");
     }
 
     #[test]
@@ -980,6 +997,8 @@ mod tests {
         let (with, without) = (spec("{size?: pt, align?}"), spec("{align?}"));
         assert_eq!(since(&[(cmd, &with), (A, test)], &[(cmd, &without), (B, test)]), [hit(3)], "with the move");
         assert_eq!(since(&[(cmd, &without), (A, test)], &[(cmd, &without), (B, test)]), [], "before the move");
+        let two = test.replace("\"size\": 1", "\"size\": 1, \"bold\": 2");
+        assert_eq!(since(&[(cmd, &with), (A, &two)], &[(cmd, &without), (B, &two)]), [hit(3)], "beside one that it never had");
     }
 
     #[test]
@@ -1010,7 +1029,7 @@ mod tests {
         assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
         assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
         let whole = |src: &str| joined(&keys(src), 1..=src.lines().count()).0;
-        let starts = [("f", false), ("f::<A>", false), ("vec!", false), ("x = ", true), ("return ", true), ("fn f() -> ", true), ("f(b, ", true)];
+        let starts = [("f", false), ("f::<A>", false), ("vec!", false), ("&mut ", true), ("return ", true), ("fn f() -> ", true), ("f(b, ", true)];
         for element in ["f::<Vec<A>, B>(a)", "|a, b| c", "move |a, b| -> R<(), ()> { c }"] {
             assert_ne!(whole(&format!("(\n    {element},\n)")), whole(&format!("({element})")), "{element}");
         }
