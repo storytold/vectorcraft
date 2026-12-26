@@ -16,6 +16,10 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
+use repainted::{Stain, copy_symbols};
+
+mod repainted;
+
 /// The spot inks some art is painted with.
 pub(super) struct Spots {
     /// Their swatches' names: at least one, at most [`MAX_PLATES`].
@@ -101,22 +105,32 @@ impl Spots {
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
         let (mut out, mut art) = (d.clone(), art.clone());
+        // Whether a color overprints depends on the paint it shows.
+        let copies = if self.overprints() { copy_symbols(d, self, &mut out, &mut art) } else { BTreeMap::new() };
         let mut white = BTreeMap::new();
-        let mut change = |n: &mut Node| {
+        let mut change = |n: &mut Node, stain: Option<&Stain>| {
             if let Some(discard_white) = &self.overprints {
-                keep_overprints(n, &|p, image| {
-                    !discard_white.discards(p) && ink.map_or_else(|| no_process_ink(d, p, discard_white), |ink| image || !solid_in_ink(p, ink))
+                keep_overprints(n, &|p, place| {
+                    let shown = Stain::mixed(stain.filter(|_| place == Place::Row), p);
+                    !shown.iter().all(|p| discard_white.discards(p))
+                        && match ink {
+                            Some(ink) => place == Place::Image || !shown.iter().any(|p| solid_in_ink(p, ink)),
+                            None => shown.iter().all(|p| no_process_ink(d, p, discard_white)),
+                        }
                 });
             }
             recolor(d, n, ink, &mut white);
         };
-        for s in out.symbols.iter_mut().filter(|s| self.symbols.contains(&s.name)) {
-            change(Arc::make_mut(&mut s.art));
+        for s in &mut out.symbols {
+            let copy = copies.get(&s.name);
+            if copy.is_some() || self.symbols.contains(&s.name) {
+                change(Arc::make_mut(&mut s.art), copy.and_then(Option::as_ref));
+            }
         }
         for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-            change(Arc::make_mut(n));
+            change(Arc::make_mut(n), None);
         }
-        change(&mut art);
+        change(&mut art, None);
         if self.overprints.is_some() {
             // The setting has been applied to the art's own colors: white is now where an ink is absent.
             out.setup.discard_white_overprint = false;
@@ -269,25 +283,36 @@ fn no_process_ink(d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool
     }
 }
 
+/// Where [`keep_overprints`] finds a paint.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// A fill, stroke or character, which a symbol instance's stain changes.
+    Row,
+    /// A fill or stroke of an area type frame or a type path.
+    Frame,
+    /// The color of an image.
+    Image,
+}
+
 /// Stop the fills, strokes, characters and image colors of `n` and its members overprinting where
-/// `keeps` refuses their paint; it is told whether the paint colors an image. Those in opacity masks
-/// all stop, as a mask draws without overprints.
-fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, bool) -> bool) {
+/// `keeps` refuses their paint. Those in opacity masks all stop, as a mask draws without overprints.
+fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
     let frame = match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
-                r.style.overprint_fill &= keeps(&r.style.fill, false);
-                r.style.overprint_stroke &= keeps(&r.style.stroke, false);
+                r.style.overprint_fill &= keeps(&r.style.fill, Place::Row);
+                r.style.overprint_stroke &= keeps(&r.style.stroke, Place::Row);
             }
             t.type_path_paint.as_deref_mut()
         }
         _ => None,
     };
-    for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
-        let kept = keeps(item.paint(), false);
+    let rows = n.appearance.items.iter_mut().map(|item| (item, Place::Row));
+    for (item, place) in rows.chain(frame.into_iter().flat_map(|a| &mut a.items).map(|item| (item, Place::Frame))) {
+        let kept = keeps(item.paint(), place);
         *item.overprint_mut() &= kept;
     }
-    if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, true)) {
+    if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {
         n.extras_mut().colorize_overprint = false;
     }
     if n.extras().mask.is_some()

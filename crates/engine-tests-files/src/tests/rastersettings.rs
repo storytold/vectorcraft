@@ -1438,8 +1438,11 @@ fn separations_keep_the_ink_under_overprinting_art_in_a_rasterized_group() {
             let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
             let at = |x: f64| process_and_ink(&flat, flat.node(g).unwrap(), craft_geom::Point::new(x, 100.0));
             assert_eq!(at(75.0), [255, 255], "{effect}, {blend}, {fills:?}: the ink alone");
-            let under = at(125.0);
-            assert!(under.iter().zip(right).all(|(a, b)| a.abs_diff(b) <= 1), "{effect}, {blend}, {fills:?}: {under:?} under the art on top");
+            let [process, ink] = at(125.0);
+            assert!(
+                process.abs_diff(right[0]) <= 1 && ink.abs_diff(right[1]) <= 1,
+                "{effect}, {blend}, {fills:?}: {process} and {ink} under the art on top"
+            );
         }
     }
 }

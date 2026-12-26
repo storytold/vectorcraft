@@ -119,6 +119,119 @@ fn overprinting_characters_keep_the_colors_below_them_in_separations() {
     }
 }
 
+/// Whether the fill of the art that instance `n` of `d` shows overprints.
+fn shown_overprint(d: &Document, n: &Node) -> bool {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("an instance") };
+    let art = vectorcraft_doc::symbol_overrides::instance_art(&d.symbol(symbol).unwrap().art, n);
+    let AppearanceItem::Fill(fill) = &art.appearance.items[0] else { panic!("a fill") };
+    fill.overprint
+}
+
+/// An instance that repaints its symbol's overprinting art, with an override or a stain, overprints
+/// as its own paint does. An instance without paints of its own keeps the overprints of the symbol.
+#[test]
+fn repainted_symbol_instances_overprint_as_their_own_paint_does() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    // The stain's opacity, or `None` for an override; then what the plate and the process colors keep.
+    for (source, paint, stain, right) in [
+        (black.clone(), white.clone(), None, [false, false]),
+        (white.clone(), black.clone(), None, [true, false]),
+        (black.clone(), ink(), None, [false, true]),
+        (black.clone(), white.clone(), Some(1.0), [false, false]),
+        (white.clone(), black.clone(), Some(1.0), [true, false]),
+        (black.clone(), white.clone(), Some(0.5), [true, false]),
+        (black.clone(), ink(), Some(0.5), [false, false]),
+        (black.clone(), ink(), Some(1.0), [false, true]),
+    ] {
+        let mut art = square(source.clone());
+        *art.appearance.items[0].overprint_mut() = true;
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: true }];
+        let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut repainted = instance(101);
+        if let Some(opacity) = stain {
+            let mut fill = FillLayer::new(paint.clone());
+            fill.opacity = opacity;
+            repainted.appearance.items.push(AppearanceItem::Fill(fill));
+        } else {
+            repainted.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(paint.clone()), ..Default::default() });
+        }
+        let members = vec![Arc::new(square(ink())), Arc::new(repainted), Arc::new(instance(102))];
+        let art = Node::group(NodeId(103), members);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        // Black has process ink, and the white overprint is discarded.
+        let plain = [source == black, false];
+        for (i, (out, art)) in [found.plate(&d, &art, "Ink"), found.process(&d, &art)].into_iter().enumerate() {
+            let members = art.children().unwrap();
+            let what = format!("{paint:?} on {source:?}, stain {stain:?}, image {i}");
+            assert_eq!(shown_overprint(&out, &members[1]), right[i], "{what}");
+            assert_eq!(shown_overprint(&out, &members[2]), plain[i], "{what}: the symbol's own paint");
+        }
+    }
+}
+
+/// A hidden instance needs no copy of its symbol, nor does one whose paints a Repeater replaces with
+/// the color each copy samples.
+#[test]
+fn instances_that_do_not_show_their_own_paints_keep_their_symbol() {
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGrid};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let mut mark = square(Paint::solid(Color::BLACK));
+    *mark.appearance.items[0].overprint_mut() = true;
+    d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false }];
+    let mut shown = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    shown.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::WHITE))));
+    let mut hidden = shown.clone();
+    hidden.visible = false;
+    let repeated = |colorizer| {
+        let mut grid = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 40.0, 40.0));
+        grid.backdrop.colorizer = colorizer;
+        let source = vec![Arc::new(shown.clone()), Arc::new(square(Paint::None))];
+        Node::new(NodeId(102), NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+    };
+    let members = [square(ink()), shown.clone(), hidden, repeated(BackdropMode::None), repeated(BackdropMode::BackdropContent)];
+    let art = Node::group(NodeId(103), members.into_iter().map(Arc::new).collect());
+    let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+    let (_, art) = found.plate(&d, &art, "Ink");
+    let members = art.children().unwrap();
+    let keeps = |n: &Node| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Mark");
+    let source = |n: &Node| if let NodeKind::Repeat(spec) = &n.kind { keeps(&spec.source[0]) } else { panic!("a repeat") };
+    assert!(!keeps(&members[1]), "the shown instance takes a copy");
+    assert!(keeps(&members[2]), "the hidden instance");
+    assert!(!source(&members[3]), "a Repeater that keeps the colors");
+    assert!(source(&members[4]), "a Repeater that samples colors");
+}
+
+/// A stain reaches the instances inside the symbol that have a stain of their own.
+#[test]
+fn a_stain_around_a_stained_instance_decides_its_overprint() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let mut mark = square(Paint::solid(Color::BLACK));
+    *mark.appearance.items[0].overprint_mut() = true;
+    let stained = |id, symbol: &str, paint: Paint| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint)));
+        n
+    };
+    let nested = stained(101, "Mark", Paint::solid(Color::BLACK));
+    d.symbols = vec![
+        Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false },
+        Symbol { name: "Nest".into(), art: Arc::new(nested), dynamic: false },
+    ];
+    for (paint, kept) in [(Paint::solid(Color::WHITE), false), (Paint::solid(Color::BLACK), true)] {
+        let art = Node::group(NodeId(103), vec![Arc::new(square(ink())), Arc::new(stained(102, "Nest", paint))]);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        let (out, art) = found.plate(&d, &art, "Ink");
+        let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[1].kind else { panic!("an instance") };
+        assert_eq!(shown_overprint(&out, &out.symbol(symbol).unwrap().art), kept);
+    }
+}
+
 #[test]
 fn override_patterns_discover_and_recolor_their_inks() {
     let mut d = document();

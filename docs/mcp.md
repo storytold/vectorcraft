@@ -19389,7 +19389,10 @@ document, or a blending mode other than Normal, Multiply, Darken or Color Burn i
 no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
 exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
 spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
-replaces the tint of that ink below it, and process colors the process colors below them. Opacity masks inside the
+replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
+gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. The color
+in the symbol's own art decides instead for an instance in a live blend or in a Repeater that samples its colors, and
+once the symbols of such instances in the object hold more than 200,000 objects together. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 
