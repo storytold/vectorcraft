@@ -61,6 +61,39 @@ fn measure_type_by_glyph_bounds_is_checked_and_resizes_the_box() {
     assert_eq!(app.selection_box().unwrap().rect, em);
 }
 
+/// With Keep Bounding Box Square to the Page on, the box is the bounds on the page as soon as the preference
+/// changes, and the Rotate field still shows the angle the object keeps: 0 turns the object upright about the
+/// panel's reference point on that box.
+#[test]
+fn the_rotate_field_shows_the_kept_angle_of_a_box_kept_square() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    let revision = app.session.active().unwrap().revision;
+    let turned = app.selection_box().unwrap();
+    assert!((turned.angle - 30.0).abs() < 1e-9, "{turned:?}");
+    set_pref(&mut app, "boundingBoxStaysSquare", true);
+    let (square, page) = (app.selection_box().unwrap(), app.selection_page_box().unwrap());
+    assert!(square.angle == 0.0 && (square.rect.width() - page.rect.width()).abs() < 1e-6, "{square:?}");
+    set_pref(&mut app, "boundingBoxStaysSquare", false);
+    assert_eq!(app.selection_box(), Some(turned));
+    set_pref(&mut app, "boundingBoxStaysSquare", true);
+    assert_eq!(app.session.active().unwrap().revision, revision);
+
+    app.ui.transform_panel.reference_point = 0;
+    let mut p = panel(app);
+    assert_eq!(degrees(&p, "Rotate"), Some(30.0));
+    p.type_into("Rotate", "0");
+    p.frame();
+    assert_eq!(degrees(&p, "Rotate"), Some(0.0));
+    // The rectangle is 100 × 50 again, turned about the top-left corner of the box it had on the page.
+    let about = square.rect.origin();
+    let center = about + (craft_geom::Affine::rotate(30f64.to_radians()) * (Point::new(150.0, 125.0) - about).to_point()).to_vec2();
+    let now = p.app().selection_page_box().unwrap().rect;
+    assert!((now.width() - 100.0).abs() < 1e-6 && (now.height() - 50.0).abs() < 1e-6, "{now:?}");
+    assert!(now.center().distance(center) < 1e-6, "{now:?}, not about {center:?}");
+}
+
 /// Object › Transform › Rotate Bounding Box… asks for an angle and turns the box, not the art, in
 /// one undo step: the panel then shows the box's angle.
 #[test]
@@ -979,6 +1012,103 @@ fn the_size_fields_scale_a_straight_segment_along_the_side_it_has() {
     }
 }
 
+/// The Keep Bounding Box Square to the Page button beside the flips of the Transform and Properties panels
+/// turns the preference on and off, follows a change made elsewhere, and leaves the art and the undo steps alone.
+#[test]
+fn the_square_box_button_shows_and_sets_the_preference() {
+    let name = "Keep Bounding Box Square to the Page";
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut p = Panel::new(turned_triangle(30.0), draw);
+        let state = |p: &Panel| {
+            let app = p.app();
+            let st = app.session.active().unwrap();
+            (st.doc.clone(), st.history.undo.len())
+        };
+        let before = state(&p);
+        assert!(!p.selected(name), "off by default");
+        for on in [true, false] {
+            p.click(name);
+            p.frame();
+            assert_eq!((p.app().session.prefs.bounding_box_stays_square, p.selected(name)), (on, on));
+            let turned = p.app().selection_box().unwrap().angle;
+            assert!((turned - if on { 0.0 } else { 30.0 }).abs() < 1e-6, "on {on}: the box stands at {turned}°");
+        }
+        set_pref(&mut p.app(), "boundingBoxStaysSquare", true);
+        p.frame();
+        assert!(p.selected(name), "it follows the preference");
+        assert!(state(&p) == before, "no edit and no undo step");
+    }
+}
+
+/// The panel's flip buttons mirror a turned selection along the page's axes about the reference point of
+/// the box square to the page, which X and Y show, with its bounding box still turned and after Reset
+/// Bounding Box. A turned box flips with the selection.
+#[test]
+fn the_flips_of_a_turned_selection_follow_the_page() {
+    for (reset, angle) in [(false, -30.0), (true, 0.0)] {
+        for (button, left_right) in [("Flip Horizontal", true), ("Flip Vertical", false)] {
+            for reference in [0, 4] {
+                let case = format!("{button}, reset {reset}, reference point {reference}");
+                let mut app = turned_triangle(30.0);
+                if reset {
+                    app.run("object.resetBoundingBox", json!({})).unwrap();
+                }
+                app.ui.transform_panel.reference_point = reference;
+                let id = app.session.active().unwrap().selection.objects[0];
+                let at = app.selection_page_box().unwrap().reference_point(reference);
+                let mirrored = |p: Point| if left_right { Point::new(2.0 * at.x - p.x, p.y) } else { Point::new(p.x, 2.0 * at.y - p.y) };
+                let want: Vec<Point> = anchor_places(&app, id).into_iter().map(mirrored).collect();
+                let mut p = panel(app);
+                p.click(button);
+                let got = anchor_places(&p.app(), id);
+                let same = got.len() == want.len() && want.iter().all(|w| got.iter().any(|g| g.distance(*w) < 1e-6));
+                assert!(same, "{case}: {got:?}, want {want:?}");
+                let turned = p.app().selection_box().unwrap().angle;
+                assert!((turned - angle).abs() < 1e-6, "{case}: the box stands at {turned}°");
+            }
+        }
+    }
+}
+
+/// `basis` on the flip commands: `"box"` mirrors along the turned bounding box about its reference point, so
+/// the box keeps its angle and that point stays; none and null are the page; another value is an error that
+/// changes nothing.
+#[test]
+fn the_flip_commands_take_a_basis() {
+    for flip in [FLIP_HORIZONTAL, FLIP_VERTICAL] {
+        let turned = || {
+            let mut app = turned_triangle(30.0);
+            app.ui.transform_panel.reference_point = 0;
+            app
+        };
+        for params in [json!({}), json!({"basis": null}), json!({"basis": "page"})] {
+            let mut app = turned();
+            app.run(flip, params.clone()).unwrap();
+            let angle = app.selection_box().unwrap().angle;
+            assert!((angle + 30.0).abs() < 1e-6, "{flip} {params}: the box stands at {angle}°");
+        }
+        let mut app = turned();
+        let before = app.selection_box().unwrap();
+        app.run(flip, json!({"basis": "box"})).unwrap();
+        let after = app.selection_box().unwrap();
+        assert!((after.angle - 30.0).abs() < 1e-6, "{flip}: {after:?}");
+        // The box's top-left corner is now its top-right one (left-right) or its bottom-left one.
+        let corner = if flip == FLIP_HORIZONTAL { 2 } else { 6 };
+        assert!(after.reference_point(corner).distance(before.reference_point(0)) < 1e-6, "{flip}: {before:?} became {after:?}");
+        // The same while the canvas shows the box square to the page.
+        let mut app = turned();
+        set_pref(&mut app, "boundingBoxStaysSquare", true);
+        app.run(flip, json!({"basis": "box"})).unwrap();
+        set_pref(&mut app, "boundingBoxStaysSquare", false);
+        assert_eq!(app.selection_box(), Some(after), "{flip} with the box kept square");
+
+        let mut app = turned();
+        let (before, depth) = (app.session.active().unwrap().revision, undo_depth(&app));
+        assert!(app.run(flip, json!({"basis": "turned"})).is_err(), "{flip} with an unknown basis");
+        assert_eq!((app.session.active().unwrap().revision, undo_depth(&app)), (before, depth), "{flip} with an unknown basis");
+    }
+}
+
 #[test]
 fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
     let mut app = new_app();
@@ -1055,6 +1185,26 @@ fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
     assert_eq!(scaled.width(), 1.5 * original.width());
 }
 
+/// Scale by Percentage of a turned selection scales along the page's axes about the reference point of
+/// the box square to the page, which X and Y show.
+#[test]
+fn percentage_scaling_of_a_turned_selection_keeps_the_page_reference_point() {
+    let mut app = new_app();
+    app.adopt_context(&crate::testing::ui_context());
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    let before = app.selection_page_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "uniform", json!(false));
+    set_dialog_field(&mut app, "sx", json!(200));
+    confirm_dialog(&mut app);
+    let after = app.selection_page_box().unwrap().rect;
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.width() - 2.0 * before.width()).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((after.height() - before.height()).abs() < 1e-6, "{before:?} became {after:?}");
+}
+
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
 /// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
 /// flip is undone afterwards.
@@ -1083,31 +1233,24 @@ fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
     }
 }
 
-/// A triangle turned by `angle` degrees, selected, and the flip buttons' icons for it.
-fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
+/// A triangle turned by `angle` degrees, selected.
+fn turned_triangle(angle: f64) -> VectorcraftApp {
     let mut app = new_app();
     app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
     app.run("object.rotate", json!({"angle": angle})).unwrap();
-    let icons = flip_icons(&mut app);
-    (app, icons)
+    app
 }
 
-/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
-/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
-/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
-/// same [`flip_icons`].
+/// #11207: each flip button of the Transform and Properties panels shows the icon of the mirror it makes
+/// on the page, whatever the angle of the selection's bounding box.
 #[test]
 fn flip_icons_show_the_mirror_on_the_page() {
-    for angle in [0.0, -90.0, 90.0, 180.0] {
-        let (mut app, icons) = turned_triangle(angle);
-        for (i, cmd) in [FLIP_HORIZONTAL, FLIP_VERTICAL].into_iter().enumerate() {
-            assert_eq!(icons[i], mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
+    for angle in [0.0, 30.0, -90.0] {
+        let mut app = turned_triangle(angle);
+        for (cmd, icon) in FLIP_BUTTONS {
+            assert_eq!(IconId::new(icon), mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
         }
     }
-    let (upright, quarter) = (turned_triangle(0.0).1, turned_triangle(-90.0).1);
-    assert_ne!(upright, quarter);
-    assert_eq!(turned_triangle(30.0).1, upright, "30°");
-    assert_eq!(turned_triangle(-60.0).1, quarter, "-60°");
 }
 
 /// The Transform Object Only, Transform Pattern Only and Transform Both commands, one checked: a new

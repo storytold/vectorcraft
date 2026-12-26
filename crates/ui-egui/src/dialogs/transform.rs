@@ -440,6 +440,13 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     };
     params["copy"] = json!(f.bool("copy").unwrap_or(false));
     add_object_options(app, f, &mut params);
+    // Scale and Reflect act about the center of the bounds square to the page already, and the box of
+    // direct-selected anchors is always square to the page. A copy is of the whole objects, and with
+    // Transform Objects off the pattern tiles of the whole objects transform.
+    let whole = params["copy"] == true || params["objects"] == false || app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
+    if origin.is_none() && whole && matches!(kind, Kind::Rotate | Kind::Shear) && app.session.prefs.bounding_box_stays_square {
+        params["pivot"] = json!("page");
+    }
     // Move has no reference point.
     let params = if kind == Kind::Move { params } else { origin_params(origin, params) };
     (kind.command(), on_canvas(app, params))
@@ -832,6 +839,97 @@ mod tests {
             rig.confirm();
             let (id, p) = rig.last_command();
             assert_eq!((id.as_str(), &p[key]), (cmd, &want), "{cmd} {key}");
+        }
+    }
+
+    /// While the bounding box is turned, Scale and Reflect act along the page's axes: the page bounds of
+    /// the 60 × 20 pt rectangle at 30° (62 × 47 pt) get twice as wide, and a reflected box stands at -30°.
+    #[test]
+    fn scale_and_reflect_act_along_the_page_while_the_box_is_turned() {
+        let turned = || {
+            let mut rig = Rig::new();
+            rig.app.run("object.rotate", json!({"angle": 30})).unwrap();
+            assert_eq!(rig.size(), (62.0, 47.0));
+            rig
+        };
+        let mut rig = turned();
+        rig.open("object.scale");
+        rig.set("uniform", json!(false));
+        rig.set("sx", json!(200));
+        rig.set("sy", json!(100));
+        rig.confirm();
+        assert_eq!(rig.size(), (124.0, 47.0));
+
+        let mut rig = turned();
+        rig.open("object.reflect");
+        rig.set("axis", json!("vertical"));
+        rig.confirm();
+        let angle = rig.app.selection_box().unwrap().angle;
+        assert!((angle + 30.0).abs() < 1e-6, "{angle}");
+    }
+
+    /// With Keep Bounding Box Square to the Page on, Rotate and Shear act about the center of the box the
+    /// canvas shows, that of the bounds on the page: half a turn leaves those bounds where they are.
+    #[test]
+    fn rotate_and_shear_act_about_the_center_of_a_box_kept_square() {
+        for square in [false, true] {
+            let mut rig = Rig::new();
+            rig.app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+            rig.app.run("object.rotate", json!({"angle": 30})).unwrap();
+            rig.app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": square})).unwrap();
+            let before = rig.app.selection_page_box().unwrap().rect;
+            rig.open("object.rotate");
+            rig.set("angle", json!(180));
+            rig.confirm();
+            let after = rig.app.selection_page_box().unwrap().rect;
+            assert_eq!(before.center().distance(after.center()) < 1e-6, square, "{before:?} became {after:?}");
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.confirm();
+            let (cmd, p) = rig.last_command();
+            assert_eq!((cmd.as_str(), p.get("pivot").cloned()), ("object.shear", square.then(|| json!("page"))));
+            // Direct-selected anchors shear about the center of their own box, which no `pivot` names.
+            let id = rig.app.session.active().unwrap().selection.objects[0];
+            rig.app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.confirm();
+            assert_eq!(rig.last_command().1.get("pivot"), None);
+            // Their copy is of the whole objects, about the center of the box those show.
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.set("copy", json!(true));
+            rig.confirm();
+            assert_eq!(rig.last_command().1.get("pivot").cloned(), square.then(|| json!("page")));
+        }
+    }
+
+    /// With Transform Objects off and anchors selected with Direct Selection, Rotate and Shear transform
+    /// the pattern tiles of the whole object, about the center of the box kept square to the page.
+    #[test]
+    fn rotate_and_shear_of_the_pattern_alone_act_about_the_center_of_a_box_kept_square() {
+        for square in [false, true] {
+            for cmd in ["object.rotate", "object.shear"] {
+                let mut rig = Rig::new();
+                rig.app.run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+                rig.app.run("object.pattern.done", json!({})).unwrap();
+                rig.app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+                rig.app.run("paint.setFill", json!({"swatch": "Dots"})).unwrap();
+                rig.app.run("object.rotate", json!({"angle": 30})).unwrap();
+                rig.app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": square})).unwrap();
+                let id = rig.app.session.active().unwrap().selection.objects[0];
+                rig.app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+                rig.open(cmd);
+                rig.set("angle", json!(20));
+                rig.set("objects", json!(false));
+                rig.set("patterns", json!(true));
+                rig.confirm();
+                let (last, p) = rig.last_command();
+                assert_eq!((last.as_str(), p["objects"].clone()), (cmd, json!(false)));
+                // Rotate records the pivot it used when none is given.
+                let unnamed = (cmd == "object.rotate").then(|| json!("shape"));
+                assert_eq!(p.get("pivot").cloned(), if square { Some(json!("page")) } else { unnamed }, "{cmd}, square {square}");
+            }
         }
     }
 

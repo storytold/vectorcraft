@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Parametric Shape",
             [],
             None,
-            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
+            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), basis?: \"box\"|\"page\" (the bounding box that reference is a point of: box, the default, the one at the stored angle; page, the one square to the page), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
             has_doc,
             set
         ),
@@ -198,13 +198,15 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => None,
     };
+    let page = object::choice(p, C, "basis", &["box", "page"])? == Some("page");
     let shape = apply(old, p).map_err(|e| bad(C, e))?;
     if shape != old {
-        // Keep the reference point in the box's stored orientation. Measure the new outline the
-        // same way, using geometric bounds if preview bounds were unavailable.
+        // Keep the reference point in the box's stored orientation, or with `basis` "page" on the box
+        // square to the page. Measure the new outline the same way, using geometric bounds if preview
+        // bounds were unavailable.
         let how = s.bounds_measure();
         let geometric = effects::preview::Measure { preview: false, ..how };
-        let boxed = |d: &Document, m: effects::preview::Measure| effects::preview::oriented_bounds_with(d, &[id], m).map(|b| (m, b));
+        let boxed = |d: &Document, m: effects::preview::Measure| effects::preview::box_bounds_with(d, &[id], m, page).map(|b| (m, b));
         let keep = match reference.filter(|_| p.get("center").is_none_or(Value::is_null)) {
             Some(i) => {
                 let d = &s.doc()?.doc;

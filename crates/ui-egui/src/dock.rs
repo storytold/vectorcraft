@@ -2293,6 +2293,9 @@ pub(crate) mod tests {
             ("new art with basic appearance", |app| app.session.prefs.new_art_basic = !app.session.prefs.new_art_basic),
             ("Use Preview Bounds", |app| app.session.prefs.use_preview_bounds = !app.session.prefs.use_preview_bounds),
             ("Measure Type by Glyph Bounds", |app| app.session.prefs.type_glyph_bounds = !app.session.prefs.type_glyph_bounds),
+            ("Keep Bounding Box Square to the Page", |app| {
+                app.session.prefs.bounding_box_stays_square = !app.session.prefs.bounding_box_stays_square;
+            }),
             ("Trim Inner Stroke Lobes", |app| {
                 app.session.prefs.trim_inner_stroke_lobes = !app.session.prefs.trim_inner_stroke_lobes;
             }),

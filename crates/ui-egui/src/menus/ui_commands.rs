@@ -301,6 +301,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Use Precise Cursors: the drawing tools' pointers become a crosshair → true when on",
     ),
     (
+        "view.boundingBoxStaysSquare",
+        "Keep Bounding Box Square to the Page",
+        "",
+        "{} toggle General › Keep Bounding Box Square to the Page (the preference `boundingBoxStaysSquare`): the bounding box, its handles and the tools that follow it go by the bounds on the page after a rotation, and objects keep their angle; not an undo step → true when on",
+    ),
+    (
         "ui.gradient.contourType",
         "Show Contour Gradient Type",
         "",

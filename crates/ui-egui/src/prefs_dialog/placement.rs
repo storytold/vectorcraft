@@ -103,6 +103,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreciseCursors",
                     "displayPrintSize",
                     "boundingBoxWhileMovingAndDrawing",
+                    "boundingBoxStaysSquare",
                     "wholeInkPercents",
                     "showSelectionCountInControlBar",
                     "showToolTips",

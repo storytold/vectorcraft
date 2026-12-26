@@ -80,6 +80,7 @@ pub(crate) struct HoverKey {
     anchor_size: u32,
     use_preview_bounds: bool,
     type_glyph_bounds: bool,
+    bounding_box_stays_square: bool,
     show_handles_multiple_anchors: bool,
     /// [`Session::behind_armed`].
     behind_armed: bool,
@@ -576,6 +577,7 @@ impl Session {
             anchor_size: p.anchor_size,
             use_preview_bounds: p.use_preview_bounds,
             type_glyph_bounds: p.type_glyph_bounds,
+            bounding_box_stays_square: p.bounding_box_stays_square,
             show_handles_multiple_anchors: p.show_handles_multiple_anchors,
             behind_armed: self.behind_armed(),
         }
@@ -961,6 +963,8 @@ impl Session {
             scale_strokes: self.prefs.scale_strokes,
             scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
+            square_box: self.prefs.bounding_box_stays_square,
+            deferred_box: None,
             preview_memo: Some(&self.preview_memo),
             unit,
             stroke_unit,
@@ -2358,11 +2362,11 @@ impl Session {
         if !(a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0) {
             return None;
         }
-        let measure = self.bounds_measure();
+        let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
         let start = (*it.move_box.get_or_init(|| {
             let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());
             let shown = vectorcraft_doc::hit::drawn_document(&it.doc, objects.iter().copied());
-            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, &objects, measure)
+            vectorcraft_render::effects::preview::box_bounds_with(&shown, &objects, measure, square)
         }))?;
         let moved = start.to_local(Point::new(e, f)).to_vec2();
         Some(vectorcraft_doc::OrientedBox { rect: start.rect + moved, ..start })
@@ -2419,7 +2423,12 @@ impl Session {
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
-        let mut v = self.with_tool_cx(view, |t, cx| t.overlays(cx));
+        let deferred_preview = self.unapplied_interaction_preview();
+        let deferred_box = deferred_preview
+            .as_ref()
+            .filter(|(cmd, _)| self.measures_free_transform_box(cmd))
+            .and_then(|(cmd, p)| self.deferred_feedback(cmd, p)?.transform_box.map(|(bx, _)| bx));
+        let mut v = self.with_tool_cx(view, |t, cx| t.overlays(&ToolContext { deferred_box, ..*cx }));
         if let Some(hover) = self.borrowed_handle_hover
             && self.prefs.allow_snapping
             && hover.key == self.hover_key(&hover.key.mods)
@@ -2447,7 +2456,6 @@ impl Session {
         if let Some(d) = &self.ruler_origin {
             v.extend(d.overlays());
         }
-        let deferred_preview = self.unapplied_interaction_preview();
         v.splice(0..0, self.grid_overlays(view));
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take (none with Highlight Similar Objects off).
@@ -3452,13 +3460,17 @@ impl Session {
         self.tool.resizing() || self.draws_new_shape_box()
     }
 
+    /// Does the tool draw the box of what the pending `cmd` leaves, square to the page?
+    fn measures_free_transform_box(&self, cmd: &str) -> bool {
+        !self.prefs.real_time_drawing && self.prefs.bounding_box_stays_square && cmd == "object.transform" && self.tool.draws_deferred_square_box()
+    }
+
     fn deferred_preview_overlays_from_command(&mut self, cmd: &str, p: &Value) -> Vec<Overlay> {
         self.deferred_feedback(cmd, p).map(|f| f.overlays.clone()).unwrap_or_default()
     }
 
     /// Canvas feedback while Real-time Drawing is off: run the pending preview command once, take
-    /// outlines from the objects it touched (and, during a handle resize or while a shape is drawn,
-    /// their transform box), then put the document back at the interaction snapshot.
+    /// outlines and any box the tool draws, then restore the interaction snapshot.
     fn deferred_feedback(&mut self, cmd: &str, p: &Value) -> Option<&DeferredFeedback> {
         let trim = trim_key();
         if !self.deferred_overlay_cache.as_ref().is_some_and(|f| f.cmd == cmd && f.params == *p && f.trim == trim) {
@@ -3499,7 +3511,8 @@ impl Session {
                 .active()
                 .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
                 .unwrap_or_default();
-            let transform_box = if self.measures_deferred_box() { self.shown_box(&objects).zip(color) } else { None };
+            let transform_box =
+                if self.measures_deferred_box() || self.measures_free_transform_box(cmd) { self.shown_box(&objects).zip(color) } else { None };
             (overlays, transform_box)
         } else {
             (vec![], None)

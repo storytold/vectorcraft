@@ -1171,6 +1171,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-split-crossings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Split at Crossings, on a custom toolbar |
 | `assets/icons/dc-split-into-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Split Into Grid…, on a custom toolbar |
 | `assets/icons/dc-split-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Artwork Cleanup › Split Text at Cursor, on a custom toolbar |
+| `assets/icons/dc-square-bounding-box.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Keep Bounding Box Square to the Page, in the Properties and Transform panels and the Control bar |
 | `assets/icons/dc-spot-colors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Spot Colors… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-stencil-bridges.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Cutting Tools › Stencil Bridges…, on a custom toolbar |
 | `assets/icons/dc-step-and-repeat.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Transform › Step and Repeat…, on a custom toolbar |

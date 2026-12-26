@@ -25,12 +25,22 @@ impl Session {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
     /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
-    /// moves is measured there. The box around the selection and its handles.
+    /// moves is measured there. The box around the selection and its handles, square to the page
+    /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+    }
+    /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
+    /// that `basis: "box"` names.
+    pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, false)
+    }
+    /// The box of `ids` where the canvas shows them, with `square` square to the page.
+    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
+        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct

@@ -2,7 +2,7 @@
 //! shape's rows), the Corner rows of Direct-Selected corners and the Transform section of ruler
 //! guides selected on their own.
 
-use craft::behavior::{IconId, Mixed};
+use craft::behavior::{IconId, Mixed, Proposal};
 use craft::draw::ui::TransformGroups;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
@@ -20,7 +20,9 @@ use crate::VectorcraftApp;
 use crate::panels::{self, first_selected, transform};
 
 /// The Transform section for the selection: its position and size about the reference point, the
-/// rotation, the two flips and the More Options popover, then the rows of a selected live shape.
+/// rotation, the two flips, Keep Bounding Box Square to the Page and the More Options popover, then the
+/// rows of a selected live shape. In a panel too narrow for that line, More Options has Keep Bounding Box
+/// Square to the Page.
 /// "No Selection" in place of the section when nothing is selected.
 pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
@@ -36,18 +38,28 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         groups.position = true;
         groups.size = true;
         transform::object_fields(app, ui, groups);
+        // The row is measured in an invisible room as large as the window: measured in the panel, it is never wider
+        // than the panel.
+        let window = egui::Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+        let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+        let line = Row::new().id_salt("rotate-line").measure_in(&room, Proposal::Ideal, |ui, _| {
+            transform::rotate_field_shape(app, ui);
+            flip_buttons(ui);
+            transform::square_box_button(app, ui);
+            IconButton::new(MORE_ICON).label(tl!("More Options")).show(ui);
+        });
+        let fits = line.x <= ui.available_width();
         Row::new().show(ui, |ui, _| {
             let in_flyout = app.ui.open_panel.as_deref() == Some("properties");
             let focus = app.ui.properties_panel.focus_selection.as_mut().is_some_and(|request| request.ready(ui, in_flyout));
             if transform::rotate_field(app, ui, &[], focus) {
                 app.ui.properties_panel.focus_selection = None;
             }
-            // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
-            // its icon follows the selection's turned box ([`transform::flip_icons`]).
-            let [horizontal, vertical] = transform::flip_icons(app);
-            IconButton::command(horizontal, "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
-            IconButton::command(vertical, "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
-            more_options(app, ui);
+            flip_buttons(ui);
+            if fits {
+                transform::square_box_button(app, ui);
+            }
+            more_options(app, ui, !fits);
         });
         if let Some(angle) = selected_segment_angle(app) {
             Field::new(tl!("Segment Angle")).show(ui, |ui, _| {
@@ -89,19 +101,30 @@ fn selected_segment_angle(app: &VectorcraftApp) -> Option<f64> {
     (length > 1e-6).then_some(angle)
 }
 
+const MORE_ICON: IconId = IconId::new("ellipsis");
+
+/// The two flips. The left-right one is the one the Properties panel calls Flip Along Horizontal Axis (#1910).
+fn flip_buttons(ui: &mut Ui) {
+    for ((flip, icon), label) in transform::FLIP_BUTTONS.into_iter().zip([tl!("Flip Along Horizontal Axis"), tl!("Flip Along Vertical Axis")]) {
+        IconButton::command(IconId::new(icon), flip).label(label).show(ui);
+    }
+}
+
 /// The More Options icon and its popover: the Transform panel's Scale Corners and Scale Strokes &
-/// Effects, which stay open while they are toggled.
-fn more_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// Effects, and with `square_box` Keep Bounding Box Square to the Page, whose button the row has no
+/// room for. It stays open while they are toggled.
+fn more_options(app: &mut VectorcraftApp, ui: &mut Ui, square_box: bool) {
     // A copy, so the popover's binding does not borrow `app` while its body runs commands.
     let mut open = app.ui.properties_panel.more_options_open;
-    let more = IconButton::new(IconId::new("ellipsis")).label(tl!("More Options")).expanded(open).show(ui);
+    let more = IconButton::new(MORE_ICON).label(tl!("More Options")).expanded(open).show(ui);
     if clicked(&more.response) {
         open = !open;
     }
     let prefs = &app.session.prefs;
     let rows = [(tl!("Scale Corners"), "scaleCorners", prefs.scale_corners), (tl!("Scale Strokes & Effects"), "scaleStrokes", prefs.scale_strokes)];
+    let square = square_box.then(|| (tl!("Keep Bounding Box Square to the Page"), "boundingBoxStaysSquare", prefs.bounding_box_stays_square));
     Popover::new(tl!("More Options"), Bind::bound(&mut open)).opened_by(&more.response).show(ui, |ui, _| {
-        for (label, key, on) in rows {
+        for (label, key, on) in rows.into_iter().chain(square) {
             if let Some(on) = Checkbox::new(Bind::given(on)).label(label).show(ui).events.committed().copied() {
                 transform::set_pref(app, key, on);
             }

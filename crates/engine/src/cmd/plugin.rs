@@ -1328,6 +1328,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Rulers"),
     (&["View"], "Hide Bounding Box"),
     (&["View"], "Show Bounding Box"),
+    (&["View"], "Keep Bounding Box Square to the Page"),
     (&["View"], "Hide Text Threads"),
     (&["View"], "Show Text Threads"),
     (&["View"], "Hide Gradient Annotator"),

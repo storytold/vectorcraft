@@ -371,6 +371,25 @@ fn set_changes_the_numbers_in_one_step_and_nothing_without_a_change() {
     assert_eq!(path(&s, id).anchor_count(), 16);
 }
 
+/// With `basis: "page"` the reference point is on the box square to the page while the bounding box of
+/// a turned shape stands at its angle. Another basis is an error.
+#[test]
+fn set_with_the_page_basis_keeps_a_point_of_the_box_square_to_the_page() {
+    let mut s = session();
+    let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [200, 150], "width": 80, "height": 40})).unwrap();
+    let id = id_of(&r);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let page =
+        |s: &Session, i: usize| vectorcraft_doc::OrientedBox::aligned(s.doc().unwrap().doc.bounds_of(&[id], false).unwrap()).reference_point(i);
+    for refi in 0..9 {
+        let was = page(&s, refi);
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 140, "reference": refi, "basis": "page"})).unwrap();
+        assert!(page(&s, refi).distance(was) < 1e-6, "reference {refi}: {was:?} moved to {:?}", page(&s, refi));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    refuses(&mut s, "addon.pathtools.shape.set", &[json!({"id": id.0, "width": 50, "reference": 0, "basis": "turned"})]);
+}
+
 #[test]
 fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
     let mut s = session();
@@ -726,7 +745,7 @@ fn an_anchor_edit_makes_it_a_plain_path_and_transforms_keep_it_editable() {
     assert_eq!((path(&s, id).anchor_count(), steps(&s)), (12, n + 1));
     assert!((shape_of(&s, id).unwrap().rotation + 30.0).abs() < 1e-6, "the turn stays");
     // Stretched along its turned bounding box: still the shape, wider along its own axis.
-    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140], "basis": "box"})).unwrap();
     let r = shape_of(&s, id).unwrap();
     assert!((r.width - 300.0).abs() < 1e-6 && (r.height - 200.0).abs() < 1e-6 && (r.rotation + 30.0).abs() < 1e-6, "{r:?}");
     s.execute("edit.undo", &json!({})).unwrap();

@@ -204,6 +204,10 @@ pub trait Tool: Send {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
     }
+    /// Does the tool draw the measured page bounds during a deferred transform?
+    fn draws_deferred_square_box(&self) -> bool {
+        false
+    }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
@@ -1068,6 +1072,8 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
+            deferred_box: None,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,

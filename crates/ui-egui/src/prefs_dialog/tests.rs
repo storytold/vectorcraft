@@ -139,6 +139,7 @@ fn a_toggle_command_changes_its_row_in_the_open_window() {
         ("type.eastAsianOptions", "showEastAsianOptions"),
         ("type.indicOptions", "showIndicOptions"),
         ("view.preciseCursors", "usePreciseCursors"),
+        ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
         ("file.saveToFileAutomatically", "saveToFileAutomatically"),
     ] {
         let mut a = app();

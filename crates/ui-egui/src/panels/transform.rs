@@ -213,8 +213,10 @@ impl PanelReference {
 /// Point for Symbol on and one symbol instance selected, its symbol's registration point (Symbol
 /// Options › Registration) where the instance's transform puts it, with the box's reference point
 /// nearest it: after a flip the art's top-left corner is the box's top-right one. X, Y, W and H go by
-/// the box square to the page ([`VectorcraftApp::selection_page_box`]); the rotations, shears and flips go
-/// by the bounding box, which turns with the art, so a selection turned and turned back is where it was.
+/// the box square to the page ([`VectorcraftApp::selection_page_box`]), and so do Scale by Percentage and
+/// the flips; the rotations and the shears go by the bounding box, which turns with the art, so a
+/// selection turned and turned back is where it was. With Keep Bounding Box Square to the Page on, that box is
+/// square to the page as well.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
     let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
@@ -227,10 +229,26 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
     PanelReference { index, point: q, shift: q - bx.reference_point(index), projected }
 }
 
-/// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
-/// reflections; `Null` with nothing selected.
+/// The page point the reference of the selection's bounding box is at, as the `origin` param of rotations
+/// and shears; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
+}
+
+/// [`reference_origin`] on the bounding box at the angle the objects keep, also with Keep Bounding Box Square to
+/// the Page on: the `origin` param of a flip along that box.
+fn kept_reference_origin(app: &mut VectorcraftApp) -> Value {
+    let kept = app.session.active().filter(|st| st.selection.anchors.is_empty()).and_then(|st| app.session.kept_box(&st.selection.objects));
+    match kept {
+        Some(b) => panel_reference(app, &b).origin(),
+        None => reference_origin(app),
+    }
+}
+
+/// [`reference_origin`] on the box square to the page, which X, Y, W and H go by: the `origin` param of
+/// a transform along the page's axes.
+fn page_reference_origin(app: &mut VectorcraftApp) -> Value {
+    app.selection_page_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
 }
 
 /// [`reference_origin`] for a value of a field's gesture: where it was when the gesture began, since the gesture's
@@ -673,15 +691,22 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
     }
 }
 
-/// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
-/// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
+/// The plain field of [`rotate_field`] without its edits, for measuring a row.
+pub(crate) fn rotate_field_shape(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let angle = app.selection_angle();
+    angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), Some(angle), -360.0..=f64::INFINITY, &[], None);
+}
+
+/// Rotate: the angle the selected objects keep ([`VectorcraftApp::selection_angle`]), at which their bounding box
+/// stands unless Keep Bounding Box Square to the Page is on. A new value turns the selection to it about the
+/// reference point (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
 /// is plain: no step arrows and no preset list. Returns whether a focus request was accepted.
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64], focus: bool) -> bool {
-    let bx = app.selection_box();
-    let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
+    let measured = app.selection_box().is_some();
+    let angle = previewed_angle(app).unwrap_or_else(|| app.selection_angle());
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let target = app.ui.transform_panel.rotate_edit_target.filter(|target| Some(target.revision) == revision).map(|target| target.key).or(revision);
-    let shown = bx.is_some().then_some(angle);
+    let shown = measured.then_some(angle);
     let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), shown, -360.0..=f64::INFINITY, presets, target) else {
         return false;
     };
@@ -951,13 +976,22 @@ pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
     if nearer_quarter_turn(degrees) { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
 }
 
-/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. The flips mirror
-/// along the selection's bounding box, which turns with rotated objects
-/// ([`vectorcraft_doc::Document::bbox_angle`]), so the icons follow the box's angle
-/// ([`turned_flip_icons`]).
-pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
-    let angle = app.selection_box().map_or(0.0, |b| b.angle);
-    turned_flip_icons(angle).map(IconId::new)
+/// The flip buttons of the Transform and Properties panels, the left-right one first: each one's
+/// command and icon. The flips act along the page's axes, so the icons stay the same while the
+/// selection's bounding box is turned.
+pub(crate) const FLIP_BUTTONS: [(&str, &str); 2] = [(FLIP_HORIZONTAL, FLIP_LEFT_RIGHT_ICON), (FLIP_VERTICAL, FLIP_TOP_BOTTOM_ICON)];
+
+/// View › Keep Bounding Box Square to the Page (`boundingBoxStaysSquare`).
+pub(crate) const SQUARE_BOX: &str = "view.boundingBoxStaysSquare";
+
+/// The icon of [`SQUARE_BOX`]: a tilted shape inside an upright box.
+pub(crate) const SQUARE_BOX_ICON: &str = "dc-square-bounding-box";
+
+/// The Keep Bounding Box Square to the Page button beside the flips and in the Control bar, which looks
+/// pressed while the preference is on.
+pub(crate) fn square_box_button(app: &VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.prefs.bounding_box_stays_square;
+    IconButton::command(IconId::new(SQUARE_BOX_ICON), SQUARE_BOX).label(tl!("Keep Bounding Box Square to the Page")).selected(on).show(ui);
 }
 
 /// Whether the panel shows the object controls, whose options have two display sizes.
@@ -986,9 +1020,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     shear_field(app, ui, ShearAxis::Vertical);
     Row::new().show(ui, |ui, _| {
-        let [horizontal, vertical] = flip_icons(app);
-        IconButton::command(horizontal, FLIP_HORIZONTAL).show(ui);
-        IconButton::command(vertical, FLIP_VERTICAL).show(ui);
+        for (flip, icon) in FLIP_BUTTONS {
+            IconButton::command(IconId::new(icon), flip).show(ui);
+        }
+        square_box_button(app, ui);
     });
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)
@@ -1180,16 +1215,16 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// Runs the panel menu row `id`; `None` for an id that is not one of its rows. An error is also shown in the status bar.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
-    let result = menu_command(app, id)?;
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let result = menu_command(app, id, params)?;
     if let Err(e) = &result {
         app.status(e.clone());
     }
     Some(result)
 }
 
-/// The command a menu row runs.
-fn menu_command(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
+/// The command a menu row runs. The flips take `basis` as `object.reflect` does: `"page"`, the default, or `"box"`.
+fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if let Some((value, _)) = PATTERN_MODES.iter().find(|(_, row)| *row == id) {
         return Some(pref(app, "transformPanelPatterns", json!(value)));
     }
@@ -1217,14 +1252,15 @@ fn menu_command(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, Stri
             if app.selection_box().is_none() {
                 return Some(Err(tl!("Nothing selected").to_string()));
             }
-            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(reference_origin(app)));
+            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(page_reference_origin(app)));
             Ok(json!({"dialog": "object.scale"}))
         }
-        // The flips mirror across the panel's reference point, as its flip buttons do.
+        // The flips mirror across the panel's reference point, on the box that `basis` names.
         FLIP_HORIZONTAL | FLIP_VERTICAL => {
             let axis = if id == FLIP_HORIZONTAL { "vertical" } else { "horizontal" };
-            let origin = reference_origin(app);
-            try_transform(app, "object.reflect", json!({"axis": axis, "origin": origin}))
+            let basis = params.get("basis").filter(|b| !b.is_null()).cloned().unwrap_or_else(|| json!("page"));
+            let origin = if basis == "box" { kept_reference_origin(app) } else { page_reference_origin(app) };
+            try_transform(app, "object.reflect", json!({"axis": axis, "origin": origin, "basis": basis}))
         }
         ALIGN_NEW_OBJECTS => match app.session.active().map(|st| st.doc.setup.align_new_objects_to_pixel_grid) {
             Some(on) => app.run("document.setup", json!({"alignNewObjectsToPixelGrid": !on})),

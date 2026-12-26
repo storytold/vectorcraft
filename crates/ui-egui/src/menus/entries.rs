@@ -76,9 +76,9 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 
 /// The View menu commands that the app runs itself, not the engine, and that can be steps of an
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
-/// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
-/// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 32] = [
+/// the zoom, fit and rotate view items, Keep Bounding Box Square to the Page, and the items that show
+/// or hide or turn snapping on or off. The saved-view slots are not among them.
+const UI_STEP_COMMANDS: [&str; 33] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -98,6 +98,7 @@ const UI_STEP_COMMANDS: [&str; 32] = [
     "view.rulers",
     "view.videoRulers",
     "view.boundingBox",
+    crate::panels::transform::SQUARE_BOX,
     "view.textThreads",
     "view.gradientAnnotator",
     "view.cornerWidget",

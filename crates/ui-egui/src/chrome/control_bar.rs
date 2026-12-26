@@ -23,7 +23,10 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// The Select Similar button and its menu: the first to leave.
+    /// Keep Bounding Box Square to the Page, which leaves before every other member: the Transform link's panel and
+    /// the View menu also have it.
+    pub const SQUARE_BOX: u8 = 0;
+    /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
     pub const SELECT_SIMILAR: u8 = 1;
     /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
     /// Similar.
@@ -824,9 +827,15 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
                     crate::panels::transform::object_bar_fields(app, ui, group);
                 });
             }
+            // The tools that show the box as one to scale and turn the selection by.
+            if matches!(app.session.tool_id(), "selection" | "freeTransform") {
+                Row::new().id_salt("transform-square-box").fit_rank(rank::SQUARE_BOX).show(ui, |ui, _| {
+                    crate::panels::transform::square_box_button(app, ui);
+                });
+            }
         }
     }
-    // Select Similar Objects comes last: it is the first member a narrow bar leaves out.
+    // Select Similar Objects comes last: only Keep Bounding Box Square to the Page leaves a narrow bar before it.
     trailing_select_similar(app, ui);
 }
 
