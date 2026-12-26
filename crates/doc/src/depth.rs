@@ -215,10 +215,16 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Isolation has nothing to do for an object that is not a container and whose fills and strokes
-    // do not blend. What a container holds can be of any depth, so it isn't looked into.
+    // Isolation has nothing to do for an object that is not a container, shows no symbol, and whose
+    // fills and strokes do not blend. What a container holds can be of any depth, so it isn't looked
+    // into, and neither is the art of a symbol.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    let isolates = n.isolate && (container || c.blends_through());
+    let shows_symbols = match &c.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+        _ => false,
+    };
+    let isolates = n.isolate && (container || shows_symbols || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {
@@ -681,7 +687,7 @@ fn note_once(merged: bool, left_out: bool, warnings: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeId, OpacityMask};
+    use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {
@@ -1032,6 +1038,23 @@ mod tests {
         fills.isolate = true;
         let d = in_group_at_cap(fills);
         assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.blend, n.isolate)), Some((0.5, BlendMode::Normal, true)));
+    }
+
+    /// The art of a symbol may blend with what is below it, so an instance or type with an inline
+    /// graphic isolates it when the group around it did.
+    #[test]
+    fn what_shows_a_symbol_in_an_isolated_group_at_the_cap_isolates_it() {
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        t.runs = vec![TextRun::inline(InlineArt::new("Art"), CharStyle::default())];
+        for (name, kind) in [("instance", instance), ("type", NodeKind::Text(Box::new(t)))] {
+            for isolate in [false, true] {
+                let mut g = Node::group(NodeId(703), vec![Arc::new(Node::new(NodeId(701), kind.clone()))]);
+                (g.opacity, g.isolate) = (0.5, isolate);
+                let d = in_group_at_cap(g);
+                assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, isolate)), "{name}");
+            }
+        }
     }
 
     /// Objects keep their own look when a group at the cap holds several, or paints, blends or
