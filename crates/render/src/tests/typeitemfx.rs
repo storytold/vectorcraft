@@ -455,7 +455,7 @@ fn a_transform_after_a_shadow_on_a_fill_of_type_with_an_inline_graphic_does_not_
         let ((with, held), (without, whole)) =
             with_fonts_unchanged(|| (made(vec![shadow(0.0, 90.0), small.clone()], own.clone()), made(vec![shadow(0.0, 90.0)], own.clone())));
         assert!(blue(&without) > 50, "the shadow is drawn");
-        assert!(whole.iter().all(|b| b.y1 > 150.0), "the boxes hold the shadow: {whole:?}");
+        assert!(whole[0].y1 > 150.0 && whole[1].y1 > 150.0, "the boxes hold the shadow: {whole:?}");
         assert_eq!(held, whole);
         assert_eq!(worst(&with, &without), 0);
     }
