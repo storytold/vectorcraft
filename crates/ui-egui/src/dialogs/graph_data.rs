@@ -831,6 +831,8 @@ impl StackDialog for GraphDataDialog {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(sheet, state, entry, lines.width_from);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = |value: &Value| FieldRefusal::Rejects(value).message(field);
         match field {
@@ -840,10 +842,10 @@ impl StackDialog for GraphDataDialog {
                     _ => None,
                 });
                 let at = at.ok_or_else(|| rejected(&value))?;
-                commit_text(&mut self.sheet, &self.entry);
                 if !select(&mut self.state, at) {
                     return Err(rejected(&value));
                 }
+                commit_text(&mut self.sheet, &self.entry);
                 load(&self.sheet, &self.state, &mut self.entry);
             }
             "entry" => self.entry.text = clean(value.as_str().ok_or_else(|| rejected(&value))?),
@@ -926,6 +928,33 @@ mod tests {
         set_field(&app, "grid", json!([[""], ["", "5", "6"]])).unwrap();
         app.run("document.activate", json!({"index": 1})).unwrap();
         (app, id)
+    }
+
+    /// Graph Data on a two by two sheet, with text typed over the selected cell and not entered yet.
+    fn sheet_with_typed_text() -> VectorcraftApp {
+        let (mut app, id) = app_with("1,2\n3,4", "column");
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        open(&mut app).unwrap();
+        set_field(&app, "entry", json!("typed")).unwrap();
+        app
+    }
+
+    /// A refused batch keeps the typed text in the entry box and out of the cells.
+    #[test]
+    fn a_refused_batch_does_not_enter_the_typed_text() {
+        let app = sheet_with_typed_text();
+        let grid = read(&app, |d| d.sheet.grid.clone());
+        crate::dialogs::batch::refused_in::<GraphDataDialog>(&app, &[("sel", json!([1, 1])), ("width", json!("wide"))]);
+        assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
+    }
+
+    /// A refused selection keeps the typed text out of the cells.
+    #[test]
+    fn a_refused_selection_does_not_enter_the_typed_text() {
+        let app = sheet_with_typed_text();
+        let grid = read(&app, |d| d.sheet.grid.clone());
+        assert!(set_field(&app, "sel", json!([4_294_967_296_u64, 0])).is_err());
+        assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
     }
 
     #[test]

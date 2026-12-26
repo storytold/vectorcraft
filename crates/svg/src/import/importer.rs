@@ -1,5 +1,5 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
-use super::layers::filter_names;
+use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
@@ -58,13 +58,36 @@ impl Importer {
         }
     }
 
-    /// The child of `g` when it's all `g` holds and only wraps art: an id-less group that leaves
-    /// it as it is (but for a transform) and isn't a text.
-    pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
-        match g.children() {
+    /// The one node of `art` when it only wraps art: an id-less group that leaves it as it is (but
+    /// for a transform) and isn't a text.
+    pub(super) fn wrapper<'g>(&self, art: &'g [usvg::Node]) -> Option<&'g usvg::Group> {
+        match art {
             [usvg::Node::Group(w)] if w.id().is_empty() && self.is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
+    }
+
+    /// The layers in the groups that only wrap `art` ([`Self::wrapper`]), by `are_layers`, with the
+    /// transform on them: `base` and that of each group. `art` and `base` when there are none, or
+    /// when one of the groups keeps its art from blending with the `background` below it: layers
+    /// can't be isolated together, so that group stays.
+    pub(super) fn unwrapped<'g>(
+        &mut self,
+        art: &'g [usvg::Node],
+        base: Affine,
+        background: Option<Background>,
+        are_layers: impl Fn(&Self, &[usvg::Node]) -> bool,
+    ) -> (&'g [usvg::Node], Affine) {
+        let (mut inner, mut ts) = (art, base);
+        while !are_layers(self, inner) {
+            let Some(g) = self.wrapper(inner) else { return (art, base) };
+            if background.is_some_and(|b| !b.root.is_some_and(|root| std::ptr::eq(root, g))) && self.limits_blending(g) {
+                return (art, base);
+            }
+            ts *= aff(g.transform());
+            inner = g.children();
+        }
+        (inner, ts)
     }
 
     /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by
@@ -79,7 +102,7 @@ impl Importer {
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
-    /// group, which SVG always isolates.
+    /// group, which export can isolate in the file without that setting.
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),
@@ -112,17 +135,22 @@ impl Importer {
     }
 
     /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
-    /// groups around its elements ([`Self::wraps_elements`]) take their place.
-    fn members<'g>(&self, g: &'g usvg::Group) -> Vec<&'g usvg::Node> {
+    /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
+    /// mode that its group has instead of it (Normal for none): such a group holds one element.
+    fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
         if !self.knocks_out(g) {
-            return g.children().iter().collect();
+            return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
         let mut out = vec![];
-        let mut open: Vec<&usvg::Node> = g.children().iter().rev().collect();
-        while let Some(n) = open.pop() {
+        let mut open: Vec<(&usvg::Node, BlendMode)> = g.children().iter().rev().map(|c| (c, BlendMode::Normal)).collect();
+        while let Some((n, outer)) = open.pop() {
             match n {
-                usvg::Node::Group(w) if self.wraps_elements(w) => open.extend(w.children().iter().rev()),
-                _ => out.push(n),
+                usvg::Node::Group(w) if self.wraps_elements(w) => {
+                    let own = blend(w.blend_mode());
+                    let mode = if own == BlendMode::Normal { outer } else { own };
+                    open.extend(w.children().iter().rev().map(|c| (c, mode)));
+                }
+                _ => out.push((n, outer)),
             }
         }
         out
@@ -137,11 +165,19 @@ impl Importer {
         }
         let knockout = self.knocks_out(g);
         let mut out = Vec::new();
-        for c in self.members(g) {
+        for (c, mode) in self.members(g) {
             if self.error.is_some() {
                 break;
             }
             if let Some(mut node) = self.node(c, acc) {
+                if mode != BlendMode::Normal {
+                    // A group with one member came as that member, which keeps a blend mode of its own.
+                    if node.blend != BlendMode::Normal {
+                        let Some(group) = self.named("", NodeKind::Group { children: vec![Arc::new(node)], clip: false }) else { break };
+                        node = group;
+                    }
+                    node.blend = mode;
+                }
                 // A neutral group would knock out too, and a plain one pass its members through as
                 // elements: each child of `g` is one element, its members drawn as the file does.
                 if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
@@ -338,7 +374,7 @@ impl Importer {
         if depth >= max_depth {
             return;
         }
-        for child in self.members(parent) {
+        for (child, _) in self.members(parent) {
             let usvg::Node::Group(g) = child else { continue };
             let Some((g, _)) = self.exposed_sublayer(g, names) else { continue };
             // A container at the depth cap is replaced by its children when nonempty.
@@ -355,24 +391,26 @@ impl Importer {
     /// same conversion and bounds checks as the final pass, including effects and transforms.
     pub(super) fn discover_filter_clips(
         &mut self,
-        top: &usvg::Group,
+        art: &[usvg::Node],
         base: Affine,
         names: &HashSet<&str>,
         is_layer: impl Fn(&Self, &usvg::Node) -> bool,
     ) -> Result<(), SvgError> {
-        fn needed(im: &Importer, g: &usvg::Group, names: &HashSet<&str>, filtered: bool) -> bool {
-            let filtered = filtered || !g.filters().is_empty();
-            filtered && im.sublayers.contains(g.id()) && names.contains(im.name_of(g.id()))
-                || g.children().iter().any(|c| matches!(c, usvg::Node::Group(g) if needed(im, g, names, filtered)))
+        fn needed(im: &Importer, art: &[usvg::Node], names: &HashSet<&str>, filtered: bool) -> bool {
+            art.iter().any(|c| {
+                let usvg::Node::Group(g) = c else { return false };
+                let filtered = filtered || !g.filters().is_empty();
+                filtered && im.sublayers.contains(g.id()) && names.contains(im.name_of(g.id())) || needed(im, g.children(), names, filtered)
+            })
         }
         // Unrelated filters do not affect destination selection and need no extra conversion.
-        if names.is_empty() || self.filter_sources.is_empty() || !needed(self, top, names, false) {
+        if names.is_empty() || self.filter_sources.is_empty() || !needed(self, art, names, false) {
             return Ok(());
         }
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
-        for c in top.children() {
+        for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
                     drop(self.children(g, base * aff(g.transform())));
@@ -786,12 +824,12 @@ impl Importer {
     /// `<mask>` → opacity mask. An alpha mask's art comes in white with its opacity kept, so its
     /// luminance is its alpha (images in it keep their colours, with a warning). A mask our export wrote gets its
     /// options back ([`mask_flags`]) and its art without what stands for them: the inverting
-    /// filter group and the backdrop rectangle.
+    /// filter group, the backdrop rectangle and the isolated group over it.
     fn opacity_mask(&mut self, m: &usvg::Mask, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         if m.mask().is_some() {
             self.warn(format!("nested mask on {label} ignored"));
         }
-        let (clip, invert) = self.mask_flags.get(m.id()).map_or((true, false), |f| (f.clip, f.invert));
+        let (clip, invert, isolated) = self.mask_flags.get(m.id()).map_or((true, false, false), |f| (f.clip, f.invert, f.isolated));
         let user = ts;
         let (mut nodes, mut ts) = (m.root().children(), ts);
         if invert
@@ -804,6 +842,16 @@ impl Importer {
             && let [usvg::Node::Path(_), rest @ ..] = nodes
         {
             nodes = rest;
+            // A group that another app named or gave a look or attributes of its own stays. One whose
+            // attributes import keeps ([`Self::node`]) has a made-up id.
+            if isolated
+                && let [usvg::Node::Group(g)] = nodes
+                && g.isolate()
+                && self.is_plain(g)
+                && g.id().is_empty()
+            {
+                (nodes, ts) = (g.children(), ts * aff(g.transform()));
+            }
         }
         let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
@@ -1115,7 +1163,8 @@ impl Importer {
         (Appearance { items: items.into_iter().flatten().collect(), ..Default::default() }, r)
     }
 
-    fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
+    /// The object path `p` makes under transform `acc`; `None` for one that isn't shown.
+    pub(super) fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
         // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
         // so only the ones our export marked are objects.
         if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {

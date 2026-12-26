@@ -1217,10 +1217,6 @@ pub struct UiState {
     /// The Text Import Options confirmed last (`file.place`'s `text` options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text_import: Value,
-    /// The text files File › Open opened while Text Import Options was already open, each asked
-    /// about once it closes, the next one first.
-    #[serde(skip)]
-    pub(crate) text_opens: Vec<crate::dialogs::text_import::TextOpen>,
     /// The documents (uids) whose Missing Fonts dialog waits until no dialog is open, the next one to
     /// show first.
     #[serde(skip)]
@@ -1378,6 +1374,9 @@ pub struct UiState {
     /// The Transform panel's reference point and popover. Not saved.
     #[serde(skip)]
     pub transform_panel: crate::panels::transform::TransformUi,
+    /// The Parametric Shape panel's W or H gesture in progress. Not saved.
+    #[serde(skip)]
+    pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -1986,7 +1985,6 @@ impl Default for UiState {
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,
-            text_opens: vec![],
             pending_fonts: vec![],
             pending_font_answer: None,
             stopped_plugin: None,
@@ -2034,6 +2032,7 @@ impl Default for UiState {
             text_styles: Default::default(),
             properties_panel: Default::default(),
             transform_panel: Default::default(),
+            parametric_shape_resize: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),

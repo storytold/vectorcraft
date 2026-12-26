@@ -572,6 +572,116 @@ fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_sha
     }
 }
 
+/// The drawn box of a blend, an envelope and a repeat ends at the pixels they paint, to within half the
+/// weight of the characters' strokes, over a clip group whose clipping path is a group with type and
+/// over a compound shape with type: neither paints those strokes. The strokes that are painted stay in
+/// the box: those of type that is the clipping path itself, those a clipping path or a compound shape has
+/// of its own, and those of type that is stretched in a compound shape, which are part of its area. A
+/// blend of compound shapes keeps the room for the strokes, as its steps paint them.
+#[test]
+fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{Appearance, RepeatSpec};
+    use vectorcraft_text::test_fonts::wedge_type;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Over {
+        ClipByGroup,
+        ClipByType,
+        ClipByStrokedPath,
+        Compound,
+        StrokedCompound,
+        CompoundOfStretchedType,
+    }
+    use Over::*;
+
+    // The first use of the wedge adds its font.
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let black = || Paint::solid(Color::BLACK);
+    let filled = || Appearance::basic(black(), Paint::None, 0.0);
+    let heavy = |fill: Paint| {
+        let mut look = Appearance::basic(fill, black(), 8.0);
+        look.stroke_mut().unwrap().miter_limit = 10.0;
+        look
+    };
+    // A wedge that points right, 70 pt long from `x`, with a mitered stroke whose spike is 28 pt long.
+    let shape = |d: &mut Document, over: Over, x: f64| {
+        let style = CharStyle { stroke: black(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let mut t = wedge_type(Point::new(x, 90.0), style).unwrap();
+        if over == CompoundOfStretchedType {
+            t.xf *= Affine::scale_non_uniform(1.2, 1.0);
+        }
+        let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+        if matches!(over, Compound | StrokedCompound | CompoundOfStretchedType) {
+            let inside = craft_geom::shapes::rectangle(Rect::new(x + 5.0, 78.0, x + 10.0, 82.0));
+            let square = Node::path(d.alloc_id(), inside, filled());
+            let mut shape = Node::group(d.alloc_id(), vec![text, Arc::new(square)]);
+            shape.extras_mut().compound_shape = true;
+            *shape.appearance = if over == StrokedCompound { heavy(black()) } else { filled() };
+            return Arc::new(shape);
+        }
+        let clip = match over {
+            ClipByGroup => Arc::new(Node::group(d.alloc_id(), vec![text])),
+            ClipByStrokedPath => {
+                let mut outline = BezPath::new();
+                outline.move_to((x, 70.0));
+                outline.line_to((x + 70.0, 80.0));
+                outline.line_to((x, 90.0));
+                outline.close_path();
+                Arc::new(Node::path(d.alloc_id(), PathData::from_bezpath(&outline), heavy(Paint::None)))
+            }
+            _ => text,
+        };
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)), filled());
+        let mut group = Node::group(d.alloc_id(), vec![clip, Arc::new(art)]);
+        group.set_clips(true);
+        Arc::new(group)
+    };
+    for over in [ClipByGroup, ClipByType, ClipByStrokedPath, Compound, StrokedCompound, CompoundOfStretchedType] {
+        for live in ["blend", "envelope", "repeat"] {
+            let mut d = Document::new(400.0, 400.0);
+            let first = shape(&mut d, over, 40.0);
+            let kind = match live {
+                "blend" => NodeKind::Blend { children: vec![first, shape(&mut d, over, 160.0)], spec: Default::default() },
+                "envelope" => NodeKind::Envelope {
+                    content: vec![first],
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                },
+                _ => NodeKind::Repeat(RepeatSpec::grid(vec![first], 10.0, 10.0)),
+            };
+            let n = Node::new(d.alloc_id(), kind);
+            let what = format!("{live} over {over:?}");
+            let (tip, drawn) = (n.geometric_bounds_with(&d.symbol_boxes()).unwrap().x1, crate::drawn_bounds(&d, &n).unwrap());
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n).unwrap();
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let img = Renderer::new().render(&d, 400, 400, Affine::IDENTITY, &opts);
+            // Every pixel the art touches, as the tips are thin.
+            let painted = (0..400_u32).flat_map(|y| (0..400_u32).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y)[0] < 250);
+            let pixels = painted.map(|(x, y)| Rect::new(f64::from(x), f64::from(y), f64::from(x + 1), f64::from(y + 1)));
+            let ink = pixels.reduce(|a, b| a.union(b)).expect("the art paints");
+            assert!(drawn.inflate(1.0, 1.0).contains_rect(ink), "{what}: {drawn:?} holds the painted pixels {ink:?}");
+            let paints_spike = !matches!(over, ClipByGroup | Compound);
+            if !paints_spike {
+                assert!((ink.x1 - tip).abs() < 2.0, "{what}: the art ends at the tip of the wedge {tip}: {ink:?}");
+            }
+            if over == CompoundOfStretchedType {
+                assert!(ink.x1 > tip + 20.0, "{what}: the art ends past the tip of the wedge {tip}: {ink:?}");
+            }
+            // The step between two compound shapes is a plain group. It paints a spike, which ends left of the last key's tip.
+            if paints_spike || (over == Compound && live == "blend") {
+                assert!(drawn.x1 > tip + 20.0, "{what}: {drawn:?} has room for the spike past the tip of the wedge {tip}");
+            } else {
+                assert!(drawn.x1 < ink.x1 + 6.0, "{what}: {drawn:?} ends at the painted pixels {ink:?}");
+            }
+        }
+    }
+}
+
 /// Measuring type that stays in its box lays nothing out, however long the type is and whether or not
 /// it is underlined, also in a group and a symbol instance. Mitered type is laid out as many times for
 /// a long text as for a short one.
