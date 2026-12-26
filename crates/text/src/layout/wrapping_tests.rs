@@ -52,6 +52,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
             hyphen: None,
+            hyphen_stroked: false,
         })
         .collect()
 }
@@ -2513,6 +2514,54 @@ fn an_empty_own_hyphen_is_not_drawn_by_the_every_line_composer() {
             let breaks = candidates(text, &glyphs, Some(&opts), Kinsoku::None);
             assert!(!breaks.is_empty(), "{text}");
             assert!(breaks.iter().all(|b| !b.drawn && b.hyphen == 0.0), "{text}");
+        }
+    });
+}
+
+/// A hyphen without a width whose art has only the stroke of the type counts as drawn where the
+/// type after the break has a stroke, and nowhere else.
+#[test]
+fn a_stroke_only_hyphen_counts_as_drawn_only_in_stroked_type() {
+    let db = crate::tests::svg_glyphs::stroke_only_hyphen_db("Stroke Only Dash");
+    let face = db.face("Stroke Only Dash", "Regular").unwrap();
+    assert_ne!(face.glyph_for('-'), 0);
+    assert_eq!(face.advance(face.glyph_for('-')), 0.0);
+    let layout_opts = LayoutOptions::default();
+    let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    let plain = CharStyle::default();
+    let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    let stroked = CharStyle { stroke: black, stroke_width: 2.0, ..plain.clone() };
+    crate::hyphen::with_hyphenation_exceptions_for_test("ab-cd", || {
+        for (text, hyphenate, end) in [("abcd", Some(&opts), 2), ("ab\u{ad}cd", None, 3)] {
+            let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 1.0, ch)).collect();
+            let split = text.find('c').unwrap();
+            for (before, after, drawn) in [(&plain, &plain, false), (&stroked, &stroked, true), (&stroked, &plain, false), (&plain, &stroked, true)] {
+                let mut glyphs = synthetic_glyphs(&specs);
+                for g in &mut glyphs {
+                    g.face = Arc::clone(&face);
+                }
+                let mut cx = Ctx {
+                    on_path: false,
+                    db: &db,
+                    text,
+                    runs: vec![(0..split, before), (split..text.len(), after)],
+                    set_runs: Vec::new(),
+                    inlines: vec![None, None],
+                    faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+                    hyphens: HashMap::new(),
+                    default: plain.clone(),
+                    opts: &layout_opts,
+                    vertical: false,
+                    system_layout: false,
+                    fractional_widths: true,
+                    upright_cluster: None,
+                    tcy_block: None,
+                    out: TextLayout::default(),
+                };
+                cx.find_hyphens(hyphenate.is_some(), &mut glyphs);
+                let breaks = candidates(text, &glyphs, hyphenate, Kinsoku::None);
+                assert_eq!(breaks, [Breakpoint { end, hyphen: 0.0, drawn }], "{text}");
+            }
         }
     });
 }

@@ -298,8 +298,8 @@ impl Ctx<'_> {
         v
     }
 
-    /// Set [`SGlyph::hyphen`] on soft hyphens and, with `hyphenate`, all non-inline glyphs.
-    /// Resolve the drawable hyphen for each source face once per layout.
+    /// Set [`SGlyph::hyphen`] and [`SGlyph::hyphen_stroked`] on soft hyphens and, with `hyphenate`,
+    /// all non-inline glyphs. Resolve the drawable hyphen for each source face once per layout.
     fn find_hyphens(&mut self, hyphenate: bool, sg: &mut [SGlyph]) {
         let db = self.db;
         for g in sg.iter_mut().filter(|g| g.inline.is_none() && (hyphenate || g.is_soft_hyphen())) {
@@ -307,6 +307,7 @@ impl Ctx<'_> {
             let stroked = stroke_color(self.style_at(g.byte + g.len)).is_some();
             let found = self.hyphens.entry((g.face.id(), stroked)).or_insert_with(|| find_hyphen(db, &g.face, stroked));
             g.hyphen = found.clone();
+            g.hyphen_stroked = stroked;
         }
     }
 
@@ -878,6 +879,7 @@ mod emit_kashida_mark_last {
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
             hyphen: None,
+            hyphen_stroked: false,
         }) else {
             eprintln!("SKIPPED: emit_kashida_mark_last; face has no tatweel");
             return;
@@ -951,6 +953,7 @@ mod emit_kashida_mark_last {
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
             hyphen: None,
+            hyphen_stroked: false,
         };
         assert_ne!(g.run, 0, "precondition: absorbing glyph has mark run ≠ cluster-start run");
         assert_eq!(cx.style_at(g.byte).fill, letter.fill, "precondition: cluster start is letter paint");

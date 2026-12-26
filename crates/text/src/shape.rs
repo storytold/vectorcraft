@@ -123,6 +123,8 @@ pub(crate) struct SGlyph {
     /// nor U+2010. `None` when its face maps either character, no face provides a drawable hyphen,
     /// or a line cannot break after this glyph with an added hyphen.
     pub hyphen: Option<(Arc<FontFace>, u32)>,
+    /// A hyphen added after this glyph is drawn with a stroke color. Set with [`Self::hyphen`].
+    pub hyphen_stroked: bool,
 }
 
 /// Does `script` join its letters (a cursive script, whose neighbouring glyphs touch)?
@@ -1788,6 +1790,7 @@ fn inline_glyph(
         cursive: false,
         hyphen_language: crate::hyphen::Language::None,
         hyphen: None,
+        hyphen_stroked: false,
     }
 }
 
@@ -2342,6 +2345,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             cursive,
             hyphen_language,
             hyphen: None,
+            hyphen_stroked: false,
         });
         // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
         // complete, along the line. In vertical type a glyph that stands upright is measured down

@@ -1265,9 +1265,10 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
     points_for(word, opts, g[a].hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
 }
 
-/// Whether the hyphen has an advance or visible content, in type with a stroke.
+/// Whether the hyphen has an advance or visible content in the style it is drawn in
+/// ([`SGlyph::hyphen_stroked`]).
 fn hyphen_drawn(h: &SGlyph) -> bool {
-    h.adv != 0.0 || crate::shape::glyph_draws(FontDb::global(), &h.face, h.gid, true)
+    h.adv != 0.0 || crate::shape::glyph_draws(FontDb::global(), &h.face, h.gid, h.hyphen_stroked)
 }
 
 /// Break candidates for the every-line composer: hyphenation points under `hyphenate` (the

@@ -2356,9 +2356,13 @@ pub fn blank_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
 
 /// A face whose hyphen maps to a blank glyph with zero advance.
 pub fn empty_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
-    let mut data = blank_hyphen_font(family, postscript)?;
+    without_advance(blank_hyphen_font(family, postscript)?, '-')
+}
+
+/// The font `data` with an advance of zero for the glyph it maps `ch` to.
+pub fn without_advance(mut data: Vec<u8>, ch: char) -> Option<Vec<u8>> {
     let font = skrifa::FontRef::new(&data).ok()?;
-    let gid = font.charmap().map('-')?.to_u32() as usize;
+    let gid = font.charmap().map(ch)?.to_u32() as usize;
     let metric = gid.min(usize::from(font.hhea().ok()?.number_of_h_metrics()).checked_sub(1)?);
     let table = font.table_directory.table_records().iter().find(|r| r.tag() == Tag::new(b"hmtx"))?.offset() as usize;
     data.get_mut(table + metric * 4..table + metric * 4 + 2)?.copy_from_slice(&0u16.to_be_bytes());
