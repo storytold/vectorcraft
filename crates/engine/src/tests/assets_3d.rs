@@ -211,8 +211,8 @@ fn a_mapped_wall_of_a_hollow_solid_shows_the_pattern_inside_its_edge() {
 }
 
 /// The paint under a side's graphics counts toward the limits of gradients and patterns: past the
-/// pixels or the steps, and in an export made again without them, the graphics lie over the side's
-/// one color, and the budget tells that a gradient went without a picture.
+/// pixels, the bytes or the steps, and in an export made again without them, the graphics lie over the
+/// side's one color, and the budget tells that a gradient went without a picture.
 #[test]
 fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
     let (mut s, asset) = wrapped("usda", 0.0);
@@ -236,8 +236,14 @@ fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
     let fits = make(TextureBudget { painted: (half - budget.painted.0, 0), ..Default::default() }).1;
     assert_eq!((fits.plain, fits.painted.0), (false, half));
     let past = half - budget.painted.0 + 1;
+    // The whole file of the side counts, its graphics included.
+    assert!(budget.bytes > 0 && budget.painted.1 == budget.bytes, "{budget:?}");
+    let bytes_left = (64 << 20) - budget.bytes;
+    let fits = make(TextureBudget { painted: (0, bytes_left), ..Default::default() }).1;
+    assert_eq!((fits.plain, fits.painted.1), (false, 64 << 20));
     for (what, limits) in [
         ("pixels", TextureBudget { painted: (past, 0), ..Default::default() }),
+        ("bytes", TextureBudget { painted: (0, bytes_left + 1), ..Default::default() }),
         ("steps", TextureBudget { steps: u64::MAX, ..Default::default() }),
         ("made again", TextureBudget { colors_only: true, ..Default::default() }),
     ] {
@@ -272,6 +278,9 @@ fn equal_mapped_walls_in_a_gradient_have_their_own_pictures() {
     assert_eq!((equal, plain, pixels), (true, true, one));
     // The caps' gradient has its picture; the walls' passes the limit.
     let (equal, plain, pixels, one) = make(TextureBudget { steps: u64::MAX, ..Default::default() });
+    assert_eq!((equal, plain, pixels), (true, true, 128 * 128 + one));
+    // Past the bytes the walls are drawn again in one color. The caps are drawn too, but have no picture.
+    let (equal, plain, pixels, one) = make(TextureBudget { painted: (0, 64 << 20), ..Default::default() });
     assert_eq!((equal, plain, pixels), (true, true, 128 * 128 + one));
 }
 

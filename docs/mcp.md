@@ -22021,7 +22021,8 @@ says so. A gradient or pattern under the graphics or the mapped art of a side is
 side's triangles. When the art has a separate outline for the paint, that outline is drawn over the flat paint's pixels to
 mark coverage. The flat paint, its outline picture and the laid-out paint all count toward the gradient and pattern half
 of the pixel limit. For a gradient with transparent stops or freeform points, both the original and opaque versions of
-the flat and laid-out paint count. The outline picture counts once. Laying out takes at most 67,108,864 steps in one
+the flat and laid-out paint count. The outline picture counts once. The encoded picture of such a side, its graphics
+included, counts toward the gradient and pattern half of the byte limit. Laying out takes at most 67,108,864 steps in one
 export, about one for each pixel that a triangle covers (VectorCraft's own value). Past either limit, or
 when that keeps the graphics or library materials from being refused, the graphics lie over the side's one color, and
 `warnings` says so. A gradient or pattern under the graphics of a flat face is part of that face's picture: its pixels
