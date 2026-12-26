@@ -36,14 +36,16 @@ fn add_font(family: &str, chars: &[char]) {
 fn comparison_bounds_include_brushed_object_stroke() {
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
+    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let letters = text_in_font(doc, id, &font, false).unwrap().bounds.unwrap();
     let paint = Paint::solid(vectorcraft_color::Color::BLACK);
     crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &paint);
 
-    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
     let shown = text_in_font(doc, id, &font, false).unwrap();
-    let painted = vectorcraft_render::painted_bounds(doc, &shown.node).unwrap();
-    assert_eq!(shown.bounds, Some(painted));
+    let bounds = shown.bounds.unwrap();
+    assert_eq!(Some(bounds), vectorcraft_render::painted_extent(doc, &shown.node));
+    assert!(bounds.contains_rect(letters) && bounds.width() > letters.width(), "{bounds:?} with the brush, {letters:?} without");
 }
 
 /// Keeping a font is one undo step that changes the families and styles only; keeping it again is

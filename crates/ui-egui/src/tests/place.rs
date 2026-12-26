@@ -1071,6 +1071,31 @@ fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
 }
 
 #[test]
+fn spot_psd_links_still_offer_embed() {
+    use crate::place::{LinkAction, SeveralImages, is_dcs_image};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let dir = Folder::new("spot-psd-embed");
+    let path = dir.file("art.png", &png(1, 1, 72.0));
+    let mut app = app();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let r = app.run("file.place", json!({"path":path,"link":true})).unwrap();
+        ids.push(r["ids"][0].as_u64().unwrap());
+    }
+    let plates = Separated::new(1, 1, vec![InkPlate { name: "Test Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![255] }]).unwrap();
+    let st = app.session.doc_mut().unwrap();
+    let NodeKind::Image(im) = &st.doc.node(vectorcraft_doc::NodeId(ids[0])).unwrap().kind else { panic!("placed image") };
+    let key = im.key.clone();
+    Arc::make_mut(&mut st.doc).images.insert(key, vectorcraft_doc::ImageBlob::psd_separated_tiff(&plates, None, None, None).unwrap());
+    app.run("select.set", json!({"ids":ids})).unwrap();
+    assert!(LinkAction::shown(true, is_dcs_image(&app, ids[0])).contains(&LinkAction::Embed));
+    let selected = SeveralImages::selected(&app).unwrap();
+    assert_eq!(selected.linked, ids);
+    assert!(selected.shown(&app).contains(&LinkAction::Embed));
+}
+
+#[test]
 fn a_vectorcraft_document_places_linked_and_edit_original_opens_it() {
     let mut app = app();
     let ctx = window(&app);

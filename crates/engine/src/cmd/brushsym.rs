@@ -32,6 +32,7 @@ pub use symbols::is_symbol_set;
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it.
 pub use symbols::current_symbol;
+pub use symbols::symbol_in_use;
 
 /// Whether Reset Symbol Instance changes an instance, and the symbol of the nested symbol instance
 /// selected with Direct Selection.

@@ -1092,10 +1092,10 @@ fn hidden_members(n: &Node, doc: &mut Document, room: Option<Rect>, lost: &mut V
 }
 
 /// Has `n` a visible effect that moves or reshapes the art of its members when it is baked: a geometry
-/// effect, a 3D effect or Vector Halftone?
+/// effect, a 3D effect, Vector Halftone or Vector Bevel?
 fn moves_members(n: &Node) -> bool {
-    use vectorcraft_effects::{addons::halftone::HALFTONE, is_geometry, is_three_d};
-    n.appearance.effects.iter().any(|e| e.visible && (is_geometry(&e.id) || is_three_d(&e.id) || e.id == HALFTONE))
+    use vectorcraft_effects::{VECTOR_BEVEL, addons::halftone::HALFTONE, is_geometry, is_three_d};
+    n.appearance.effects.iter().any(|e| e.visible && (is_geometry(&e.id) || is_three_d(&e.id) || e.id == HALFTONE || e.id == VECTOR_BEVEL))
 }
 
 /// The containers of `doc`'s art, by id, whose hidden members [`with_hidden_members`] keeps without an
