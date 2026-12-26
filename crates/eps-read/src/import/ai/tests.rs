@@ -7,7 +7,7 @@ use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
-use vectorcraft_testkit::raster::render_artboard;
+use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
 use crate::import::tests_native::{cut_art, drawn_as_operators};

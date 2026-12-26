@@ -1,5 +1,8 @@
+use vectorcraft_doc::cmyk::reserved;
+use vectorcraft_doc::separated::{InkPlate, Separated, mixes_inks};
+
 use super::ops::Source;
-use super::{Affine, Obj, Res, Space, ps_err};
+use super::{Affine, Color, ImageBlob, Obj, Rc, Res, Space, ps_err};
 
 /// An image to decode.
 pub(super) struct Spec {
@@ -87,6 +90,8 @@ pub(super) struct Pixels {
     pub(super) rgba: Vec<u8>,
     /// A CMYK image's ink amounts: C, M, Y and K bytes a pixel, 0 is no ink.
     pub(super) inks: Option<Vec<u8>>,
+    /// The ink amounts of an image in a DeviceN space.
+    pub(super) plates: Option<Plates>,
     /// An image mask's paint: a solid one colorizes its gray pixels, a gradient or a pattern shows
     /// through them.
     pub(super) paint: Option<vectorcraft_color::Paint>,
@@ -103,6 +108,62 @@ pub(super) struct Pixels {
     pub(super) interpolate: Option<bool>,
     /// `Interpolate` of what makes pixels transparent: the mask of an ImageType 3, else the image.
     pub(super) mask_interpolate: Option<bool>,
+}
+
+impl Pixels {
+    /// The bytes counted for its pixels.
+    pub(super) fn bytes(&self) -> usize {
+        self.rgba.len() + self.inks.as_ref().map_or(0, Vec::len) + self.plates.as_ref().map_or(0, Plates::bytes)
+    }
+}
+
+/// The 8-bit amount stored for a decoded tint.
+pub(super) fn ink_amount(tint: f64) -> u8 {
+    (tint.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// What an image in a DeviceN space over CMYK lays of each ink.
+pub(super) struct Plates {
+    /// Its inks, in the order of the space.
+    pub(super) names: Vec<Rc<str>>,
+    /// The CMYK color each ink stands for at 100 %.
+    pub(super) equivalents: Vec<[f32; 4]>,
+    /// A byte per ink a pixel, 0 is no ink.
+    pub(super) amounts: Vec<u8>,
+    /// How many pixels the image has.
+    pub(super) pixels: usize,
+}
+
+impl Plates {
+    /// The bytes counted for the ink amounts, those not read yet included.
+    pub(super) fn bytes(&self) -> usize {
+        self.pixels * self.names.len()
+    }
+
+    /// Does the transform's color at the original tints agree with the stored 8-bit amounts?
+    pub(super) fn mixed_in(&self, color: Color, comps: &[f64]) -> bool {
+        let amounts: Vec<f32> = comps.iter().map(|&v| f32::from(ink_amount(v)) / 255.0).collect();
+        matches!(color, Color::Cmyk { c, m, y, k } if mixes_inks(&amounts, &self.equivalents, [c, m, y, k]))
+    }
+
+    /// The `w` × `h` pixel image of these plates: a separated one, or a CMYK one when the space has
+    /// process inks only. `None` when it can't be made. The caller counts a second set of ink
+    /// bytes while the interleaved amounts are split into planes.
+    pub(super) fn into_image(self, w: u32, h: u32) -> Option<ImageBlob> {
+        let n = self.names.len();
+        let mut plates = Vec::with_capacity(n);
+        for (i, (name, cmyk)) in self.names.iter().zip(self.equivalents).enumerate() {
+            let mut data: Vec<u8> = reserved(self.pixels).ok()?;
+            data.extend(self.amounts.iter().skip(i).step_by(n));
+            plates.push(InkPlate { name: name.to_string(), cmyk, data });
+        }
+        drop(self.amounts);
+        let image = Separated::new(w, h, plates)?;
+        if image.spots().next().is_none() {
+            return image.composite().into_cmyk_tiff(None, None);
+        }
+        ImageBlob::separated_tiff(&image, None, &[])
+    }
 }
 
 /// The data source `o` is. A string is copied: the caller counts its bytes first.

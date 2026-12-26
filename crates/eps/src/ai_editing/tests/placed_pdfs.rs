@@ -52,7 +52,9 @@ fn ascii85_comment_lines(bytes: &[u8]) -> String {
 /// The placed `pdf` whose origin is at (`tx`, `ty`) in art space.
 fn placed_pdf(pdf: &[u8], tx: f64, ty: f64) -> String {
     let data = ascii85_comment_lines(pdf);
-    format!("/ForeignObject :\n1 /Version ,\n1 0 0 -1 {tx} {ty}  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n")
+    format!(
+        "/ForeignObject :\n1 /Version ,\n1 0 0 -1 {tx} {ty}  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
+    )
 }
 
 /// The symbol `Placed` that holds `art`, and a layer with an instance of it.

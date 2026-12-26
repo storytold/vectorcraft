@@ -11,17 +11,21 @@
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. A mixed process and spot image with an exact
-//! projection can keep both plates. An Indexed image whose base is one of these spaces
-//! keeps its inks the same way, each pixel taking its palette entry ([`indexed_cmyk`],
-//! [`tint_gray`]). Images with Matte soft masks use decoded colors and alpha instead
-//! ([`has_matte`]). Named palettes are resolved in resource scope; Indexed draws with transfer
+//! ([`tint_gray`]) that the ink colorizes. An image of several inks, spot inks among them, keeps
+//! a plate for each when its space defines its spot inks and its alternate agrees with the plates
+//! ([`ink_amounts`]), or its tint transform is an exact projection ([`mixed_ink_samples`]).
+//! An Indexed image whose base is one of these spaces keeps its inks the same way, each pixel
+//! taking its palette entry ([`indexed_cmyk`], [`tint_gray`]). Images with Matte soft masks use
+//! decoded colors and alpha instead ([`has_matte`]). Named palettes are resolved in resource scope;
+//! Indexed draws with transfer
 //! functions, nested interpretations or conflicting scopes use the interpreter instead. A gray or
 //! RGB JPEG is kept as it is ([`plain_jpeg`]), an ICC-based one carrying its color space's profile,
 //! and its mask, if any, becomes its opacity mask. A decoded
 //! DeviceGray image ([`device_gray`]) is read by the interpreter and kept as a grayscale image
 //! while its levels stay neutral ([`neutral_levels`]). Every other image is read as RGB by the
 //! interpreter.
+
+use std::borrow::Cow;
 
 use craft::pdf::interpret::color::InkSpace;
 use craft::pdf::interpret::{InkImage, RasterImage};
@@ -34,7 +38,7 @@ use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_ic
 use vectorcraft_doc::separated::Separated;
 
 use crate::images::{MAX_ICC, valid_icc};
-use crate::import_color::ink_names;
+use crate::import_color::{SHOWN_CANCEL_EVERY, ink_names};
 
 /// A CMYK image read as RGB: why.
 pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in CMYK were imported in RGB";
@@ -50,6 +54,15 @@ const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
 fn samples_fit(n: u64, components: usize, bpc: u8) -> bool {
     let per_pixel = components as u64 * u64::from(bpc).div_ceil(8);
     n.checked_mul(per_pixel).is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+}
+
+/// Can a separated image hold `inks` plates of `width` × `height` pixels, and does all that making
+/// it takes fit in [`vectorcraft_doc::MAX_RASTER_ALLOC`] at once? That is up to 4 bytes an ink a
+/// pixel (the decoded samples, their ink amounts, the plates) and 8 more a pixel (the composite and
+/// the file).
+fn plates_fit(width: u32, height: u32, inks: usize) -> bool {
+    let bytes = (u64::from(width) * u64::from(height)).checked_mul(4 * inks as u64 + 8);
+    Separated::fits(width, height, inks) && bytes.is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
 }
 
 /// `key`, or its inline-image abbreviation `short` when `d` doesn't have it.
@@ -556,7 +569,7 @@ fn plain_samples(st: &Stream<'_>, (w, h): (u32, u32), expected: usize, allow_sof
         expected
     };
     d.get::<usize>(b"Length").is_some_and(|n| n <= max_encoded)
-        && matches!(st.raw_data(), std::borrow::Cow::Borrowed(bytes) if bytes.len() <= max_encoded)
+        && matches!(st.raw_data(), Cow::Borrowed(bytes) if bytes.len() <= max_encoded)
         && st.decoded_within(expected).is_ok_and(|bytes| bytes.len() == expected)
 }
 
@@ -595,14 +608,73 @@ fn process_plates(a: &Array<'_>) -> Option<Vec<Option<usize>>> {
 fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
     let Some(plates) = d.get::<Array<'_>>(key(d, b"ColorSpace", b"CS")).and_then(|a| process_plates(&a)) else { return Ok(None) };
-    let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
-    if !matches!(bpc, 8 | 16) {
-        return Err(UNREAD);
+    let samples = devicen_samples(st, plates.len(), width, height).ok_or(UNREAD)?;
+    let mut inks = reserved(samples.pixels * 4).map_err(|_| UNREAD)?;
+    for tints in samples.tints() {
+        inks.extend(plate_inks(tints, &plates));
     }
+    Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)).map(Some).ok_or(UNREAD)
+}
+
+/// The ink amounts of DeviceN image `st` of `comps` colorants (`width` × `height` pixels), a byte
+/// per colorant, interleaved, with the decoded samples retained for checking the alternate.
+/// Returns `None` on cancellation, if the samples can't be read or fit ([`plates_fit`]),
+/// or if the soft mask declares a Matte color ([`has_matte`]).
+pub(crate) fn ink_amounts<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -> Option<(DeviceNSamples<'a>, Vec<u8>)> {
+    if has_matte(st) || !plates_fit(width, height, comps) {
+        return None;
+    }
+    let samples = devicen_samples(st, comps, width, height)?;
+    let mut amounts = reserved(samples.pixels.checked_mul(comps)?).ok()?;
+    for (visited, tints) in samples.tints().enumerate() {
+        if visited.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+            return None;
+        }
+        amounts.extend(tints.map(|t| (t.clamp(0.0, 1.0) * 255.0).round() as u8));
+    }
+    Some((samples, amounts))
+}
+
+/// The decoded samples of a DeviceN image ([`devicen_samples`]).
+pub(crate) struct DeviceNSamples<'a> {
+    data: Cow<'a, [u8]>,
+    /// How many pixels it has, all of them in `data`.
+    pixels: usize,
+    /// The bytes of one sample: 1 or 2.
+    size: usize,
+    /// Each colorant's Decode range.
+    ranges: Vec<(f32, f32)>,
+}
+
+impl DeviceNSamples<'_> {
+    /// The tints of each pixel, one per colorant, the Decode array applied (not clamped).
+    fn tints(&self) -> impl Iterator<Item = impl Iterator<Item = f32>> {
+        self.pixels_with_tints().map(|(_, tints)| tints)
+    }
+
+    /// Each pixel's sample bytes and its tints with the Decode array applied.
+    pub(crate) fn pixels_with_tints(&self) -> impl Iterator<Item = (&[u8], impl Iterator<Item = f32>)> {
+        let value = |s: &[u8]| match *s {
+            [hi, lo] => u16::from_be_bytes([hi, lo]) as f32 / 65535.0,
+            [v] => v as f32 / 255.0,
+            _ => 0.0,
+        };
+        self.data.chunks_exact(self.size * self.ranges.len()).take(self.pixels).map(move |px| {
+            let tints = px.chunks_exact(self.size).zip(&self.ranges).map(move |(s, (lo, hi))| lo + value(s) * (hi - lo));
+            (px, tints)
+        })
+    }
+}
+
+/// The samples of DeviceN image `st` of `comps` colorants, of 8 or 16 bits. `None` when they are
+/// of another depth, are too many ([`MAX_CMYK_PIXELS`], [`samples_fit`]), can't be decoded or end
+/// before the image does.
+fn devicen_samples<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -> Option<DeviceNSamples<'a>> {
+    let d = st.dict();
+    let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
     let n = u64::from(width) * u64::from(height);
-    let comps = plates.len();
-    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
-        return Err(UNREAD);
+    if !matches!(bpc, 8 | 16) || n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
+        return None;
     }
     let ranges: Vec<(f32, f32)> = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()) {
         Some(v) if v.len() == 2 * comps && v.iter().all(|x| x.is_finite()) => v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
@@ -611,26 +683,16 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
     let size = usize::from(bpc / 8);
     let params =
         ImageDecodeParams { is_indexed: false, bpc: Some(bpc), num_components: u8::try_from(comps).ok(), target_dimension: None, width, height };
-    let decoded = st.decoded_image(&params).map_err(|_| UNREAD)?;
+    let decoded = st.decoded_image(&params).ok()?;
     // An image codec lays its samples out its own way.
     if decoded.image_data.is_some() {
-        return Err(UNREAD);
+        return None;
     }
     // Within `MAX_CMYK_PIXELS` and 32 colorants of 2 bytes this fits a 64-bit `usize`, not always a
     // 32-bit one (the web build): checked.
-    let len = usize::try_from(n).ok().and_then(|n| n.checked_mul(comps)?.checked_mul(size)).ok_or(UNREAD)?;
-    let raw = decoded.data.get(..len).ok_or(UNREAD)?;
-    let value = |s: &[u8]| match *s {
-        [hi, lo] => u16::from_be_bytes([hi, lo]) as f32 / 65535.0,
-        [v] => v as f32 / 255.0,
-        _ => 0.0,
-    };
-    let mut inks = reserved(n as usize * 4).map_err(|_| UNREAD)?;
-    for px in raw.chunks_exact(size * comps) {
-        let tints = px.chunks_exact(size).zip(&ranges).map(|(s, (lo, hi))| lo + value(s) * (hi - lo));
-        inks.extend(plate_inks(tints, &plates));
-    }
-    Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)).map(Some).ok_or(UNREAD)
+    let pixels = usize::try_from(n).ok()?;
+    let len = pixels.checked_mul(comps)?.checked_mul(size)?;
+    (decoded.data.len() >= len).then_some(DeviceNSamples { data: decoded.data, pixels, size, ranges })
 }
 
 /// One pixel of a DeviceN space of process plates ([`process_plates`]) in CMYK: each colorant's
@@ -716,9 +778,10 @@ pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{neutral_levels, samples_fit};
+    use super::{neutral_levels, plates_fit, samples_fit};
     use vectorcraft_doc::MAX_RASTER_ALLOC;
     use vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+    use vectorcraft_doc::separated::Separated;
 
     /// Every 8-bit CMYK image within the CMYK pixel limit is decoded; 16-bit samples and DeviceN
     /// colorants past the allocation allowance are not.
@@ -729,6 +792,17 @@ mod tests {
         assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16), "32 colorants of 2 bytes");
         assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16));
         assert!(!samples_fit(u64::MAX, 4, 8), "an overflowing size");
+    }
+
+    /// A page at 300 ppi keeps the plates of six inks. An image whose plates a separated image could
+    /// hold doesn't keep them when making it would take more than the allocation allowance.
+    #[test]
+    fn plates_past_the_allocation_allowance_are_not_kept() {
+        assert!(plates_fit(2550, 3300, 6));
+        let rows = u32::try_from(MAX_RASTER_ALLOC / 64 / 4096).unwrap();
+        assert!(plates_fit(4096, rows, 14), "64 bytes a pixel for 14 inks");
+        assert!(Separated::fits(4096, rows + 1, 14) && !plates_fit(4096, rows + 1, 14));
+        assert!(!plates_fit(0, 10, 2), "an empty image");
     }
 
     #[test]
