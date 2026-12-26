@@ -2891,6 +2891,30 @@ fn distorted_images_that_do_not_fit_and_no_image_replaces_leave_the_format_out()
     }
 }
 
+/// A group too large for a PNG, with an effect of its own, copies with the pictures of its distorted
+/// images under that effect while those fit. When they do not, the copy goes without this format, so the
+/// group never pastes without its effect.
+#[test]
+fn a_group_with_an_effect_whose_distorted_images_do_not_fit_leaves_the_format_out() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let group = &mut clip.nodes[0];
+    let far = path(3, shapes::rectangle(Rect::new(1_000_000.0, 0.0, 1_000_010.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    group.children_mut().unwrap().push(Arc::new(far));
+    group.appearance.items.clear();
+    // Half the size, so the picture for the group is not the one that its member has as a fallback.
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+
+    let payload = to_objects(&clip);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    let sizes: Vec<usize> = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).collect();
+    let [source, member, scaled] = sizes[..] else { panic!("three files: {sizes:?}") };
+
+    let enough = source + member + scaled;
+    for (limit, fits) in [(enough, true), (enough - 1, false), (source + member, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {enough} bytes");
+    }
+}
+
 /// A path too large for a PNG, whose brush places an image along it, copies with the image while its file
 /// fits. When it does not, the copy goes without this format, so the path never pastes without its
 /// brush art.
