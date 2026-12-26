@@ -2,7 +2,8 @@
 //! document doesn't make, those with type that is to come in as outlines, and those that hold an
 //! instance of one. An instance the page draws leaves its box on the layers for the page's art, as
 //! the reader leaves one for an object it can't read ([`ai::Structure::unread`]). A hidden instance
-//! or one on a layer the page doesn't draw leaves the layers.
+//! or one on a layer the page doesn't draw leaves the layers, with the blend or masked object that
+//! holds it, if one does.
 
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
@@ -26,6 +27,9 @@ pub(super) const TYPE_AS_OUTLINES: &str = "its type is to come in as outlines, w
 
 /// What the notes call the instances of symbols that the page's art stands for, as the reader does.
 const KIND: &str = "symbols";
+
+/// What they call the objects that leave whole with such an instance ([`Finder::drop_undrawn`]).
+const HOLDERS: &str = "whole blends and masked objects with symbols that are left out";
 
 /// The page's text objects, each with the strokes around it.
 type Objects = [Vec<Arc<Node>>];
@@ -172,10 +176,13 @@ pub(super) fn with_users(doc: &Document, mut names: BTreeSet<String>) -> BTreeSe
 /// The instances of the symbols left out that are on the layers.
 #[derive(Default)]
 struct Instances {
-    /// Each stand-in's box in the document: `None` for a dropped instance the page doesn't draw.
+    /// Each stand-in's box in the document: `None` for a dropped instance the page doesn't draw, or the
+    /// object it leaves with ([`Finder::drop_undrawn`]).
     found: HashMap<NodeId, Option<Rect>>,
     /// Whether a dropped instance is hidden on a layer the page otherwise draws.
     hidden: bool,
+    /// Whether an object the page doesn't draw leaves with the instance it holds.
+    with_holder: bool,
     /// The layers and groups that hold them.
     holders: HashSet<NodeId>,
     /// What the page's art takes the place of for each drawn instance, in order and each once: the
@@ -188,7 +195,9 @@ struct Instances {
 
 impl Instances {
     /// The instances of the symbols `left` on `doc`'s layers, where only layers and groups hold them. `None`
-    /// when `waiting` or anything else holds one, such as a blend or an opacity mask, when a drawn instance is
+    /// when `waiting` or anything else holds one, such as a blend or an opacity mask, unless the page
+    /// doesn't draw it and it can leave whole ([`Finder::drop_undrawn`]), when a clipping group or layer
+    /// would lose its clipping path, when a drawn instance is
     /// of a symbol in `unmeasured` or in perspective, or when its box is empty. Also `None` when a layer
     /// that draws as one has a new replacement target inside it and no enclosing candidate group. The
     /// page's art can already carry the layer's look, which would then apply twice.
@@ -207,6 +216,8 @@ impl Instances {
             targets: HashSet::new(),
             drawn: vec![],
             retained: vec![],
+            in_hidden: false,
+            in_wrap: false,
         };
         for l in &doc.layers {
             finder.find(l, true, true, waiting.non_printing, None)?;
@@ -251,6 +262,10 @@ struct Finder<'a> {
     drawn: Vec<Drawn<'a>>,
     /// The indices of retained objects outside known targets.
     retained: Vec<usize>,
+    /// Whether a layer or group around the object being looked at is hidden, whatever their opacity.
+    in_hidden: bool,
+    /// Whether a group around it has text wrap options.
+    in_wrap: bool,
 }
 
 /// Where the box of a drawn object with symbol instances goes.
@@ -268,7 +283,7 @@ impl<'a> Finder<'a> {
         let shown = shows(n, shown);
         let drawn_layer = drawn_layer && on_page(n, non_printing);
         if n.extras().mask.as_deref().is_some_and(|m| holds(&m.art, self.left)) {
-            return None;
+            return self.drop_undrawn(n, drawn_layer);
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             return self.find_instance(n, symbol, shown, drawn_layer, top);
@@ -284,7 +299,7 @@ impl<'a> Finder<'a> {
                 });
             }
             if dropped {
-                return None;
+                return self.drop_undrawn(n, drawn_layer);
             }
             if !key && shown && drawn_layer && holds_instance {
                 return Some(self.record_retained(n, top));
@@ -298,8 +313,17 @@ impl<'a> Finder<'a> {
         let targets_before = self.targets.len();
         let mut any = false;
         let non_printing = non_printing_in(n, non_printing);
+        let around = (self.in_hidden, self.in_wrap);
+        self.in_hidden |= !n.visible;
+        self.in_wrap |= !n.is_layer() && n.extras().wrap.is_some();
         for c in n.children().into_iter().flatten() {
             any |= self.find(c, shown, drawn_layer, non_printing, top)?;
+        }
+        (self.in_hidden, self.in_wrap) = around;
+        // Without its clipping path, the group would be clipped by its next object.
+        let clip = n.children().and_then(|c| c.first()).filter(|_| n.clips());
+        if clip.is_some_and(|c| self.instances.found.contains_key(&c.id)) {
+            return None;
         }
         if self.targets.len() > targets_before && top.is_none() && n.is_layer() && draws_as_one {
             return None;
@@ -320,6 +344,35 @@ impl<'a> Finder<'a> {
         Some(any)
     }
 
+    /// Records that `n`, which holds an instance of the symbols left out in a blend, an opacity mask or
+    /// other art that needs it, leaves the layers whole. `None` when `n` is on a layer the page
+    /// draws and isn't hidden (at 0% opacity it can still knock out other art), when it is a layer, when it
+    /// holds a text slot or anything else the import has yet to put in place, or when type can wrap
+    /// around it.
+    fn drop_undrawn(&mut self, n: &Node, drawn_layer: bool) -> Option<bool> {
+        let mut waits = false;
+        walk_with_masks(n, &mut |n| {
+            waits |= self.keys.contains(&n.id) || self.unread.contains(&n.id) || ai::slot_of(n.name.as_deref()).is_some();
+        });
+        let hidden = self.in_hidden || !n.visible;
+        if (drawn_layer && !hidden) || n.is_layer() || waits || self.wraps_type(n) {
+            return None;
+        }
+        self.instances.hidden |= drawn_layer;
+        self.instances.with_holder = true;
+        self.instances.found.insert(n.id, None);
+        Some(true)
+    }
+
+    /// Can type wrap around `n`, by the text wrap options of `n`, of an object in it or of a group around
+    /// it? It wraps around visible art, at 0% opacity too.
+    fn wraps_type(&self, n: &Node) -> bool {
+        fn wraps(n: &Node) -> bool {
+            n.visible && (n.extras().wrap.is_some() || n.children().is_some_and(|c| c.iter().any(|c| wraps(c))))
+        }
+        !self.in_hidden && ((n.visible && self.in_wrap) || wraps(n))
+    }
+
     /// Records a dropped instance or a retained instance the page draws.
     fn find_instance(&mut self, n: &'a Node, symbol: &str, shown: bool, drawn_layer: bool, top: Option<NodeId>) -> Option<bool> {
         let drawn = shown && drawn_layer;
@@ -328,6 +381,9 @@ impl<'a> Finder<'a> {
         }
         self.instances.hidden |= drawn_layer && !shown;
         if !drawn {
+            if self.wraps_type(n) {
+                return None;
+            }
             self.instances.found.insert(n.id, None);
             return Some(true);
         }
@@ -428,6 +484,7 @@ pub(super) struct LeftOut {
     unfilled: HashSet<NodeId>,
     live: Vec<Rect>,
     hidden: bool,
+    with_holder: bool,
     outlined: bool,
 }
 
@@ -472,7 +529,8 @@ impl LeftOut {
             }
             targets.push((id, bounds));
         }
-        Ok(Self { names, frames, targets, unfilled, live: instances.live, hidden: instances.hidden, outlined })
+        let Instances { live, hidden, with_holder, .. } = instances;
+        Ok(Self { names, frames, targets, unfilled, live, hidden, with_holder, outlined })
     }
 
     /// Does a hidden instance on a layer the page otherwise draws go with the symbols? The page's
@@ -515,6 +573,9 @@ impl LeftOut {
         }
         if self.had_hidden() {
             hidden_unread.insert(KIND.into());
+        }
+        if self.with_holder {
+            hidden_unread.insert(HOLDERS.into());
         }
         let known: HashMap<NodeId, usize> = unread.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
         for (id, _) in self.targets {
@@ -757,6 +818,92 @@ mod tests {
         let (mut unread, mut hidden) = (vec![], BTreeSet::new());
         left.settle(None, &mut unread, &mut hidden).unwrap();
         assert_eq!((unread, hidden), (vec![], BTreeSet::from([KIND.to_string()])));
+    }
+
+    /// A blend or a masked object the page doesn't draw goes whole with the instance it holds, and is told
+    /// as hidden art that isn't read. One that the page draws, a masked layer, one that waits for type or
+    /// is unread, a clipping path, one at 0% opacity and one that type wraps around turn the layers down.
+    #[test]
+    fn an_undrawn_blend_or_masked_object_goes_with_its_instance() {
+        let blend = |doc: &mut Document| {
+            let children = vec![Arc::new(instance(doc, "Bad")), Arc::new(square(doc))];
+            Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let masked = |doc: &mut Document| {
+            let mask = OpacityMask::new(instance(doc, "Bad"), true);
+            let mut masked = square(doc);
+            masked.extras_mut().mask = Some(Box::new(mask));
+            masked
+        };
+        let makes: [(&str, &dyn Fn(&mut Document) -> Node); 2] = [("a blend", &blend), ("a masked object", &masked)];
+        for (what, make) in makes {
+            // Hidden itself, in a hidden group, or on a layer that doesn't print.
+            for case in ["itself", "group", "layer", "shown", "slot", "unread", "key", "clipping", "clear", "wrap"] {
+                let mut doc = with_bad_symbol();
+                let stays = square(&mut doc);
+                let stays_id = stays.id;
+                let mut holder = make(&mut doc);
+                holder.visible = matches!(case, "group" | "layer" | "shown" | "clear" | "wrap");
+                let mut waiting = waiting();
+                match case {
+                    "slot" => holder.name = Some("\u{0}text0:0".into()),
+                    "clear" => holder.opacity = 0.0,
+                    // On a layer that doesn't print.
+                    "wrap" => holder.extras_mut().wrap = Some(Default::default()),
+                    "unread" => _ = waiting.unread.insert(holder.id),
+                    "key" => _ = waiting.keys.insert(holder.id),
+                    _ => {}
+                }
+                let mut members = vec![Arc::new(stays), Arc::new(holder)];
+                if case == "clipping" {
+                    members.reverse();
+                }
+                let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: case == "clipping" });
+                group.visible = case != "group";
+                let group_id = group.id;
+                add(&mut doc, group);
+                if matches!(case, "layer" | "wrap") {
+                    let NodeKind::Layer { printable, .. } = &mut Arc::make_mut(&mut doc.layers[0]).kind else { panic!("a layer") };
+                    *printable = false;
+                }
+                let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false);
+                if !matches!(case, "itself" | "group" | "layer") {
+                    assert_eq!(left.err(), Some(SYMBOL_TYPE_UNREAD), "{what}, {case}");
+                    continue;
+                }
+                let left = left.unwrap_or_else(|e| panic!("{what}, {case}: {e}"));
+                // The page's hidden type isn't that of a layer the page doesn't draw.
+                assert_eq!((left.targets.len(), left.had_hidden(), doc.symbols.len()), (0, case != "layer", 0), "{what}, {case}");
+                let mut hidden = BTreeSet::new();
+                left.settle(None, &mut vec![], &mut hidden).unwrap();
+                let mut told = BTreeSet::from([HOLDERS.to_string()]);
+                if case != "layer" {
+                    told.insert(KIND.into());
+                }
+                assert_eq!(hidden, told, "{what}, {case}");
+                let ids: Vec<NodeId> = doc.node(group_id).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+                assert_eq!(ids, [stays_id], "{what}, {case}");
+            }
+        }
+        // Type wraps around an instance at 0% opacity by its own options or its group's, unless the group
+        // is hidden.
+        for (own, visible) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut doc = with_bad_symbol();
+            let mut clear = instance(&mut doc, "Bad");
+            clear.opacity = 0.0;
+            clear.extras_mut().wrap = own.then(Default::default);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clear)]);
+            group.visible = visible;
+            group.extras_mut().wrap = (!own).then(Default::default);
+            add(&mut doc, group);
+            assert_eq!(taken(&mut doc).err(), visible.then_some(SYMBOL_TYPE_UNREAD), "own options: {own}, visible: {visible}");
+        }
+        let mut doc = with_bad_symbol();
+        let mask = OpacityMask::new(instance(&mut doc, "Bad"), true);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.visible = false;
+        layer.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(taken(&mut doc).err(), Some(SYMBOL_TYPE_UNREAD), "a masked layer");
     }
 
     /// An instance that sets the opacity of its symbol's art can show what is at 0% opacity there.
