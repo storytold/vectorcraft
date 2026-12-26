@@ -433,7 +433,8 @@ changes the document in one undo step. For example,
 Each character gets an artboard named by its `U+` code, with the margin on
 both sides. An omitted `baseline`, `margin` or `autoSpace` uses the saved font
 setting; the dialog uses the values the window shows. The art of a row stands
-on one baseline, and all of it takes one scale. **Align to Pixel Grid** is
+on one baseline, and all of it takes one scale. Type is measured by its painted letters,
+also those that only the fill or stroke of a group or layer around it paints. **Align to Pixel Grid** is
 turned off for the placed art, and the ends of smart connectors in it are unlinked from their shapes.
 In a drawing without characters, the art keeps its size
 unless `scale` is given and the artboards fit the art; when no object has a height,
