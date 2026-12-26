@@ -34,6 +34,9 @@
 //!   its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a
 //!   Rasterize image made at the resolution of the drawing around it, type in a missing font or
 //!   style, and linked files drawn from their previews)
+//! - `ui.cursors.export {dir}`: write `{dir}/sheet.svg` (every cursor variation as a named
+//!   frame over its hotspot) and `{dir}/manifest.toml` (each frame's `cursors.toml` context and
+//!   resolved look) for editing in a design app
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -1682,6 +1685,22 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
+/// `ui.cursors.export`: check both output paths before the sheet is built (the writer checks
+/// again), then write `sheet.svg` and `manifest.toml` into `dir`.
+fn cursor_export(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
+    let Some(dir) = p.get("dir").and_then(Value::as_str) else { return err("missing `dir`") };
+    for name in ["sheet.svg", "manifest.toml"] {
+        let path = std::path::Path::new(dir).join(name).to_string_lossy().into_owned();
+        if let Err(e) = vectorcraft_engine::file_access::check_write(&path) {
+            return err(e);
+        }
+    }
+    match app.services.write.as_mut() {
+        Some(w) => wrap(crate::cursors::export::export(ctx, dir, w)),
+        None => err("no writer"),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1942,6 +1961,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             shot.path = s("path").map(str::to_string);
             Reply::screenshot(next_token(), shot, viewport)
         }
+        "ui.cursors.export" => cursor_export(app, ctx, p),
         "ui.render" => {
             let given = (|| {
                 Ok::<_, String>((

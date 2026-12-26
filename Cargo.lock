@@ -11872,6 +11872,9 @@ name = "xtask"
 version = "0.25.3"
 dependencies = [
  "craft-fonts-build",
+ "craft-svg",
+ "image",
+ "kurbo 0.13.1",
  "serde_json",
  "tempfile",
 ]

@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+kurbo = { workspace = true }
+craft-svg = { workspace = true, features = ["draw"] }
+image = { workspace = true }
 # The interface faces the web site serves under fonts/ui/, written as crates/text/build.rs serves them.
 craft-fonts-build = { workspace = true }
 # The private scratch folder web-fonts writes the served-faces table to. Already in Cargo.lock

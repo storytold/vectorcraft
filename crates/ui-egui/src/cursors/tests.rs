@@ -14,7 +14,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             let env = Env::of(ui);
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
-            for c in GLYPHS {
+            for c in Cursor::ALL {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
@@ -406,7 +406,7 @@ fn a_tools_states_keep_its_point_and_change_its_badge() {
 fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
-    for c in GLYPHS {
+    for c in Cursor::ALL {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
@@ -527,7 +527,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            for c in GLYPHS {
+            for c in Cursor::ALL {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
                 if matches!(painted, PaintedCursor::Badged { .. }) {
                     continue;
@@ -610,4 +610,117 @@ fn the_app_trims_its_windows_cursor_images() {
     let output = crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
     let image = output.platform_output.cursor_image.unwrap_or_else(|| panic!("the window gets an image"));
     assert!(is_cut_down(&image), "the window's cursor image is cut down: {image:?}");
+}
+
+/// A map row's id must name a variation the enum has, or a stale or mistyped row silently wins
+/// nothing.
+#[test]
+fn every_map_id_names_a_variation() {
+    let ids: Vec<String> = Cursor::all_variations().iter().map(|c| c.design_id()).collect();
+    for (id, _) in map::entries() {
+        assert!(ids.iter().any(|known| known == id), "map.toml names {id}, which no Cursor variation has");
+    }
+}
+
+/// A cursor the map draws wears the map's art — the row wins over every look the code would
+/// have picked for it.
+#[test]
+fn the_map_row_wins_over_the_codes_look() {
+    let variations = Cursor::all_variations();
+    for (id, art) in map::entries() {
+        let Some(c) = variations.iter().find(|c| c.design_id() == *id) else { continue };
+        match (*art, tool_cursor(*c)) {
+            (map::Art::Tool { icon, hotspot, badge }, cb::Cursor::Painted(PaintedCursor::Tool { icon: i, hotspot: h, badge: b, .. })) => {
+                assert!((i.name(), h, b) == (icon, hotspot, badge), "{id}")
+            }
+            (map::Art::Pointer { pointer, icon, badge }, cb::Cursor::Painted(PaintedCursor::PointerTool { pointer: p, icon: i, badge: b, .. })) => {
+                assert!((pointer, i.name(), b) == (p, icon, badge), "{id}")
+            }
+            (map::Art::Badged { badge }, cb::Cursor::Painted(PaintedCursor::Badged { badge: b, .. })) => {
+                assert!(badge == b, "{id}")
+            }
+            _ => panic!("{id}: the map row did not reach tool_cursor"),
+        }
+    }
+}
+
+/// `ui.cursors.export`'s sheet names every variation and gives it an icon box — the two things
+/// `xtask cursors-import` needs to find art for a cursor — and its manifest describes each frame.
+#[test]
+fn the_exported_sheet_carries_every_variation() {
+    let ctx = egui::Context::default();
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut write = |path: &str, bytes: &[u8]| -> Result<(), String> {
+        files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    };
+    export::export(&ctx, "out", &mut write).unwrap_or_else(|e| panic!("export: {e}"));
+    let sheet = String::from_utf8(files.remove("out/sheet.svg").unwrap_or_else(|| panic!("no sheet.svg")))
+        .unwrap_or_else(|_| panic!("sheet.svg is not utf-8"));
+    let manifest = String::from_utf8(files.remove("out/manifest.toml").unwrap_or_else(|| panic!("no manifest.toml")))
+        .unwrap_or_else(|_| panic!("manifest.toml is not utf-8"));
+    let variations = Cursor::all_variations();
+    for c in &variations {
+        let id = c.design_id();
+        assert!(sheet.contains(&format!("id=\"{id}\"")), "sheet.svg has no frame for {id}");
+        assert!(manifest.contains(&format!("id = \"{id}\"")), "manifest.toml has no entry for {id}");
+    }
+    assert_eq!(sheet.matches("data-icon").count(), variations.len(), "every frame needs one data-icon box");
+    assert!(!sheet.contains("data-icon ") && !sheet.contains("data-icon>"), "data-icon needs a value (SVG is XML)");
+}
+
+/// The frame slice for `id` in the exported sheet.
+fn frame<'a>(sheet: &'a str, id: &str) -> &'a str {
+    let start = sheet.find(&format!("<g id=\"{id}\"")).unwrap_or_else(|| panic!("no frame {id}"));
+    let rest = &sheet[start + 1..];
+    let end = rest.find("<g id=\"").map(|i| start + 1 + i).unwrap_or(sheet.len());
+    &sheet[start..end]
+}
+
+/// The children of a frame's `<g data-icon>` box, trimmed.
+fn icon_box(frame: &str) -> &str {
+    let start = frame.find("<g data-icon").unwrap_or_else(|| panic!("no data-icon box"));
+    let open_end = frame[start..].find('>').map(|i| start + i + 1).unwrap_or(frame.len());
+    let close = frame[open_end..].find("</g>").map(|i| open_end + i).unwrap_or(open_end);
+    frame[open_end..close].trim()
+}
+
+/// Only art drawn inside the icon box is imported. Frames the app already draws as icons carry
+/// their editable art there; painted and OS-drawn frames show a reference or label outside an
+/// empty box, so saving an unedited sheet cannot turn them into static icons.
+#[test]
+fn only_editable_icon_art_is_inside_the_icon_box() {
+    let ctx = egui::Context::default();
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut write = |path: &str, bytes: &[u8]| -> Result<(), String> {
+        files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    };
+    export::export(&ctx, "out", &mut write).unwrap_or_else(|e| panic!("export: {e}"));
+    let sheet = String::from_utf8(files.remove("out/sheet.svg").unwrap_or_default()).unwrap_or_default();
+    let inline = frame(&sheet, "Move");
+    assert!(icon_box(inline).contains("<path"), "an app cursor icon is editable in its box: {}", icon_box(inline));
+    let painted = frame(&sheet, "Hand");
+    assert!(icon_box(painted).is_empty(), "painted art stays out of the box: {}", icon_box(painted));
+    assert!(painted.contains("data-role=\"ref\""), "painted frame shows its reference art: {painted}");
+    let system = frame(&sheet, "Busy");
+    assert!(icon_box(system).is_empty(), "system art stays out of the box: {}", icon_box(system));
+    assert!(system.contains("OS:"), "system frame names its OS cursor: {system}");
+}
+
+/// `Cursor::ALL` drives the design sheet: the manifest and the array must list the same
+/// variations, or a new cursor silently goes missing from the sheet.
+#[test]
+fn all_variations_matches_the_manifest() {
+    let manifest = include_str!("../../../tools/src/cursors.toml");
+    let manifest_ids: std::collections::BTreeSet<String> = manifest
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("id = \""))
+        .filter_map(|rest| rest.strip_suffix('"'))
+        .map(str::to_string)
+        .collect();
+    let all: std::collections::BTreeSet<String> =
+        Cursor::ALL.iter().map(|c| format!("{c:?}").chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect()).collect();
+    assert_eq!(all.len(), Cursor::ALL.len(), "Cursor::ALL lists a variation twice");
+    assert_eq!(all, manifest_ids);
 }

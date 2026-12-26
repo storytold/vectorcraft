@@ -13,57 +13,17 @@ use craft_geom::Point;
 use egui::Vec2;
 use vectorcraft_tools::{Cursor, TipRing};
 
+pub(crate) mod export;
+mod map;
+
 /// The set of cursor glyphs the framework's catalog does not have. Every name starts with
 /// `cursor-` so the catalog and the app's icon set never hold the same name. Registered beside
 /// the app's icon set in the host build.
-pub static CURSOR_ICONS: AppIcons = AppIcons::new(
-    "vectorcraft-cursors",
-    None,
-    &[
-        ("cursor-anchor-point", include_bytes!("../../../assets/cursors/cursor-anchor-point.svg")),
-        ("cursor-loaded-text", include_bytes!("../../../assets/cursors/cursor-loaded-text.svg")),
-        ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
-        ("cursor-mark-arc", include_bytes!("../../../assets/cursors/cursor-mark-arc.svg")),
-        ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
-        ("cursor-mark-edge", include_bytes!("../../../assets/cursors/cursor-mark-edge.svg")),
-        ("cursor-magic-wand", include_bytes!("../../../assets/cursors/cursor-magic-wand.svg")),
-        ("cursor-mark-line-segment", include_bytes!("../../../assets/cursors/cursor-mark-line-segment.svg")),
-        ("cursor-mark-polar-grid", include_bytes!("../../../assets/cursors/cursor-mark-polar-grid.svg")),
-        ("cursor-mark-rectangular-grid", include_bytes!("../../../assets/cursors/cursor-mark-rectangular-grid.svg")),
-        ("cursor-mark-spiral", include_bytes!("../../../assets/cursors/cursor-mark-spiral.svg")),
-        ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
-        ("cursor-mark-three-point-arc", include_bytes!("../../../assets/cursors/cursor-mark-three-point-arc.svg")),
-        ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
-        ("cursor-not-allowed", include_bytes!("../../../assets/cursors/cursor-not-allowed.svg")),
-        ("cursor-paintbrush", include_bytes!("../../../assets/cursors/cursor-paintbrush.svg")),
-        ("cursor-paintbrush-close", include_bytes!("../../../assets/cursors/cursor-paintbrush-close.svg")),
-        ("cursor-path-eraser", include_bytes!("../../../assets/cursors/cursor-path-eraser.svg")),
-        ("cursor-pen-convert", include_bytes!("../../../assets/cursors/cursor-pen-convert.svg")),
-        ("cursor-pen-curvature", include_bytes!("../../../assets/cursors/cursor-pen-curvature.svg")),
-        ("cursor-pen-join", include_bytes!("../../../assets/cursors/cursor-pen-join.svg")),
-        ("cursor-pen-new", include_bytes!("../../../assets/cursors/cursor-pen-new.svg")),
-        ("cursor-pen-smart", include_bytes!("../../../assets/cursors/cursor-pen-smart.svg")),
-        ("cursor-pencil", include_bytes!("../../../assets/cursors/cursor-pencil.svg")),
-        ("cursor-pencil-close", include_bytes!("../../../assets/cursors/cursor-pencil-close.svg")),
-        ("cursor-pencil-continue", include_bytes!("../../../assets/cursors/cursor-pencil-continue.svg")),
-        ("cursor-pencil-new", include_bytes!("../../../assets/cursors/cursor-pencil-new.svg")),
-        ("cursor-pencil-straight", include_bytes!("../../../assets/cursors/cursor-pencil-straight.svg")),
-        ("cursor-puppet-pin", include_bytes!("../../../assets/cursors/cursor-puppet-pin.svg")),
-        ("cursor-reshape-segment", include_bytes!("../../../assets/cursors/cursor-reshape-segment.svg")),
-        ("cursor-resize-h", include_bytes!("../../../assets/cursors/cursor-resize-h.svg")),
-        ("cursor-resize-nesw", include_bytes!("../../../assets/cursors/cursor-resize-nesw.svg")),
-        ("cursor-resize-nwse", include_bytes!("../../../assets/cursors/cursor-resize-nwse.svg")),
-        ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
-        ("cursor-scissors", include_bytes!("../../../assets/cursors/cursor-scissors.svg")),
-        ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
-        ("cursor-shaper", include_bytes!("../../../assets/cursors/cursor-shaper.svg")),
-        ("cursor-smooth", include_bytes!("../../../assets/cursors/cursor-smooth.svg")),
-        ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
-        ("cursor-width", include_bytes!("../../../assets/cursors/cursor-width.svg")),
-        ("cursor-width-add", include_bytes!("../../../assets/cursors/cursor-width-add.svg")),
-        ("cursor-width-point", include_bytes!("../../../assets/cursors/cursor-width-point.svg")),
-    ],
-);
+/// The set of cursor glyphs the framework's catalog does not have. Every name starts with
+/// `cursor-` so the catalog and the app's icon set never hold the same name. `build.rs` lists
+/// every `*.svg` in `assets/cursors` (or the kit's `cursors` under `VECTORCRAFT_CURSOR_KIT`).
+/// Registered beside the app's icon set in the host build.
+pub static CURSOR_ICONS: AppIcons = AppIcons::new("vectorcraft-cursors", None, include!(concat!(env!("OUT_DIR"), "/cursor_icons.rs")));
 
 /// Where the glyphs that start at the box's upper left have their tip, in the icon's 24-unit box.
 const TIP: Vec2 = Vec2::new(2.0, 2.0);
@@ -156,13 +116,21 @@ fn ellipse_radii(u: Vec2, v: Vec2) -> (f32, f32) {
     (if longest > 0.0 { area / longest } else { 0.0 }, longest)
 }
 
-/// The cursor service's cursor for the tools' cursor `c`. A tool whose glyph has a point of its own (a pencil's lead,
+/// The cursor service's cursor for the tools' cursor `c`. An icon-drawn look comes from
+/// `assets/cursors/map.toml` first ([`map::find`]); a cursor the map has no row for keeps the
+/// look below. A tool whose glyph has a point of its own (a pencil's lead,
 /// a brush's bristles) is that glyph with the point on the pointer; a tool that aims at an exact spot and has none is
 /// a crosshair with a mark beside it: the tool's icon, a simpler shape where that says what a press does (Slice,
 /// Blend, the Shape Builder), or a small picture of what the tool draws (the line, arc, spiral and grid tools).
 /// The marks do not follow Preferences › User Interface › Tool Icons, since Classic shows one icon for several of these
 /// tools.
 pub fn tool_cursor(c: Cursor) -> cb::Cursor {
+    match map::find(&c.design_id()) {
+        Some(map::Art::Tool { icon, hotspot, badge }) => return tool(icon, hotspot, badge),
+        Some(map::Art::Pointer { pointer, icon, badge }) => return PaintedCursor::pointer_tool_badged(pointer, IconId::new(icon), badge).into(),
+        Some(map::Art::Badged { badge }) => return badged(badge),
+        None => {}
+    }
     use PointerGlyph::{Arrow, Crosshair};
     match c {
         Cursor::Arrow => PaintedCursor::arrow(false).into(),
@@ -354,119 +322,6 @@ pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::Cus
     let side = |n: usize| u16::try_from(n).ok();
     Some(egui::CustomCursorImage { rgba: rgba.into(), size: [side(x1 + 1 - x0)?, side(y1 + 1 - y0)?], hotspot: [side(hx - x0)?, side(hy - y0)?] })
 }
-
-/// The cursors the tools show on the canvas.
-#[cfg(test)]
-const GLYPHS: [Cursor; 108] = [
-    Cursor::Hand,
-    Cursor::HandGrab,
-    Cursor::ZoomIn,
-    Cursor::ZoomOut,
-    Cursor::Arrow,
-    Cursor::ArrowHollow,
-    Cursor::DirectAnchor,
-    Cursor::DirectAnchorSelected,
-    Cursor::ReshapeSegment,
-    Cursor::GroupSelection,
-    Cursor::SelectByPath,
-    Cursor::SelectionCopy,
-    Cursor::SelectionMove,
-    Cursor::Move,
-    Cursor::Crosshair,
-    Cursor::ResizeH,
-    Cursor::ResizeV,
-    Cursor::ResizeNwSe,
-    Cursor::ResizeNeSw,
-    Cursor::ShearH,
-    Cursor::ShearV,
-    Cursor::Rotate,
-    Cursor::RotateToward(1),
-    Cursor::CornerRadius,
-    Cursor::Pen,
-    Cursor::PenDrawing,
-    Cursor::PenAdd,
-    Cursor::PenDelete,
-    Cursor::PenClose,
-    Cursor::PenContinue,
-    Cursor::PenJoin,
-    Cursor::PenConvert,
-    Cursor::AnchorPoint,
-    Cursor::Curvature,
-    Cursor::Text,
-    Cursor::Eyedropper,
-    Cursor::AddStop,
-    Cursor::RemoveStop,
-    Cursor::Slice,
-    Cursor::SliceSelect,
-    Cursor::Width,
-    Cursor::WidthAdd,
-    Cursor::WidthPoint,
-    Cursor::Blend,
-    Cursor::BlendObject,
-    Cursor::BlendAnchor,
-    Cursor::ObjectsOnPath,
-    Cursor::PathBracket,
-    Cursor::TypeWidget,
-    Cursor::LoadedText,
-    Cursor::LoadedTextLink,
-    Cursor::ShapeBuilder,
-    Cursor::ShapeBuilderErase,
-    Cursor::Lasso,
-    Cursor::MagicWand,
-    Cursor::Pencil,
-    Cursor::PencilNew,
-    Cursor::PencilClose,
-    Cursor::PencilStraight,
-    Cursor::PencilContinue,
-    Cursor::Paintbrush,
-    Cursor::PaintbrushClose,
-    Cursor::BlobBrush,
-    Cursor::Eraser,
-    Cursor::Smooth,
-    Cursor::PathEraser,
-    Cursor::Join,
-    Cursor::Knife,
-    Cursor::Shaper,
-    Cursor::LivePaintBucket,
-    Cursor::LivePaintBucketFace,
-    Cursor::LivePaintBucketEdge,
-    Cursor::LivePaintSelectFace,
-    Cursor::LivePaintSelectEdge,
-    Cursor::LivePaintSelectOutside,
-    Cursor::Measure,
-    Cursor::PrintTiling,
-    Cursor::SymbolSprayer,
-    Cursor::SymbolShifter,
-    Cursor::SymbolScruncher,
-    Cursor::SymbolSizer,
-    Cursor::SymbolSpinner,
-    Cursor::SymbolStainer,
-    Cursor::SymbolScreener,
-    Cursor::SymbolStyler,
-    Cursor::TypeVertical,
-    Cursor::TypeArea,
-    Cursor::TypeAreaVertical,
-    Cursor::TypeOnPath,
-    Cursor::TypeOnPathVertical,
-    Cursor::Scissors,
-    Cursor::ScissorsNotAllowed,
-    Cursor::MeshAdd,
-    Cursor::PuppetPin,
-    Cursor::AnchorEraser,
-    Cursor::ExtendPath,
-    Cursor::MeasureInspect,
-    Cursor::ParametricShape,
-    Cursor::CornerTool,
-    Cursor::SlideAnchor,
-    Cursor::SharedEdge,
-    Cursor::SmartPen,
-    Cursor::LineSegment,
-    Cursor::Arc,
-    Cursor::ThreePointArc,
-    Cursor::Spiral,
-    Cursor::RectangularGrid,
-    Cursor::PolarGrid,
-];
 
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,8 @@ mod brands;
 mod bundle;
 mod cache_units;
 mod cursors;
+mod cursors_import;
+mod cursors_kit;
 mod doc_tests;
 mod font_folder;
 mod grant_sites;
@@ -38,6 +40,13 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ASSETS.md
   brands          check that user-visible text (labels, params docs, MCP, docs, packaging) names no other vendor's products
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
+  cursors-import <dir>
+                  import polished cursor art: dir is a ui.cursors.export output dir (with
+                  sheet.svg) or a dir of <design id>.svg files; writes assets/cursors/cursor-*.svg,
+                  upserts assets/cursors/map.toml and attributes files in ASSETS.md
+  cursors-kit [out]
+                  write a proposed unified vector cursor set (default target/cursor-kit) with a
+                  review sheet and proposed map; every variation gets one complete cursor SVG
   grant-sites     check that only the listed shipped code makes a plug-in grant token or records a grant
   test-lint [--base <rev>] [--all]
                   weak tests in the lines changed since the base: fail on self-compares, reasonless
@@ -129,6 +138,11 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("brands") => brands::run(&root()),
         Some("cursors") => cursors::run(&root()),
+        Some("cursors-import") => match rest.first() {
+            Some(dir) => cursors_import::run(&root(), std::path::Path::new(dir)),
+            None => Err("usage: cargo xtask cursors-import <dir>".to_string()),
+        },
+        Some("cursors-kit") => cursors_kit::run(&root(), rest.first().map(|p| std::path::Path::new(*p))),
         Some("grant-sites") => grant_sites::run(&root()),
         Some("test-lint") => test_lint::run(&root(), &rest),
         Some("command-params") => test_lint::command_reads::run(&root()),
