@@ -613,10 +613,16 @@ impl ImageBlob {
         Some((profiled_grid(image, rows, cols)?, profile, model))
     }
 
+    /// Whether any pixel of the image is less than fully opaque. `None` when the image can't be
+    /// decoded. The last image decoded is kept, as for [`Self::sample`].
+    pub fn known_transparency(&self) -> Option<bool> {
+        self.decoded(false).map(|img| img.pixels().any(|p| p.0[3] < 255))
+    }
+
     /// Whether any pixel of the image is less than fully opaque. `false` when the image can't be
     /// decoded. The last image decoded is kept, as for [`Self::sample`].
     pub fn has_transparency(&self) -> bool {
-        self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
+        self.known_transparency().unwrap_or(false)
     }
 
     /// Whether any pixel of the image is partly transparent, neither fully opaque nor fully clear.

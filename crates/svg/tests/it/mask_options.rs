@@ -813,7 +813,8 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
         ("invisible element", 1),
         ("nearly invisible element", 1),
         ("opacity mask", 2),
-        ("filled clipping path", 1),
+        // The mask of the lower element and that of the fill.
+        ("filled clipping path", 2),
         ("single translucent member", 1),
         ("too narrow member", 1),
         ("separate translucent members", 2),
