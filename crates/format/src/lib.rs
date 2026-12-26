@@ -336,10 +336,11 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // Older apps don't know placed documents: they get the art the objects show, with its
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
     // documents in the stored brushes' art count as those in the layers do.
+    if version < PLACED_SINCE {
+        placed_as_groups(&mut d);
+    }
     let linked = with_brush_art(&mut d, |d| {
-        if version < PLACED_SINCE {
-            placed_as_groups(d);
-        } else {
+        if version >= PLACED_SINCE {
             d.drop_placed_resources();
         }
         d.linked_only_images()
@@ -403,17 +404,41 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
 /// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
-/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
-/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
+/// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
+/// placed document, the resources only exporting adds are dropped
+/// ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
-    with_brush_art(d, |d| {
-        if d.has_placed() {
-            *d = d.with_editable_placed_art().into_owned();
-            d.placed_as_groups();
-        } else {
+    fn as_groups(d: &mut Document) {
+        *d = d.with_editable_placed_art().into_owned();
+        d.placed_as_groups();
+    }
+    let joined = with_brush_art(d, |d| {
+        if !d.has_placed() {
             d.drop_placed_resources();
+            return false;
         }
+        let joined = match vectorcraft_brush::carry_placed_brushes(d, true) {
+            std::borrow::Cow::Owned(joined) => Some(joined),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let any = joined.is_some();
+        if let Some(joined) = joined {
+            *d = joined;
+        }
+        as_groups(d);
+        any
     });
+    if joined {
+        // The art of the brushes that joined can show placed documents too. The brushes of those
+        // files have joined with them.
+        with_brush_art(d, |d| {
+            if d.has_placed() {
+                as_groups(d);
+            }
+        });
+        d.clear_carried_brushes();
+    }
 }
 
 /// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working

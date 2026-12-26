@@ -176,6 +176,10 @@ pub(super) struct Writer<'a> {
     gradient_index: std::collections::HashMap<u64, Vec<usize>>,
     /// What the tiles of the file's pattern fills may still hold.
     pub(super) tile_work: TileWork,
+    /// The brushes that strokes draw with, those of placed files included, once one asks for them.
+    brushes: vectorcraft_brush::BrushLookup,
+    /// How many more objects and path points of brush art the file may hold.
+    pub(super) brush_room: usize,
 }
 
 impl<'a> Writer<'a> {
@@ -216,6 +220,8 @@ impl<'a> Writer<'a> {
             font_set: std::collections::HashSet::new(),
             gradient_index: std::collections::HashMap::new(),
             tile_work: TileWork::default(),
+            brushes: vectorcraft_brush::BrushLookup::default(),
+            brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
         }
     }
 
@@ -707,11 +713,47 @@ impl<'a> Writer<'a> {
         type_path_inline(t).filter(|(_, s)| s.is_none_or(|s| self.direct_stroke(s)))
     }
 
-    /// One fill or stroke of a path as an object of its own.
+    /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
+    /// its library has no such brush, inside too many symbols and live objects, and when the art has more
+    /// than the file has room for ([`Self::brush_room`]).
+    fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
+        if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
+        // The budget includes one extra unit so the writer detects when the art exceeds the limit.
+        let mut left = self.brush_room.saturating_add(1);
+        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), s, &mut left);
+        // Brushes with their own art count pieces as they generate them.
+        if !brush.has_art() {
+            for piece in &pieces {
+                piece.walk(&mut |n| {
+                    let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
+                    left = left.saturating_sub(points.saturating_add(1));
+                });
+            }
+        }
+        if left == 0 {
+            return false;
+        }
+        self.brush_room = left - 1;
+        if s.overprint && s.blend == BlendMode::Normal {
+            pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
+        }
+        let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
+        self.nest += 1;
+        self.group(&pieces, false, self.locked);
+        self.nest -= 1;
+        true
+    }
+
+    /// One fill or stroke of a path as an object of its own, a brushed stroke as its brush's art
+    /// ([`Self::brush_art`]).
     fn item(&mut self, path: &PathData, rule: FillRule, item: &AppearanceItem) {
         match item {
             AppearanceItem::Fill(f) => self.fill_object(path, rule, f),
             AppearanceItem::Stroke(s) if self.direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
+            AppearanceItem::Stroke(s) if self.brush_art(path, s) => {}
             AppearanceItem::Stroke(s) => {
                 self.warn(STROKES);
                 let outline = stroke::outline_region_placed(path, rule, s, self.to_art);
@@ -769,8 +811,7 @@ impl<'a> Writer<'a> {
             (!self.tiles_fit(def, *xf, offsets.len())).then_some(TILES_TOO_DETAILED)
         };
         if let Some(warning) = flat {
-            let brushes = vectorcraft_brush::BrushLookup::default();
-            let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+            let found = def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some());
             let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
@@ -801,11 +842,11 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
-    /// ([`TileWork::reserve_typed`]). A brushed stroke is written as its outline, so it has no pieces
-    /// to count, and so is every stroke in a tile that is stretched or slanted
-    /// ([`Self::direct_stroke`]) and one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is
-    /// type that a text object can't hold ([`Self::text`]), with its characters' strokes made for the
-    /// size they are drawn at ([`Self::run_art`]).
+    /// ([`TileWork::reserve_typed`]). A brushed stroke counts as its pieces ([`Self::brush_art`]).
+    /// Every other stroke in a tile that is stretched or slanted ([`Self::direct_stroke`]) is written as
+    /// its outline, and so is one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is type
+    /// that a text object can't hold ([`Self::text`]), with its characters' strokes made for the size
+    /// they are drawn at ([`Self::run_art`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let placed = self.to_art * paint_xf;
         let writer = TileWriter {
@@ -821,7 +862,12 @@ impl<'a> Writer<'a> {
         }
         .drawn_under(placed);
         let doc = self.doc;
-        self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
+        let brushes = &self.brushes;
+        let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        self.tile_work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }

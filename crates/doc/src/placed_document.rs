@@ -171,11 +171,12 @@ impl PlacedDocument {
             return None;
         }
         let around = n.extras().placed_around.as_deref().copied();
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes })) {
+        let brushes = brush_names(doc, &self.key, scoped_brushes);
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, brushes })) {
             g.id = n.id;
             return Some(g);
         }
-        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
+        Some(self.art_node(n, &read, xf, &prefix(&self.key), brushes))
     }
 
     /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
@@ -206,7 +207,7 @@ impl PlacedDocument {
             return None;
         }
         let mut art = read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
+        rename_resources(&mut art, &prefix(&self.key), brush_names(Some(doc), &self.key, scoped_brushes));
         if origin != craft_geom::Vec2::ZERO {
             rebase_mounted_art(&mut art, origin);
         }
@@ -228,9 +229,9 @@ impl PlacedDocument {
     /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
     /// Under a placement that scales, its symbols are shown without their 9-slice guides
     /// ([`FileArt::show_unsliced`]).
-    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
+    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brushes: BrushNames<'_>) -> Node {
         let mut g = e.expanded_art().clone();
-        rename_resources(&mut g, prefix, brush_owner);
+        rename_resources(&mut g, prefix, brushes);
         show_unsliced(&mut g, &e.doc, m, prefix);
         crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
@@ -256,7 +257,7 @@ pub struct FileArt<'a> {
     /// What the Transform effects around the placed document do to its art, when another placed
     /// document shows it ([`crate::NodeExtras::placed_around`]).
     pub around: Option<[Affine; 2]>,
-    scoped_brushes: bool,
+    brushes: BrushNames<'a>,
 }
 
 /// Gives the art a placed document shows, placed by [`FileArt::xf`]; `None` places the file's art
@@ -268,7 +269,7 @@ impl FileArt<'_> {
     /// adds them.
     pub fn art(&self) -> Node {
         let mut art = self.read.expanded_art().clone();
-        rename_resources(&mut art, &prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()));
+        rename_resources(&mut art, &prefix(&self.placed.key), self.brushes);
         art
     }
 
@@ -1050,6 +1051,9 @@ pub(crate) struct PlacedReads {
     unsliced_symbols: Arc<BTreeSet<String>>,
     brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
+    /// The brushes of placed files that are in the document's own library
+    /// ([`Document::set_carried_brushes`]).
+    carried: Option<Arc<CarriedLibrary>>,
     /// The reads whose resources [`Document::with_read_resources`] added, by placement key.
     named: Arc<BTreeMap<String, Arc<ReadDocument>>>,
     mounted: Arc<MountedNames>,
@@ -1061,6 +1065,12 @@ pub(crate) struct PlacedReads {
     /// How the art of each mounted file links to swatches, by placement, when
     /// [`Document::separate_placed_swatches`] tells them apart.
     swatch_links: Arc<MountedSwatchLinks>,
+}
+
+/// What [`Document::set_carried_brushes`] was given.
+struct CarriedLibrary {
+    names: CarriedBrushes,
+    dependencies: PlacementDependencies,
 }
 
 /// The names of the resources that mounting placed documents added to a prepared document. A
@@ -1161,6 +1171,11 @@ impl PlacedSwatchLinks {
 impl PlacedReads {
     fn get(&self, key: &str) -> Option<(&Option<Arc<ReadDocument>>, bool)> {
         self.files.get(key).map(|read| (read, self.brush_dependencies.is_some()))
+    }
+
+    /// What gives the files that brushes place, when those are mounted too.
+    fn dependencies(&self) -> Option<PlacementDependencies> {
+        self.brush_dependencies.or_else(|| Some(self.carried.as_ref()?.dependencies))
     }
 }
 
@@ -1472,12 +1487,93 @@ pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 /// `n`'s references to images, symbols, patterns and placed files prefixed with `prefix`. Colours
 /// keep their swatch links (a spot colour stays a plate, one with the parent's spot of that name).
 pub fn rename(n: &mut Node, prefix: &str) {
-    rename_resources(n, prefix, None);
+    rename_resources(n, prefix, BrushNames::File);
 }
 
 /// Qualify a mounted brush's resource references and assign its file as their brush owner.
 pub fn rename_with_brushes(n: &mut Node, key: &str) {
-    rename_resources(n, &prefix(key), Some(key));
+    rename_resources(n, &prefix(key), BrushNames::Placement(key));
+}
+
+/// Qualify the resource references of a brush of the file placed under `key`, and name the brushes
+/// of its own strokes by `names`, as [`Document::set_carried_brushes`] takes them.
+pub fn rename_with_carried_brushes(n: &mut Node, key: &str, names: &BTreeMap<String, String>) {
+    rename_resources(n, &prefix(key), BrushNames::Carried(names));
+}
+
+/// Give the strokes in `n` that name the placement their brush is from
+/// ([`crate::StrokeLayer::brush_placement`]) the name `names` has for it, and let go of the
+/// placement. A brush without a name there keeps the one it has. Art without such strokes is left
+/// shared.
+pub fn name_joined_brushes(n: &mut Arc<Node>, names: &CarriedBrushes) {
+    let mut any = false;
+    walk_all(n, &mut |c| any |= brushed_strokes(c).any(|s| s.brush_placement.is_some()));
+    if !any {
+        return;
+    }
+    each_mut(Arc::make_mut(n), &mut |c| {
+        if !brushed_strokes(c).any(|s| s.brush_placement.is_some()) {
+            return;
+        }
+        for stroke in strokes_mut(c) {
+            let (Some(key), Some(name)) = (stroke.brush_placement.take(), &mut stroke.brush) else { continue };
+            if let Some(joined) = names.get(&*key).and_then(|names| names.get(name.as_str())) {
+                name.clone_from(joined);
+            }
+        }
+    });
+}
+
+/// The names of brushes of placed files in the library of the document that shows them, by placement
+/// key and then by the name in the file ([`Document::set_carried_brushes`]).
+pub type CarriedBrushes = BTreeMap<String, BTreeMap<String, String>>;
+
+/// How the brushed strokes of a file's art name their brushes once a document shows that art.
+#[derive(Clone, Copy)]
+enum BrushNames<'a> {
+    /// As the file names them.
+    File,
+    /// As the file names them, with the placement key of the file
+    /// ([`crate::StrokeLayer::brush_placement`]).
+    Placement(&'a str),
+    /// By these names of brushes in the document's own library. A brush without one here keeps the
+    /// name it has in the file.
+    Carried(&'a BTreeMap<String, String>),
+}
+
+/// The names that the art of the file placed in `doc` under `key` has for its brushes; `scoped` tells
+/// that its strokes name the placement ([`PlacedDocument::art_read`]).
+fn brush_names<'a>(doc: Option<&'a Document>, key: &'a str, scoped: bool) -> BrushNames<'a> {
+    if scoped {
+        return BrushNames::Placement(key);
+    }
+    doc.and_then(|d| d.placed_reads.carried.as_ref()?.names.get(key)).map_or(BrushNames::File, BrushNames::Carried)
+}
+
+/// The brushed strokes in `n`'s own appearance, type path paint, and stored Shaper edits.
+pub fn brushed_strokes(n: &Node) -> impl Iterator<Item = &crate::StrokeLayer> {
+    let type_path = match &n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref(),
+        _ => None,
+    };
+    let shaper = n.extras().shaper.iter().flat_map(|spec| spec.looks());
+    std::iter::once(&*n.appearance).chain(type_path).chain(shaper).flat_map(|a| &a.items).filter_map(|item| match item {
+        AppearanceItem::Stroke(stroke) if stroke.brush.is_some() => Some(stroke),
+        _ => None,
+    })
+}
+
+/// Mutable access to the same strokes as [`brushed_strokes`], including strokes without brushes.
+fn strokes_mut(n: &mut Node) -> impl Iterator<Item = &mut crate::StrokeLayer> {
+    let type_path = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    let shaper = n.extras.0.as_deref_mut().and_then(|e| e.shaper.as_deref_mut()).into_iter().flat_map(|spec| spec.looks_mut());
+    std::iter::once(&mut *n.appearance).chain(type_path).chain(shaper).flat_map(|a| &mut a.items).filter_map(|item| match item {
+        AppearanceItem::Stroke(stroke) => Some(stroke),
+        AppearanceItem::Fill(_) => None,
+    })
 }
 
 /// Whether `n` refers to an image, a symbol, a pattern, a placed file or another resource that
@@ -1514,8 +1610,22 @@ pub fn names_file_resources(n: &Node) -> bool {
     .is_break()
 }
 
-fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
-    let brush_owner = brush_owner.map(Arc::<str>::from);
+fn rename_resources(n: &mut Node, prefix: &str, brushes: BrushNames<'_>) {
+    let placement = match brushes {
+        BrushNames::Placement(key) => Some(Arc::<str>::from(key)),
+        _ => None,
+    };
+    let name_brush = |stroke: &mut crate::StrokeLayer| {
+        let Some(name) = &mut stroke.brush else { return };
+        if let Some(key) = &placement {
+            stroke.brush_placement = Some(key.clone());
+        } else if let BrushNames::Carried(names) = brushes
+            && let Some(carried) = names.get(name.as_str())
+        {
+            name.clone_from(carried);
+            stroke.brush_placement = None;
+        }
+    };
     let paint = |p: &mut Paint| {
         if let Paint::Pattern { pattern, .. } = p {
             *pattern = format!("{prefix}{pattern}");
@@ -1526,18 +1636,8 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
         if let Some(extras) = n.extras_if_any() {
             extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(paint);
         }
-        if let Some(owner) = &brush_owner {
-            let type_path = match &mut n.kind {
-                NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
-                _ => None,
-            };
-            for item in n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items)) {
-                if let AppearanceItem::Stroke(stroke) = item
-                    && stroke.brush.is_some()
-                {
-                    stroke.brush_placement = Some(owner.clone());
-                }
-            }
+        if !matches!(brushes, BrushNames::File) {
+            strokes_mut(n).for_each(name_brush);
         }
         let remap_materials = |appearance: &mut crate::Appearance| {
             appearance.map_material_texture_keys(|key| *key = format!("{prefix}{key}"));
@@ -1910,6 +2010,43 @@ impl Document {
         self.placed_reads.brush_dependencies = Some(dependencies);
     }
 
+    /// Name the brushes of placed files as this document's own library holds them: `names` has the
+    /// name here of each brush, and strokes that the art, symbols and patterns of those files draw
+    /// with it take that name from here on. A brush without a name here keeps the one it has in its
+    /// file. This takes the place of [`Self::scope_placed_brushes`]; while [`BrushOwners`] is alive the
+    /// strokes name their placement instead. The files that the carried brushes place are mounted as
+    /// those of the art are.
+    pub fn set_carried_brushes(&mut self, names: CarriedBrushes, dependencies: PlacementDependencies) {
+        self.placed_reads.brush_dependencies = None;
+        self.placed_reads.carried = Some(Arc::new(CarriedLibrary { names, dependencies }));
+    }
+
+    /// Forget the names given to [`Self::set_carried_brushes`]: files placed from here on keep the
+    /// names of their brushes.
+    pub fn clear_carried_brushes(&mut self) {
+        self.placed_reads.carried = None;
+    }
+
+    /// The brushes that the art of each file mounted here strokes with, by placement key and as the
+    /// file names them: those in the art shown, its opacity masks, and the file's symbols and
+    /// patterns, hidden strokes included.
+    pub fn mounted_brush_uses(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut uses = BTreeMap::new();
+        for (key, read) in self.placed_reads.files.iter() {
+            let Some(read) = read else { continue };
+            let mut names = BTreeSet::new();
+            let symbols = read.doc.symbols.iter().map(|s| &*s.art);
+            let patterns = read.doc.patterns.iter().flat_map(|p| &p.art).map(|art| &**art);
+            for root in std::iter::once(read.expanded_art()).chain(symbols).chain(patterns) {
+                walk_all(root, &mut |n| names.extend(brushed_strokes(n).filter_map(|s| s.brush.clone())));
+            }
+            if !names.is_empty() {
+                uses.insert(key.clone(), names);
+            }
+        }
+        uses
+    }
+
     /// This document ready to export its placed documents: their files read (the file read again
     /// when only the preview is stored, else the preview), and the resources their art uses added
     /// under names of their own ([`RESOURCE_PREFIX`]); the same for the placed documents in that
@@ -2016,7 +2153,7 @@ impl Document {
                 placements.push(p.clone());
             }
         });
-        if let Some(dependencies) = self.placed_reads.brush_dependencies {
+        if let Some(dependencies) = self.placed_reads.dependencies() {
             let art: Vec<_> = roots(self).map(Arc::as_ref).collect();
             placements.extend(dependencies(self, &art).into_iter().filter(|p| seen.insert(p.key.clone())));
         }
@@ -2180,7 +2317,7 @@ impl Document {
                     }
                 });
             }
-            if let Some(dependencies) = self.placed_reads.brush_dependencies {
+            if let Some(dependencies) = self.placed_reads.dependencies() {
                 for q in dependencies(&e.doc, &inner) {
                     enqueue(&q);
                 }
@@ -2352,10 +2489,16 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
 /// names and brushes, the copies in `src` are the ones added, and the art of the symbols and patterns
 /// is shared with `src`.
 fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
-    let brush_owner = (d.placed_reads.brush_dependencies.is_some() || names_brush_owners()).then_some(key);
+    let scoped = d.placed_reads.brush_dependencies.is_some() || names_brush_owners();
+    let carried = d.placed_reads.carried.clone();
+    let brushes = match carried.as_ref().and_then(|carried| carried.names.get(key)) {
+        Some(names) if !scoped => BrushNames::Carried(names),
+        _ if scoped => BrushNames::Placement(key),
+        _ => BrushNames::File,
+    };
     let rename = |n: &mut Arc<Node>| {
         if !prefix.is_empty() {
-            rename_resources(Arc::make_mut(n), prefix, brush_owner);
+            rename_resources(Arc::make_mut(n), prefix, brushes);
         }
     };
     // Every name added starts with [`RESOURCE_PREFIX`].

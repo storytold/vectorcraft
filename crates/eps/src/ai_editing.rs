@@ -481,7 +481,8 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// limit, the wrap objects above it may be among what is left out, and the document is written
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
-/// from the art.
+/// from the art. The data holds one brush library, which the brushes of placed files join
+/// ([`vectorcraft_brush::carry_placed_brushes`]).
 fn export_held(
     source: &Document,
     o: &AiEditingOptions,
@@ -492,7 +493,8 @@ fn export_held(
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page));
+    let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());

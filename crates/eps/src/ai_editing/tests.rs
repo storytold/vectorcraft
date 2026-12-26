@@ -14,6 +14,7 @@ use super::*;
 
 mod copies;
 mod on_path;
+mod placed_brushes;
 mod read_symbols;
 mod v14;
 mod v15_v16;

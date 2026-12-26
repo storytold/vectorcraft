@@ -25,6 +25,7 @@ use super::{Writer, Xy};
 use crate::ai_ops;
 use crate::ps;
 
+pub(in crate::ai_editing) const BRUSH_SEEDS: &str = "Calligraphic brushes with random values that have another name in the document than in the file they come from get other random values when the editing data for other apps is opened";
 pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
 
 /// Most brushes written (the reader's limit).
@@ -689,6 +690,12 @@ impl Writer<'_> {
         let _ =
             write!(s, "/GObjRef : {quoted} {} /PluginObject ; (Brush) ,\n{quoted} /UnicodeString (DisplayString) ,\n", ps::bytes(plugin.as_bytes()));
         s.push_str(super::styles::END_BASIC);
+        if let BrushKind::Calligraphic(c) = &kind
+            && c.modes().iter().zip(c.variation).any(|(mode, by)| *mode == Variation::Random && by != 0.0)
+            && vectorcraft_brush::seed_name(self.doc, name) != name
+        {
+            self.warn(BRUSH_SEEDS);
+        }
         Some(())
     }
 

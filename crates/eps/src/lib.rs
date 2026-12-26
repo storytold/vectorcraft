@@ -36,6 +36,8 @@
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
+#[cfg(test)]
+mod brush_samples;
 mod gradient_key;
 mod legacy_ai;
 mod ppd;

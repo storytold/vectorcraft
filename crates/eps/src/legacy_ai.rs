@@ -60,11 +60,11 @@
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
 //! one file per artboard and expand appearances first; what is left is written as the format can
 //! hold it, each loss a warning: transparent objects are written opaque, sublayers become groups,
-//! live objects and symbols their art, other graphs their art, strokes a plain line can't draw
-//! their outlines, pattern fills their tiles clipped to the shape, freeform gradients their average
-//! colour, elliptical
-//! radial gradients circular (the gradient matrix is relative to a canvas the specification
-//! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
+//! live objects and symbols their art, other graphs their art, brushed strokes a group of their
+//! brush's art, other strokes a plain line can't draw their outlines, pattern fills their tiles
+//! clipped to the shape, freeform gradients their average color, elliptical radial gradients
+//! circular (the gradient matrix is relative to a canvas the specification doesn't size),
+//! transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
 //! layer they stay where they are). Type that text strings can't hold (characters outside
 //! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
@@ -337,8 +337,10 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     let drawn = doc.with_open_fills_hidden();
-    // The symbols, patterns and images that the art of placed documents uses.
-    let placed = drawn.with_placed_art();
+    // The symbols, patterns and images that the art of placed documents uses, and the files whose
+    // brushes draw its strokes.
+    let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+    let placed = scoped.with_placed_art();
     let doc = placed.as_ref();
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
@@ -362,6 +364,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
         .iter()
         .filter(|l| l.visible)
         .filter_map(|l| l.visual_bounds_with(&symbols))
+        .chain(stroke::without_lobe_fallback(|| vectorcraft_render::encode::output_bounds_as_held(doc)))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))

@@ -5,6 +5,8 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, O
 
 use super::*;
 
+mod placed_libraries;
+
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
     let mut bp = BezPath::new();
     bp.move_to((x0, y0));

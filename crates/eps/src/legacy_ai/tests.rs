@@ -8,6 +8,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObje
 
 use super::*;
 
+mod brushes;
+
 /// A node of `doc` filled `fill` (and stroked `stroke` 2 pt wide), path `path`.
 fn shape(doc: &mut Document, path: PathData, fill: Paint, stroke: Paint) -> Node {
     Node::path(doc.alloc_id(), path, Appearance::basic(fill, stroke, 2.0))
