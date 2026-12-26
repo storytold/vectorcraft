@@ -726,6 +726,12 @@ impl DocInputs {
         self.three_d.get_or_init(|| ThreeDDefinitions::of(doc))
     }
 
+    /// Whether the same symbols and patterns hold a 3D effect in `other`, found in `doc`, as in
+    /// `self`, whose [`Self::three_d`] is found already.
+    pub(crate) fn same_three_d(&self, other: &DocInputs, doc: &Document) -> bool {
+        std::ptr::eq(self, other) || self.three_d.get().is_some_and(|found| found == other.three_d(doc))
+    }
+
     /// Whether `self` and `other` were made from the same patterns and symbols: their names,
     /// tilings and art.
     pub(crate) fn same_art(&self, other: &DocInputs) -> bool {

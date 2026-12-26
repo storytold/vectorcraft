@@ -565,6 +565,67 @@ fn separations_preview_separates_3d_art_in_the_pattern_tiles_an_envelope_bends()
     }
 }
 
+/// The art of a stained symbol is separated again when a tile that an envelope in it bends gains a
+/// 3D effect.
+#[test]
+fn separations_preview_follows_a_3d_effect_added_to_a_tile_in_symbol_art() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{EnvelopeKind, Symbol};
+
+    let magenta = || process(0.0, 1.0, 0.0, 0.0);
+    let mut d = spot_page();
+    let tile = square(&mut d, magenta(), None);
+    let mut turned = tile.clone();
+    turned.appearance.effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
+    d.patterns.push(PatternDef::new("Tiles", vec![Arc::new(tile)]));
+    let mut content = square(&mut d, pattern_paint("Tiles"), None);
+    content.appearance = Appearance::basic(pattern_paint("Tiles"), magenta(), 8.0).into();
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(content)],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+        fidelity: 50.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let envelope = Node::new(d.alloc_id(), envelope);
+    let mut block = square(&mut d, magenta(), Some("threeD.rotate"));
+    block.transform(Affine::translate((-25.0, -30.0)), vectorcraft_doc::Scaling::default());
+    let art = Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(envelope)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+    n.appearance = Appearance::basic(magenta(), Paint::None, 0.0).into();
+    let before = page_with(d, n);
+    let mut after = before.clone();
+    after.patterns[0].art = vec![Arc::new(turned)];
+    let mut r = Renderer::new();
+    plate_with_renderer(&mut r, &before, "Magenta");
+    let reused = plate_with_renderer(&mut r, &after, "Magenta");
+    assert!(reused == plate(&after, "Magenta"), "the frame after the edit shows what a new renderer draws");
+}
+
+/// Overprinting gray with a blend mode of its own blends over the art below it on the other plates,
+/// also when a 3D object is in the same art.
+#[test]
+fn separations_preview_blends_an_overprinting_gray_beside_3d_art() {
+    let mut d = spot_page();
+    let block = square(&mut d, spot("Red Ink"), Some("threeD.extrude"));
+    let mut cyan = square(&mut d, process(1.0, 0.0, 0.0, 0.0), None);
+    let mut gray = square(&mut d, Paint::solid(Color::Gray { k: 0.5 }), None);
+    let fill = gray.appearance.fill_mut().unwrap();
+    (fill.overprint, fill.blend) = (true, vectorcraft_color::BlendMode::Screen);
+    for n in [&mut cyan, &mut gray] {
+        n.transform(Affine::translate((-25.0, -30.0)), vectorcraft_doc::Scaling::default());
+    }
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(cyan), Arc::new(gray)]);
+    let plain = plate(&page_with(d.clone(), group.clone()), "Cyan");
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0}), visible: true });
+    let through_art = plate(&page_with(d, group), "Cyan");
+    // In the two squares, which are from (5, 5) to (35, 35).
+    let at = 15 * 100 + 15;
+    assert_eq!((plain[at], through_art[at]), (255, 255), "gray has no cyan, so screening it clears the plate");
+}
+
 /// Stores a scatter brush of `art` named "Marks" in `d` and returns the line from (20, `y`) to
 /// (80, `y`) that is painted with it in `paint`.
 fn marked_line(d: &mut Document, art: Node, colorization: vectorcraft_brush::Colorization, y: f64, paint: Paint) -> Node {

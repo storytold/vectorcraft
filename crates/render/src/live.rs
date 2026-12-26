@@ -47,7 +47,9 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// Art in its own colors, that art on the visible plates, and what they depend on.
-type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>);
+/// The [`DocInputs`] are those whose symbols and patterns told which objects in the art are drawn
+/// through 3D art, when it shows any ([`HeldThreeD::reads_definitions`]).
+type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>, Option<Arc<DocInputs>>);
 
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
@@ -642,16 +644,31 @@ impl Renderer {
             .map(|art| {
                 let key = Arc::as_ptr(art) as usize;
                 if cache
-                    && let Some((source, made, by)) = self.live.separated.get(&key, self.stamp)
+                    && let Some((source, made, by, read)) = self.live.separated.get(&key, self.stamp)
                     && Arc::ptr_eq(source, art)
                     && **by == *separation
                 {
-                    return made.clone();
+                    let (made, read) = (made.clone(), read.clone());
+                    let Some(read) = read else { return made };
+                    let inputs = self.doc_inputs(f.doc);
+                    if read.same_three_d(&inputs, f.doc) {
+                        if !Arc::ptr_eq(&read, &inputs)
+                            && let Some((_, _, _, snapshot)) = self.live.separated.peek_mut(&key)
+                        {
+                            *snapshot = Some(inputs);
+                        }
+                        return made;
+                    }
                 }
                 let made = crate::proof::generated_three_d(doc, f.opts, art, false);
                 if cache {
                     let bytes = lru::node_bytes(&made);
-                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone()), bytes, self.stamp);
+                    let read = HeldThreeD::of(art).reads_definitions().then(|| {
+                        let inputs = self.doc_inputs(f.doc);
+                        inputs.three_d(f.doc);
+                        inputs
+                    });
+                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);
                 }
                 made
             })

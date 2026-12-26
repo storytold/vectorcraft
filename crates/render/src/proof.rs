@@ -488,12 +488,15 @@ pub(crate) fn take_kept_colors(node: &mut Node) {
 }
 
 /// Hide the black shading that 3D (Classic) effects overprint, which they multiply over a face and
-/// darken along its seams. The members of `node` that `later` accepts stay as they are, and so do
-/// strokes with a brush and fills and strokes with an effect that reads whole colors, whose art is
-/// separated once it is made.
+/// darken along its seams, and other overprinting black drawn with those blend modes: without the
+/// Black plate it leaves what is below it as it is. The members of `node` that `later` accepts stay
+/// as they are, and so do strokes with a brush and fills and strokes with an effect that reads whole
+/// colors, whose art is separated once it is made.
 fn hide_generated_black(node: &mut Node, later: &dyn Fn(&Node) -> bool) {
     let black = |overprint: bool, blend: BlendMode, paint: &Paint| {
-        overprint && blend != BlendMode::Normal && matches!(paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. })
+        overprint
+            && matches!(blend, BlendMode::Multiply | BlendMode::Darken)
+            && matches!(paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. })
     };
     for item in &mut node.appearance.items {
         if crate::fx::draws_from_whole_color(item.effects()) {

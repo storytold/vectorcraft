@@ -279,13 +279,19 @@ impl HeldThreeD {
         size_of::<Self>() + self.symbols.iter().chain(&self.patterns).map(|s| size_of::<String>() + s.len()).sum::<usize>()
     }
 
+    /// Whether the document's symbols and patterns tell if an object in the art is drawn through 3D
+    /// art.
+    pub(crate) fn reads_definitions(&self) -> bool {
+        !self.symbols.is_empty() || (self.bends_tiles && !self.patterns.is_empty())
+    }
+
     /// Whether the art holds a 3D effect, when that does not depend on the document's symbols and
     /// patterns; `None` when [`ThreeDDefinitions::held_by`] tells.
     pub(crate) fn alone(&self) -> Option<bool> {
         if self.effect {
             return Some(true);
         }
-        (self.symbols.is_empty() && !(self.bends_tiles && !self.patterns.is_empty())).then_some(false)
+        (!self.reads_definitions()).then_some(false)
     }
 }
 
