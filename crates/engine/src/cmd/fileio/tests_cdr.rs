@@ -944,6 +944,33 @@ fn tiles_past_a_limit_are_left_out_and_shifted_ones_open_plain() {
     }
 }
 
+/// A vector pattern fill, which the reader gives without a warning, is left out with the warning
+/// that names fills.
+#[test]
+fn vector_pattern_fills_are_named_in_the_warnings() {
+    use craft_cdr::{model::Object, synth_cmx as cmx};
+    let v = V(1300);
+    let mut instructions = vec![cmx::begin_page(Some((2_540_000, 2_540_000))), cmx::begin_layer("Art", None)];
+    instructions.push(cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000));
+    instructions.extend([cmx::end_layer(), cmx::end_page()]);
+    let mut parts = vec![cmx::cont(b'4', 1e-7), cmx::page(&instructions)];
+    parts.extend(cmx::tables());
+    let fill = v.vector_pattern(1, TILE, [-127_000, 127_000, 127_000, -127_000], false);
+    let paints =
+        vec![synth::mcfg(v, 612.0, 792.0), list(b"filt", vec![chunk(b"fild", fill)]), list(b"vect", vec![synth::vpat(9, &cmx::riff(&parts))])];
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![filled_square(1, None, vec![])])]);
+    let bytes = synth::riff(1300, &[chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()), list(b"doc ", paints), page]);
+    let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let [Object::Shape(s)] = read.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.pages) };
+    assert!(s.vector_tiles.is_some(), "{s:?}");
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    assert!(square.appearance.items.is_empty(), "{:?}", square.appearance);
+    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
+}
+
 /// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
 /// them, and the warnings say so. A line whose outline names none gives no warning.
 #[test]
