@@ -1048,10 +1048,11 @@ impl Reader<'_> {
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
 /// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
-/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
-/// layers' reader's. It reads no placed PDF in a symbol.
+/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
+/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
+/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
+/// in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();
@@ -1399,7 +1400,8 @@ impl<'a> Reader<'a> {
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
+                let parts_take_mask = self.parts_take_mask(&value);
+                if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
                     {
                         let mut extras = n.extras_mut();
                         match &mut extras.mask {
@@ -1408,7 +1410,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
-                } else if !on("Disabled") {
+                } else if !on("Disabled") && !parts_take_mask {
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
@@ -1654,7 +1656,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
     /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`. `None` when the palette is empty.
+    /// `patterns`, placed as the palette has it in data VectorCraft wrote
+    /// ([`swatch_xf`](super::ops::swatch_xf)). `None` when the palette is empty.
     fn palette_swatches(&mut self, patterns: &[PatternDef]) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
@@ -1674,13 +1677,17 @@ impl<'a> Reader<'a> {
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
-                Cell::Pattern(p) => {
+                Cell::Pattern(p, matrix) => {
                     let pattern = self.global_names.get(Global::Pattern, &p).to_string();
-                    patterns.iter().find(|d| d.name == pattern)?;
+                    let def = patterns.iter().find(|d| d.name == pattern)?;
                     if e.name == p {
                         e.name.clone_from(&pattern);
                     }
-                    (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
+                    // The matrix goes by the tile of the file's own definition: `patterns` can have
+                    // another pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(def.tile);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
+                    (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
             Some(Swatch { name: e.name, paint, global, spot })
@@ -1699,7 +1706,7 @@ impl<'a> Reader<'a> {
     /// file names it.
     fn paints_with(&self, name: &str) -> bool {
         use crate::import::ai::palette::Cell;
-        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p, _) if p == name);
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
             || self.style_patterns().any(|p| p == name)
