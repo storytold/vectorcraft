@@ -171,12 +171,14 @@
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
 //!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
+//!   a mix of two others ([`exact_rounding`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
-//!   workspace, and the parameters that the code of a command reads and its text does not list
-//!   ([`command_reads`]).
+//!   every command refuses, or to an effect that does not take it ([`command_params`]).
+//!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
+//!   of a command reads and its text does not list ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -271,6 +273,7 @@ use std::process::{Command, Stdio};
 
 mod bare_refusal;
 mod cache_key;
+pub mod catalog_rows;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -284,7 +287,9 @@ mod default_swatch;
 mod document_date;
 mod dropped_frame;
 mod dropped_parse;
+mod effect_params;
 mod empty_maximum;
+mod exact_rounding;
 mod export_date;
 mod fill_presence;
 mod fitted_bounds;
@@ -409,6 +414,7 @@ pub enum Rule {
     RenderOrigin,
     ValueSkip,
     FittedBounds,
+    ExactRounding,
     CacheKey,
     UnlistedParam,
     SessionFonts,
@@ -482,6 +488,7 @@ impl Rule {
         Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
+        Rule::ExactRounding,
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
@@ -555,6 +562,7 @@ impl Rule {
             Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
+            Rule::ExactRounding => "exact-rounding",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
@@ -662,6 +670,9 @@ impl Rule {
             }
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::ExactRounding => {
+                "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
             }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
@@ -806,16 +817,16 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, the parameters each command
-/// lists, by crate the limits of a thread with the functions that work on another one, and by crate
-/// the messages that a constant holds.
+/// titles of the collapsible sections with whether each starts open, the parameters that commands and
+/// effects take with the functions of other files that run a command, by crate the limits of a thread
+/// with the functions that work on another one, and by crate the messages that a constant holds.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
-    pub params: HashMap<String, BTreeSet<String>>,
+    pub params: command_params::Known,
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
 }
@@ -907,7 +918,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let params = command_params::listed(&sources);
+        let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages };
@@ -948,9 +959,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
-    let params = command_params::listed(&read_all(root, &commands)?);
+    let sources = read_all(root, &present)?;
+    // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
+    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages };
@@ -976,7 +988,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    let sources = read_all(root, &present)?;
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
@@ -2503,7 +2514,7 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         if ch == b'|'
             && depth == 0
             && angles.is_empty()
-            && matches!(norm_words(&m[start..j]).as_str(), "" | "move" | "async" | "async move")
+            && matches!(norm_words(without_leading_attributes(&m[start..j])).as_str(), "" | "move" | "async" | "async move")
             && let Some(end) = closure_params_end(m, j, to)
         {
             params_end = Some(end);
@@ -2529,6 +2540,18 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         out.push((start, to));
     }
     out
+}
+
+/// `text` (masked) after the `#[…]` attributes at its start.
+fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
+    while let Some(after) = text.trim_ascii_start().strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        if after.first() != Some(&b'[') {
+            break;
+        }
+        let Some(close) = matching(after, 0) else { break };
+        text = &after[close + 1..];
+    }
+    text
 }
 
 /// Whether a `<` after `before` opens generic arguments: a turbofish (`f::<A, B>`) or a qualified
@@ -3248,6 +3271,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
+    hits.extend(exact_rounding::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
@@ -3275,7 +3299,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unpainted_bounds::hits(&file));
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
-    hits.extend(counted_rows::hits(&file));
+    hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(copied_message::hits(&file, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
@@ -3453,7 +3477,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let should_panic = should_panic_attr(m, t.attr, t.fn_at);
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
     let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic };
-    let mut hits = all_unguarded(&v);
+    let mut hits = all_unguarded(&v, ctx);
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
@@ -3747,7 +3771,7 @@ const SIZE_CHECKS: &[&str] = &[".len()", ".is_empty()", ".count()", ".first()", 
 /// the count it is compared with ([`compared_count`]).
 type SizeCheck = (String, usize, usize, Option<(String, bool)>);
 
-fn all_unguarded(v: &View) -> Vec<Hit> {
+fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
     let mut body = v.body_without_messages();
     strip_all_predicates(&mut body);
     let locals = bindings(&body);
@@ -3815,7 +3839,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             other
         })
     });
-    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
+    let mut gates: Vec<String> = cfgs_at(&v.file.cfgs, v.t.open).into_iter().map(|(pred, ..)| norm(&mask(&pred))).collect();
+    gates.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().map(|pred| norm(&mask(pred))));
+    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, gates, cond: RefCell::default() };
     if checked {
         return vec![];
     }
@@ -4529,12 +4555,19 @@ fn callee_path(head: &[u8]) -> Option<CalleePath<'_>> {
 /// Whether the source of the `for … in <source>` head `head` yields at least one item, for an
 /// integer range with literal bounds (`0..3` and `0..=0` do, `0..0` and `5..=4` do not) or an array
 /// literal (`[a, b]` and `[x; 2]` do, `[]` and `[x; 0]` do not). `None` for any other source.
+/// Also `None` for an array whose elements can all be left out by a `cfg`.
 fn literal_source_yields(head: &[u8]) -> Option<bool> {
-    literal_source_count(head).map(|count| count > 0)
+    match literal_source_counts(head)? {
+        (1.., _) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
 }
 
-/// Exact literal iteration count, saturated at the addressable size.
-fn literal_source_count(head: &[u8]) -> Option<usize> {
+/// The fewest and the most iterations over a literal source, saturated at the addressable size. They differ
+/// for an array with elements that a `cfg` leaves out of some builds ([`list_lens`]).
+fn literal_source_counts(head: &[u8]) -> Option<(usize, usize)> {
+    let exact = |count: usize| (count, count);
     let &kw = words(head, b"in", 3, head.len()).first()?;
     // Keep keyword boundaries inside arrays, including `async move` closures.
     let mut source = norm_words(&head[kw + 2..]);
@@ -4551,17 +4584,17 @@ fn literal_source_count(head: &[u8]) -> Option<usize> {
     if source.starts_with('[') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
         let items = &source[1..source.len() - 1];
         return match top_level_at(items, ";").first() {
-            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
-            None => Some(split_args(items.as_bytes(), 0, items.len()).len()),
+            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| exact(usize::try_from(n.max(0)).unwrap_or(usize::MAX))),
+            None => Some(list_lens(items.as_bytes(), &[])),
         };
     }
     if let Some((low, high)) = source.split_once("..=") {
         return integer_literal(low)
             .zip(integer_literal(high))
-            .map(|(low, high)| usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX));
+            .map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX)));
     }
     let (low, high) = source.split_once("..")?;
-    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX))
+    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX)))
 }
 
 /// Where the name of a call whose `(` is at `open` ends: right before the `(`, or before the
@@ -7807,8 +7840,8 @@ fn range_len(e: &str, sizes: &Sizes) -> usize {
     usize::try_from(len).unwrap_or(0)
 }
 
-/// The number of items in an array literal's masked contents: the count of a repetition, or the
-/// elements of a list.
+/// The fewest items an array literal has, from its masked contents: the count of a repetition, or the
+/// elements of a list that every build has ([`list_lens`]).
 fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if let Some(count) = repeat_count(contents, sizes) {
         return count;
@@ -7816,7 +7849,51 @@ fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if has_top_level(contents, b';') {
         return 0;
     }
-    split_args(contents, 0, contents.len()).len()
+    list_lens(contents, &sizes.gates).0
+}
+
+/// The fewest elements a list has in a test build, and a number it never has more than, from its masked
+/// contents. An element under a `cfg` that needs more than `test` is not in every build, unless the predicate
+/// is one of `held`, the predicates of the test. Of an element under `cfg(unix)` and one under
+/// `cfg(not(unix))`, each build has one.
+fn list_lens(contents: &[u8], held: &[String]) -> (usize, usize) {
+    let elements = split_args(contents, 0, contents.len());
+    let gates: Vec<String> = elements.iter().filter_map(|&(from, to)| element_cfg(&contents[from..to])).filter(|gate| !held.contains(gate)).collect();
+    let count = |pred: &str| gates.iter().filter(|gate| *gate == pred).count();
+    let distinct: BTreeSet<&String> = gates.iter().collect();
+    // Masked text has no string contents, so `target_os = "…"` does not say which system it names. A pair
+    // starts at the predicate without `not`, so no element is in two pairs.
+    let first = |pred: &&String| !pred.contains('"') && !pred.starts_with("not(");
+    let paired: usize = distinct.into_iter().filter(first).map(|pred| count(pred).min(count(&format!("not({pred})")))).sum();
+    // Both elements of a pair are never there together.
+    (elements.len() - gates.len() + paired, elements.len() - paired)
+}
+
+/// The predicate of the `cfg` that can leave the list element `element` out of a test build, without
+/// whitespace, or an empty text for several of them or a `cfg` in a `cfg_attr`.
+fn element_cfg(element: &[u8]) -> Option<String> {
+    let mut rest = element.trim_ascii();
+    let mut found: Option<String> = None;
+    let in_test = |pred: &str| cfg_expr_value(pred, &|atom| (atom == "test").then_some(true));
+    while let Some(after) = rest.strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        let Some(close) = matching(after, 0) else { break };
+        let attribute = after[1..close].trim_ascii();
+        let name = attribute.iter().take_while(|&&c| is_ident(c)).count();
+        let pred = match &attribute[..name] {
+            b"cfg" => Some(norm(&attribute[name..]).strip_prefix('(').and_then(|pred| pred.strip_suffix(')')).unwrap_or_default().to_owned()),
+            b"cfg_attr" if !words(attribute, b"cfg", name, attribute.len()).is_empty() => {
+                let args = attribute[name..].trim_ascii().strip_prefix(b"(").and_then(|args| args.strip_suffix(b")")).unwrap_or_default();
+                let inactive = split_args(args, 0, args.len()).first().is_some_and(|&(from, to)| in_test(&norm(&args[from..to])) == Some(false));
+                (!inactive).then(String::new)
+            }
+            _ => None,
+        };
+        if let Some(pred) = pred.filter(|pred| in_test(pred) != Some(true)) {
+            found = Some(if found.is_some() { String::new() } else { pred });
+        }
+        rest = after[close + 1..].trim_ascii_start();
+    }
+    found
 }
 
 /// The count of a repetition `[x; N]` (a literal or a `const` of the file), from its masked
@@ -8119,6 +8196,9 @@ struct Sizes<'a> {
     /// The file's source, and the offset in it of the test body that offsets are relative to.
     src: &'a [u8],
     open: usize,
+    /// The masked `cfg` predicates of the test.
+    /// Masking string values can make an element gated for another OS count as present and suppress the lint.
+    gates: Vec<String>,
     /// The condition being checked: where its masked, whitespace-free text starts in memory, that
     /// text, and its string literals' contents in order.
     cond: RefCell<(usize, String, Vec<Vec<u8>>)>,
@@ -13035,7 +13115,7 @@ fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, 
                     _ => block_after(b, kw + word.len()),
                 };
                 body.and_then(|(open, close)| {
-                    let count = if word == b"for" { literal_source_count(&b[kw..open]) } else { None };
+                    let count = if word == b"for" { literal_source_counts(&b[kw..open]).map(|(_, most)| most) } else { None };
                     (open < branch
                         && branch < close
                         && open < to
@@ -17115,6 +17195,40 @@ mod tests {
             let src = format!("#[test]\nfn t() {{\n    let names: [&str; _] = {value};\n    assert!(names.iter().all(|n| valid(n)));\n}}\n");
             let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
             assert_eq!(hits(&src), want, "{value}");
+        }
+        // Elements that a `cfg` leaves out are not in every build.
+        for (value, found) in [
+            ("[#[cfg(windows)] \"a\"]", true),
+            ("[# [cfg(windows)] #[rustfmt::skip] \"a\", #[cfg(target_os = \"macos\")] \"b\"]", true),
+            ("[#[rustfmt::skip] #[cfg(windows)] \"a\"]", true),
+            ("[#[cfg_attr(not(test), cfg(unix))] \"a\"]", false),
+            ("[#[cfg_attr(test, cfg(unix))] \"a\"]", true),
+            ("[#[cfg_attr(unix, cfg(feature = \"x\"))] \"a\"]", true),
+            ("[#[cfg(target_os = \"linux\")] \"a\", #[cfg(not(target_os = \"macos\"))] \"b\"]", true),
+            ("[#[cfg(unix)] #[cfg(windows)] \"a\", #[cfg(not(unix))] \"b\"]", true),
+            ("[#[cfg(windows)] \"a\", \"b\"]", false),
+            ("[#[cfg(not(test))] \"a\"]", true),
+            ("[#[cfg(all(test, unix))] \"a\"]", true),
+            ("[#[cfg(test)] \"a\"]", false),
+            ("[#[cfg(any(test, unix))] \"a\"]", false),
+            ("[#[rustfmt::skip] \"a\"]", false),
+            ("[#[cfg_attr(unix, rustfmt::skip)] \"a\"]", false),
+            ("[#[cfg(unix)] \"a\", #[cfg(not(unix))] \"b\"]", false),
+        ] {
+            let table = format!("const NAMES: &[&str] = &{value};\n{test}");
+            let local = format!("#[test]\nfn t() {{\n    let NAMES: [&str; _] = {value};\n    assert!(NAMES.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!((hits(&table).as_slice(), hits(&local).as_slice()), (want, want), "{value}");
+        }
+        for (element, gate, count) in [("unix", "unix", 0), ("unix", "windows", 1), ("target_os = \"linux\"", "target_os = \"linux\"", 0)] {
+            let src = format!("const NAMES: &[&str] = &[#[cfg({element})] \"a\"];\n#[cfg({gate})]\n{test}");
+            assert_eq!(hits(&src).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a test for {gate} only");
+        }
+        let path = "crates/x/src/tests.rs";
+        let src = format!("const NAMES: &[&str] = &[#[cfg(unix)] \"a\"];\n{test}");
+        for (gate, count) in [("unix", 0), ("windows", 1)] {
+            let ctx = Ctx { module_cfgs: [(path.to_owned(), vec![gate.to_owned()])].into_iter().collect(), ..Ctx::default() };
+            assert_eq!(hits_in(path, &src, &ctx).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a module for {gate} only");
         }
         let shadowed = "const NAMES: [&str; 2] = [\"a\", \"b\"];\n#[test]\nfn t() {\n    let NAMES = items();\n    assert!(NAMES.iter().all(|n| valid(n)));\n}\n";
         assert_eq!(hits(shadowed), [(5, "all-unguarded")], "a local of the same name");
@@ -25746,6 +25860,26 @@ set_modified(r#"a"b"#, later);"##;
             [],
             "a stored closure with a trailing comma never runs"
         );
+    }
+
+    #[test]
+    fn a_loop_over_elements_under_a_cfg_may_not_run() {
+        let counts = |source: &str| {
+            let head = format!("for x in {source} ");
+            (literal_source_yields(head.as_bytes()), literal_source_counts(head.as_bytes()))
+        };
+        assert_eq!(counts("[a, b]"), (Some(true), Some((2, 2))));
+        assert_eq!(counts("[]"), (Some(false), Some((0, 0))));
+        assert_eq!(counts("[a; 3]"), (Some(true), Some((3, 3))));
+        assert_eq!(counts("[#[cfg(unix)] a]"), (None, Some((0, 1))));
+        assert_eq!(counts("[#[cfg(unix)] |a: u8, b: u8| a == b]"), (None, Some((0, 1))));
+        assert_eq!(counts("[# [cfg(unix)] #[rustfmt::skip] move |a: u8, b: u8| a == b, other]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] 1 | 2, 3 | 4]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] a, b]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("&[#[cfg(unix)] a, #[cfg(not(unix))] b]"), (Some(true), Some((1, 1))));
+        assert_eq!(counts("[#[cfg(test)] a, b]"), (Some(true), Some((2, 2))));
+        let twice = "[#[cfg(unix)] a, #[cfg(not(unix))] b, #[cfg(not(not(unix)))] c, #[cfg(not(windows))] d]";
+        assert_eq!(counts(twice), (Some(true), Some((1, 3))), "one element is in one pair");
     }
 
     #[test]

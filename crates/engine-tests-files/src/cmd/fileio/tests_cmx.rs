@@ -75,9 +75,12 @@ fn what_is_left_out_is_named_in_the_warnings() {
         instr(66, &fields(&[field(1, &[0; 8])])),
         square(&attrs_fill_type(2), 0, 0, 1000),
         square(&attrs(Some(1), Some(1), true), 0, 0, 1000),
+        // Only a line with open ends shows the arrowhead its outline names.
+        curve(&attrs(None, Some(1), false), &[(0, 0), (1000, 0)], &[0x04, 0x44]),
     ]));
     children.extend(tables().into_iter().filter(|t| !t.starts_with(b"rota")));
     children.push(arrowheads(&[(1, 0)]));
+    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
     let mut s = Session::new();
     let w = warnings(&open_bytes(&mut s, "drawing.cmx", &riff(&children), None).unwrap());
     assert_eq!(
@@ -85,8 +88,8 @@ fn what_is_left_out_is_named_in_the_warnings() {
         [
             "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out",
             "CMX fills other than uniform colors were left out",
-            "CMX outline arrowheads were left out",
             "CMX lenses were not applied",
+            "CMX outline arrowheads were left out",
         ]
     );
 }
