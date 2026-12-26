@@ -31,6 +31,7 @@ use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_color::{Color, Paint};
 
+use super::MAX_PATTERNS;
 use super::lex::{Lexer, Tok};
 use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
 
@@ -584,6 +585,8 @@ pub(super) struct ShownNames {
     taken: HashSet<String>,
     /// The names given for names that were shortened.
     shortened: HashSet<String>,
+    /// Names of unread patterns, up to the pattern limit.
+    unread: HashSet<String>,
     /// Shortened references resolved to patterns from the page, by file and display name.
     others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
@@ -613,6 +616,18 @@ impl ShownNames {
     /// The document names assigned to patterns defined in the file.
     pub fn pattern_names(&self) -> impl Iterator<Item = &str> {
         self.patterns.values().map(String::as_str)
+    }
+
+    /// Record an unread pattern while there is room.
+    pub fn pattern_unread(&mut self, name: String) {
+        if self.unread.len() < MAX_PATTERNS {
+            self.unread.insert(name);
+        }
+    }
+
+    /// Block page fallback for unread patterns, or for any name once the set is full.
+    pub fn pattern_is_unread(&self, name: &str) -> bool {
+        self.unread.len() >= MAX_PATTERNS || self.unread.contains(name)
     }
 
     /// Record a pattern reference resolved to `shown` in the page's patterns.
@@ -1022,6 +1037,22 @@ mod tests {
         assert_eq!(shown.get(Global::Gradient, "Sky\n2"), "Sky 4");
         assert_eq!(shown.get(Global::Pattern, "Sky\n1"), "Sky 5");
         assert_eq!(shown.get(Global::Pattern, "Sky\n2"), "Sky\n2", "not a pattern's name");
+    }
+
+    #[test]
+    fn unread_pattern_names_block_page_fallback_at_the_limit() {
+        let mut shown = ShownNames::default();
+        for i in 0..MAX_PATTERNS - 1 {
+            shown.pattern_unread(i.to_string());
+        }
+        assert!(shown.pattern_is_unread("0"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
+        shown.pattern_unread("Last unread pattern".into());
+        shown.pattern_unread("Another unread pattern".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Another unread pattern"));
+        assert!(shown.pattern_is_unread("Page pattern"));
     }
 
     /// Long names that start alike take their numbers from one count, so each finds a free one at the

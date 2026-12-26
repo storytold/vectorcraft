@@ -1382,8 +1382,10 @@ fn a_missing_patterns_swatch_takes_no_pattern_numbered_beside_the_pages() {
     for (defs, page, want) in [
         (DOTS.to_string(), page(&["Dots"]), &[("Kept", "Dots 2")][..]),
         (DOTS.to_string(), page(&["Dots", "Dots 2"]), &[("Kept", "Dots 3"), ("Other", "Dots 2")][..]),
-        // The file's own pattern was defined again and not read: the page's of its name is another one.
+        // The file's own pattern wasn't read, or not when defined again: the page's of its name is another.
+        (unread.clone(), page(&["Dots", "Dots 2"]), &[("Other", "Dots 2")][..]),
         (format!("{DOTS}{unread}"), page(&["Dots", "Dots 2"]), &[("Other", "Dots 2")][..]),
+        (format!("{unread}{DOTS}"), page(&["Dots"]), &[("Kept", "Dots 2")][..]),
     ] {
         let data = stream(&format!("{defs}{palette}"));
         let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut obj::Names::default()).expect("the palette");
@@ -1393,6 +1395,22 @@ fn a_missing_patterns_swatch_takes_no_pattern_numbered_beside_the_pages() {
             .filter_map(|s| if let Paint::Pattern { pattern, .. } = &s.paint { Some((s.name.as_str(), pattern.as_str())) } else { None })
             .collect();
         assert_eq!(swatches, want);
+    }
+}
+
+/// A palette swatch of a pattern whose definition wasn't read takes no other pattern whose name is the
+/// text its long name is shortened to, neither the file's nor the page's.
+#[test]
+fn an_unread_patterns_swatch_takes_no_pattern_of_its_shortened_name() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let def = |name: &str| DOTS.replace("(Dots)", &format!("({name})"));
+    let unread = def(&long).replace("%_U\n", "");
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n0 g\n(Ink)\nPc\n({long}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Tile)\nPc\nPB\n%AI5_EndPalette\n");
+    for (defs, page) in [(def(&short) + &unread, vec![]), (unread.clone(), vec![PatternDef::new(&short, vec![])])] {
+        let data = stream(&format!("{defs}{palette}"));
+        let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut obj::Names::default()).expect("the palette");
+        assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["[None]", "Ink"]);
     }
 }
 

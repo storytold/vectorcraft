@@ -752,7 +752,10 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     let (mut used, mut paints) = pattern_names_read(&added, &renamed);
     used.extend(groups.iter().map(|g| g.name.as_str()));
     for swatch in swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)) {
-        used.push(&swatch.name);
+        // A gradient or pattern swatch's name is among the keys or the links.
+        if !matches!(swatch.paint, Paint::Gradient(_) | Paint::Pattern { .. }) {
+            used.push(&swatch.name);
+        }
         paints.extend(paint_links(&swatch.paint));
     }
     let keys: Vec<&str> = palette_names.keys.iter().map(String::as_str).collect();
@@ -1729,7 +1732,7 @@ impl<'a> Reader<'a> {
                     let pattern = defined.map_or_else(|| obj::paint_text(&p), str::to_string);
                     // A page pattern stands in only for one the editing data doesn't define.
                     let known = if defined.is_some() { &own } else { &page };
-                    if !known.contains(pattern.as_str()) {
+                    if (defined.is_none() && self.global_names.pattern_is_unread(&p)) || !known.contains(pattern.as_str()) {
                         return None;
                     }
                     if defined.is_none() && pattern != p {
