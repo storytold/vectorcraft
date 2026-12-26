@@ -693,8 +693,28 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut
 /// no bracket (`Story::node`: within 0.02 of a segment), at its place in the four decimals written?
 fn end_read_as_none(t: &TextObject) -> bool {
     let (Some((_, end)), Some(segs)) = (t.kind.path_span(), shape(t).as_ref().and_then(segments)) else { return false };
-    let held = |place: f64| (place * 1e4).round() / 1e4;
-    !closed(&segs) && end < 1.0 - 1e-9 && held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
+    !closed(&segs) && end < 1.0 - 1e-9 && place_held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
+}
+
+/// The place `v` on a path, a segment's index plus the place in it, as the text document holds it: to
+/// four decimals.
+fn place_held(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+/// The places on `segments`, the path of type on a path of kind `kind`, where its start and end
+/// brackets are. Round a closed path the end is the start plus the run, past the last segment when
+/// the run passes the path's start.
+fn brackets(kind: &TextKind, segments: &[[f64; 8]]) -> [f64; 2] {
+    let (start, end) = kind.path_span().unwrap_or((0.0, 1.0));
+    let s = place_on(segments, start);
+    let e = if closed(segments) {
+        let run = (end - start).clamp(0.0, 1.0);
+        if run >= 1.0 - 1e-9 { s + segments.len() as f64 } else { place_on(segments, end.rem_euclid(1.0)) }
+    } else {
+        place_on(segments, end)
+    };
+    [s, e]
 }
 
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
@@ -1579,11 +1599,21 @@ impl TextDoc {
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
-    /// Type `t` as the reader spaces it on its path: by the whole number the text document holds for
-    /// its spacing ([`spacing_number`]). Other type, and type whose spacing isn't held, as it is.
+    /// Type `t` as the reader places and spaces it on its path: between its brackets at the places
+    /// written ([`place_held`]), and by the whole number the text document holds for its spacing
+    /// ([`spacing_number`]). Other type, and brackets or spacing that aren't held, as they are.
     pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject) -> TextObject {
         let mut read = t.clone();
-        if matches!(t.kind, TextKind::OnPath { .. }) {
+        let segs = shape(t).as_ref().and_then(segments);
+        if let TextKind::OnPath { start, end, .. } = &mut read.kind {
+            if let Some(segs) = segs {
+                let [from, to] = brackets(&t.kind, &segs).map(place_held);
+                let at = |place| crate::import::length_fraction(&segs, place, (0.0, 0.0), Affine::IDENTITY);
+                *start = at(from);
+                // A full turn ends where it starts.
+                let full = to >= from + segs.len() as f64;
+                *end = end.map(|_| if full && closed(&segs) { *start } else { at(to) });
+            }
             let scale = story_scale(t);
             if let Some((number, share)) = spacing_held(t, scale, self.canvas_scale) {
                 read.path_spacing = number as f64 * share * scale;
@@ -2035,18 +2065,7 @@ impl TextDoc {
                 f.push((1, dict(vec![(0, reals(&segs(&path)))])));
                 data.push((0, V::Int(2)));
                 data.extend(vertical);
-                let (start, end) = t.kind.path_span().unwrap_or((0.0, 1.0));
-                let n = doc_segs.len() as f64;
-                let s = place_on(&doc_segs, start);
-                // Round a closed path the end is the start plus the run, past the last segment when
-                // the run passes the path's start.
-                let e = if closed(&doc_segs) {
-                    let run = (end - start).clamp(0.0, 1.0);
-                    if run >= 1.0 - 1e-9 { s + n } else { place_on(&doc_segs, end.rem_euclid(1.0)) }
-                } else {
-                    place_on(&doc_segs, end)
-                };
-                data.push((6, reals(&[s, e])));
+                data.push((6, reals(&brackets(&t.kind, &doc_segs))));
                 data.extend(path_options(t, scale, self.canvas_scale).map(|o| (11, o)));
             }
         }
@@ -2540,6 +2559,20 @@ mod tests {
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
         assert!(doc.patterns_held(&[&t]));
+    }
+
+    /// [`TextDoc::spaced_as_read`] puts type on a path between its brackets at the places written: here
+    /// a fraction of the path is its place on the one even segment, held to four decimals.
+    #[test]
+    fn type_on_a_path_is_compared_between_the_brackets_written() {
+        let line = kurbo::PathEl::CurveTo((60.0, 50.0).into(), (100.0, 50.0).into(), (140.0, 50.0).into());
+        let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), line]));
+        let mut t = TextObject::point(Point::ZERO, "Level", CharStyle::default());
+        t.kind = TextKind::OnPath { path, start: 0.100_04, end: Some(0.500_06) };
+        t.xf = Affine::IDENTITY;
+        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+        let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
+        assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
     }
 
     /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
