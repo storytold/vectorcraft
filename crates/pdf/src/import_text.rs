@@ -368,9 +368,8 @@ pub(crate) struct TextLine {
     /// Whether there were any, also over a glyph that shows nothing.
     strokes_noted: bool,
     /// What the last of them paint where replacement text that its glyphs don't draw is laid out
-    /// ([`laid_strokes`](Self::laid_strokes)), and how many glyphs and characters the line had then:
-    /// those after such text may space it otherwise. `None`: not told since the last stroke was noted.
-    laid_over: Option<(usize, Vec<GlyphInk>)>,
+    /// ([`laid_strokes`](Self::laid_strokes)). `None`: not told since the last stroke.
+    laid_over: Option<LaidOver>,
     /// The strokes over some characters of another line: how many characters that line has before
     /// the first of them, without the spaces read from its gaps ([`LineStrokes::finish`]). `None` for
     /// a line with all the text of its own.
@@ -473,6 +472,17 @@ impl ReplacedRun {
     fn draws(&self) -> bool {
         self.alike && self.drawn >= self.letters
     }
+}
+
+/// What the strokes over a line's replacement text paint ([`TextLine::laid_strokes`]), and the line they
+/// were told for.
+#[derive(Clone, Debug)]
+struct LaidOver {
+    /// How many glyphs and characters the line had: those after replacement text may space it otherwise.
+    added: usize,
+    /// How many replacements it had, and whether the glyphs of the last one draw its text.
+    replaced: (usize, bool),
+    strokes: Vec<GlyphInk>,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -638,9 +648,19 @@ fn may_stroke(
 /// not exactly.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LostFills {
-    /// Each glyph's font, placement, which glyph it is if it is one of an ActualText span, its text
-    /// and whether its line is opaque.
-    fills: Vec<(u128, Placement, Option<SpanGlyphId>, Option<String>, bool)>,
+    fills: Vec<LostFill>,
+}
+
+/// A glyph of [`LostFills`].
+#[derive(Clone, Debug)]
+struct LostFill {
+    font: u128,
+    at: Placement,
+    /// Which glyph it is, if it is one of an ActualText span.
+    actual: Option<SpanGlyphId>,
+    text: Option<String>,
+    /// Its line is opaque.
+    opaque: bool,
 }
 
 impl LostFills {
@@ -655,14 +675,14 @@ impl LostFills {
             if self.fills.len() >= Self::MAX_LOST_FILLS {
                 return;
             }
-            self.fills.push((g.font, g.at, g.span_glyph(), line.glyph_text(g).map(str::to_string), opaque));
+            self.fills.push(LostFill { font: g.font, at: g.at, actual: g.span_glyph(), text: line.glyph_text(g).map(str::to_string), opaque });
         }
     }
 
     /// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
     /// one of the glyphs kept ([`TextLine::fills_at`]).
     pub fn may_stroke(&self, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
-        self.fills.iter().any(|(f, a, act, t, opaque)| may_stroke((*f, *a, *act, t.as_deref()), *opaque, font, at, opacity, text, actual))
+        self.fills.iter().any(|g| may_stroke((g.font, g.at, g.actual, g.text.as_deref()), g.opaque, font, at, opacity, text, actual))
     }
 }
 
@@ -1749,8 +1769,8 @@ impl TextLine {
     /// last glyphs, as in [`note_stroke`](Self::note_stroke), with a box round the others, or one that
     /// may paint anywhere where the layout isn't known. None on a line that comes in as outlines, whose
     /// strokes are over the file's glyphs. The work comes off `pairs_left` too ([`GlyphInk::meets`]):
-    /// without enough left, those told `before` the line grew stay, if they were.
-    fn laid_strokes(&self, before: Option<Vec<GlyphInk>>, pairs_left: &mut usize) -> Vec<GlyphInk> {
+    /// without enough left, they may paint anywhere.
+    fn laid_strokes(&self, pairs_left: &mut usize) -> Vec<GlyphInk> {
         /// What laying out a character and outlining its stroke counts as, in pairs of lines.
         const PAIRS_FOR_CHARACTER: usize = 1024;
         let undrawn = self.undrawn || self.replaced.last().is_some_and(|run| !run.draws());
@@ -1759,7 +1779,7 @@ impl TextLine {
         }
         let anywhere = || vec![GlyphInk::new(EVERYWHERE, None)];
         let Some(left) = pairs_left.checked_sub(self.runs.len().saturating_add(self.authored.len())) else {
-            return before.unwrap_or_else(anywhere);
+            return anywhere();
         };
         *pairs_left = left;
         // One still to be restyled ([`pending`](Self::pending)) is at the line's opacity.
@@ -1776,7 +1796,7 @@ impl TextLine {
             return vec![];
         }
         let Some(left) = pairs_left.checked_sub(self.authored.len().saturating_mul(PAIRS_FOR_CHARACTER)) else {
-            return before.unwrap_or_else(anywhere);
+            return anywhere();
         };
         *pairs_left = left;
         let mut inks = vec![];
@@ -1960,11 +1980,14 @@ impl TextLine {
     /// [laid out](Self::laid_strokes). `pairs_left`: see [`GlyphInk::meets`].
     pub fn covers(&mut self, reach: Rect, ink: impl FnOnce() -> GlyphInk, pairs_left: &mut usize) -> bool {
         let added = self.pens.len().saturating_add(self.authored.len());
-        if self.laid_over.as_ref().is_none_or(|(at, _)| *at != added) {
-            let before = self.laid_over.take().map(|(_, laid)| laid);
-            self.laid_over = Some((added, self.laid_strokes(before, pairs_left)));
+        if self.laid_over.as_ref().is_none_or(|laid| laid.added != added) {
+            let replaced = (self.replaced.len(), self.replaced.last().is_some_and(ReplacedRun::draws));
+            // Without a stroke over replacement text, glyphs with text of their own put none there.
+            let none = self.laid_over.as_ref().is_some_and(|laid| laid.strokes.is_empty() && laid.replaced == replaced);
+            let strokes = if none { vec![] } else { self.laid_strokes(pairs_left) };
+            self.laid_over = Some(LaidOver { added, replaced, strokes });
         }
-        let strokes = self.strokes_over.iter().chain(self.laid_over.iter().flat_map(|(_, laid)| laid));
+        let strokes = self.strokes_over.iter().chain(self.laid_over.iter().flat_map(|laid| &laid.strokes));
         let mut near = strokes.filter(|stroke| stroke.near(reach)).peekable();
         if near.peek().is_none() {
             return false;
@@ -2056,6 +2079,7 @@ impl TextLine {
             let own = (!same_opacity(opacity, self.opacity)).then_some(opacity);
             if let Some((look, ..)) = self.runs.get_mut(g.run).filter(|_| owner) {
                 (look.stroke, look.overprint_stroke) = (Some(TypeStroke { opacity: own, ..stroke }), overprint);
+                self.laid_over = None;
             }
             self.stroked = index.saturating_add(1);
             return true;
@@ -3813,5 +3837,43 @@ mod tests {
         assert_eq!((placed, over.actual_starts.as_slice()), (vec![Some(0), Some(2), Some(3)], &[(0, 1)][..]));
         assert_eq!(over.ink.iter().map(|ink| ink.x0).collect::<Vec<_>>(), [30.0, 46.0, 70.0]);
         assert!(line.runs.iter().all(|(look, ..)| look.stroke.is_none()) && !line.runs.is_empty(), "the stroke is off the line");
+    }
+
+    /// The stroke over a `W` in place of the `i` a span draws moves as later type spaces the line
+    /// again. Without work left to lay the line out, for its runs or for its characters, it may be over
+    /// any glyph, one away from where it was before that type included.
+    #[test]
+    fn a_stroke_over_type_spaced_again_may_be_anywhere_once_the_work_runs_out() {
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let far = Rect::new(500.0, 80.0, 510.0, 100.0);
+        let (look, stroke) = filled_and_stroke();
+        let mut line = TextLine::new(at(0.0), 1.0);
+        assert!(line.push_content(&look, at(0.0), 1.0, 5.0, TextContent::Actual("W")));
+        line.note_span_glyph("W", "i");
+        assert!(line.stroke_actual(1, at(0.0), 0.5, stroke, false));
+        line.note_stroke(0.5, || None);
+        let covers = |line: &mut TextLine, mut left: usize| line.covers(far, || GlyphInk::new(far, None), &mut left);
+        assert!(!covers(&mut line, usize::MAX), "the stroke is over the W");
+        assert!(line.push(&look, at(7.0), 1.0, 5.0, "l"));
+        for (left, over) in [(usize::MAX, false), (line.runs.len() + line.authored.len(), true), (0, true)] {
+            assert_eq!(covers(&mut line.clone(), left), over, "{left} left");
+        }
+
+        // The stroke is over an `i` that the file's glyph draws, and the `W` after it has none: no later
+        // glyph puts one over the `W`. A replacement with a glyph of its own might.
+        let (look, stroke) = filled_and_stroke();
+        let mut line = TextLine::new(at(0.0), 1.0);
+        for (x, text, draws) in [(0.0, "i", "i"), (7.0, "W", "l")] {
+            assert!(line.push_content(&look, at(x), 1.0, 5.0, TextContent::Actual(text)));
+            line.note_span_glyph(text, draws);
+        }
+        assert!(line.stroke_actual(1, at(0.0), 0.5, stroke, false));
+        line.note_stroke(0.5, || None);
+        assert!(!covers(&mut line, usize::MAX), "no stroke is over the W");
+        assert!(line.push(&look, at(14.0), 1.0, 5.0, "l"));
+        assert!(!covers(&mut line, 0), "none is after the next glyph either");
+        assert!(line.push_content(&look, at(21.0), 1.0, 5.0, TextContent::Actual("W")));
+        line.note_span_glyph("W", "l");
+        assert!(covers(&mut line, 0), "not told for another replacement");
     }
 }
