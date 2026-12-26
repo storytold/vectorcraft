@@ -483,6 +483,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_halftone_style(id, effect, params)?;
     check_effect_halftone_screening(id, effect, params)?;
     check_effect_halftone_inks(id, effect, params)?;
+    check_effect_vector_bevel(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -496,6 +497,33 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
         return Ok(());
     }
     Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
+}
+
+/// The `profile`, `direction` and `join` in `params` of Vector Bevel (`effect`), as command `id`
+/// was given them: a parameter error unless each present value names a known choice, in any letter
+/// case. `effect.apply` and `effect.setParams` run this themselves before they edit, as they run
+/// [`check_effect_halftone_style`].
+pub(crate) fn check_effect_vector_bevel(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects::vector_bevel::{VECTOR_BEVEL, direction_id, join_id, profile_id, profile_ids};
+    if effect != VECTOR_BEVEL {
+        return Ok(());
+    }
+    if let Some(v) = params.get("profile")
+        && v.as_str().and_then(profile_id).is_none()
+    {
+        return Err(bad(id, format!("`profile` must be one of {}", profile_ids(", "))));
+    }
+    if let Some(v) = params.get("direction")
+        && v.as_str().and_then(direction_id).is_none()
+    {
+        return Err(bad(id, "`direction` must be `inside` or `outside`"));
+    }
+    if let Some(v) = params.get("join")
+        && v.as_str().and_then(join_id).is_none()
+    {
+        return Err(bad(id, "`join` must be `miter`, `round` or `bevel`"));
+    }
+    Ok(())
 }
 
 /// The `screening`, `minDot`, `spread` and `seed` in `params` of Vector Halftone (`effect`), as

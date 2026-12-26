@@ -598,6 +598,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     super::params::check_effect_halftone_style(C, id, &params)?;
     super::params::check_effect_halftone_screening(C, id, &params)?;
     super::params::check_effect_halftone_inks(C, id, &params)?;
+    super::params::check_effect_vector_bevel(C, id, &params)?;
     super::params::check_effect_pathfinder(C, id, &params)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
@@ -1010,6 +1011,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         super::params::check_effect_halftone_style(C, effect, &params)?;
         super::params::check_effect_halftone_screening(C, effect, &params)?;
         super::params::check_effect_halftone_inks(C, effect, &params)?;
+        super::params::check_effect_vector_bevel(C, effect, &params)?;
         super::params::check_effect_pathfinder(C, effect, &params)?;
     }
     if edited.iter().any(|e| texture_load_effect(e)) {

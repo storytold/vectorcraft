@@ -146,6 +146,7 @@ pub(super) mod typeclip;
 mod typepath;
 mod undo_during_drag;
 mod variables;
+mod vector_bevel;
 mod xform;
 
 include!("tests/support/shared/tests.rs");

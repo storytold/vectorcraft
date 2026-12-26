@@ -950,8 +950,8 @@ enum MemberUse {
     /// Its box too, which a geometry effect and Crop Marks place their result by. The box of a symbol
     /// instance is there its placed 20 × 20 square ([`Node::geometric_bounds`]), whatever its art.
     Boxes,
-    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D or Vector
-    /// Halftone effect are made from.
+    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D, Vector
+    /// Halftone or Vector Bevel effect are made from.
     SymbolArt,
 }
 
@@ -963,7 +963,12 @@ impl MemberUse {
     fn inside(self, doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Self {
         use vectorcraft_render::effects;
         let combined = n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id));
-        let own = if combined || effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n) {
+        let own = if combined
+            || effects::has_revolve(n)
+            || effects::has_solid(n)
+            || effects::addons::halftone::has_halftone(n)
+            || effects::has_vector_bevel(n)
+        {
             Self::SymbolArt
         } else if effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n) {
             Self::Boxes
