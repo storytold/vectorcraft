@@ -1471,8 +1471,8 @@ impl SaveJob {
             } else {
                 write_one()?;
             }
+            self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(p));
         }
-        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = writes.into_iter().map(|(_, (path, _))| WrittenFile::new(path)).collect();
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
         let (main, linked) = files.split_at(enc.files.len().min(files.len()));
