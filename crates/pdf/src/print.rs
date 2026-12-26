@@ -34,7 +34,7 @@ mod settings;
 mod tiling;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect, Vec2};
@@ -42,7 +42,7 @@ use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
 use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
-use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
 pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks};
@@ -287,6 +287,11 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
+    // Stored also when only its symbols and patterns changed, so that it draws with them.
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |_, art| {
+        op.apply_deep(art, &spots);
+    });
     losses
 }
 
@@ -307,8 +312,18 @@ fn overprint_black_spots(doc: &Document) -> Vec<String> {
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
 /// Returns whether a limit prevented placement and whether placement lost a Repeater's distortion.
+/// Art from placed files the layers show, including through brushes, counts as more layers.
 fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> SeparationLosses {
-    place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize)
+    let placed = plates::used_placed_art_with_brushes(doc);
+    let layers = doc.layers.len();
+    doc.layers.extend(placed.iter().map(|(_, art)| art.clone()));
+    let losses = place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize);
+    for ((key, before), art) in placed.into_iter().zip(doc.layers.split_off(layers)) {
+        if !Arc::ptr_eq(&before, &art) {
+            doc.set_placed_art(&key, art);
+        }
+    }
+    losses
 }
 
 fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> SeparationLosses {
@@ -759,22 +774,32 @@ impl Placing {
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
 /// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
-/// character flags for text rendering. Separations always honour them.
+/// character flags for text rendering, and opacity masks draw without overprints, so theirs keep
+/// their blending modes. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
     if set.output.mode.separates() || how == PrintOverprints::Preserve {
         return;
     }
+    let source = (how == PrintOverprints::Simulate).then(|| doc.clone());
     let discard_white = DiscardWhite::of(doc);
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     let nodes = doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
-    for n in nodes {
+    let apply = |n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>| {
         if how == PrintOverprints::Simulate {
-            darken_overprints(n, &discard_white, &doc.images);
+            darken_overprints(n, &discard_white, images);
             clear_appearance_overprints(n);
         } else {
             clear_overprints(n);
         }
+    };
+    for n in nodes {
+        apply(n, &doc.images);
+    }
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |doc, n| apply(n, &doc.images));
+    if let Some(source) = source {
+        plates::keep_mask_definitions(&source, doc);
     }
 }
 

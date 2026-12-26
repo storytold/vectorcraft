@@ -39,8 +39,9 @@ pub fn owns_members_appearance(n: &Node) -> bool {
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
-    /// (symbols, patterns, graph designs) compares by identity, which an edit keeps for what it
-    /// doesn't change: quick for every frame of an animation.
+    /// (symbols, patterns, graph designs, the art given to placed files by [`Self::set_placed_art`])
+    /// compares by identity, which an edit keeps for what it doesn't change: quick for every frame of
+    /// an animation.
     pub fn same_outside_layers(&self, other: &Self) -> bool {
         let same_art = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_pattern = |a: &PatternDef, b: &PatternDef| {
@@ -212,6 +213,7 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+            && self.same_replaced_placed_art(other)
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.

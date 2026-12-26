@@ -1028,6 +1028,17 @@ impl Renderer {
         if !k.is_finite() || k <= 1e-12 {
             return;
         }
+        if let Some(art) = e.replaced_art() {
+            // The art as this document prints it, with the resources mounted here.
+            let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
+            let visible = m.inverse().transform_rect_bbox(f.visible);
+            // The IDs in it can be those of this document's own objects.
+            let source = f.unseparated.and_then(|symbols| symbols.document().mounted_placement(p)?.replaced_art());
+            let source = source.map(|art| crate::frame::SourceArt::new(art));
+            let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
+            let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
+            return self.draw_art_inside(ctx, f, &inner, art);
+        }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
         let _reads = e.doc.use_prepared_placed_reads();
@@ -1077,10 +1088,15 @@ impl Renderer {
             unseparated_art: None,
             ..*f
         };
+        self.draw_art_inside(ctx, f, &inner, art);
+    }
+
+    /// Draw `art`, that of a placed document of frame `f`, in frame `inner`.
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, art: &Arc<Node>) {
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
-        self.draw_arc(ctx, &inner, art);
+        self.draw_arc(ctx, inner, art);
         self.host_outline_images = host;
     }
 

@@ -13,8 +13,8 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
 use vectorcraft_doc::overprint::{
-    DiscardWhite, OverprintBlack, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink,
-    is_colorized_image, refuses_colorize,
+    DiscardWhite, OverprintBlack, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws,
+    is_black_ink, is_colorized_image, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
@@ -152,13 +152,18 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     d.color_mode = ColorMode::Cmyk;
     // Opacity masks keep their source colors: the symbols and patterns they use get copies.
     let mask_brushes = MaskBrushes::new(doc);
-    let mut masks = MaskArt::new(doc, &mask_brushes);
+    let mut placed = mask_brushes.used_placed_art(doc);
+    let mut masks = MaskArt::new(doc, &mask_brushes, placed.iter().map(|(_, art)| art));
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
-    for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    for n in d.layers.iter_mut().chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| n)) {
         keep_mask_pixels(n, &mut masks);
         let n = Arc::make_mut(n);
         keep_brush_paints(n, false);
         colors.composite(doc, n);
+    }
+    for (key, art) in placed {
+        d.set_placed_art(&key, art);
     }
     masks.finish(&mut d, BTreeMap::new());
     let swatches = swatch_document(doc);
@@ -347,32 +352,51 @@ impl Drawn {
     }
 }
 
-/// Gives the objects of a plate that isolate blending ([`Node::isolate`]) copies of the symbols and
-/// patterns they draw, so that the copies keep the paint that has no ink on the plate
-/// ([`Separator::clear_inkless_overprints`]) and the definitions other objects draw don't.
+/// Gives the objects of a plate that isolate blending ([`Node::isolate`]) copies of the symbols,
+/// patterns and placed art they draw, so that the copies keep the paint that has no ink on the plate
+/// ([`Separator::clear_inkless_overprints`]) and the art other objects draw doesn't.
 struct IsolatedCopies<'m, 'a> {
     masks: &'m mut MaskArt<'a>,
     discard_white: &'m DiscardWhite,
+    /// The art of the placed files, by key.
+    files: BTreeMap<String, Arc<Node>>,
+    /// The key of the copy of each placed file.
+    placed: BTreeMap<String, String>,
     /// The name of the copy of each symbol.
     symbols: BTreeMap<String, String>,
     /// The name of the copy of each pattern, and whether all of its paint overprints
     /// ([`overprints_throughout`]).
     patterns: BTreeMap<String, (String, bool)>,
-    /// The copies whose own art is still to be visited, each symbol with the name it was copied from.
+    /// The copies whose own art is still to be visited, each symbol with the name it was copied from,
+    /// and each placed file with the key it was copied from and its own.
+    pending_placed: Vec<(String, String, Arc<Node>)>,
     pending_symbols: Vec<(String, Symbol)>,
     pending_patterns: Vec<PatternDef>,
 }
 
 impl<'m, 'a> IsolatedCopies<'m, 'a> {
-    /// Adds the copies after the definitions of `d`, a clone of the document of `masks`.
-    fn add(d: &mut Document, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite) {
-        let mut copies =
-            Self { masks, discard_white, symbols: BTreeMap::new(), patterns: BTreeMap::new(), pending_symbols: vec![], pending_patterns: vec![] };
+    /// Adds the copies after the definitions of `d`, a clone of the document of `masks`, and after
+    /// `placed`, the art of the files placed in it ([`MaskBrushes::used_placed_art`]).
+    fn add(d: &mut Document, placed: &mut Vec<(String, Arc<Node>)>, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite) {
+        let mut copies = Self {
+            masks,
+            discard_white,
+            files: placed.iter().cloned().collect(),
+            placed: BTreeMap::new(),
+            symbols: BTreeMap::new(),
+            patterns: BTreeMap::new(),
+            pending_placed: vec![],
+            pending_symbols: vec![],
+            pending_patterns: vec![],
+        };
         for n in d.layers.iter_mut().chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
             copies.visit(n, Drawn::default());
         }
         for s in &mut d.symbols {
             copies.visit(&mut s.art, Drawn { isolated: false, repainted: true });
+        }
+        for (_, art) in placed.iter_mut() {
+            copies.visit(art, Drawn::default());
         }
         loop {
             if let Some((source, mut symbol)) = copies.pending_symbols.pop() {
@@ -384,10 +408,15 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
                     copies.visit(n, Drawn { isolated: true, repainted: false });
                 }
                 d.patterns.push(tile);
+            } else if let Some((source, key, mut art)) = copies.pending_placed.pop() {
+                copies.visit(&mut art, Drawn { isolated: true, repainted: false });
+                d.copy_placed_art(&source, &key, art.clone());
+                placed.push((key, art));
             } else {
-                return;
+                break;
             }
         }
+        keep_unsliced_copies(copies.masks.doc, d, &copies.symbols);
     }
 
     /// Points `n`, in an object drawn as `within`, and its members at the copies where they isolate.
@@ -406,6 +435,7 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
     fn point_at_copies(&mut self, n: &mut Node, repainted: bool) {
         match &mut n.kind {
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
+            NodeKind::PlacedDocument(p) => self.placed(&mut p.key),
             NodeKind::Text(text) => {
                 for inline in text.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
                     self.symbol(&mut inline.symbol);
@@ -442,7 +472,8 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
     }
 
     /// Points `name` at the copy of the symbol. It stays when the document has no such symbol or no
-    /// IDs left for the copy.
+    /// IDs left for the copy. The symbol shown in its place without 9-slice guides
+    /// ([`Document::unsliced_copy`]) gets a copy too.
     fn symbol(&mut self, name: &mut String) {
         if let Some(copy) = self.symbols.get(name.as_str()) {
             name.clone_from(copy);
@@ -452,8 +483,24 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
                 symbol.name = self.masks.private_name(name, "isolated");
                 let source = std::mem::replace(name, symbol.name.clone());
                 self.symbols.insert(source.clone(), symbol.name.clone());
+                let unsliced = self.masks.doc.unsliced_copy(&source).map(str::to_owned);
                 self.pending_symbols.push((source, symbol));
+                if let Some(mut unsliced) = unsliced {
+                    self.symbol(&mut unsliced);
+                }
             }
+        }
+    }
+
+    /// Points `key` at the copy of the placed file, keeping its node IDs for random effects.
+    fn placed(&mut self, key: &mut String) {
+        if let Some(copy) = self.placed.get(key.as_str()) {
+            key.clone_from(copy);
+        } else if let Some(art) = self.files.get(key.as_str()) {
+            let copy = self.masks.private_name(key, "isolated");
+            let source = std::mem::replace(key, copy.clone());
+            self.placed.insert(source.clone(), copy.clone());
+            self.pending_placed.push((source, copy, art.clone()));
         }
     }
 
@@ -811,14 +858,17 @@ impl<'a> Separator<'a> {
         let mut d = source.clone();
         let discard_white = DiscardWhite::printing(source, |n| !self.colors.converts(n));
         let mut colorized = BTreeMap::new();
-        let mut masks = MaskArt::new(source, mask_brushes);
+        // A file that prints nowhere keeps its own art, which every plate shares.
+        let mut placed = mask_brushes.used_placed_art(source);
+        let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
         let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
         let mut brush_symbols = BTreeMap::new();
+        let placed_count = placed.len();
         // PostScript plates have no transparency groups.
         if !self.postscript {
-            IsolatedCopies::add(&mut d, &mut masks, &discard_white);
+            IsolatedCopies::add(&mut d, &mut placed, &mut masks, &discard_white);
         }
         // The definitions after those of the source are the copies that isolating objects draw.
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
@@ -832,7 +882,8 @@ impl<'a> Separator<'a> {
             .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
                 let copy = i >= pattern_count;
                 p.art.iter_mut().map(move |n| (None, n, true, copy))
-            }));
+            }))
+            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, false, i >= placed_count)));
         for (symbol, n, tile, inside) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
@@ -847,6 +898,9 @@ impl<'a> Separator<'a> {
             darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
+        }
+        for (key, art) in &placed {
+            d.set_placed_art(key, art.clone());
         }
         // A DCS file's image prints its own plates: a spot plate on its ink when the job prints
         // that ink as a spot ink, else as its process equivalent.
@@ -896,7 +950,8 @@ impl<'a> Separator<'a> {
         }
         // The images of layers that don't print and those of masks don't warn: no art names them here.
         if !warned.is_empty() {
-            for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
+            let resources = d.symbols.iter().map(|s| &s.art).chain(d.patterns.iter().flat_map(|p| &p.art));
+            for n in d.layers.iter().chain(resources).chain(placed.iter().map(|(_, art)| art)) {
                 n.walk_art(&mut |n| {
                     if let NodeKind::Image(im) = &n.kind
                         && let Some(w) = warned.get(&im.key)
@@ -1025,6 +1080,72 @@ fn keep_mask_pixels(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
     }
 }
 
+/// Keeps opacity masks drawing with the original art of definitions affected by simulation.
+pub(super) fn keep_mask_definitions(source: &Document, d: &mut Document) {
+    let unchanged = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
+    let symbols = source.symbols.iter().zip(&d.symbols).filter(|(a, b)| !Arc::ptr_eq(&a.art, &b.art)).map(|(a, _)| a.name.clone());
+    let patterns = source.patterns.iter().zip(&d.patterns).filter(|(a, b)| !unchanged(&a.art, &b.art)).map(|(a, _)| a.name.clone());
+    let source_placed = source.placed_art();
+    let replaced: BTreeSet<_> = d.replaced_placed_art().into_iter().map(|(key, _)| key).collect();
+    let files = source_placed.iter().filter(|(key, art)| replaced.contains(key) && art.has_overprint()).map(|(key, _)| key.clone());
+    let mut changed: BTreeSet<_> = symbols.chain(patterns).chain(files).collect();
+    if changed.is_empty() {
+        return;
+    }
+    let brushes = MaskBrushes::new(source);
+    extend_changed_definitions(source, &source_placed, &brushes, &mut changed);
+    let placed = brushes.used_placed_art(d);
+    let mut masks = MaskArt::new(source, &brushes, source_placed.iter().map(|(_, art)| art));
+    masks.changed = Some(changed);
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())).filter(|n| holds_mask(n)) {
+        keep_mask_pixels(n, &mut masks);
+    }
+    for (key, mut art) in placed.into_iter().filter(|(_, art)| holds_mask(art)) {
+        keep_mask_pixels(&mut art, &mut masks);
+        d.set_placed_art(&key, art);
+    }
+    masks.finish(d, BTreeMap::new());
+}
+
+/// Adds definitions that use changed art, directly or through other definitions.
+fn extend_changed_definitions(source: &Document, placed: &[(String, Arc<Node>)], brushes: &MaskBrushes, changed: &mut BTreeSet<String>) {
+    let symbols = source.symbols.iter().map(|s| (s.name.as_str(), s.art.as_ref()));
+    let patterns = source.patterns.iter().flat_map(|p| p.art.iter().map(move |art| (p.name.as_str(), art.as_ref())));
+    let files = placed.iter().map(|(key, art)| (key.as_str(), art.as_ref()));
+    let brush_art = brushes
+        .definitions
+        .iter()
+        .map(|brush| (brush.name.as_str(), brush))
+        .chain(brushes.mounted.values().flat_map(|library| library.iter().map(|(name, brush)| (name.as_str(), brush))));
+    let brush_art = brush_art.flat_map(|(name, brush)| brush.art().into_iter().map(move |art| (name, art)));
+    let roots: Vec<_> = symbols.chain(patterns).chain(files).chain(brush_art).collect();
+    let definitions: BTreeSet<_> = roots.iter().map(|&(name, _)| name).collect();
+    let mut dependents = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for (name, art) in roots {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+            visit_definition_names(node, |used| {
+                if definitions.contains(used) {
+                    dependents.entry(used).or_default().insert(name);
+                }
+            });
+        });
+    }
+    let mut pending: Vec<_> = changed.iter().filter_map(|name| definitions.get(name.as_str()).copied()).collect();
+    while let Some(name) = pending.pop() {
+        for &dependent in dependents.get(name).into_iter().flatten() {
+            if changed.insert(dependent.to_owned()) {
+                pending.push(dependent);
+            }
+        }
+    }
+}
+
+/// Whether `n` or an object in it has an opacity mask.
+fn holds_mask(n: &Node) -> bool {
+    n.extras().mask.is_some() || n.children().is_some_and(|children| children.iter().any(|c| holds_mask(c)))
+}
+
 const SYMBOL_METADATA: [&str; 5] = [SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_SIZES];
 
 /// Give symbol `to` of `d` the size, 9-slice guides and options of symbol `from` of `source`, the
@@ -1036,6 +1157,16 @@ fn copy_symbol_metadata(source: &Document, d: &mut Document, from: &str, to: &st
             && let Some(value) = entries.get(from).cloned()
         {
             entries.insert(to.to_owned(), value);
+        }
+    }
+}
+
+/// Pair the `copies` in `d` of the symbols of `source`, by name, as the symbols are paired there: each
+/// with the one shown in its place without 9-slice guides ([`Document::unsliced_copy`]).
+fn keep_unsliced_copies(source: &Document, d: &mut Document, copies: &BTreeMap<String, String>) {
+    for (name, copy) in copies {
+        if let Some(unsliced) = source.unsliced_copy(name).and_then(|unsliced| copies.get(unsliced)) {
+            d.set_unsliced_copy(copy, unsliced);
         }
     }
 }
@@ -1059,6 +1190,13 @@ struct MaskArt<'a> {
     mounted_brushes: BTreeMap<(&'a str, &'a str), String>,
     pending_mounted_brushes: Vec<(&'a str, &'a str, String, Vec<Arc<Node>>)>,
     placements: BTreeMap<String, PlacedDocument>,
+    /// Names to copy for a composite page, where images stay shared and node IDs stay the same.
+    /// `None` copies all eligible definitions for separations.
+    changed: Option<BTreeSet<String>>,
+    /// The key of the copy of each placed file, and the copies whose own art is still to be visited,
+    /// each with the key it was copied from and its own.
+    placed_copies: BTreeMap<String, String>,
+    pending_placed: Vec<(String, String, Arc<Node>)>,
 }
 
 struct MaskBrushes {
@@ -1067,6 +1205,15 @@ struct MaskBrushes {
     indices: BTreeMap<String, usize>,
     prepared: Vec<usize>,
     mounted: BTreeMap<String, BTreeMap<String, vectorcraft_brush::Brush>>,
+}
+
+/// The art of the files placed in `doc`, as printing prepares it, that the layers show, in the art of
+/// the brushes that strokes draw with too ([`MaskBrushes::used_placed_art`]).
+pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<Node>)> {
+    if doc.placed_resource_documents().next().is_none() {
+        return vec![];
+    }
+    MaskBrushes::new(doc).used_placed_art(doc)
 }
 
 impl MaskBrushes {
@@ -1100,10 +1247,22 @@ impl MaskBrushes {
             found
         })
     }
+
+    /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
+    /// strokes draw with too ([`Document::used_placed_art_with_brushes`]).
+    fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
+        doc.used_placed_art_with_brushes(|file, name| {
+            // A stroke of a file without such a brush draws with the document's own.
+            let mounted = file.and_then(|key| self.mounted.get(key)?.get(name));
+            let brush = mounted.or_else(|| self.indices.get(name).map(|&index| &self.definitions[index]));
+            brush.map_or_else(Vec::new, |brush| brush.art())
+        })
+    }
 }
 
 impl<'a> MaskArt<'a> {
-    fn new(doc: &'a Document, brush_resources: &'a MaskBrushes) -> Self {
+    /// `placed`: the art of the files placed in `doc` ([`MaskBrushes::used_placed_art`]).
+    fn new<'p>(doc: &'a Document, brush_resources: &'a MaskBrushes, placed: impl Iterator<Item = &'p Arc<Node>>) -> Self {
         let mut symbol_defs = BTreeMap::new();
         for symbol in &doc.symbols {
             symbol_defs.entry(symbol.name.as_str()).or_insert(symbol);
@@ -1139,6 +1298,9 @@ impl<'a> MaskArt<'a> {
         for root in roots {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| reserve_node_names(node, &mut taken));
         }
+        for root in placed {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| reserve_node_names(node, &mut taken));
+        }
         Self {
             doc,
             taken,
@@ -1157,10 +1319,20 @@ impl<'a> MaskArt<'a> {
             mounted_brushes: BTreeMap::new(),
             pending_mounted_brushes: vec![],
             placements: BTreeMap::new(),
+            changed: None,
+            placed_copies: BTreeMap::new(),
+            pending_placed: vec![],
         }
     }
 
+    fn should_copy(&self, name: &str) -> bool {
+        self.changed.as_ref().is_none_or(|changed| changed.contains(name))
+    }
+
     fn symbol(&mut self, name: &mut String) {
+        if !self.should_copy(name) {
+            return;
+        }
         if let Some(private) = self.symbols.get(name) {
             name.clone_from(private);
         } else if let Some(source) = self.symbol_defs.get(name.as_str()) {
@@ -1169,7 +1341,11 @@ impl<'a> MaskArt<'a> {
                 symbol.name = self.private_name(name, "opacity-mask");
                 self.symbols.insert(name.clone(), symbol.name.clone());
                 let source = std::mem::replace(name, symbol.name.clone());
+                let unsliced = self.doc.unsliced_copy(&source).map(str::to_owned);
                 self.pending.push((source, symbol));
+                if let Some(mut unsliced) = unsliced {
+                    self.symbol(&mut unsliced);
+                }
             }
         }
     }
@@ -1178,6 +1354,9 @@ impl<'a> MaskArt<'a> {
         let Paint::Pattern { pattern, .. } = paint else {
             return;
         };
+        if !self.should_copy(pattern) {
+            return;
+        }
         if let Some(private) = self.patterns.get(pattern) {
             pattern.clone_from(private);
         } else if let Some(source) = self.pattern_defs.get(pattern.as_str()) {
@@ -1192,6 +1371,9 @@ impl<'a> MaskArt<'a> {
     }
 
     fn brush(&mut self, name: &mut String) {
+        if !self.should_copy(name) {
+            return;
+        }
         if let Some(private) = self.brushes.get(name) {
             name.clone_from(private);
             return;
@@ -1214,6 +1396,9 @@ impl<'a> MaskArt<'a> {
     }
 
     fn mounted_brush(&mut self, key: &str, name: &mut String) {
+        if !self.should_copy(name) {
+            return;
+        }
         let Some((key, brushes)) = self.brush_resources.mounted.get_key_value(key) else { return };
         let Some((original, brush)) = brushes.get_key_value(name.as_str()) else { return };
         let entry = (key.as_str(), original.as_str());
@@ -1236,9 +1421,14 @@ impl<'a> MaskArt<'a> {
         key
     }
 
-    /// Keep the placement intact so drawing uses the linked document's own resources. The
-    /// writers expand it on demand under this private key, where its pixels are still original.
+    /// Copy the file's original art for a composite page, or mount it under a private key for separations.
     fn placed(&mut self, placed: &mut PlacedDocument) {
+        if !self.should_copy(&placed.key) {
+            return;
+        }
+        if self.changed.is_some() {
+            return self.copy_placed(&mut placed.key);
+        }
         if !self.doc.prepared_placement(&placed.key) || !self.doc.images.contains_key(&placed.key) {
             return;
         }
@@ -1253,6 +1443,19 @@ impl<'a> MaskArt<'a> {
         placed.key.clone_from(&private.key);
     }
 
+    /// Points `key` at a copy of the art of the placed file, which keeps its node IDs for random
+    /// effects. It stays when the file was not read.
+    fn copy_placed(&mut self, key: &mut String) {
+        if let Some(copy) = self.placed_copies.get(key.as_str()) {
+            key.clone_from(copy);
+        } else if let Some(art) = self.doc.placed_art_of(key) {
+            let copy = self.private_name(key, "opacity-mask");
+            let source = std::mem::replace(key, copy.clone());
+            self.placed_copies.insert(source.clone(), copy.clone());
+            self.pending_placed.push((source, copy, art));
+        }
+    }
+
     fn finish(mut self, d: &mut Document, mut colorized: BTreeMap<String, String>) {
         let mut updated_brushes = vec![];
         for &index in &self.brush_resources.prepared {
@@ -1261,7 +1464,9 @@ impl<'a> MaskArt<'a> {
             for node in brush.art_mut() {
                 let mut art = Arc::new(node.clone());
                 keep_mask_pixels(&mut art, &mut self);
-                keep_colorized_pixels(&mut art, &self.doc.images, &mut colorized, &mut self.taken);
+                if self.changed.is_none() {
+                    keep_colorized_pixels(&mut art, &self.doc.images, &mut colorized, &mut self.taken);
+                }
                 *node = Arc::unwrap_or_clone(art);
             }
             if brush != *original {
@@ -1275,7 +1480,9 @@ impl<'a> MaskArt<'a> {
                 for node in brush.art() {
                     let mut prepared = Arc::new(node.clone());
                     keep_mask_pixels(&mut prepared, &mut self);
-                    keep_colorized_pixels(&mut prepared, &self.doc.images, &mut colorized, &mut self.taken);
+                    if self.changed.is_none() {
+                        keep_colorized_pixels(&mut prepared, &self.doc.images, &mut colorized, &mut self.taken);
+                    }
                     changed |= prepared.as_ref() != node;
                     art.push(Arc::unwrap_or_clone(prepared));
                 }
@@ -1310,38 +1517,52 @@ impl<'a> MaskArt<'a> {
         d.mount_placed_aliases(self.doc, self.placements);
     }
 
+    fn prepare_copy(&mut self, art: &mut Arc<Node>) {
+        if self.changed.is_some() {
+            clear_overprints(art);
+        }
+        keep_mask_art(art, self);
+    }
+
     fn copy_pending(&mut self, d: &mut Document) -> Vec<(usize, vectorcraft_brush::Brush)> {
         let mut private_brushes = vec![];
         loop {
             if let Some((source, mut symbol)) = self.pending.pop() {
-                keep_mask_art(&mut symbol.art, self);
+                self.prepare_copy(&mut symbol.art);
                 copy_symbol_metadata(self.doc, d, &source, &symbol.name);
                 d.symbols.push(symbol);
             } else if let Some(mut pattern) = self.pending_patterns.pop() {
                 for art in &mut pattern.art {
-                    keep_mask_art(art, self);
+                    self.prepare_copy(art);
                 }
                 d.patterns.push(pattern);
             } else if let Some((index, mut brush)) = self.pending_brushes.pop() {
                 for node in brush.art_mut() {
                     let mut art = Arc::new(node.clone());
-                    keep_mask_art(&mut art, self);
+                    self.prepare_copy(&mut art);
                     *node = Arc::unwrap_or_clone(art);
                 }
                 private_brushes.push((index, brush));
             } else if let Some((key, source, private, mut art)) = self.pending_mounted_brushes.pop() {
                 for root in &mut art {
-                    keep_mask_art(root, self);
+                    self.prepare_copy(root);
                 }
                 d.set_mounted_brush_art(key, private, source.to_owned(), art.into_iter().map(Arc::unwrap_or_clone).collect());
+            } else if let Some((source, copy, mut art)) = self.pending_placed.pop() {
+                self.prepare_copy(&mut art);
+                d.copy_placed_art(&source, &copy, art);
             } else {
                 break;
             }
         }
+        keep_unsliced_copies(self.doc, d, &self.symbols);
         private_brushes
     }
 
     fn number_copy(&mut self, art: &mut [Arc<Node>]) -> bool {
+        if self.changed.is_some() {
+            return true;
+        }
         let unmounted = || self.brush_resources.art();
         self.copy_ids.get_or_insert_with(|| CopiedArtIds::new(self.doc, unmounted())).number_with_gaps(art, self.doc, unmounted())
     }
@@ -1384,23 +1605,27 @@ fn patch_value(raw: &mut Value, before: &Value, after: Value) {
 }
 
 fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
-    match &node.kind {
-        NodeKind::Image(image) => {
-            taken.insert(image.key.clone());
-        }
-        NodeKind::PlacedDocument(placed) => {
-            taken.insert(placed.key.clone());
-        }
-        NodeKind::SymbolInstance { symbol, .. } => {
-            taken.insert(symbol.clone());
-        }
-        NodeKind::Text(text) => {
-            taken.extend(text.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
-        }
-        _ => {}
+    if let NodeKind::Image(image) = &node.kind {
+        taken.insert(image.key.clone());
     }
     if let Some(mask) = &node.extras().color_mask {
         taken.insert(mask.key.clone());
+    }
+    visit_definition_names(node, |name| {
+        taken.insert(name.to_owned());
+    });
+}
+
+fn visit_definition_names<'a>(node: &'a Node, mut visit: impl FnMut(&'a str)) {
+    match &node.kind {
+        NodeKind::PlacedDocument(placed) => visit(&placed.key),
+        NodeKind::SymbolInstance { symbol, .. } => visit(symbol),
+        NodeKind::Text(text) => {
+            for inline in text.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                visit(&inline.symbol);
+            }
+        }
+        _ => {}
     }
     let type_path = match &node.kind {
         NodeKind::Text(text) => text.type_path_paint.as_deref(),
@@ -1410,12 +1635,12 @@ fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
         if let AppearanceItem::Stroke(stroke) = item
             && let Some(brush) = &stroke.brush
         {
-            taken.insert(brush.clone());
+            visit(brush);
         }
     }
-    for paint in vectorcraft_doc::swatches::node_paints(node).chain(vectorcraft_doc::swatches::override_paints(node)) {
+    for paint in node_paints(node).chain(override_paints(node)) {
         if let Paint::Pattern { pattern, .. } = paint {
-            taken.insert(pattern.clone());
+            visit(pattern);
         }
     }
 }
@@ -1438,7 +1663,7 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
         }
         _ => None,
     };
-    if let Some(shown) = shown
+    if let Some(shown) = shown.filter(|_| masks.changed.is_none())
         && let Some(blob) = images.get(&shown)
     {
         let key = masks
@@ -1492,7 +1717,7 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
         _ => {}
     }
     if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        keep_mask_art(&mut mask.art, masks);
+        masks.prepare_copy(&mut mask.art);
     }
     let repeat = matches!(node.kind, NodeKind::Repeat(_)).then_some(masks.doc);
     for child in node.children_mut().into_iter().flatten() {
@@ -2228,6 +2453,561 @@ mod mask_tests {
         prime(&placed, blob.bytes.clone(), source);
         doc.images.insert(key.into(), blob);
         Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+
+    fn file_in_drawn_brush(key: &str, file: Document, art: Arc<Node>) -> Document {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![art]);
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::IDENTITY, (file, art, bounds));
+        let brush = Brush { name: "Drawn".into(), kind: BrushKind::Scatter(Scatter { art: placed, ..Default::default() }) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Drawn");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        doc
+    }
+
+    #[test]
+    fn overprint_black_reaches_a_file_drawn_by_a_brush() {
+        let key = "overprint-black-in-brush-file";
+        let black = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), false);
+        let doc = file_in_drawn_brush(key, Document::new(100.0, 100.0), black);
+        let mut settings = process_plate("Black");
+        for enabled in [true, false] {
+            settings.output.overprint_black = enabled;
+            let printed = super::super::printed_document(&doc, &settings);
+            assert!(printed.used_placed_art().is_empty());
+            let art = printed.placed_art_of(key).unwrap();
+            let fill = art.children().unwrap()[0].appearance.fill().unwrap();
+            assert_eq!(fill.overprint, enabled);
+            assert_eq!(printed.replaced_placed_art().iter().any(|(name, _)| name == key), enabled);
+        }
+    }
+
+    #[test]
+    fn composite_overprints_reach_a_file_drawn_by_a_brush() {
+        let key = "composite-overprint-in-brush-file";
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let doc = file_in_drawn_brush(key, Document::new(100.0, 100.0), yellow);
+        for (how, overprint, blend) in
+            [("preserve", true, BlendMode::Normal), ("simulate", false, BlendMode::Darken), ("discard", false, BlendMode::Normal)]
+        {
+            let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": how}})).unwrap();
+            let printed = super::super::printed_document(&doc, &settings);
+            assert!(printed.used_placed_art().is_empty(), "{how}: only the brush shows the file");
+            let art = printed.placed_art_of(key).unwrap();
+            let fill = art.children().unwrap()[0].appearance.fill().unwrap();
+            assert_eq!((fill.overprint, fill.blend), (overprint, blend), "{how}");
+        }
+    }
+
+    #[test]
+    fn overprint_black_reaches_a_repainted_symbol_in_a_file_drawn_by_a_brush() {
+        let key = "overprint-black-symbol-in-brush-file";
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let mut file = Document::new(100.0, 100.0);
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), false);
+        file.symbols.push(Symbol { name: "Chip".into(), art: yellow, dynamic: true });
+        let kind = NodeKind::SymbolInstance { symbol: "Chip".into(), xf: craft_geom::Affine::IDENTITY };
+        let mut chip = Node::new(file.alloc_id(), kind);
+        chip.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::solid(black)), ..Default::default() });
+        let doc = file_in_drawn_brush(key, file, Arc::new(chip));
+        let mut settings = process_plate("Black");
+        settings.output.overprint_black = true;
+
+        let printed = super::super::printed_document(&doc, &settings);
+        assert!(printed.used_placed_art().is_empty());
+        let art = printed.placed_art_of(key).unwrap();
+        let mut overprints = false;
+        art.walk(&mut |node| {
+            overprints |= matches!(node.kind, NodeKind::Path { .. })
+                && node.appearance.fill().is_some_and(|fill| fill.overprint && fill.paint.color() == Some(black));
+        });
+        assert!(overprints, "the repainted black path overprints");
+    }
+
+    #[test]
+    fn a_file_drawn_by_a_brush_reports_an_unusable_image_profile() {
+        let mut file = Document::new(100.0, 100.0);
+        // The TIFF stores the CMYK tag, but the profile header is incomplete.
+        let mut icc = [0; 128];
+        icc[16..20].copy_from_slice(b"CMYK");
+        let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+        file.images.insert("image".into(), inks.into_cmyk_tiff(Some(&icc), None).unwrap());
+        let image = vectorcraft_doc::ImageObject {
+            key: "image".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Arc::new(Node::new(file.alloc_id(), NodeKind::Image(Box::new(image))));
+        let doc = file_in_drawn_brush("image-profile-in-brush-file", file, art);
+        let settings = process_plate("Black");
+        let printed = super::super::printed_document(&doc, &settings);
+        let separator = Separator::new(&printed, &settings, false);
+        separator.plate("Black");
+        assert_eq!(separator.image_warning.get(), Some(crate::output::CMYK_PROFILE_UNUSED));
+    }
+
+    /// A 20 pt square with its top left corner at `at`, filled with `color`.
+    fn square(at: (f64, f64), color: Color, overprint: bool) -> Arc<Node> {
+        let id = vectorcraft_doc::NodeId(1000 + 100 * at.0 as u64 + at.1 as u64);
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::from_origin_size(at, (20.0, 20.0)));
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        look.fill_mut().unwrap().overprint = overprint;
+        Arc::new(Node::path(id, shape, look))
+    }
+
+    /// A 100 pt document of a cyan backdrop, or none, below a placed file of `squares`.
+    fn placed_squares(key: &str, backdrop: bool, squares: Vec<Arc<Node>>) -> Document {
+        placed_file(key, backdrop, squares, vec![])
+    }
+
+    /// [`placed_squares`], the placed file with `symbols`.
+    fn placed_file(key: &str, backdrop: bool, art: Vec<Arc<Node>>, symbols: Vec<Symbol>) -> Document {
+        let mut file = Document::new(100.0, 100.0);
+        file.symbols = symbols;
+        let mut doc = Document::new(100.0, 100.0);
+        doc.color_mode = ColorMode::Cmyk;
+        let bounds = doc.artboards[0].rect;
+        if backdrop {
+            let cyan = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+            let sheet = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(bounds), cyan);
+            doc.insert(doc.default_layer(), 0, sheet).unwrap();
+        }
+        let art = Node::group(vectorcraft_doc::NodeId(0), art);
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::IDENTITY, (file, art, bounds));
+        doc.insert(doc.default_layer(), usize::MAX, placed).unwrap();
+        doc
+    }
+
+    /// The preview of plate `ink` of `doc` and the plate in the file, as drawn, by name.
+    fn drawn_plates(doc: &Document, ink: &str, overprint_black: bool) -> [(&'static str, vectorcraft_testkit::raster::Image); 2] {
+        let mut settings = process_plate(ink);
+        settings.output.overprint_black = overprint_black;
+        let preview = super::super::plate_document(doc, &settings, ink);
+        [("preview", preview), ("file", printed_plate(doc, settings))].map(|(name, d)| (name, vectorcraft_testkit::raster::render_artboard(&d)))
+    }
+
+    #[test]
+    fn the_art_of_placed_files_prints_on_the_plates_of_its_inks_only() {
+        use vectorcraft_doc::placed_document::prime;
+        let (cyan, black) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let (outer, inner) = ("plate-placed-outer", "plate-placed-inner");
+        let mut linked = Document::new(100.0, 100.0);
+        let bounds = linked.artboards[0].rect;
+        let source = || (Document::new(100.0, 100.0), Node::group(vectorcraft_doc::NodeId(0), vec![square((50.0, 10.0), cyan, false)]), bounds);
+        let nested = place_brush_file(&mut linked, inner, craft_geom::Affine::IDENTITY, source());
+        // The host reads the nested file under its mounted name.
+        let NodeKind::PlacedDocument(link) = &nested.kind else { panic!("placed artwork") };
+        let mounted = PlacedDocument { key: format!("{RESOURCE_PREFIX}{outer}/{inner}"), ..(**link).clone() };
+        prime(&mounted, linked.images[inner].bytes.clone(), source());
+        let art = vec![square((10.0, 10.0), cyan, false), square((10.0, 50.0), black, false), Arc::new(nested)];
+        let mut doc = Document::new(100.0, 100.0);
+        doc.color_mode = ColorMode::Cmyk;
+        let art = Node::group(vectorcraft_doc::NodeId(0), art);
+        let placed = place_brush_file(&mut doc, outer, craft_geom::Affine::IDENTITY, (linked, art, bounds));
+        doc.insert(doc.default_layer(), 0, placed).unwrap();
+
+        for (ink, inked) in [("Cyan", [true, true, false]), ("Black", [false, false, true]), ("Magenta", [false; 3])] {
+            for (name, pixels) in drawn_plates(&doc, ink, false) {
+                let found = [("its art", 20, 20), ("a file placed in it", 60, 20), ("its black", 20, 60)];
+                for ((art, x, y), inked) in found.into_iter().zip(inked) {
+                    let shown = pixels.over_white(x, y);
+                    let right = if inked { shown.iter().all(|v| *v < 32) } else { shown.iter().all(|v| *v > 240) };
+                    assert!(right, "{ink} plate, {name}, {art}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    /// The black in a placed file, a square's own and that an instance gives its symbol's yellow
+    /// square, takes the cyan below it away unless Overprint Black is on.
+    #[test]
+    fn overprint_black_keeps_the_inks_under_the_black_of_a_placed_file() {
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let symbol = Symbol { name: "Chip".into(), art: square((50.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), false), dynamic: true };
+        let kind = NodeKind::SymbolInstance { symbol: "Chip".into(), xf: craft_geom::Affine::IDENTITY };
+        let mut chip = Node::new(vectorcraft_doc::NodeId(2), kind);
+        chip.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::solid(black)), ..Default::default() });
+        let art = vec![square((10.0, 10.0), black, false), Arc::new(chip)];
+        let doc = placed_file("plate-placed-overprint-black", true, art, vec![symbol]);
+        for overprint_black in [false, true] {
+            for (name, pixels) in drawn_plates(&doc, "Cyan", overprint_black) {
+                for (art, x) in [("the square", 20), ("the instance", 60)] {
+                    let cyan = pixels.over_white(x, 20)[0];
+                    let right = if overprint_black { cyan < 32 } else { cyan > 240 };
+                    assert!(right, "{name}, {art}, overprint black {overprint_black}: {cyan}");
+                }
+                assert!(pixels.over_white(60, 60)[0] < 32, "{name}: the backdrop prints");
+            }
+        }
+    }
+
+    /// One file shown twice: overprinting yellow leaves all of the cyan below it, at half opacity
+    /// here, except in the object that isolates blending, whose art covers what is below the object.
+    #[test]
+    fn an_isolating_object_covers_the_plate_with_the_placed_art_in_it() {
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let mut doc = placed_squares("plate-placed-isolated", true, vec![yellow]);
+        let mut again = (*doc.layers[0].children().unwrap()[1]).clone();
+        doc.node_mut(again.id).unwrap().opacity = 0.5;
+        again.id = doc.alloc_id();
+        again.transform(craft_geom::Affine::translate((50.0, 0.0)), false);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(again)]);
+        group.isolate = true;
+        doc.insert(doc.default_layer(), usize::MAX, group).unwrap();
+        for (name, pixels) in drawn_plates(&doc, "Cyan", false) {
+            assert!(pixels.over_white(20, 20)[0] < 32, "{name}: the cyan below the overprint prints");
+            assert!(pixels.over_white(70, 20)[0] > 240, "{name}: the isolating object covers the cyan");
+        }
+    }
+
+    /// In an isolating object, a file placed at twice its size shows the copy of its symbol without
+    /// 9-slice guides, as the file does outside: the guides would cut the scale of the placement too.
+    #[test]
+    fn the_isolated_symbols_of_a_scaled_placed_file_show_without_their_guides() {
+        use vectorcraft_doc::SymbolNineSlice;
+        let guides = SymbolNineSlice::default();
+        let mut file = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        file.symbols.push(Symbol { name: "Badge".into(), art: yellow, dynamic: false });
+        file.set_symbol_nine_slice("Badge", Some(guides));
+        let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(Node::new(vectorcraft_doc::NodeId(2), kind))]);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.color_mode = ColorMode::Cmyk;
+        let placed = place_brush_file(&mut doc, "plate-placed-isolated-guides", craft_geom::Affine::scale(2.0), (file, art, bounds));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone())]);
+        group.isolate = true;
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        let plate = super::super::plate_document(&doc, &process_plate("Cyan"), "Cyan");
+        let isolated = plate.node(placed.id).unwrap();
+        let NodeKind::PlacedDocument(mut link) = isolated.kind.clone() else { panic!("placed artwork") };
+        let instances = |art: &[Node]| {
+            let mut names = vec![];
+            for n in art {
+                n.walk(&mut |n| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        names.push(symbol.clone());
+                    }
+                });
+            }
+            names
+        };
+        let scaled = instances(&link.art_in(isolated, Some(&plate)));
+        assert_eq!(scaled.len(), 1);
+        assert!(plate.symbol(&scaled[0]).is_some() && scaled[0].ends_with(".isolated"), "a copy for the isolating object: {scaled:?}");
+        assert_eq!(plate.symbol_nine_slice(&scaled[0]), None);
+        // Effects and envelopes evaluate that art as they evaluate the file's own.
+        let own = vectorcraft_effects::expand_live(Some(&doc.with_placed_art()), &placed);
+        let copy = vectorcraft_effects::expand_live(Some(&plate), isolated);
+        assert_eq!(instances(&copy).len(), instances(&own).len());
+
+        link.xf = craft_geom::Affine::IDENTITY;
+        let natural = instances(&link.art_in(isolated, Some(&plate)));
+        assert_eq!(natural.iter().map(|name| plate.symbol_nine_slice(name)).collect::<Vec<_>>(), [Some(guides)]);
+    }
+
+    /// The composite page of In-RIP Separations holds the CMYK amounts of the RGB art of a file.
+    #[test]
+    fn in_rip_pages_convert_the_art_of_placed_files() {
+        let doc = placed_squares("in-rip-placed", false, vec![square((10.0, 10.0), Color::rgb(1.0, 0.0, 0.0), false)]);
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "inRipSeparations"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        let page = in_rip_document(&printed, &settings);
+        let color = |d: &Document| d.placed_art()[0].1.children().unwrap()[0].appearance.fill_paint().color().unwrap();
+        assert_eq!(color(&printed), Color::rgb(1.0, 0.0, 0.0));
+        let Color::Cmyk { c, m, y, .. } = color(&page) else { panic!("the page is in CMYK") };
+        assert!(m > 0.5 && y > 0.5 && c < 0.5, "red prints magenta and yellow: {c} {m} {y}");
+    }
+
+    /// Composite output darkens the overprints of placed art, or drops them, as it does for other art.
+    #[test]
+    fn composite_overprints_reach_the_art_of_placed_files() {
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let doc = placed_squares("composite-placed-overprint", true, vec![yellow]);
+        for (how, overprint, blend) in
+            [("preserve", true, BlendMode::Normal), ("simulate", false, BlendMode::Darken), ("discard", false, BlendMode::Normal)]
+        {
+            let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": how}})).unwrap();
+            let printed = super::super::printed_document(&doc, &settings);
+            let art = printed.placed_art().remove(0).1;
+            let fill = art.children().unwrap()[0].appearance.fill().unwrap();
+            assert_eq!((fill.overprint, fill.blend), (overprint, blend), "{how}");
+            assert_eq!(printed.has_overprint(), overprint, "{how}");
+        }
+
+        let key = "composite-placed-symbol-overprint";
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let symbol = Symbol { name: "Chip".into(), art: yellow, dynamic: false };
+        let kind = NodeKind::SymbolInstance { symbol: "Chip".into(), xf: craft_geom::Affine::IDENTITY };
+        let instance = Arc::new(Node::new(vectorcraft_doc::NodeId(2), kind));
+        let doc = placed_file(key, false, vec![instance], vec![symbol]);
+        let NodeKind::PlacedDocument(placed) = &doc.layers[0].children().unwrap()[0].kind else { panic!("placed artwork") };
+        for (how, blend) in [("simulate", BlendMode::Darken), ("discard", BlendMode::Normal)] {
+            let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": how}})).unwrap();
+            let printed = super::super::printed_document(&doc, &settings);
+            let read = printed.mounted_placement(placed).unwrap();
+            assert!(read.replaced_art().is_some(), "{how}");
+            let symbol = printed.symbol(&format!("{RESOURCE_PREFIX}{key}/Chip")).unwrap();
+            let fill = symbol.art.appearance.fill().unwrap();
+            assert_eq!((fill.overprint, fill.blend), (false, blend), "{how}");
+        }
+
+        let mut doc = Document::new(100.0, 100.0);
+        let bounds = doc.artboards[0].rect;
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        let source = (Document::new(100.0, 100.0), (*yellow).clone(), bounds);
+        let mask = place_brush_file(&mut doc, "composite-placed-mask-overprint", craft_geom::Affine::IDENTITY, source);
+        let NodeKind::PlacedDocument(placed) = mask.kind.clone() else { panic!("placed artwork") };
+        let owner = (*square((10.0, 10.0), Color::BLACK, false)).clone();
+        let owner = owner.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 0, owner).unwrap();
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        assert!(printed.mounted_placement(&placed).unwrap().replaced_art().is_none());
+    }
+
+    /// Yellow that overprints a black square of the same place turns black in simulated output, except
+    /// in an opacity mask: masks draw without overprints, so the yellow there still shows the object.
+    #[test]
+    fn simulated_overprints_leave_opacity_masks_that_use_the_same_art() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{NodeId, OpacityMask};
+        use vectorcraft_testkit::raster::{render_artboard, render_artboard_overprints};
+
+        let art = || {
+            let mut below = (*square((10.0, 10.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), false)).clone();
+            below.id = NodeId(900);
+            vec![Arc::new(below), square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true)]
+        };
+        let chip = || Symbol { name: "Chip".into(), art: Arc::new(Node::group(NodeId(901), art())), dynamic: false };
+        let instance = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Chip".into(), xf: Affine::IDENTITY });
+        // A black square 50 pt right of and below `shown`, with a mask of the same art there.
+        let masked = |shown: &Node| {
+            let mut mask = shown.clone();
+            mask.transform(Affine::translate((50.0, 50.0)), true);
+            let owner = (*square((60.0, 60.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), false)).clone();
+            owner.with_mask(Some(Box::new(OpacityMask::new(mask, true))))
+        };
+        // `doc` with [`masked`] of its first object.
+        let with_mask = |mut doc: Document| {
+            let owner = masked(&doc.layers[0].children().unwrap()[0]);
+            doc.insert(doc.default_layer(), usize::MAX, owner).unwrap();
+            doc
+        };
+        let mut own = Document::new(100.0, 100.0);
+        own.color_mode = ColorMode::Cmyk;
+        own.symbols.push(chip());
+        own.insert(own.default_layer(), 0, instance(902)).unwrap();
+        let mut tiled = Document::new(100.0, 100.0);
+        tiled.color_mode = ColorMode::Cmyk;
+        tiled.patterns.push(PatternDef::new("Tile", art()));
+        let mut fill = (*square((10.0, 10.0), Color::BLACK, false)).clone();
+        *fill.appearance.fill_mut().unwrap() = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+        tiled.insert(tiled.default_layer(), 0, fill).unwrap();
+        let shown = instance(902);
+        let owner = Arc::new(masked(&shown));
+        let docs = [
+            ("a placed file", with_mask(placed_squares("simulated-mask-file", false, art()))),
+            ("a symbol in a placed file", with_mask(placed_file("simulated-mask-symbol", false, vec![Arc::new(instance(902))], vec![chip()]))),
+            ("a mask in a placed file", placed_file("simulated-mask-inside", false, vec![Arc::new(shown), owner], vec![chip()])),
+            ("a symbol", with_mask(own)),
+            ("a pattern", with_mask(tiled)),
+        ];
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
+        }))
+        .unwrap();
+        for (what, doc) in docs {
+            let preview = super::super::printed_document(&doc, &settings);
+            for (name, pixels) in [
+                ("prepared", render_artboard(&preview)),
+                ("overprint preview", render_artboard_overprints(&preview)),
+                ("file", render_artboard(&printed_plate(&doc, settings.clone()))),
+            ] {
+                assert!(pixels.over_white(20, 20)[0] < 128, "{what}, {name}: the overprint is simulated in the art");
+                assert!(pixels.over_white(70, 70)[0] < 128, "{what}, {name}: the mask shows the object");
+            }
+        }
+    }
+
+    /// The symbols of a mask get copies when simulated overprints change them, and its images, which
+    /// they don't change, stay shared with the other art.
+    #[test]
+    fn simulated_overprints_keep_the_images_of_masks_shared() {
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let mut doc = separation_report("/DeviceGray", 2, 8, "", "0080", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+        let key = doc.images.keys().next().unwrap().clone();
+        let mut image = None;
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                image = Some(n.clone());
+            }
+        });
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        doc.symbols.push(Symbol { name: "Chip".into(), art: yellow, dynamic: false });
+        let kind = NodeKind::SymbolInstance { symbol: "Chip".into(), xf: craft_geom::Affine::IDENTITY };
+        let mask = Node::group(NodeId(0), vec![Arc::new(image.unwrap()), Arc::new(Node::new(NodeId(0), kind))]);
+        let id = doc.alloc_id();
+        let owner = Node::group(id, vec![]).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 0, owner).unwrap();
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        let mask = &printed.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+        let [image, instance] = &mask.children().unwrap()[..] else { panic!("the art of the mask") };
+        assert!(matches!(&image.kind, NodeKind::Image(im) if im.key == key));
+        assert_eq!(printed.images.len(), doc.images.len());
+        let NodeKind::SymbolInstance { symbol, .. } = &instance.kind else { panic!("the instance") };
+        let art = |name: &str| &printed.symbol(name).unwrap().art;
+        let blend = |name: &str| art(name).appearance.fill().unwrap().blend;
+        assert_eq!((blend(symbol), blend("Chip")), (BlendMode::Normal, BlendMode::Darken));
+        assert!(!art(symbol).has_overprint());
+        assert_eq!(art(symbol).id, art("Chip").id, "random effects in the copy draw as in its source");
+    }
+
+    #[test]
+    fn simulated_overprints_keep_missing_symbols_unresolved_in_mask_files() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let mut file = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        file.symbols.push(Symbol { name: "Chip".into(), art: yellow, dynamic: false });
+        let instances = ["Chip", "Chip.opacity-mask"]
+            .into_iter()
+            .map(|symbol| Arc::new(Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })))
+            .collect();
+        let art = Node::group(NodeId(0), instances);
+        let mut doc = Document::new(100.0, 100.0);
+        let key = "simulated-mask-file-missing-symbol";
+        let mask = place_brush_file(&mut doc, key, Affine::IDENTITY, (file, art, bounds));
+        let id = doc.alloc_id();
+        let owner = Node::group(id, vec![]).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 0, owner).unwrap();
+
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        let mask = &printed.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+        let NodeKind::PlacedDocument(placed) = &mask.kind else { panic!("placed mask") };
+        assert_ne!(placed.key, key);
+        let art = printed.placed_art_of(&placed.key).unwrap();
+        let [first, second] = &art.children().unwrap()[..] else { panic!("mask file instances") };
+        let NodeKind::SymbolInstance { symbol, .. } = &first.kind else { panic!("first instance") };
+        assert_eq!(printed.symbol(symbol).unwrap().art.appearance.fill().unwrap().blend, BlendMode::Normal);
+        let NodeKind::SymbolInstance { symbol, .. } = &second.kind else { panic!("second instance") };
+        assert!(printed.symbol(symbol).is_none(), "{symbol} should still be missing");
+    }
+
+    #[test]
+    fn simulated_overprints_keep_unchanged_mask_files_mounted() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let instance = |id, name: &str| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let mut file = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        file.symbols.push(Symbol { name: "Chip".into(), art: square((10.0, 10.0), Color::BLACK, false), dynamic: false });
+        let chip = instance(file.alloc_id(), "Chip");
+        let art = Node::group(NodeId(0), vec![Arc::new(chip)]);
+
+        let mut doc = Document::new(100.0, 100.0);
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        doc.symbols.push(Symbol { name: "Yellow".into(), art: yellow, dynamic: false });
+        let yellow = instance(doc.alloc_id(), "Yellow");
+        doc.insert(doc.default_layer(), 0, yellow).unwrap();
+        let key = "simulated-mask-file-unchanged";
+        let mask = place_brush_file(&mut doc, key, Affine::IDENTITY, (file, art, bounds));
+        let id = doc.alloc_id();
+        let owner = Node::group(id, vec![]).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 1, owner).unwrap();
+
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        assert_eq!(printed.symbol("Yellow").unwrap().art.appearance.fill().unwrap().blend, BlendMode::Darken);
+        let mask = &printed.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+        let NodeKind::PlacedDocument(placed) = &mask.kind else { panic!("placed mask") };
+        assert_eq!(placed.key, key);
+        assert!(printed.mounted_placement(placed).unwrap().replaced_art().is_none());
+    }
+
+    /// A plate holds art of its own for the placed files that print, also those in the art of the
+    /// brushes that strokes draw with, and shares the art of the other files with the document.
+    #[test]
+    fn plates_change_only_the_placed_files_that_print() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::placed_document::prime;
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask, TextObject};
+
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let cyan = || Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let source = || (Document::new(100.0, 100.0), Node::group(NodeId(0), vec![square((10.0, 10.0), cyan(), false)]), bounds);
+        let brush = |name: &str, art: Node| Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let mut doc = placed_squares("plate-file-shown", false, vec![square((10.0, 10.0), cyan(), false)]);
+        let place = |doc: &mut Document, key: &str| place_brush_file(doc, key, craft_geom::Affine::IDENTITY, source());
+
+        // A brush of the document shows a file through a symbol, and another brush draws nothing.
+        let tip = place(&mut doc, "plate-file-in-brush");
+        doc.symbols.push(Symbol { name: "Tip".into(), art: Arc::new(tip), dynamic: false });
+        let kind = NodeKind::SymbolInstance { symbol: "Tip".into(), xf: craft_geom::Affine::IDENTITY };
+        let unused = place(&mut doc, "plate-file-in-unused-brush");
+        vectorcraft_brush::store(&mut doc, &[brush("Drawn", Node::new(NodeId(0), kind)), brush("Unused", unused)]);
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Drawn");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        let mut hidden = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Unused");
+        hidden.appearance.stroke_mut().unwrap().visible = false;
+        doc.insert(doc.default_layer(), 0, hidden).unwrap();
+        let mut zero_width = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Unused");
+        zero_width.appearance.stroke_mut().unwrap().width = 0.0;
+        doc.insert(doc.default_layer(), 0, zero_width).unwrap();
+        let mut text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "Type", Default::default());
+        let mut path_paint = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        path_paint.stroke_mut().unwrap().brush = Some("Unused".into());
+        text.type_path_paint = Some(Box::new(path_paint));
+        let point_type = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        doc.insert(doc.default_layer(), 0, point_type).unwrap();
+
+        // So does a brush of a placed file.
+        let (outer, inner) = ("plate-file-with-brush", "plate-file-in-its-brush");
+        let mut linked = Document::new(100.0, 100.0);
+        let nested = place(&mut linked, inner);
+        let blob = linked.images[inner].clone();
+        let NodeKind::PlacedDocument(link) = &nested.kind else { panic!("placed artwork") };
+        let nested_key = format!("{RESOURCE_PREFIX}{outer}/{inner}");
+        prime(&PlacedDocument { key: nested_key.clone(), ..(**link).clone() }, blob.bytes.clone(), source());
+        let (mut linked, art, frame) = linked_brush_art(brush("Nested", nested), false);
+        linked.images.insert(inner.into(), blob);
+        let placed = place_brush_file(&mut doc, outer, craft_geom::Affine::IDENTITY, (linked, art, frame));
+        doc.insert(doc.default_layer(), 0, placed).unwrap();
+
+        // No object uses the symbol, and a mask draws the file with its own colors.
+        let art = place(&mut doc, "plate-file-in-unused-symbol");
+        doc.symbols.push(Symbol { name: "Unused".into(), art: Arc::new(art), dynamic: false });
+        let mask = place(&mut doc, "plate-file-in-mask");
+        let owner = Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(doc.default_layer(), 0, owner).unwrap();
+
+        let settings = process_plate("Magenta");
+        let printed = super::super::printed_document(&doc, &settings);
+        let keys = |d: &Document| d.replaced_placed_art().into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+        assert!(keys(&printed).is_empty());
+        let all = printed.placed_art().into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+        for unused in ["plate-file-in-unused-symbol", "plate-file-in-mask"] {
+            assert!(all.contains(unused), "{unused} was read");
+        }
+        let expected = BTreeSet::from(["plate-file-shown", "plate-file-in-brush", outer, nested_key.as_str()].map(str::to_owned));
+        assert_eq!(keys(&Separator::new(&printed, &settings, false).plate("Magenta")), expected, "the Magenta plate");
+        assert_eq!(keys(&in_rip_document(&printed, &settings)), expected, "the In-RIP page");
     }
 
     #[test]
