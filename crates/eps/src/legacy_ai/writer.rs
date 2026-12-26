@@ -10,7 +10,8 @@ use super::{
     TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIXES_PAST_LIMIT, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD,
+    SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
@@ -173,6 +174,8 @@ pub(super) struct Writer<'a> {
     /// The places in [`Self::gradients`] of the definitions, in order, by their gradient's key
     /// ([`gradient_key`]).
     gradient_index: std::collections::HashMap<u64, Vec<usize>>,
+    /// The gradients whose stops mix a spot ink with process inks, in process colors.
+    mixed_ink_ramps: ai_ops::MixedInkRamps,
 }
 
 impl<'a> Writer<'a> {
@@ -212,6 +215,7 @@ impl<'a> Writer<'a> {
             spot_set: std::collections::HashSet::new(),
             font_set: std::collections::HashSet::new(),
             gradient_index: std::collections::HashMap::new(),
+            mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
         }
     }
 
@@ -802,7 +806,8 @@ impl<'a> Writer<'a> {
 
     /// A conic gradient fill (the format has no conic gradient) as [`CONIC_WEDGES`] solid wedges
     /// about its center clipped to `path` (filled by `rule`), each running on to the seam under
-    /// the next ([`vectorcraft_color::GradientGeom::conic_wedges`]).
+    /// the next ([`vectorcraft_color::GradientGeom::conic_wedges`]), in the colors the canvas shows,
+    /// with two spot inks side by side printed over each other.
     fn conic_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, g: &GradientPaint) {
         self.warn(CONIC);
         if g.gradient.stops.iter().any(|s| s.opacity < 1.0) {
@@ -823,8 +828,10 @@ impl<'a> Writer<'a> {
         if several {
             self.line("*U");
         }
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let sample = shown.gradient.sampler_keep_model();
         for (pts, t) in wedges {
-            let (color, _) = g.gradient.sample_keep_model(spread(t) as f32);
+            let (color, _) = sample(spread(t) as f32);
             let wedge = FillLayer { paint: Paint::solid(color), ..f.clone() };
             self.path_object(&PathData::single(SubPath::polyline(&pts, true)), FillRule::NonZero, Some(&wedge), None);
         }
@@ -1045,6 +1052,15 @@ impl<'a> Writer<'a> {
         if g.gradient.is_spread() {
             self.warn(SPREAD_CAPPED);
             let p = GradientPaint { gradient: g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(), swatch: None, ..g.clone() };
+            return self.gradient(&p, bounds);
+        }
+        // One with stops that mix a spot ink with process inks: those stops in process colors.
+        if let Some((gradient, left_out)) = self.mixed_ink_ramps.get(self.doc, &g.gradient) {
+            self.warn(STOP_MIXES);
+            if left_out {
+                self.warn(MIXES_PAST_LIMIT);
+            }
+            let p = GradientPaint { gradient, ..g.clone() };
             return self.gradient(&p, bounds);
         }
         let name = self.define(&g.gradient, g.swatch.as_deref());

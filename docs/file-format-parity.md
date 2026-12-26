@@ -425,7 +425,14 @@ private editing data. VectorCraft:
   stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque
   than on the canvas. Gradients that dither are written without dither's noise, Perceptual gradients and
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
-  256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
+  256), and gradient stops linked to global process colors, and those that mix a spot ink with process inks, as their
+  colors, each with a warning. In the editing data, stops that mix inks lose their spot swatch link and no longer print
+  on the spot plate, while the PDF pages can keep both the spot and process inks. In a Classic gradient, between a stop
+  that mixes inks and one of another spot ink, stops are added where the colors of the two inks printed over each other
+  differ from a plain mix of the two stops. The added stops are left out, with a warning, when the gradient would then
+  have more than 256 stops or the pieces of a stroke can't hold them. In the second case the stroke loses its link to a
+  gradient swatch, and it is written as its average color if its pieces can't hold the gradient without the added
+  stops either. Opacity masks on
   layers, the placement of pattern swatches that
   flatten their pattern to a line or a point or whose numbers are too large or too small, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
@@ -504,6 +511,12 @@ private editing data. VectorCraft:
   Sublayers become groups; appearances, effects and brushes are expanded; object names are left out; layer
   names, spot color and gradient names and the title are written in Windows-1252, with `?` for characters outside
   it (two spot colors or two gradients whose names become the same are numbered).
+  In a Classic gradient, stops that mix a spot ink with process inks are written as process colors, with a warning.
+  Stops that mix inks lose their spot swatch link and no longer print on the spot plate. Between a stop that mixes inks
+  and one of another spot ink, stops are added where the colors of the two inks printed over each other differ from a
+  plain mix of the two stops. The added stops are left out, with a warning, when the gradient would then have more than
+  256 stops. Conic gradients are written as solid wedges of the colors the canvas shows, including spot inks printed
+  over each other.
   The file is also a PostScript program that runs: its prolog, a procedure set of VectorCraft's own written from
   the PostScript Language Reference, gives the format's operators their meaning, so it prints and previews
   (gradients filled with their first stop's colour, type left to the apps that read the format). VectorCraft
