@@ -201,14 +201,14 @@ fn masked_squares(rows: u32, x: f64) -> Session {
     s
 }
 
-/// Whether the reply of `command` warns that an image is in RGB instead of the art's inks.
+/// Whether the reply of `command` warns that an image is made in RGB instead of the art's inks.
 fn notes_lost_inks(s: &mut Session, command: &str, params: &Value) -> bool {
     let reply = s.execute(command, params).unwrap();
     reply["warnings"].as_array().unwrap().iter().any(|w| w == crate::cmd::flatten::INKS_IN_RGB)
 }
 
 /// The 160,000 separate squares under a mask have 640,000 corners, more than an image is clipped to,
-/// so their image is in RGB, and EPS and print say so. An image of 100 squares is not noted.
+/// so their image is made in RGB, and EPS and print say so. An image of 100 squares is not noted.
 #[test]
 fn an_image_of_too_many_separate_pixels_for_its_inks_is_noted() {
     for (rows, noted) in [(10, false), (400, true)] {
@@ -221,7 +221,7 @@ fn an_image_of_too_many_separate_pixels_for_its_inks_is_noted() {
     }
 }
 
-/// With artboards ignored, tiles are laid over all of the art. The image in RGB is on the third
+/// With artboards ignored, tiles are laid over all of the art. The image made in RGB is on the third
 /// tile, so a job that prints only the first one has no warning about it.
 #[test]
 fn an_image_that_lost_its_inks_is_noted_only_on_the_tiles_that_print() {
@@ -333,20 +333,36 @@ fn expanded_effects_are_cmyk_images_in_a_cmyk_document_alone() {
     }
 }
 
-/// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
-/// its opacity mask is an image of its own.
+/// The opacity mask of an effect image counts as one of the images Expand Appearance makes, where the
+/// image can need one: in a CMYK document, but not in Grayscale or over a white background, unless the
+/// background stays under the art alone. A Rasterize effect goes by its own options. This one covers
+/// whole pixels, so no mask is made for it.
 #[test]
-fn an_effect_image_and_its_mask_count_as_one_image() {
-    for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
-        for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
-            let (mut s, id) = square(mode, cmyk(BLACK.0));
-            apply(&mut s, id, effect, &json!({}));
-            let mut d = (*s.doc().unwrap().doc).clone();
-            let n = d.node(id).unwrap().clone();
-            let counted = raster_images(&d, &n, below, true);
-            let made = raster_image(&mut d, &n, below, true).unwrap();
-            assert_eq!((counted, images_made(&made)), (1, made_images), "{mode}, {effect}");
-        }
+fn an_effect_image_and_the_mask_it_can_need_count_as_images() {
+    let (feather, shadow, rasterize) = ("stylize.feather", "stylize.dropShadow", "rasterize");
+    let white = json!({"background": "white"});
+    let gray = json!({"colorModel": "grayscale"});
+    let under_art = json!({"background": "white", "clippingMask": true});
+    for (mode, settings, effect, params, counted, made) in [
+        ("rgb", json!({}), feather, json!({}), 1, 1),
+        ("cmyk", json!({}), feather, json!({}), 2, 2),
+        ("cmyk", json!({}), shadow, json!({}), 2, 2),
+        ("cmyk", white.clone(), feather, json!({}), 1, 1),
+        ("cmyk", under_art, feather, json!({}), 2, 2),
+        ("cmyk", gray.clone(), feather, json!({}), 1, 1),
+        ("cmyk", json!({}), rasterize, json!({}), 2, 1),
+        ("cmyk", json!({}), rasterize, white, 1, 1),
+        ("cmyk", json!({}), rasterize, gray, 1, 1),
+    ] {
+        let (mut s, id) = square(mode, cmyk(BLACK.0));
+        s.execute("document.rasterEffectsSettings", &settings).unwrap();
+        apply(&mut s, id, effect, &params);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let n = d.node(id).unwrap().clone();
+        let below = effect == shadow;
+        let most = raster_images(&d, &n, below, true);
+        let image = raster_image(&mut d, &n, below, true).unwrap();
+        assert_eq!((most, images_made(&image)), (counted, made), "{mode}, {settings}, {effect}, {params}");
     }
 }
 

@@ -3,12 +3,19 @@
 
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, PngCompression, SampleType};
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, RasterColorModel};
+use vectorcraft_doc::{Background, ColorMode, Document, ImageBlob, RasterColorModel};
 
 /// Do images of raster effects in `d` hold ink amounts? With the document's color model, in a CMYK
 /// document.
 pub(super) fn holds_inks(d: &Document) -> bool {
     d.color_mode == ColorMode::Cmyk && d.raster_effects.color_model == RasterColorModel::Document
+}
+
+/// Can such an image in `d` be see-through, so that it needs an opacity mask? Not over a white
+/// background that covers every pixel ([`vectorcraft_doc::RasterEffectsSettings::finish_coverage`]).
+pub(super) fn can_need_mask(d: &Document) -> bool {
+    let look = &d.raster_effects;
+    holds_inks(d) && (look.background != Background::White || look.clipping_mask)
 }
 
 /// The pixels of some art as ink amounts and coverage.

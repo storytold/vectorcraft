@@ -13770,7 +13770,7 @@ passes on, becomes its art and image the same way, and so do the instances in th
 Before, an instance whose fill or stroke had only a shadow or glow stayed an instance over the image, and a raster
 effect on an instance in the art stayed live.
 One Expand Appearance makes at most 1,024 images of raster effects, holding 256 megapixels in all (VectorCraft's own
-limits). An object or symbol instance whose image would go past them stays as it is, with its effects and the objects
+limits). In a CMYK document, the opacity mask of a see-through image counts as an image too. An object or symbol instance whose image would go past them stays as it is, with its effects and the objects
 in it. When some objects expand, the result includes a `warning` and `rasterLeft`, the number of objects left
 because of the raster limit. If stroke complexity also leaves objects unexpanded, the result includes both
 warnings. When nothing expands, the command fails with the stroke message if both reasons apply, or with
@@ -20766,8 +20766,9 @@ A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
 says "gradients or meshes that meet transparency are written as images: see the flattener preset". In a CMYK document,
 the images hold the art's process ink amounts, and a spot ink in an image prints in process colors. When the art of an
-image within an exported page is scattered over too many separate pixels, or the image is too large for that, it is
-written in RGB, and a warning says "transparent art is too detailed for a CMYK image…"; `file.print` gives the same
+image within an exported page is scattered over too many separate pixels, or the image can't be made in CMYK, it is
+made in RGB, and a warning says "transparent art is too detailed for a CMYK image…". CMYK PostScript and EPS files hold
+the colors of that image converted back to CMYK. `file.print` gives the same
 warning for the images on its sheets. EPS
 Options' Custom… button sets every `flattener` option.
 `previewFormat` adds a TIFF preview behind a binary header (`tiffColor` (default), transparent unless

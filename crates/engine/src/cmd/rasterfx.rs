@@ -783,10 +783,18 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 }
 
 /// The most images [`raster_image`] makes of the raster effects of `n` in `d` with `below` and
-/// `members`: one, or the images that keep its spot inks ([`spots::Spots::images`]). An image that
-/// holds ink amounts counts as one with its opacity mask, which takes the room of an alpha channel.
+/// `members`: one, two when it holds ink amounts and can need an opacity mask, or the images that
+/// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
-    if below { 1 } else { spots::Spots::of(d, &effect_art(n, below, members)).map_or(1, |s| s.images()) }
+    if !below && let Some(spots) = spots::Spots::of(d, &effect_art(n, below, members)) {
+        return spots.images();
+    }
+    let masked = d.color_mode == ColorMode::Cmyk
+        && match (!below).then(|| rasterize_effect_size(d, n)).flatten() {
+            Some((r, _)) => r.color_model == RasterColorModel::Document && !r.white,
+            None => inks::can_need_mask(d),
+        };
+    1 + u32::from(masked)
 }
 
 /// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
@@ -810,29 +818,29 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
-    if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
-        // Measured as Object › Rasterize measures it, hidden art as if shown.
-        art.visible = true;
-        if draws_view_items_alone(d, &art) {
-            return 0;
-        }
-        let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
-        let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
-            let b = b.inflate(r.add_around, r.add_around);
-            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
-        });
-        // Past Object › Rasterize's limits that image is not made, and the effect's image is.
-        if let Some((w, h)) = size
-            && w * h <= super::menucmds::MAX_PIXELS
-            && w <= side
-            && h <= side
-        {
-            return (w * h) as u64;
-        }
+    if !below && let Some((_, pixels)) = rasterize_effect_size(d, n) {
+        return pixels;
     }
     effect_region(d, &effect_art(n, below, members), image_scale(d, n))
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
+}
+
+/// The options and the pixels of the image that [`rasterize_effect_image`] makes of `n`: 0 pixels
+/// when `n` draws only guides and template layers. `None` when [`effect_image`] makes the image of
+/// `n`, because `n` has other raster effects or is past the limits of Object › Rasterize, and when `n`
+/// paints nothing.
+fn rasterize_effect_size(d: &Document, n: &Node) -> Option<(effects::Rasterize, u64)> {
+    let (mut art, r, _) = rasterize_effect_art(d, n)?;
+    // Measured as Object › Rasterize measures it, hidden art as if shown.
+    art.visible = true;
+    if draws_view_items_alone(d, &art) {
+        return Some((r, 0));
+    }
+    let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
+    let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
+    let b = vectorcraft_render::rasterize_bounds(d, &art)?.inflate(r.add_around, r.add_around);
+    let (w, h) = (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale));
+    (w * h <= super::menucmds::MAX_PIXELS && w <= side && h <= side).then_some((r, (w * h) as u64))
 }
 
 /// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an

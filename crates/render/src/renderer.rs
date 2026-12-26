@@ -112,7 +112,7 @@ pub struct RegionSample {
 
 /// A region's art and its coverage ([`Renderer::render_region_and_coverage`]), of the same dimensions.
 pub struct RegionCoverage {
-    /// The art's pixels, or its ink amounts ([`Renderer::render_region_inks_and_coverage`]).
+    /// The art's pixels.
     pub art: Rendered,
     /// The art drawn for its coverage: its alpha is the share of each pixel the art covers.
     pub coverage: Rendered,
@@ -954,38 +954,27 @@ impl Renderer {
         opts: &RenderOptions,
         coverage_opacity: bool,
     ) -> RegionCoverage {
-        self.region_and_coverage((doc, coverage_doc), region, scale, opts, coverage_opacity, FrameOutput::Display)
+        let (coverage, coverage_bands) = self.render_region_coverage(coverage_doc, region, scale, opts, coverage_opacity);
+        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
+        RegionCoverage { art, coverage, coverage_bands }
     }
 
-    /// [`Self::render_region_and_coverage`] with the art's pixels as the ink amounts of
-    /// [`Self::render_region_inks`].
-    pub fn render_region_inks_and_coverage(
+    /// The coverage that [`Self::render_region_and_coverage`] draws first, and the
+    /// [`RenderOptions::coverage_bands`] to draw the art with after it, for callers that choose how to
+    /// draw the art by its coverage.
+    pub fn render_region_coverage(
         &mut self,
-        doc: &Document,
         coverage_doc: &Document,
         region: Rect,
         scale: f64,
         opts: &RenderOptions,
         coverage_opacity: bool,
-    ) -> RegionCoverage {
-        self.region_and_coverage((doc, coverage_doc), region, scale, opts, coverage_opacity, FrameOutput::Inks)
-    }
-
-    fn region_and_coverage(
-        &mut self,
-        (doc, coverage_doc): (&Document, &Document),
-        region: Rect,
-        scale: f64,
-        opts: &RenderOptions,
-        coverage_opacity: bool,
-        output: FrameOutput<'_>,
-    ) -> RegionCoverage {
+    ) -> (Rendered, bool) {
         let coverage_opts = RenderOptions { background: None, coverage_opacity, ..opts.clone() };
         let fallbacks = fx::rasterize_band_fallbacks();
         let coverage = self.render_region_with(coverage_doc, region, scale, &coverage_opts);
         let coverage_bands = coverage_opacity && fx::rasterize_band_fallbacks() != fallbacks;
-        let art = self.region(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() }, output);
-        RegionCoverage { art, coverage, coverage_bands }
+        (coverage, coverage_bands)
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as

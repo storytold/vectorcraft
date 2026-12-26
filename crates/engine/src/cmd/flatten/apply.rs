@@ -1991,43 +1991,51 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
                 hook();
             }
         });
-        if ink_amounts {
-            // The file writes the image over the paper, so it is opaque here, in the inks the art
-            // puts down, and clipped to the pixels the art covers.
-            let drawn = r.render_region_inks_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
-            vectorcraft_doc::cancel::check()?;
-            let vectorcraft_render::RegionCoverage { art: mut inks, coverage: mut cover, coverage_bands } = drawn;
-            mend(&mut r, &mut inks.pixels, 0, coverage_bands, fallbacks() != before)?;
-            if let Some(shared) = &shared {
-                let alpha = shared.alpha_in(&cover.pixels);
-                shared.mend(&mut cover.pixels, 0, &alpha);
-            }
-            let covered: Vec<bool> = alphas(&cover.pixels).map(|k| if o.anti_alias { k > 0 } else { k >= 128 }).collect();
-            if !o.anti_alias {
-                // A pixel is the art's whole color or none of it.
-                for (px, k) in inks.pixels.as_chunks_mut::<4>().0.iter_mut().zip(alphas(&cover.pixels)) {
-                    *px = if k >= 128 { px.map(|v| ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8) } else { [0; 4] };
-                }
-            }
-            let (width, height) = (inks.width, inks.height);
-            let painted = painted_outline(&covered, width as usize, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
-            vectorcraft_doc::cancel::check()?;
-            // Past the size of a CMYK image, or scattered over too many pixels to clip to: drawn in
-            // screen colors, below, which the output notes ([`OutputNotes::lost_inks`]).
-            if let Some(painted) = painted
-                && let Some(blob) = Inks::new(width, height, inks.pixels).and_then(|i| i.into_cmyk_tiff(None, None))
-            {
-                return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted) }, coverage_bands));
-            }
-        }
-        let drawn = r.render_region_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
+        #[cfg(test)]
+        note_draw("coverage");
+        let (mut cover, coverage_bands) = r.render_region_coverage(&coverage_doc, region, scale, &opts, coverage_opacity);
         vectorcraft_doc::cancel::check()?;
-        let vectorcraft_render::RegionCoverage { art: mut img, coverage: mut cover, coverage_bands } = drawn;
-        mend(&mut r, &mut img.pixels, paper, coverage_bands, fallbacks() != before)?;
         if let Some(shared) = &shared {
             let alpha = shared.alpha_in(&cover.pixels);
             shared.mend(&mut cover.pixels, 0, &alpha);
         }
+        let art_opts = vectorcraft_render::RenderOptions { coverage_bands, ..opts.clone() };
+        // The outline that an image of ink amounts is clipped to, made before the inks are drawn.
+        // Without one, for pixels scattered too far, the art is drawn in screen colors, below, which
+        // the output notes ([`OutputNotes::lost_inks`]).
+        let painted = if ink_amounts {
+            let covered: Vec<bool> = alphas(&cover.pixels).map(|k| if o.anti_alias { k > 0 } else { k >= 128 }).collect();
+            let painted = painted_outline(&covered, cover.width as usize, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
+            vectorcraft_doc::cancel::check()?;
+            painted
+        } else {
+            None
+        };
+        if let Some(painted) = painted {
+            // The file writes the image over the paper, so it is opaque here, in the inks the art
+            // puts down, and clipped to the pixels the art covers.
+            #[cfg(test)]
+            note_draw("inks");
+            let mut inks = r.render_region_inks(&tmp, region, scale, &art_opts);
+            vectorcraft_doc::cancel::check()?;
+            mend(&mut r, &mut inks, 0, coverage_bands, fallbacks() != before)?;
+            if !o.anti_alias {
+                // A pixel is the art's whole color or none of it.
+                for (px, k) in inks.as_chunks_mut::<4>().0.iter_mut().zip(alphas(&cover.pixels)) {
+                    *px = if k >= 128 { px.map(|v| ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8) } else { [0; 4] };
+                }
+            }
+            let (width, height) = (cover.width, cover.height);
+            // A CMYK image that can't be written is drawn in screen colors too.
+            if let Some(blob) = Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)) {
+                return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted) }, coverage_bands));
+            }
+        }
+        #[cfg(test)]
+        note_draw("colors");
+        let mut img = r.render_region_with(&tmp, region, scale, &art_opts);
+        vectorcraft_doc::cancel::check()?;
+        mend(&mut r, &mut img.pixels, paper, coverage_bands, fallbacks() != before)?;
         for (px, c) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover.pixels.as_chunks::<4>().0) {
             let k = c[3];
             let k2 = if o.anti_alias || k == 0 || k == 255 {
@@ -4621,6 +4629,13 @@ fn drop_overprints(n: &mut Node) {
 #[cfg(test)]
 thread_local! {
     static COVERAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// What [`draw_image`] drew of art with coverage, in order.
+    static DRAWS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_draw(what: &'static str) {
+    DRAWS.with(|draws| draws.borrow_mut().push(what));
 }
 
 #[cfg(test)]
@@ -7615,6 +7630,32 @@ mod tests {
         for (mode, preserve_alpha) in [(ColorMode::Rgb, false), (ColorMode::Cmyk, true)] {
             let r = raster(mode, true, preserve_alpha);
             assert!(r.painted.is_none() && r.blob.mime == "image/png" && r.blob.has_transparency(), "{mode:?}, alpha {preserve_alpha}");
+        }
+    }
+
+    /// The art of an image for print is drawn once after its coverage: as ink amounts when the pixels it
+    /// covers have an outline to clip to. 160,000 separate squares have too many corners for one, so
+    /// their image is drawn in screen colors, with the coverage that was drawn for the outline.
+    #[test]
+    fn the_inks_of_art_with_too_many_corners_to_clip_to_are_not_drawn() {
+        for (rows, second) in [(10u32, "inks"), (400, "colors")] {
+            let mut d = Document::new(800.0, 800.0);
+            d.color_mode = ColorMode::Cmyk;
+            let square = |i: u32| Rect::from_origin_size((f64::from(i % rows) * 2.0, f64::from(i / rows) * 2.0), (1.0, 1.0));
+            let squares = PathData::new((0..rows * rows).flat_map(|i| shapes::rectangle(square(i)).subpaths).collect());
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), squares, look);
+            let o = FlattenOptions { ink_images: true, ..Default::default() };
+            DRAWS.take();
+            let r = render_raster(&d, &[art], Rect::new(0.0, 0.0, 800.0, 800.0), 72.0, None, &o).unwrap();
+            assert_eq!(DRAWS.take(), ["coverage", second], "{rows} rows");
+            assert_eq!((r.blob.is_cmyk(), r.painted.is_some()), (second == "inks", second == "inks"), "{rows} rows");
+            if second == "colors" {
+                let (width, _, pixels) = r.blob.rgba().unwrap();
+                // The image reaches a pixel past its area.
+                let alpha = |x: u32| pixels[((width + x + 1) * 4 + 3) as usize];
+                assert_eq!((alpha(0), alpha(1), alpha(2)), (255, 0, 255), "a square, a gap and a square");
+            }
         }
     }
 
