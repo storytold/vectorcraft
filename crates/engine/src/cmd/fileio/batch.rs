@@ -136,7 +136,7 @@ pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
 }
 
 /// Is one of `steps`, or of the shapes of a trail among them, a `standalonePaints` step?
-fn has_standalone_paints(steps: &[Value]) -> bool {
+pub(super) fn has_standalone_paints(steps: &[Value]) -> bool {
     steps.iter().any(|step| {
         step["standalonePaints"] == true
             || (step["command"] == "shape.drawTrail" && step["params"]["commands"].as_array().is_some_and(|shapes| has_standalone_paints(shapes)))

@@ -65,7 +65,8 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; and the flag
 /// that keeps a screen export from writing a second time), and the library New Swatch also added to,
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 52] = [
+const REPLAY_ONLY: [(&str, &str); 53] = [
+    ("action.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
     ("action.batch", "resolvedBatchSteps"),
     ("command.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
