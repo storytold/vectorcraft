@@ -14,6 +14,7 @@ use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile};
+use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
 use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::dimension;
@@ -3435,7 +3436,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
         }
 }
 
-/// Writing the file `target` for document `st`: not over the file `st` was read from when reading
+/// Writing the file `target` for document `st`: not over a file `st` was read from when reading
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.
 pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &Value, cmd: &str) -> Result<()> {
@@ -3443,7 +3444,7 @@ pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &
     Err(lossy_overwrite(target, losses, cmd))
 }
 
-/// The refusal to write `target`, the file the document was read from, when reading it left out `losses`.
+/// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
 fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     let what = losses_summary(losses);
     bad(
@@ -3454,38 +3455,33 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     )
 }
 
-/// The file the document was read from and what reading it left out, when a write to that file
-/// needs `acknowledgeLoss` and `p` does not have it ([`overwrite_losses`]).
-pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
-    let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
-    (!bool_or(p, "acknowledgeLoss", false)).then(|| (source.to_string(), st.import_losses.clone()))
+/// The files the document was read from and what reading each left out, when a write to one of them
+/// needs `acknowledgeLoss` and `p` does not have it as `true` ([`overwrite_losses`]).
+pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
+    if bool_or(p, "acknowledgeLoss", false) { None } else { LossySource::of(st, p) }
 }
 
-/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
-/// losses when `target` is its file. Checks a write after the document may have closed.
-pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
-    same_file(&source.0, target).then_some(source.1.as_slice())
+/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
+/// losses of `target` when it is one of its files. Checks a write after the document may have closed.
+pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
+    source.losses(target)
 }
 
-/// None of the files `targets` (every file a save writes, before any is written) is the
-/// `source` file that reading left `losses` out of ([`lossy_source`]).
-pub(crate) fn check_files_not_lossy_overwrite<'a>(
-    source: &(String, Vec<String>),
-    targets: impl IntoIterator<Item = &'a str>,
-    cmd: &str,
-) -> Result<()> {
-    match targets.into_iter().find(|t| same_file(&source.0, t)) {
-        Some(target) => Err(lossy_overwrite(target, &source.1, cmd)),
+/// None of the files `targets` (every file a save writes, before any is written) is one of the
+/// `source` files that reading left something out of ([`lossy_source`]).
+pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    match targets.into_iter().find_map(|t| Some((t, source.losses(t)?))) {
+        Some((target, losses)) => Err(lossy_overwrite(target, losses, cmd)),
         None => Ok(()),
     }
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is the file `st` was read from, unless `p` has `acknowledgeLoss: true`.
-/// The UI asks before such a write and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`
+/// or a list with that file. The UI asks before such a write and repeats it with `acknowledgeLoss`
+/// ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
-    let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
-    (!bool_or(p, "acknowledgeLoss", false) && same_file(source, target)).then_some(st.import_losses.as_slice())
+    if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
 
 /// Up to three of `losses`, quoted, and how many more.
@@ -3529,9 +3525,32 @@ fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
-    match (real_file(a.as_ref()), real_file(b.as_ref())) {
-        (Some(a), Some(b)) => a == b || same_identity(&a, &b),
-        _ => a == b,
+    ResolvedFile::new(a).is(b)
+}
+
+/// A path resolved once so that several others can be compared with it as [`same_file`] does.
+pub(super) struct ResolvedFile<'a> {
+    path: &'a str,
+    /// Its real path, when the file is there.
+    real: Option<std::path::PathBuf>,
+}
+
+impl<'a> ResolvedFile<'a> {
+    pub(super) fn new(path: &'a str) -> Self {
+        Self { path, real: real_file(path.as_ref()) }
+    }
+
+    /// Its real path, when the file is there.
+    pub(super) fn real(&self) -> Option<&std::path::Path> {
+        self.real.as_deref()
+    }
+
+    /// Is `other` the same file?
+    pub(super) fn is(&self, other: &str) -> bool {
+        match (&self.real, real_file(other.as_ref())) {
+            (Some(a), Some(b)) => *a == b || same_identity(a, &b),
+            _ => self.path == other,
+        }
     }
 }
 

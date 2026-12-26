@@ -502,6 +502,38 @@ fn reverting_to_an_svg_asks_about_what_the_file_holds_now() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
 }
 
+/// Each file the document was read from is asked about until a save replaces that one, or a revert
+/// reads it whole.
+#[test]
+fn each_file_the_document_was_read_from_asks_until_it_is_replaced() {
+    let dir = Folder::new("two-lossy");
+    let (whole, lossy) = (svg_of(r#"<rect width="9" height="9"/>"#), svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#));
+    let (first, second) = (dir.file("first.svg"), dir.file("second.svg"));
+    write_as(&first, &lossy);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": first})).unwrap();
+    s.execute("file.saveAs", &json!({"path": second})).unwrap();
+    for (now, asks) in [(&lossy, true), (&whole, false), (&lossy, true)] {
+        add_ellipse(&mut s);
+        write_as(&second, now);
+        s.execute("file.revert", &json!({})).unwrap();
+        add_ellipse(&mut s);
+        assert_eq!(refuses(&mut s, "document.save", &json!({})), asks, "{now}");
+        assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})), "{now}");
+    }
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), lossy);
+    // Replacing the second file answers for that file alone.
+    s.execute("document.save", &json!({"acknowledgeLoss": true})).unwrap();
+    add_ellipse(&mut s);
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
+    s.execute("file.saveAs", &json!({"path": first, "acknowledgeLoss": true})).unwrap();
+    add_ellipse(&mut s);
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": second})).unwrap();
+}
+
 #[test]
 fn placing_an_svg_reads_its_linked_images() {
     let dir = Folder::new("place");

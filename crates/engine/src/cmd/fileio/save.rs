@@ -22,7 +22,7 @@ use vectorcraft_render::effects::stroke::{
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, is_loss_of, load_with,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of, load_with,
     read_document_file, same_file, with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
@@ -111,10 +111,10 @@ pub struct SavePlan {
     /// path, and each key of `options`, that the file the save writes doesn't read
     /// ([`file_reads`]), naming that file.
     pub notes: Vec<String>,
-    /// The file the document was read from and what reading it left out, when the save needs
-    /// `acknowledgeLoss` to write over it and was not given it: every file the save writes is
-    /// checked against it before the first is written.
-    pub lossy_source: Option<(String, Vec<String>)>,
+    /// The files the document was read from and what reading each left out, when the save needs
+    /// `acknowledgeLoss` to write over them and was not given it: every file the save writes is
+    /// checked against them before the first is written.
+    pub lossy_source: Option<LossySource>,
     /// The `.ai` options the file doesn't read, with the values the document remembers from its
     /// last `.ai` save: not in `options`, they go back into the remembered options once the file
     /// is the document's own.
@@ -1408,23 +1408,23 @@ impl SaveJob {
             return Ok(out);
         };
         let files = enc.named(doc, path);
-        if let Some(source) = &plan.lossy_source {
-            for (p, _) in &files {
-                super::check_files_not_lossy_overwrite(source, [p.as_str()], plan.mode.command())
-                    .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
-            }
-        }
         // The SVG encoder lists generated images after the main files. Placed links are
         // references to existing paths.
         let generated = if is_svg(plan.format) { enc.linked.len() } else { 0 };
         let content_named = enc.files.len()..enc.files.len() + generated;
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named.clone()) {
-            return Ok(stopped);
-        }
         // A generated image is named after its bytes: a file by its name that holds them already is
         // left as it is.
         let writes: Vec<_> =
             files.iter().enumerate().filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes))).collect();
+        if let Some(source) = &plan.lossy_source {
+            for (_, (p, _)) in &writes {
+                super::check_files_not_lossy_overwrite(source, [p.as_str()], plan.mode.command())
+                    .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
+            }
+        }
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named.clone()) {
+            return Ok(stopped);
+        }
         // Every path is checked against the file access in force, and as a write target, before
         // the first file is written. A refused file, or a folder at a file's path, is not handed to
         // `write`, so a writer that does not check the file access writes none of the files; the
@@ -1557,13 +1557,17 @@ impl SaveJob {
     /// the stamped baseline. A dialog preview started after a newer edit also keeps the dates
     /// on its baseline when canceled. Saved outside a command a script runs, from the document's
     /// content as it is now, the document is as the person left it ([`DocState::by_script`]).
-    /// A file written over the one the document was read from no longer has what reading left out.
+    /// A file written over one the document was read from no longer has what reading left out.
     pub fn finish(self, st: &mut DocState) {
-        if let Some(source) = st.imported_from.as_deref()
-            && self.written_paths.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|path| same_file(source, path))
         {
-            st.imported_from = None;
-            st.import_losses.clear();
+            let written = self.written_paths.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(source) = st.imported_from.as_deref()
+                && written.iter().any(|path| same_file(source, path))
+            {
+                st.imported_from = None;
+                st.import_losses.clear();
+            }
+            st.other_losses.forget(&written);
         }
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
@@ -1798,8 +1802,8 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 
 /// File → Revert: read and decode the saved file first (on any failure the document is left as it
 /// is), then replace the document in its tab. A PDF's text is read as it was when the document
-/// opened (`textAs`). What reading the file leaves out this time is what a save over it asks about,
-/// unless the document already has the losses of another file it was read from.
+/// opened (`textAs`). What reading the file leaves out this time is what a save over it asks about;
+/// other files the document was read from keep theirs ([`DocState::other_losses`]).
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
     let st = s.doc()?;
@@ -1827,8 +1831,10 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     // Another file the document was read from, before a Save As, still holds what that left out.
-    let other = !st.import_losses.is_empty() && st.imported_from.as_deref().is_some_and(|source| !same_file(source, &path));
-    if !other {
+    if !st.import_losses.is_empty() && st.imported_from.as_deref().is_some_and(|source| !same_file(source, &path)) {
+        st.other_losses.read(&path, losses);
+    } else {
+        st.other_losses.forget(std::slice::from_ref(&path));
         st.imported_from = (!losses.is_empty()).then(|| path.clone());
         st.import_losses = losses;
     }

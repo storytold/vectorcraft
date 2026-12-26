@@ -474,6 +474,42 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
 }
 
+/// A copy keeps every file the document was read from; one that names only the first, as copies
+/// without `other_losses` do, restores that one.
+#[test]
+fn a_restored_copy_asks_about_each_file_it_was_read_from() {
+    use vectorcraft_engine::cmd::fileio::overwrite_losses;
+
+    let (mut s, store) = session();
+    let st = s.doc_mut().unwrap();
+    st.path = Some("/art/Poster.svg".into());
+    st.imported_from = Some("/art/Poster.eps".into());
+    st.import_losses = vec!["hidden layers".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": "/art/Poster.svg", "losses": ["a filter"]}]})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let lost = |s: &Session, file: &str| overwrite_losses(s.doc().unwrap(), file, &json!({})).map(<[String]>::to_vec);
+
+    let entry = |extension: &str| store.list().unwrap().into_iter().find(|name| name.ends_with(extension)).unwrap();
+    let (details, copy) = (entry(".json"), entry(".vectorcraft"));
+    let mut meta: serde_json::Value = serde_json::from_slice(&store.read(&details).unwrap()).unwrap();
+    let bytes = store.read(&copy).unwrap();
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(lost(&s, "/art/Poster.eps"), Some(vec!["hidden layers".to_string()]));
+    assert_eq!(lost(&s, "/art/Poster.svg"), Some(vec!["a filter".to_string()]));
+    assert_eq!(lost(&s, "/art/Other.svg"), None);
+
+    assert!(meta.as_object_mut().unwrap().remove("other_losses").is_some(), "{meta}");
+    let store = Arc::new(MemoryStore::default());
+    store.write(&details, &serde_json::to_vec(&meta).unwrap()).unwrap();
+    store.write(&copy, &bytes).unwrap();
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(lost(&s, "/art/Poster.eps"), Some(vec!["hidden layers".to_string()]));
+    assert_eq!(lost(&s, "/art/Poster.svg"), None);
+}
+
 /// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.
 #[test]
 fn a_restored_copy_keeps_the_text_choice_its_pdf_opened_with() {

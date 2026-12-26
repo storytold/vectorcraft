@@ -3,6 +3,7 @@
 //! `action.batch` (the Actions panel menu's Batch…).
 //!
 //! - `load`: `document.open` (native, legacy, SVG/SVGZ, PDF/.ai/.ait, DXF, HP-GL, raster images).
+//! - `losses`: what reading each of a document's files left out, which a write over it would lose.
 //! - `action_batch`: play an action on every file in a folder or every data set.
 //! - `encode`: one encoder per writable format, with typed options parsed from the params.
 //! - `svg`: the SVG Options (styling, fonts, images, object ids, artboards…).
@@ -54,6 +55,7 @@ pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
 mod load;
+mod losses;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
@@ -127,6 +129,7 @@ pub use load::{
     open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
+pub use losses::{FileLosses, LossySource, MAX_OTHER_FILES, OtherLosses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};

@@ -124,7 +124,7 @@ fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
 /// check refuses writes none of them. A write that fails after that check leaves the files
-/// written before it, and so does the refusal of a path that has come to lead to the file of
+/// written before it, and so does the refusal of a path that has come to lead to a file of
 /// `lossy` (as in [`super::access::write_export_file`]).
 pub(super) fn write_encoded(
     path: Option<&str>,
@@ -132,7 +132,7 @@ pub(super) fn write_encoded(
     doc: &vectorcraft_doc::Document,
     enc: &Encoded,
     extra: Value,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<Value> {
     let files = enc.named(doc, path.unwrap_or(name));
     let (main, linked) = files.split_at(enc.files.len());
