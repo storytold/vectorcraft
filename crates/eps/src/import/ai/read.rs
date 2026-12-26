@@ -465,10 +465,11 @@ impl<'a> Reader<'a> {
         r
     }
 
-    /// Check no more objects against their drawn looks: each one that would be checked keeps its look.
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look. Nor find any more
+    /// areas that compound paths with type clip to.
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
-        (self.look_comparisons, self.member_looks.left) = (0, 0);
+        (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -1018,6 +1019,9 @@ struct Reader<'a> {
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
+    /// How much more work this import may do on finding the areas that compound paths with type clip to
+    /// ([`containers::MAX_TYPE_CUT_WORK`]).
+    type_cut_work: usize,
     /// The drawn looks of the objects read live in the object on `%_` lines being read
     /// ([`member_looks`]).
     member_looks: member_looks::MemberLooks,
@@ -1166,6 +1170,19 @@ struct Reader<'a> {
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// What the type and paths of the clipping paths made of a compound path with type paint, by the
+    /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
+    /// doesn't clip, the type and the path's fill.
+    type_paints: HashMap<NodeId, containers::TypePaint>,
+    /// The paths of each compound path that is a group with type that doesn't clip, by the group's id, while no
+    /// transparency was written after it ([`Self::replace_paths_transparency`]).
+    paths_beside_type: HashMap<NodeId, containers::PathStates>,
+    /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
+    paths_undo: Option<(NodeId, containers::PathStates)>,
+    /// The opacity masks of the containers in a compound path with type whose parts share one, by the
+    /// container's last part, from the innermost container out, each with the number of its parts
+    /// ([`Self::parts_take_mask`]).
+    masked_parts: HashMap<NodeId, Vec<(usize, vectorcraft_doc::OpacityMask)>>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1182,8 +1199,9 @@ struct Reader<'a> {
     /// The empty groups that stand for legacy text with no art until the container they are in closes
     /// ([`Reader::pop_frame`]), and the empty groups in them.
     legacy_left_out: HashSet<NodeId>,
-    /// The lone clipping path that is the whole art of the legacy text read last: the transparency
-    /// written after the text is its.
+    /// The lone clipping path, or type that clips, that is the whole art of the legacy text read last, or
+    /// the type that is a whole compound clipping path: the transparency written after the text or the
+    /// compound path is its.
     legacy_clip: Option<NodeId>,
     /// The last object of the legacy text read last, when its art stayed as several objects and no
     /// other started since, and whether any of those objects draws something.
@@ -1473,6 +1491,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
+            type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
             copy_checks: super::CopyChecks::ALL,
@@ -1531,6 +1550,10 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            type_paints: HashMap::new(),
+            paths_beside_type: HashMap::new(),
+            paths_undo: None,
+            masked_parts: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),
