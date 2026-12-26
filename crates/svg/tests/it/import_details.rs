@@ -1475,12 +1475,8 @@ fn hidden_images_whose_pixels_cannot_be_read_give_a_warning() {
 fn images_that_are_read_or_not_shown_give_no_warning_that_they_are_left_out() {
     let data = vectorcraft_svg::base64_encode(&png(2, 2));
     let shown = ["data", "DATA", "da&#9;ta"].map(|scheme| format!(r#"<image href="{scheme}:image/png;base64,{data}" width="9" height="9"/>"#));
-    let body = format!(
-        "<defs>{}</defs>{}{}",
-        image_of("image/svg+xml", BROKEN_SVG_IMAGES[0]),
-        shown.concat(),
-        image_of("image/svg+xml", SMALL_SVG_IMAGE)
-    );
+    let body =
+        format!("<defs>{}</defs>{}{}", image_of("image/svg+xml", BROKEN_SVG_IMAGES[0]), shown.concat(), image_of("image/svg+xml", SMALL_SVG_IMAGE));
     let (d, w) = open_in(&folder("readimages"), &body);
     assert_eq!((images(&d).len(), rects(&d)), (3, 1), "{w:?}");
     assert!(w.is_empty(), "{w:?}");

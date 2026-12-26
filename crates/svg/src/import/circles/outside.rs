@@ -193,7 +193,13 @@ fn inside<'a, 'i>(reader: &Reader<'a, 'i, '_>, at: At<'a, 'i>) -> Vec<At<'a, 'i>
 
 /// The exclusive end of the clip path, mask, and filter property range for an element.
 fn effect_end(clip: bool, span: bool) -> usize {
-    if span { CLIP } else if clip { CLIP + 1 } else { FILTER + 1 }
+    if span {
+        CLIP
+    } else if clip {
+        CLIP + 1
+    } else {
+        FILTER + 1
+    }
 }
 
 /// The resources usvg converts for this visit to `at`.

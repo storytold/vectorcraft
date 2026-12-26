@@ -684,9 +684,9 @@ impl Files {
 
     /// Does the linked SVG file usvg is reading leave out `link` past the limits on reading its links?
     fn is_capped_link(&self, link: &Arc<str>) -> bool {
-        self.within.lock().is_ok_and(|w| {
-            w.last().and_then(Option::as_ref).is_some_and(|file| self.capped_links.contains(&(file.id.clone(), link.clone())))
-        })
+        self.within
+            .lock()
+            .is_ok_and(|w| w.last().and_then(Option::as_ref).is_some_and(|file| self.capped_links.contains(&(file.id.clone(), link.clone()))))
     }
 
     /// The link of the image whose data usvg got as `kind`.
