@@ -51,12 +51,12 @@ pub use brush::{
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{PAINTED_VISITS, use_test_look_comparisons};
-#[cfg(test)]
-pub(crate) use envelope::DASH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
+pub use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
-pub(crate) use envelope::MAX_DASH_CHECKS;
+pub use envelope::MAX_DASH_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
@@ -64,6 +64,7 @@ pub use envelope::{
 };
 pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
+pub use envelope::{aligns_dashes, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;

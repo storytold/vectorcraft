@@ -85,7 +85,7 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECK
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
-pub(crate) const MAX_DASH_CHECKS: usize = 256;
+pub const MAX_DASH_CHECKS: usize = 256;
 /// The most objects with a Transform that makes copies that one reading of a file's editing data
 /// draws to check against their drawn looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]);
 /// more keep their drawn looks.
@@ -203,11 +203,11 @@ fn dash_entries(path: &PathData, pattern: &[f64], aligned: bool) -> usize {
     repeats.saturating_add(starts).saturating_mul(pattern.len().saturating_mul(times))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "work-count"))]
 thread_local! {
     /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
-    pub(crate) static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 /// The most rows or columns of a mesh read (Make with Mesh's own limit).
 const MAX_GRID: u32 = 50;
@@ -886,6 +886,49 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
+/// Does `appearance` have a stroke with a paint, shown or hidden, whose dashes are aligned to corners
+/// and path ends? A file holds no stroke without a paint, so one of those takes no check.
+pub fn aligns_dashes(appearance: &Appearance) -> bool {
+    let aligned = |s: &StrokeLayer| !s.paint.is_none() && s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if aligned(s)))
+}
+
+/// Would type `text` of `doc`, outside threads, with a stroke that has dashes aligned to corners and
+/// path ends, open with its appearance when a file has `look` as its drawn look: its outlines as its
+/// geometry effects leave them, with its strokes as the file has them? This is the comparison
+/// [`WarpedType::settle_dashed`] makes when that file is opened, without the effects that a drawn look
+/// is written without. `None`, comparing nothing, where the reader would compare nothing either
+/// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
+pub fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
+    let bare = |n: &mut Node| {
+        (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+        // The file writes the opacity mask on the type, not on its look.
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+    };
+    let mut live = text.clone();
+    bare(&mut live);
+    // Weighed without the mask, as the reader weighs it.
+    let stroke = dashed_stroke(&live, &live.appearance)?;
+    let mut drawn = look()?;
+    strip_effects(&mut drawn);
+    bare(&mut drawn);
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    Some(warped_alike(&live, &drawn, Some(&stroke), NodeId(u64::MAX), &shared, &[], &mut Spent::default()))
+}
+
+/// Take the effects off `n`, off its fills and strokes and off what is in it.
+fn strip_effects(n: &mut Node) {
+    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        n.appearance.effects.clear();
+        n.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip_effects(Arc::make_mut(c));
+    }
+}
+
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
 /// scale of each with Scale Strokes & Effects on and, once an Outline Stroke has made them a shape,
 /// the smaller scale of each with Transform Objects on. Of the copies one makes, the smallest counts.
@@ -1392,7 +1435,7 @@ impl WarpedType {
         }
         let Some(stroke) = dashed_stroke(&plain, &dashed.styled.appearance) else { return false };
         self.dash_checks = self.dash_checks.saturating_sub(1);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "work-count"))]
         DASH_CHECKS_MADE.set(DASH_CHECKS_MADE.get() + 1);
         let mut live = plain.clone();
         live.appearance = dashed.styled.appearance.clone();

@@ -474,6 +474,24 @@ impl Appearance {
         }
         a == *other
     }
+    /// Is this appearance, a graphic style's, the one of `object`, as [`Self::approx_eq`] compares
+    /// them? A gradient of the object that is fitted to its bounds may also name a swatch where the
+    /// style's names none.
+    pub fn is_style_of(&self, object: &Appearance) -> bool {
+        if self.approx_eq(object) {
+            return true;
+        }
+        let mut style = self.clone();
+        for (from, on) in style.items.iter_mut().zip(&object.items) {
+            if let (Paint::Gradient(from), Paint::Gradient(on)) = (from.paint_mut(), on.paint())
+                && from.swatch.is_none()
+                && !on.is_placed()
+            {
+                from.swatch.clone_from(&on.swatch);
+            }
+        }
+        style.approx_eq(object)
+    }
     /// Does a fill or stroke carry a gradient whose placement `placed` is (some: placed in document
     /// space; none: fitted to the bounds on each render)?
     fn has_gradient(&self, placed: bool) -> bool {

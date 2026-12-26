@@ -180,7 +180,7 @@ pub(crate) fn in_sync(n: &Node, g: &GraphicStyle) -> bool {
 /// effects aside?
 fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let style = g.appearance_on(n);
-    if style.approx_eq(&n.appearance) {
+    if style.is_style_of(&n.appearance) {
         return true;
     }
     if !effects::has_reference_maps(&n.appearance) {
@@ -189,7 +189,7 @@ fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let (mut style, mut look) = (style.into_owned(), (*n.appearance).clone());
     effects::forget_reference_maps(&mut style);
     effects::forget_reference_maps(&mut look);
-    style.approx_eq(&look)
+    style.is_style_of(&look)
 }
 
 /// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,

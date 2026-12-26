@@ -792,10 +792,44 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut
 }
 
 /// Is the end bracket of type on an open path so near the path's end that the reader reads it as
-/// no bracket (`Story::node`: within 0.02 of a segment)?
+/// no bracket (`Story::node`: within 0.02 of a segment), at its place in the four decimals written?
 fn end_read_as_none(t: &TextObject) -> bool {
     let (Some((_, end)), Some(segs)) = (t.kind.path_span(), shape(t).as_ref().and_then(segments)) else { return false };
-    !closed(&segs) && end < 1.0 - 1e-9 && place_on(&segs, end) >= segs.len() as f64 - 0.02
+    !closed(&segs) && end < 1.0 - 1e-9 && place_held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
+}
+
+/// The number `v`, a place on a path (a segment's index plus the place in it) or a point's coordinate
+/// on the canvas, as the text document holds it: to four decimals.
+fn place_held(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+/// Move the points of `path` to where the text document holds them, to four decimals on the canvas,
+/// `placed` taking the path there.
+fn points_as_written(path: &mut PathData, placed: Affine) {
+    let back = placed.inverse();
+    let held = |p: &mut Point| {
+        let at = placed * *p;
+        *p = back * Point::new(place_held(at.x), place_held(at.y));
+    };
+    for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+        [&mut a.p, &mut a.h_in, &mut a.h_out].into_iter().for_each(held);
+    }
+}
+
+/// The places on `segments`, the path of type on a path of kind `kind`, where its start and end
+/// brackets are. Round a closed path the end is the start plus the run, past the last segment when
+/// the run passes the path's start.
+fn brackets(kind: &TextKind, segments: &[[f64; 8]]) -> [f64; 2] {
+    let (start, end) = kind.path_span().unwrap_or((0.0, 1.0));
+    let s = place_on(segments, start);
+    let e = if closed(segments) {
+        let run = (end - start).clamp(0.0, 1.0);
+        if run >= 1.0 - 1e-9 { s + segments.len() as f64 } else { place_on(segments, end.rem_euclid(1.0)) }
+    } else {
+        place_on(segments, end)
+    };
+    [s, e]
 }
 
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
@@ -809,6 +843,11 @@ fn end_read_as_none(t: &TextObject) -> bool {
 /// and where the path is straight or bends both ways between the brackets, as the
 /// number would space each bend by another share of it ([`crate::import::spacing_share`]).
 fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> {
+    spacing_held(t, scale, canvas_scale).map(|(number, _)| number)
+}
+
+/// [`spacing_number`], with the share of it that the reader spaces the type by.
+fn spacing_held(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<(i64, f64)> {
     /// The furthest a whole number may move the spacing, in document points: the most rounding moves
     /// it off a large canvas, where it opens the glyphs up.
     const MAX_MOVE: f64 = 0.25;
@@ -816,7 +855,7 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     // Below what makes a whole number (an imported file's spacing is measured to a few hundredths),
     // and what the layout takes as none.
     if !spacing.is_finite() || (spacing * canvas_scale / crate::import::spacing_share(true)).abs() < 0.5 {
-        return Some(0);
+        return Some((0, 0.0));
     }
     let shown = match t.path_align {
         PathAlign::Baseline => spacing > 0.0,
@@ -837,7 +876,15 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     if (number * share - spacing).abs() * canvas_scale > MAX_MOVE + 1e-9 {
         return None;
     }
-    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
+    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some((number as i64, share))
+}
+
+/// The share of `number` that the reader's `Story::space_on_path` spaces type `t` by, between the
+/// brackets it has: none where its path doesn't turn there.
+fn share_read(t: &TextObject, number: i64) -> f64 {
+    let (Some(path), Some((from, to))) = (shape(t), t.kind.path_span()) else { return 0.0 };
+    let turn = crate::import::turn_under(&path.to_bezpath(), from, to);
+    if turn.abs() <= crate::import::STRAIGHT_TURN { 0.0 } else { crate::import::spacing_share(turn * number as f64 > 0.0) }
 }
 
 /// Does `path` bend both ways between `from` and `to` (as [`TextKind::path_span`] gives them): one
@@ -1711,6 +1758,35 @@ impl TextDoc {
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
+    /// Type `t` as the reader places and spaces it on its path: the path with its points as written
+    /// on the canvas, to four decimals, `canvas` taking the document there, its brackets at the
+    /// places written ([`place_held`]), and spaced by the whole number the text document holds for
+    /// its spacing ([`spacing_number`]). Area type has its frame's points as written. Point type, and
+    /// brackets or spacing that aren't held, are as they are.
+    pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject, canvas: Affine) -> TextObject {
+        let mut read = t.clone();
+        let placed = shape(t).as_ref().and_then(segments);
+        if let (Some(_), TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = (&placed, &mut read.kind) {
+            points_as_written(path, canvas * t.xf);
+        }
+        let segs = shape(&read).as_ref().and_then(segments);
+        if let TextKind::OnPath { start, end, .. } = &mut read.kind {
+            if let (Some(placed), Some(segs)) = (placed, segs) {
+                // Round a closed path a place past the last segment is one on the first turn.
+                let turn = |v: f64| if closed(&segs) { v.rem_euclid(segs.len() as f64) } else { v };
+                let at = |v| crate::import::length_fraction(&segs, turn(place_held(v)), (0.0, 0.0), Affine::IDENTITY);
+                let [from, to] = brackets(&t.kind, &placed).map(at);
+                *start = from;
+                *end = end.map(|_| to);
+            }
+            let scale = story_scale(t);
+            if let Some((number, _)) = spacing_held(t, scale, self.canvas_scale) {
+                read.path_spacing = number as f64 * share_read(&read, number) * scale;
+            }
+        }
+        read
+    }
+
     /// The character and the paragraph styles written.
     fn styles(&self) -> [&Sheets; 2] {
         [&self.char_sheets.sheets, &self.para_sheets.0]
@@ -2143,18 +2219,7 @@ impl TextDoc {
                 f.push((1, dict(vec![(0, reals(&segs(&path)))])));
                 data.push((0, V::Int(2)));
                 data.extend(vertical);
-                let (start, end) = t.kind.path_span().unwrap_or((0.0, 1.0));
-                let n = doc_segs.len() as f64;
-                let s = place_on(&doc_segs, start);
-                // Round a closed path the end is the start plus the run, past the last segment when
-                // the run passes the path's start.
-                let e = if closed(&doc_segs) {
-                    let run = (end - start).clamp(0.0, 1.0);
-                    if run >= 1.0 - 1e-9 { s + n } else { place_on(&doc_segs, end.rem_euclid(1.0)) }
-                } else {
-                    place_on(&doc_segs, end)
-                };
-                data.push((6, reals(&[s, e])));
+                data.push((6, reals(&brackets(&t.kind, &doc_segs))));
                 data.extend(path_options(t, scale, self.canvas_scale).map(|o| (11, o)));
             }
         }
@@ -2331,11 +2396,11 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
     /// it keeps ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
@@ -2663,6 +2728,105 @@ mod tests {
         assert!(doc.patterns_held(&[&t]));
     }
 
+    /// [`TextDoc::spaced_as_read`] puts type on a path between its brackets at the places written: here
+    /// a fraction of the path is its place on the one even segment, held to four decimals.
+    #[test]
+    fn type_on_a_path_is_compared_between_the_brackets_written() {
+        let line = kurbo::PathEl::CurveTo((60.0, 50.0).into(), (100.0, 50.0).into(), (140.0, 50.0).into());
+        let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), line]));
+        let mut t = TextObject::point(Point::ZERO, "Level", CharStyle::default());
+        t.kind = TextKind::OnPath { path, start: 0.100_04, end: Some(0.500_06) };
+        t.xf = Affine::IDENTITY;
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+        let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
+        assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
+        // The path has its points as written on the canvas, here turned up and a tenth of the size.
+        let mut off = t.clone();
+        off.xf = Affine::translate((0.000_4, 0.0));
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&off, Affine::scale_non_uniform(0.1, -0.1));
+        let TextKind::OnPath { path, .. } = held.kind else { panic!("{:?}", held.kind) };
+        let first = off.xf * path.subpaths[0].anchors[0].p;
+        assert!((first.x - 20.0).abs() < 1e-9 && (first.y - 50.0).abs() < 1e-9, "{first:?}");
+        // Between brackets, the number is read by the way the path turns there.
+        let bent = |far: f64| {
+            let mut t = t.clone();
+            let curve = kurbo::PathEl::CurveTo((20.0, far).into(), (140.0, far).into(), (140.0, 50.0).into());
+            let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), curve]));
+            t.kind = TextKind::OnPath { path, start: 0.1, end: Some(0.9) };
+            share_read(&t, 10)
+        };
+        let (over, under, level) = (bent(10.0), bent(90.0), bent(50.0));
+        assert!((over - under).abs() > 0.1 && over > 0.0 && under > 0.0 && level == 0.0, "{over} {under} {level}");
+        // A full turn round a closed path, its end bracket at its start, stays one.
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
+        t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+        let (from, to) = held.kind.path_span().unwrap();
+        assert!((from - 0.999_95).abs() < 1e-3 && to - from > 0.999, "{from} {to}");
+    }
+
+    /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
+    /// spacing as a whole number, at the type's own scale. With dashes aligned to corners, the writer
+    /// compares the type at that spacing: it is written as its outlines, with a warning, where that
+    /// moves its letters off its look (the tight curve they open up inside), and without the warning it
+    /// opens as one text object that has the stroke, with no look beside it. Type spaced by a whole
+    /// number already opens so on every curve.
+    #[test]
+    fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
+        use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
+        // A curve from left to right: over its ends, the letters outside it, or under them (`inside`),
+        // the letters inside it.
+        let curve = |radius: f64, inside: bool| {
+            let (left, right, far) = (150.0 - radius, 150.0 + radius, if inside { 150.0 + radius } else { 150.0 - radius });
+            PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+                kurbo::PathEl::MoveTo((left, 150.0).into()),
+                kurbo::PathEl::CurveTo((left, far).into(), (right, far).into(), (right, 150.0).into()),
+            ]))
+        };
+        // The objects read back, and whether the save warned that type is written as its outlines.
+        let saved = |t: &TextObject, appearance: Appearance| {
+            let mut doc = Document::new(300.0, 200.0);
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+            n.appearance = appearance.into();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+            let out = crate::ai_editing::export_ai_editing(&doc, &Default::default()).unwrap();
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            (back.layers[0].children().unwrap().to_vec(), out.warnings.iter().any(|w| w == super::super::TYPE))
+        };
+        // Is `read` one text object whose one stroke has dashes aligned to corners?
+        let live = |read: &[std::sync::Arc<Node>]| {
+            let [n] = read else { return false };
+            let [AppearanceItem::Stroke(s)] = n.appearance.items.as_slice() else { return false };
+            matches!(n.kind, NodeKind::Text(_)) && s.dash.as_ref().is_some_and(|d| d.align_corners)
+        };
+        let dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true });
+        let stroke = StrokeLayer { dash, ..StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), 1.5) };
+        let dashed = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        for (radius, inside, spacing, scale) in
+            [(100.0, false, 5.25, 1.0), (100.0, false, 5.3, 1.0), (45.0, false, 5.3, 1.0), (100.0, false, 5.25, 0.5), (48.0, true, 20.25, 1.0)]
+        {
+            let what = format!("{spacing} on a curve of {radius} at {scale}, inside it: {inside}");
+            let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 12.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: curve(radius, inside), start: 0.1, end: Some(0.9) };
+            (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
+            let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+            assert!((held.path_spacing - spacing).abs() > 0.01, "{what}: a whole number moves it: {}", held.path_spacing);
+            let (read, _) = saved(&t, Appearance::default());
+            let [NodeKind::Text(read)] = read.iter().map(|n| &n.kind).collect::<Vec<_>>()[..] else { panic!("{what}: type: {read:?}") };
+            let read = read.path_spacing * read.xf.determinant().abs().sqrt();
+            assert!((read - held.path_spacing * scale).abs() < 1e-3, "{what}: {read} for {}", held.path_spacing);
+            let (read, outlined) = saved(&t, dashed.clone());
+            assert_eq!(live(&read), !outlined, "{what}: {read:?}");
+            assert_eq!(read.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), !outlined, "{what}: {read:?}");
+            // Inside the tight curve, the letters after the first are read about half a point further
+            // along it, a third of the stroke's width.
+            assert!(outlined || !inside, "{what}: compared at the spacing it is read with");
+            let (read, outlined) = saved(&held, dashed.clone());
+            assert!(live(&read) && !outlined, "{what}, at the spacing it is read with: {read:?}");
+        }
+    }
+
     /// The path segments of area type's frame count towards the text limit with its text, and so do the
     /// elements of its text object's path; point type counts its text alone.
     #[test]
@@ -2758,7 +2922,7 @@ mod tests {
     /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
     fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
         let members = ids.iter().map(|id| doc.node(*id)).collect();
-        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+        w.thread(ids, members, &HashMap::<NodeId, ()>::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
     }
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
