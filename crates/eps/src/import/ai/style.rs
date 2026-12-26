@@ -228,6 +228,8 @@ pub(super) struct ArtStyle {
     pub effects: Vec<Effect>,
     /// How many of [`Self::items`] paint below the object's contents (`None`: none do).
     pub contents_index: Option<usize>,
+    /// Its contents row is hidden (`0 /Visible`): the object's contents aren't drawn.
+    pub contents_hidden: bool,
     /// The object's own opacity, blend mode, isolation and knockout (its blend filter), when the
     /// style has them.
     pub transparency: Option<(f32, BlendMode, bool, Knockout)>,
@@ -2091,6 +2093,7 @@ impl Builder<'_> {
         for k in self.children(id) {
             if self.filters[k].name == CONDUIT {
                 contents_at = Some(top_first.len());
+                st.contents_hidden |= !self.filters[k].visible;
                 continue;
             }
             if let Some(item) = self.item(k) {
@@ -2205,7 +2208,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
                     st.looks.push(look);
                 }
             }
-            CONDUIT => {}
+            CONDUIT => st.contents_hidden |= !f.visible,
             // The object's own transparency, which its look carries too.
             BLEND => {
                 if let Some((mode, opacity)) = f.xy {

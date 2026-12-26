@@ -469,7 +469,7 @@ impl<'a> Reader<'a> {
     /// areas that compound paths with type clip to.
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
-        (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
+        (self.look_comparisons, self.member_looks.left, self.member_looks.paint_left, self.type_cut_work) = (0, 0, 0, 0);
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -1076,6 +1076,27 @@ struct Reader<'a> {
     clip_fills: HashSet<NodeId>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
+    /// How many times, so far, the art had something that didn't come in with its own outline:
+    /// something that isn't read, an object that kept its drawn look, a placed file, a blend or an
+    /// envelope that didn't come in live (or did in a compound path), another plug-in's group, type used
+    /// as a mask that doesn't clip, or paths beside type that lost an opacity mask. A hidden one, one in
+    /// a hidden group and one in a disabled opacity mask don't count, except such an envelope, such type
+    /// and an operator the reader doesn't know beside a hidden object. One that a clipping path clips
+    /// does: it is missing where it shows. [`Frame::unread`] has only what isn't read, by
+    /// the object on the layer that holds it, for the page's art to take that object's place.
+    skipped: usize,
+    /// How many of those, so far, are left out of the art and in no [`Frame::unread`]: images, a
+    /// placed PDF's art, type with no story, an opacity mask that isn't read whole, and the unread
+    /// pattern of a hidden member of a compound path. A mask with one of them in its art isn't read
+    /// whole.
+    left_out: usize,
+    /// The groups (compound paths, clipping groups and text that was never updated too) with
+    /// something [`Self::skipped`] in them, at any depth, and those that are such a thing
+    /// themselves (a placed PDF's art, the drawn art of a blend or an envelope, another plug-in's
+    /// group), that have an opacity mask that is on and isn't read whole, or that type will clip
+    /// ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
+    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
+    partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
     ruler_guides: HashMap<NodeId, (Point, Point)>,
@@ -1504,6 +1525,9 @@ impl<'a> Reader<'a> {
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
             looks: HashSet::new(),
+            skipped: 0,
+            left_out: 0,
+            partly_read: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),

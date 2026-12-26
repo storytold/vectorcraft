@@ -212,13 +212,17 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
-            self.images_incomplete |= self.raster.is_some();
-            self.raster = Some(Raster::default());
+            self.count_open_image();
+            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), ..Raster::default() };
+            self.images_incomplete |= self.raster.replace(next).is_some();
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
             self.image_link = None;
+            if self.raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read) {
+                self.images_incomplete = true;
+                self.count_open_image();
+            }
             let raster = self.raster.take();
-            self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
             if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
                 // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
@@ -233,6 +237,8 @@ impl<'a> Reader<'a> {
             // One that is still open (no `~` ended it) isn't read.
             let unseen = hidden || self.gs.hidden || !self.shown();
             if let Some(open) = self.place.replace(Place { hidden: unseen, ..Place::default() }) {
+                // The state is the next file's by now, so this one counts whether or not it was hidden.
+                self.skipped += 1;
                 self.unreadable("placed files", open.hidden);
             }
         } else if line.starts_with("AI5_EndPlace") {
@@ -1072,10 +1078,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
-    /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
-    /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
-    /// horizontal blocks and the styles of its runs
+    /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks, groups with
+    /// drawn looks put back in them and groups whose own paint goes over live blends, envelopes or
+    /// masked objects, listing the type beside type that lost its look, finding the areas that compound
+    /// paths with type clip to, keeping placed PDFs in symbols, cutting type into horizontal blocks and
+    /// the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1087,7 +1094,7 @@ impl<'a> Reader<'a> {
         sub.copy_checks = self.copy_checks;
         sub.look_comparisons = self.look_comparisons;
         sub.type_cut_work = self.type_cut_work;
-        sub.member_looks.left = self.member_looks.left;
+        (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
@@ -1112,7 +1119,7 @@ impl<'a> Reader<'a> {
         self.copy_checks = sub.copy_checks;
         self.look_comparisons = sub.look_comparisons;
         self.type_cut_work = sub.type_cut_work;
-        self.member_looks.left = sub.member_looks.left;
+        (self.member_looks.left, self.member_looks.paint_left) = (sub.member_looks.left, sub.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 

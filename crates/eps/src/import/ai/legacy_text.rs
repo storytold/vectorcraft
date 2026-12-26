@@ -1671,7 +1671,7 @@ impl Reader<'_> {
             || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
         let clips = t.clips && one_clip && !areas_left_out && !in_wrap && (!in_compound || (frames.len() == 1 && self.in_plain_compound()));
         if t.clips && !clips {
-            self.warn(MASK_NOT_CLIPPED);
+            self.type_unclipped();
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
@@ -1682,10 +1682,12 @@ impl Reader<'_> {
             }
             self.add(node, t.hidden || hidden)?;
             if unread {
+                self.skip_if(!t.gs.hidden);
                 self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
         }
         if t.unread_paint {
+            self.skip_if(!t.gs.hidden);
             self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {

@@ -256,6 +256,10 @@ impl<'a> Reader<'a> {
         if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
         }
+        if story.is_none() && !look {
+            self.skip();
+            self.leave_out_if(!self.gs.hidden);
+        }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
         n.name = Some(match story {
@@ -314,7 +318,11 @@ impl<'a> Reader<'a> {
     /// symbol's text slots only), a pattern or a spot ink (the document doesn't get the PDF's
     /// patterns and swatches), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
-        let Some(text) = self.foreign_data.take() else { return Ok(()) };
+        self.skip();
+        let Some(text) = self.foreign_data.take() else {
+            self.leave_out_if(!self.gs.hidden);
+            return Ok(());
+        };
         let in_symbol = self.symbol.is_some();
         // A symbol left out already doesn't need the PDF.
         if self.symbol.as_ref().is_some_and(|head| head.left_out) {
@@ -432,6 +440,7 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
+        self.partly_read.insert(group.id);
         (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
             (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         // An `Xy` before the object was the object's, not its layer's, when the layer's `LB` follows.
@@ -447,6 +456,7 @@ impl<'a> Reader<'a> {
     /// when the page's art can take its place ([`Self::keep_pattern`]).
     fn foreign_left_out(&mut self, warning: &str) {
         self.foreign_incomplete = true;
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -600,11 +610,15 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
+        if unread {
+            self.skip();
+        }
         if unread && self.pattern.is_some() {
             // Art in a pattern's definition painted with a pattern it doesn't have: the tile can't be read.
             self.unsupported.insert("pattern fills".into());
         } else if unread && ((hidden && !self.in_mask()) || gs.hidden || !self.shown()) {
             self.hidden_unread.insert("pattern fills".into());
+            self.leave_out_if(!gs.hidden);
         } else if unread && self.in_mask() {
             self.unreadable("pattern fills", false);
         } else if unread {
@@ -771,11 +785,16 @@ impl<'a> Reader<'a> {
     /// The samples after `XI`, its operands on the stack; `hidden` when they are on `%_` lines.
     pub(super) fn image(&mut self, data: &[u8], hidden: bool) -> Result<(), String> {
         let vals = self.operands();
-        // Operands that came before an `XI` on their own line.
-        let vals = match self.raster.as_mut().and_then(|r| r.operands.take()) {
-            Some(before) if !vals.iter().any(|v| matches!(v, V::Arr(_))) => before,
-            _ => vals,
-        };
+        // Operands that came before an `XI` on their own line are this image's, unless it has its own:
+        // then they are those of an image before it, whose samples nothing ended, which isn't read.
+        if vals.iter().any(|v| matches!(v, V::Arr(_))) && self.raster.as_ref().is_some_and(|r| r.operands.is_some()) {
+            self.images_incomplete = true;
+            self.count_open_image();
+            if let Some(r) = self.raster.as_mut() {
+                r.operands = None;
+            }
+        }
+        let vals = self.raster.as_mut().and_then(|r| r.operands.take()).unwrap_or(vals);
         self.image_hidden = hidden;
         let read = self.image_from(vals, data, false);
         self.image_hidden = false;
@@ -1198,6 +1217,8 @@ impl<'a> Reader<'a> {
     /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
         self.images_incomplete = true;
+        self.skip();
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -1269,6 +1290,7 @@ impl<'a> Reader<'a> {
     /// file whose bytes the data includes becomes a placed document of them ([`Self::placed_eps`]).
     /// One without a preview or those bytes, a path or a matrix isn't read.
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
+        self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
         if self.symbol.is_some() {
             self.place = None;

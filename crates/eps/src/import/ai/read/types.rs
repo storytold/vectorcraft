@@ -384,6 +384,10 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::skipped`] when it opened.
+    pub(super) skipped: usize,
+    /// [`Reader::left_out`] when it opened.
+    pub(super) left_out: usize,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
 }
@@ -574,6 +578,8 @@ pub(super) struct PendingEnvelope {
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
     pub(super) siblings: usize,
+    /// Where the innermost of them starts in the data ([`Frame::start`]): a later one can be as deep.
+    pub(super) start: usize,
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
@@ -660,6 +666,18 @@ pub(super) struct Raster {
     pub(super) max: usize,
     /// A digit waiting for its pair.
     pub(super) half: Option<u8>,
+    /// Its image doesn't show (`1 Xw`, outside a compound path).
+    pub(super) hidden: bool,
+    /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
+    pub(super) counted: bool,
+}
+
+impl Raster {
+    /// No image was read from the raster object so far: it has none, or `%AI5_EndRaster` has yet to
+    /// end the samples of the one it has.
+    pub(super) fn unread(&self) -> bool {
+        self.operands.is_some() || !self.header_read
+    }
 }
 
 /// A placed file's operands, from `` ` `` and its preview, until `~`.

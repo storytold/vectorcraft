@@ -1,6 +1,6 @@
 use super::containers::{close, drop_waiting_blends_in_last};
 use super::directives::masks_with_text_slot;
-use super::document::slot_of;
+use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
@@ -509,10 +509,16 @@ impl<'a> Reader<'a> {
             // An image whose samples follow in comment lines (read at `%AI5_EndRaster`).
             "XI" if self.raster.is_some() => {
                 let max = self.sample_bytes(&vals);
+                // This image takes the place of one whose samples nothing ended.
+                if self.raster.as_ref().is_some_and(|r| r.operands.is_some()) {
+                    self.images_incomplete = true;
+                    self.count_open_image();
+                }
+                let hidden = self.gs.hidden && !self.in_compound();
                 if let Some(r) = self.raster.as_mut() {
-                    self.images_incomplete |= r.operands.is_some();
                     r.operands = Some(vals);
                     r.max = max;
+                    (r.hidden, r.counted) = (hidden, false);
                 }
             }
             // A linked image (§8.2, §8.3): `(path) modified XG` names the file of the `XF` image after
@@ -537,17 +543,27 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`.
+    /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`. An
+    /// envelope's drawn art is before it. Another plug-in's group counts as [`Reader::skipped`].
     fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
         // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
         let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
-        let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
+        let shows = drawn.is_none_or(|n| n.visible);
+        let id = drawn.map(|n| n.id);
+        let ended = id.is_some() && look_ended == id;
         if name == crate::import::ai::envelope::PLUGIN {
             self.end_envelope();
-        } else if name == super::trace::PLUGIN {
-            self.end_trace();
-        } else if name == super::perspective::PLUGIN {
-            self.end_perspective_group();
+        } else {
+            // What the plug-in draws from its group isn't read.
+            self.skip_if(shows);
+            if name == super::trace::PLUGIN {
+                self.end_trace();
+            } else if name == super::perspective::PLUGIN {
+                self.end_perspective_group();
+            } else {
+                // Nor can the group's own style paint it.
+                self.partly_read.extend(id.filter(|_| ended));
+            }
         }
         if ended {
             self.plugin_group_ended();
@@ -950,6 +966,7 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        let in_compound = self.in_compound();
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
@@ -980,11 +997,7 @@ impl<'a> Reader<'a> {
         // with nothing to check the stroke against.
         let drawn;
         let look = if varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. }) {
-            let mut copy = look.clone();
-            if let Some(children) = copy.children_mut() {
-                children.clear();
-            }
-            drawn = copy;
+            drawn = emptied(look);
             &drawn
         } else {
             look
@@ -1022,7 +1035,8 @@ impl<'a> Reader<'a> {
             space,
             turn,
         };
-        let read = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st)));
+        let read = self.styles.get(&style);
+        let read = read.filter(|st| !unchecked && !(sampled && follows_pen(st)) && !paints_partly(object, st, &self.partly_read));
         let appearance = read.and_then(|st| {
             let appearance =
                 styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, &mut self.look_comparisons));
@@ -1050,6 +1064,27 @@ impl<'a> Reader<'a> {
                     && take_checks(object, ap, false, &mut self.dash_checks, &mut self.copy_checks)
                     && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id())
             })
+        });
+        // So is a group whose own fills and strokes paint what is checked ([`Outline::Checked`]), such
+        // as a live blend, within [`super::member_looks::MAX_PAINT_WORK`]. An envelope's drawn art can
+        // take its place again, so the group must draw the same with that too. Aligned dashes need a
+        // check of their own below, so without one left nothing is drawn here. A Transform's
+        // copies aren't within this limit: a group that makes some keeps its look.
+        let appearance = appearance.filter(|ap| {
+            let none = HashSet::new();
+            let copies = if hidden { &none } else { &self.hidden_ids };
+            let shown = read.filter(|st| !st.items.is_empty()).and_then(|_| group_as_shown(object, look, states, copies));
+            let Some(group) = shown else { return true };
+            let no_check = makes_copies(object, ap) || (aligns_dashes(ap) && self.dash_checks == 0);
+            if no_check || unread_around || self.in_brush_art || !comparable_with(&group, look, hidden, &self.hidden_ids) {
+                return false;
+            }
+            let layer = self.doc.alloc_id();
+            let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+            let looks = &mut self.member_looks;
+            let mut alike = |group: &Node| looks.can_compare(group, look) && painted_alike(group, ap, look, ids, states, hidden, layer, &shared);
+            let mut drawn = group.clone();
+            alike(&group) && (!draw_envelopes(&mut drawn, &self.envelopes_drawn) || alike(&drawn))
         });
         // An image with a Warp or Transforms is the object only where it draws with them as its
         // drawn look, and while the import has a check left for it; otherwise its drawn look stays.
@@ -1163,6 +1198,8 @@ impl<'a> Reader<'a> {
         self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
         let Some(f) = self.frames.last_mut() else { return };
         let Some(look) = f.children.last_mut() else { return };
+        // As in [`Self::skip_if`].
+        self.skipped += usize::from(look.visible || object.visible || in_compound);
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
@@ -1236,6 +1273,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        take_group_mask(look, &mut object);
         if let Some(st) = self.styles.get(&style) {
             hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
@@ -1248,6 +1286,29 @@ impl<'a> Reader<'a> {
             self.drawn_looks += 1;
         }
     }
+}
+
+/// The own opacity mask of group `object` can be written on the group and on nothing in its drawn look
+/// `look`, which then takes it.
+fn take_group_mask(look: &mut Node, object: &mut Node) {
+    if matches!(object.kind, NodeKind::Group { .. }) && object.extras().mask.is_some() && !masked(look, 0) {
+        look.extras_mut().mask = object.extras_mut().mask.take();
+    }
+}
+
+/// Does `n` or anything in it have an opacity mask? Deeper than [`MAX_DEPTH`] counts as yes.
+fn masked(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH || n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| masked(c, depth + 1))
+}
+
+/// Does the drawn look `n` have an opacity mask that is on, on itself or on something in it that
+/// shows? With `all` (a hidden look, drawn as shown) hidden objects count too. The objects in
+/// `copies` don't. Deeper than [`MAX_DEPTH`] counts as yes.
+fn mask_shows(n: &Node, all: bool, copies: &HashSet<NodeId>, depth: usize) -> bool {
+    let drawn = |c: &Node| (all || c.visible) && !copies.contains(&c.id);
+    depth > MAX_DEPTH
+        || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+        || n.children().into_iter().flatten().any(|c| drawn(c) && mask_shows(c, all, copies, depth + 1))
 }
 
 /// Does `n` or anything shown in it (to [`MAX_DEPTH`]) paint? Any object other than a path, a
@@ -1846,16 +1907,18 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 }
 
 /// Does `object` with `appearance` (an image's Warp or Transforms, a stroke with dashes aligned to
-/// corners or one centered width array, a Transform that makes copies, or the effects of a group
-/// with drawn looks put back in it) draw as `look`, its drawn look, compared over all that it draws,
-/// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
+/// corners or one centered width array, a Transform that makes copies, the effects of a group with
+/// drawn looks put back in it, or the fills and strokes of a group with a live blend, a live envelope
+/// or an opacity mask in it) draw as `look`, its drawn look, compared over all that it draws, effects
+/// included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
 /// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
 /// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
-/// against the pixels where it shows: the stroke with a centered width array, or the looks put back
-/// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
-/// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
+/// against the pixels where it shows: the stroke with a centered width array, the looks put back in
+/// the group, or the group's fills and strokes. Unless the look is on `%_` lines itself (`hidden`),
+/// the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the text slots of
+/// `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1979,6 +2042,122 @@ fn put_back_alike(
     look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
 }
 
+/// Group `object` as it is compared with `look`, its drawn look, when its own fills and strokes paint
+/// something there other than its members' own outlines ([`Outline`]) or its look has an opacity mask
+/// that is on, which the group may not have, and `None` otherwise. A hidden one shows what it holds as
+/// its look does then ([`show_look_members`], by `own` and `joined`), and it has the look's isolation
+/// and knockout, which the file writes there. The objects of the look in `copies` aren't drawn with it.
+fn group_as_shown(object: &Node, look: &Node, (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>), copies: &HashSet<NodeId>) -> Option<Node> {
+    if !matches!(object.kind, NodeKind::Group { .. }) || slot_of(object.name.as_deref()).is_some() {
+        return None;
+    }
+    let mut group = object.clone();
+    if !look.visible {
+        group.visible = false;
+        show_look_members(&mut group, own, joined);
+    }
+    let plain = members_outline(&group, 0) == Outline::Own;
+    if plain && !mask_shows(look, !look.visible, copies, 0) {
+        return None;
+    }
+    (group.isolate, group.knockout, group.knockout_shape) = (look.isolate, look.knockout, look.knockout_shape);
+    // The group's own opacity mask can be written on the group and not on its look: it masks both. Over
+    // plain members the look has a mask on something in it, which can be the group's.
+    if !plain && look.extras().mask.is_none() && group.extras().mask.is_some() {
+        group.extras_mut().mask = None;
+    }
+    Some(group)
+}
+
+/// Can `group` ([`group_as_shown`]) and `look`, its drawn look, be compared ([`comparable`])? The
+/// copies in the look that are on `%_` lines (`hidden_ids`) don't count, unless the look is on them
+/// itself (`hidden`).
+fn comparable_with(group: &Node, look: &Node, hidden: bool, hidden_ids: &HashSet<NodeId>) -> bool {
+    let none = HashSet::new();
+    let members = |n: &Node, all: bool, copies: &HashSet<NodeId>| {
+        let masked = n.extras().mask.as_ref().filter(|m| !m.disabled);
+        masked.is_none_or(|m| comparable(&m.art, all, copies, true, 0))
+            && n.children().into_iter().flatten().all(|c| comparable(c, all, copies, masked.is_some(), 1))
+    };
+    members(group, false, &none) && members(look, !look.visible, if hidden { &none } else { hidden_ids })
+}
+
+/// Put the drawn art `drawn` lists for the live envelopes in `n` in their places, as the import does
+/// when the envelopes don't draw as the page ([`super::Structure::envelopes_drawn`]), with the
+/// envelopes' own properties. Whether `n` has one.
+fn draw_envelopes(n: &mut Node, drawn: &[(NodeId, Node)]) -> bool {
+    let mut any = false;
+    for c in n.children_mut().into_iter().flatten() {
+        if matches!(c.kind, NodeKind::Envelope { .. }) {
+            if let Some((_, art)) = drawn.iter().rev().find(|(id, _)| *id == c.id) {
+                *c = Arc::new(drawn_as(c, art));
+                any = true;
+            }
+        } else if c.children().is_some() {
+            let mut inner = Node::clone(c);
+            if draw_envelopes(&mut inner, drawn) {
+                *c = Arc::new(inner);
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// [`look_alike`] for `group` ([`group_as_shown`]) with its own fills and strokes in `appearance`. The
+/// differences are weighed against the pixels where those show, so a group keeps its drawn look when
+/// they paint nothing that can be seen.
+#[allow(clippy::too_many_arguments)]
+fn painted_alike(
+    group: &Node,
+    appearance: &Appearance,
+    look: &Node,
+    copies: (&HashSet<NodeId>, &HashSet<NodeId>),
+    states: (&HashMap<NodeId, bool>, &HashSet<NodeId>),
+    hidden: bool,
+    layer: NodeId,
+    shared: &crate::import::ai::envelope::Shared<'_>,
+) -> bool {
+    // The group with its own paint at `share` of its opacity, and the effects that reshape it.
+    let painted = |share: f32| {
+        let mut appearance = appearance.clone();
+        appearance.effects.retain(|e| vectorcraft_effects::is_geometry(&e.id));
+        for item in &mut appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity *= share,
+                AppearanceItem::Stroke(s) => s.opacity *= share,
+            }
+        }
+        let mut n = group.clone();
+        n.appearance = appearance.into();
+        (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+        n
+    };
+    // An outline has no width to be told apart in the comparison.
+    let paints = appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    let weighed = paints.then(|| WeighedStroke { with: painted(0.5), without: painted(0.0), least: f64::INFINITY });
+    let mut spent = crate::import::ai::envelope::Spent::default();
+    look_alike(group, appearance, look, weighed.as_ref(), copies, states, hidden, layer, shared, &[], &mut spent)
+}
+
+/// Does [`look_alike`] show all that `n` draws, but for type with no opacity mask, which draws on
+/// neither side? A symbol's art isn't in the comparison, and type isn't made until the file is read:
+/// type in an opacity mask, or under one, can't be compared. With `all`, hidden objects count too.
+/// The objects in `copies` don't.
+fn comparable(n: &Node, all: bool, copies: &HashSet<NodeId>, masked: bool, depth: usize) -> bool {
+    let slot = slot_of(n.name.as_deref()).is_some();
+    if (!all && !n.visible) || (copies.contains(&n.id) && !slot) {
+        return true;
+    }
+    let mask = n.extras().mask.as_ref().filter(|m| !m.disabled);
+    let masked = masked || mask.is_some();
+    depth <= MAX_DEPTH
+        && !matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && !(masked && slot)
+        && mask.is_none_or(|m| comparable(&m.art, all, copies, true, depth + 1))
+        && n.children().into_iter().flatten().all(|c| comparable(c, all, copies, masked, depth + 1))
+}
+
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
 fn aligns_dashes(appearance: &Appearance) -> bool {
     appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
@@ -2006,6 +2185,15 @@ fn draws_once_shown(
     draws(&shown, copies)
 }
 
+/// The group `look` without the objects in it.
+fn emptied(look: &Node) -> Node {
+    let mut look = look.clone();
+    if let Some(children) = look.children_mut() {
+        children.clear();
+    }
+    look
+}
+
 /// Can a stroke with one centered width array on `object` be checked against its drawn look: is it
 /// on a path or a compound path, outside a brush's art, with one of `checks` left?
 fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
@@ -2022,6 +2210,93 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
     });
     let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
     WeighedStroke::new(object, appearance, at, width)
+}
+
+/// Is `object` a group of `partly_read` ([`Reader::partly_read`]) whose style `st` has fills or
+/// strokes? They paint the members' outlines, which not all that is in it came in with, so it keeps
+/// its drawn look.
+fn paints_partly(object: &Node, st: &crate::import::ai::style::ArtStyle, partly_read: &HashSet<NodeId>) -> bool {
+    matches!(object.kind, NodeKind::Group { .. })
+        && slot_of(object.name.as_deref()).is_none()
+        && !st.items.is_empty()
+        && partly_read.contains(&object.id)
+}
+
+/// Can group `object` take style `st`'s own fills and strokes? A group (not a clipping group or a
+/// compound shape) whose style is one fill and one stroke at most in solid colors, the stroke
+/// without a brush: they paint every member's outline, below or above the members as the style's
+/// contents row says, as a group's own fills and strokes do here
+/// ([`vectorcraft_effects::member_shapes`]). A gradient or a pattern on a group lies across
+/// the group in a way its drawn look doesn't say, so such a group keeps its drawn look. So does one
+/// with a member that has no outline for those paints ([`outline_in_group`]), and one whose style
+/// hides its contents, which a group here always shows. The caller checks a group with what is
+/// [`Outline::Checked`] in it ([`painted_alike`]).
+fn group_paints(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    use crate::import::ai::style::StyleItem;
+    let solid = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
+    st.simple
+        && !st.contents_hidden
+        && matches!(object.kind, NodeKind::Group { clip: false, .. })
+        && !object.is_compound_shape()
+        && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { brush: None, pattern: None, paint: p, .. } if solid(p)))
+        && members_outline(object, 0) != Outline::Missing
+}
+
+/// What a group's own fills and strokes paint of a member ([`outline_in_group`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Outline {
+    /// The outline that the member draws along.
+    Own,
+    /// The pieces of a live blend or envelope, or the outline of an object whose opacity mask doesn't
+    /// mask the group's paint. The drawn look tells whether the file paints them so.
+    Checked,
+    /// Not what the member draws.
+    Missing,
+}
+
+/// The [`Outline`] of all that is in group or other container `n` together. A clipping group is
+/// painted along its clipping path alone, so what it clips counts only for its blends and envelopes.
+fn members_outline(n: &Node, depth: usize) -> Outline {
+    let clips = n.clips();
+    let member = |(i, c): (usize, &Arc<Node>)| {
+        if !clips || i == 0 {
+            outline_in_group(c, depth + 1)
+        } else if holds_live(c, depth + 1) {
+            Outline::Checked
+        } else {
+            Outline::Own
+        }
+    };
+    n.children().into_iter().flatten().enumerate().map(member).max().unwrap_or(Outline::Own)
+}
+
+/// What the own fills and strokes of a group paint of `n`, a member of it: its own outline for a
+/// path, a compound path, type or a group (a text object's slot is one) with no opacity mask that is
+/// on and no visible effect that reshapes it, on itself or on one fill or stroke, where that is so
+/// of all that is in it too, to [`MAX_DEPTH`]. A symbol instance, an image and a mesh have no outline
+/// there. A hidden member is neither drawn nor painted.
+fn outline_in_group(n: &Node, depth: usize) -> Outline {
+    let reshapes = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_effects::is_raster(&e.id) && !vectorcraft_effects::is_adjustment(&e.id);
+    if !n.visible {
+        return Outline::Own;
+    }
+    if depth > MAX_DEPTH || n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(reshapes) {
+        return Outline::Missing;
+    }
+    let itself = if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) { Outline::Checked } else { Outline::Own };
+    match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Group { .. } => itself.max(members_outline(n, depth)),
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } => Outline::Checked,
+        _ => Outline::Missing,
+    }
+}
+
+/// Is `n` a blend or an envelope that shows, or does it hold one?
+fn holds_live(n: &Node, depth: usize) -> bool {
+    n.visible
+        && (depth > MAX_DEPTH
+            || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. })
+            || n.children().into_iter().flatten().any(|c| holds_live(c, depth + 1)))
 }
 
 /// The effects a freeform gradient is read beside: they draw around or over the object's own outline.
@@ -2183,10 +2458,10 @@ fn look_placements(
 }
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
-/// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`],
-/// [`image_shapes`]), or paints an object other than type with a gradient of its own that an image
-/// look can't place.
+/// this reads, asks a group for fills or strokes it doesn't take ([`group_paints`]), has Pathfinder
+/// effects on anything but a group with no fills or strokes, moves the outline of an object it
+/// isn't read on ([`moves_with`], [`image_shapes`]), or paints an object other than type with a
+/// gradient of its own that an image look can't place.
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
@@ -2200,7 +2475,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         || matches!(object.kind, NodeKind::SymbolInstance { .. })
         // The caller checks a stroke with one centered width array against a look that draws.
         || (!slot && !st.simple && !stacked && !image_shape && !st.uneven)
-        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
+        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty() && !group_paints(object, st))
         || (st.pathfinder
             && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
         || (!slot && !image_shape && st.moves_outline() && !moves_with(object, st))
@@ -3251,6 +3526,166 @@ mod tests {
         let ends = [[Point::new(0.0, 0.24), Point::new(0.01, 0.24)], [Point::new(0.24, 0.24), Point::new(0.25, 0.24)]];
         assert!(!draws_look_outline(&object, &appearance, &look(&ends), &|_| true, true));
         assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]]), &|_| true, true));
+    }
+
+    /// A group whose member (here a group in it) is moved by a live Transform effect doesn't take
+    /// a fill of its own: that would paint the member where it was, not where it is drawn.
+    #[test]
+    fn a_group_with_a_reshaped_member_takes_no_fill_of_its_own() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_color::Color;
+        let st = ArtStyle { simple: true, items: vec![StyleItem::Fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)))], ..ArtStyle::default() };
+        let plain = Node::group(NodeId(1), vec![square(2, Paint::solid(Color::rgb(1.0, 0.0, 0.0)))]);
+        assert!(group_paints(&Node::group(NodeId(3), vec![Arc::new(plain.clone())]), &st));
+        let mut moved = plain;
+        let mut merged = moved.clone();
+        let transform = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({ "moveH": 5.0 })).unwrap();
+        moved.appearance.effects.push(transform);
+        assert!(!group_paints(&Node::group(NodeId(3), vec![Arc::new(moved)]), &st));
+        // Nor one whose member draws a Pathfinder result in place of its own members.
+        merged.appearance.effects.push(vectorcraft_effects::new_effect("pathfinder.add", &serde_json::json!({})).unwrap());
+        assert!(!group_paints(&Node::group(NodeId(3), vec![Arc::new(merged.clone())]), &st));
+        // An effect that is hidden doesn't reshape the member: the group still takes its fill.
+        for e in &mut merged.appearance.effects {
+            e.visible = false;
+        }
+        assert!(group_paints(&Node::group(NodeId(3), vec![Arc::new(merged)]), &st));
+    }
+
+    /// A clipping group, and a compound shape, don't take a fill of their own: they keep their
+    /// drawn look.
+    #[test]
+    fn a_clipping_group_or_a_compound_shape_takes_no_fill_of_its_own() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_color::Color;
+        let st = ArtStyle { simple: true, items: vec![StyleItem::Fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)))], ..ArtStyle::default() };
+        let members = || vec![square(1, Paint::solid(Color::rgb(1.0, 0.0, 0.0))), square(2, Paint::solid(Color::rgb(1.0, 0.0, 0.0)))];
+        assert!(group_paints(&Node::group(NodeId(3), members()), &st));
+        let mut clipping = Node::group(NodeId(3), members());
+        if let NodeKind::Group { clip, .. } = &mut clipping.kind {
+            *clip = true;
+        }
+        assert!(!group_paints(&clipping, &st));
+        let mut compound = Node::group(NodeId(3), members());
+        compound.extras_mut().compound_shape = true;
+        assert!(compound.is_compound_shape());
+        assert!(!group_paints(&compound, &st));
+    }
+
+    /// A group's fill paints its members' outlines, so a group takes one only where every member has
+    /// one: not a symbol instance, an image or a member whose fill is moved on its own. Over a live
+    /// blend or envelope, or a member with an opacity mask, it is checked against the group's drawn
+    /// look. A clipping group is painted along its clipping path alone, so of what it clips only
+    /// blends and envelopes matter.
+    #[test]
+    fn a_group_takes_a_fill_only_over_members_that_draw_their_outline() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_color::Color;
+        let (red, blue) = (|| Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let st = ArtStyle { simple: true, items: vec![StyleItem::Fill(blue)], ..ArtStyle::default() };
+        let instance = || Arc::new(Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }));
+        let image =
+            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let blend = || {
+            let kind = NodeKind::Blend { children: vec![square(6, red()), square(7, red())], spec: Default::default() };
+            Arc::new(Node::new(NodeId(5), kind))
+        };
+        let mut unseen_blend = Node::clone(&blend());
+        unseen_blend.visible = false;
+        let masked = |disabled: bool| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(6), vec![]), true);
+            mask.disabled = disabled;
+            let mut n = Node::clone(&square(5, red()));
+            n.extras_mut().mask = Some(Box::new(mask));
+            Arc::new(n)
+        };
+        let mut unseen = Node::clone(&instance());
+        unseen.visible = false;
+        let with_effect = |id: &str, params: serde_json::Value| {
+            let mut n = Node::clone(&square(5, red()));
+            n.appearance.items[0].effects_mut().push(vectorcraft_effects::new_effect(id, &params).unwrap());
+            Arc::new(n)
+        };
+        let clipped = |first: Arc<Node>, art: Arc<Node>| {
+            let mut g = Node::group(NodeId(8), vec![first, art]);
+            if let NodeKind::Group { clip, .. } = &mut g.kind {
+                *clip = true;
+            }
+            Arc::new(g)
+        };
+        // Whether the group takes the fill, and whether it is checked against its look then.
+        let look = Node::group(NodeId(10), vec![]);
+        let checked =
+            |group: &Node, look: &Node| group_as_shown(group, look, (&HashMap::new(), &HashSet::new()), &HashSet::from([NodeId(20)])).is_some();
+        for (what, member, takes, checks) in [
+            ("a symbol instance", instance(), false, true),
+            ("an image", Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(image)))), false, true),
+            ("a blend", blend(), true, true),
+            ("a hidden blend", Arc::new(unseen_blend.clone()), true, false),
+            ("a hidden symbol instance", Arc::new(unseen), true, false),
+            ("an opacity mask", masked(false), true, true),
+            ("a disabled opacity mask", masked(true), true, false),
+            ("a fill moved on its own", with_effect("distort.transform", serde_json::json!({ "moveH": 5.0 })), false, true),
+            ("a fill with a shadow", with_effect("stylize.dropShadow", serde_json::json!({})), true, false),
+            ("art in a clipping group", clipped(square(5, Paint::None), instance()), true, false),
+            ("a blend in a clipping group", clipped(square(5, Paint::None), blend()), true, true),
+            ("a clipping path that is a symbol instance", clipped(instance(), square(5, red())), false, true),
+        ] {
+            // In the group itself and in a group in it.
+            let group = Node::group(NodeId(3), vec![square(4, red()), member.clone()]);
+            assert_eq!((group_paints(&group, &st), checked(&group, &look)), (takes, checks), "{what}");
+            let inner = Arc::new(Node::group(NodeId(9), vec![member]));
+            let group = Node::group(NodeId(3), vec![square(4, red()), inner]);
+            assert_eq!((group_paints(&group, &st), checked(&group, &look)), (takes, checks), "{what}, in a group");
+        }
+        // One missing outline is enough, whatever else is in the group.
+        assert!(!group_paints(&Node::group(NodeId(3), vec![blend(), instance()]), &st));
+        // A hidden group hides its members with it, and is checked as it shows; a member hidden beside
+        // a shown one has a state of its own and stays hidden.
+        let mut hidden_look = look.clone();
+        hidden_look.visible = false;
+        assert!(checked(&Node::group(NodeId(3), vec![Arc::new(unseen_blend.clone())]), &hidden_look));
+        assert!(!checked(&Node::group(NodeId(3), vec![square(4, red()), Arc::new(unseen_blend)]), &hidden_look));
+        // A mask that is on in the look is checked over plain members too, on the look itself or in it,
+        // also where the group has one, which can be another. A disabled one isn't.
+        for (disabled, checks) in [(false, true), (true, false)] {
+            let mask = masked(disabled).extras().mask.clone();
+            let plain = Node::group(NodeId(3), vec![square(4, red())]);
+            let (mut on_look, mut on_group) = (look.clone(), plain.clone());
+            on_look.extras_mut().mask = mask.clone();
+            assert_eq!(checked(&plain, &on_look), checks, "disabled: {disabled}");
+            assert_eq!(checked(&plain, &Node::group(NodeId(10), vec![masked(disabled)])), checks, "in the look, disabled: {disabled}");
+            on_group.extras_mut().mask = mask;
+            assert_eq!(checked(&on_group, &on_look), checks, "on both, disabled: {disabled}");
+            assert!(!checked(&on_group, &look), "on the group alone, disabled: {disabled}");
+            // Compared with a look that has one on something in it, the group keeps its own.
+            let in_look = Node::group(NodeId(10), vec![masked(disabled)]);
+            let shown = group_as_shown(&on_group, &in_look, (&HashMap::new(), &HashSet::new()), &HashSet::new());
+            assert_eq!(shown.map(|g| g.extras().mask.is_some()), checks.then_some(true), "disabled: {disabled}");
+            let mut hidden = on_look;
+            hidden.visible = false;
+            assert_eq!(checked(&plain, &hidden), checks, "hidden, disabled: {disabled}");
+        }
+        // Nor does one on something in the look that isn't drawn: hidden, or a copy (object 20).
+        let (mut unseen, mut copy) = (Node::clone(&masked(false)), Node::clone(&masked(false)));
+        unseen.visible = false;
+        copy.id = NodeId(20);
+        for undrawn in [unseen, copy] {
+            let plain = Node::group(NodeId(3), vec![square(4, red())]);
+            assert!(!checked(&plain, &Node::group(NodeId(10), vec![square(11, red()), Arc::new(undrawn)])));
+        }
+        // The look's knockout is the group's.
+        let mut knocked_out = look;
+        knocked_out.knockout = Knockout::On;
+        let group = group_as_shown(&Node::group(NodeId(3), vec![blend()]), &knocked_out, (&HashMap::new(), &HashSet::new()), &HashSet::new());
+        assert_eq!(group.map(|g| g.knockout), Some(Knockout::On));
+        // Members nested past the reader's limit count as ones that don't.
+        let deep = (0..=MAX_DEPTH).fold(square(4, red()), |n, _| Arc::new(Node::group(NodeId(3), vec![n])));
+        assert!(!group_paints(&deep, &st));
+        // A gradient's place across the group isn't read, whichever way the style gives it.
+        let gradient = vectorcraft_color::gradient::GradientPaint::new(vectorcraft_color::gradient::Gradient::default());
+        let shaded = ArtStyle { simple: true, items: vec![StyleItem::Fill(Paint::Gradient(Box::new(gradient)))], ..ArtStyle::default() };
+        assert!(!group_paints(&Node::group(NodeId(3), vec![square(4, red())]), &shaded));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

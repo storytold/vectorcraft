@@ -484,6 +484,10 @@ pub(super) struct Obj {
     pub art: Option<std::sync::Arc<vectorcraft_doc::Node>>,
     /// What that art has that isn't read, reported once the mask is known to be enabled.
     pub unread: Vec<String>,
+    /// How much that art has that the reader counts as skipped, for the groups around the mask's object.
+    pub skipped: usize,
+    /// Whether that art lacks something the file has in it.
+    pub partly_read: bool,
 }
 
 impl Obj {

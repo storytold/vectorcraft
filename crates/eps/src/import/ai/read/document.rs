@@ -36,8 +36,13 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
     for (id, art) in drawn {
         let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
-        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+        *art = drawn_as(envelope, art);
     }
+}
+
+/// The drawn art `art` of `envelope` with the envelope's own properties, to take its place.
+pub(super) fn drawn_as(envelope: &Node, art: &Node) -> Node {
+    Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() }
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
@@ -1047,10 +1052,11 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
-/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
-/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
+/// array, no Transform's copies, no colors, no group with drawn looks put back in it and no group
+/// with its own paint over live art against a drawn look, and it finds no area that a compound path
+/// with type clips to, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`], [`super::super::brush::MAX_LOOK_COMPARISONS`],
+/// [`super::member_looks::MAX_WORK`], [`super::member_looks::MAX_PAINT_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
 /// in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
@@ -1380,9 +1386,19 @@ impl<'a> Reader<'a> {
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            // The object's own: the state after a group can be its last member's ([`Reader::skip_if`]).
+            // One that isn't read is no object here, and has the state.
+            let state_shows = !self.gs.hidden;
+            let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
+            let skipped = self.skipped;
+            let mut partly_read = false;
             if enabled && self.legacy_mask_left_out() {
                 // It had no object to go to, and what it doesn't read matters to none.
             } else if let Some(art) = &mask.art {
+                if enabled {
+                    self.skipped += mask.skipped;
+                    partly_read = mask.partly_read;
+                }
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
@@ -1411,6 +1427,7 @@ impl<'a> Reader<'a> {
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") && !parts_take_mask {
+                    self.skip_if(owner_shows);
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
@@ -1424,7 +1441,21 @@ impl<'a> Reader<'a> {
                     }
                 }
             } else if enabled {
+                self.skip_if(owner_shows);
                 self.unreadable("opacity masks without readable art", false);
+                partly_read = true;
+            }
+            if !owner_shows {
+                self.skipped = skipped;
+            }
+            // The mask is read after its object ended, hidden or not: a group with it keeps its drawn
+            // look when its style has fills or strokes ([`Reader::partly_read`]). Another mask with the
+            // object in its art isn't read whole either.
+            if partly_read {
+                self.leave_out_if(owner_shows);
+                if let Some(id) = self.last_object().map(|n| n.id) {
+                    self.partly_read.insert(id);
+                }
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
