@@ -1278,6 +1278,7 @@ impl Session {
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
+        super::fileio::wait_for_native_type_fonts(&doc);
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.

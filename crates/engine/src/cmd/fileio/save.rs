@@ -1126,6 +1126,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
 pub fn save_job(s: &mut Session, plan: SavePlan) -> Result<SaveJob> {
     // A Shape Builder merge still being computed for a click is saved with the document.
     s.finish_tool_edit_later()?;
+    s.finish_fonts()?;
     // The web build, without a clock, leaves the dates unless given one.
     let at = if plan.path.is_some() && plan.retargets() { clock_date(s, "modified", plan.modified) } else { None };
     let st = s.doc()?;
@@ -1141,6 +1142,9 @@ pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<Save
 fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
     let cmd = plan.mode.command();
     let mut own = doc_to_save(st, source, plan.format);
+    // An interaction can keep what is written from being laid out in the fonts now
+    // ([`Session::finish_fonts`]).
+    Session::lay_out_to_write(&mut own, st.threads_wait_for_packs);
     let mut params = plan.options.clone();
     if is_svg(plan.format) {
         // A save keeps hidden layers (not displayed) unless told otherwise; exports leave them out.
