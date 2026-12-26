@@ -1457,8 +1457,8 @@ fn symbol_instances_drawn_through_other_art_place_no_image() {
 }
 
 /// The images that the art of a symbol instance places count those that Transform effects place of the
-/// instance: 4004 draws and nine images inside one another in all. Past either limit the Transform
-/// effects in the art move the art of its image.
+/// instance: 4004 draws and nine images inside one another in all. Past either limit the first Transform
+/// effects in the art move the art of a later image, and as many of the last images as fit are placed.
 #[test]
 fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
@@ -1477,7 +1477,12 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
         (vec![rasterize(), copies(1000)], vec![rasterize(), copies(2), shadow(5.0, 5.0, 2.0)], None, None),
         (pairs(8), pairs(1), Some(vec![1]), None),
         (pairs(9), pairs(1), None, None),
-        (pairs(8), pairs(2), None, None),
+        (pairs(8), pairs(2), Some(vec![3]), None),
+        // 20 × 20 × 2 × 20 = 16000 draws, and 400 of the last image alone, or 800 with a shadow around it.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19)], Some(vec![3]), None),
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(19), shadow(5.0, 5.0, 2.0)], None, Some(4)),
+        // The last image alone is drawn 20 × 301 = 6020 times.
+        (vec![rasterize(), copies(19)], vec![rasterize(), copies(19), rasterize(), copies(300)], None, None),
     ];
     for (own, inside, at, end) in cases {
         let what = format!("{} effects around {}, {end:?}", own.len(), inside.len());
@@ -1496,6 +1501,70 @@ fn images_in_the_art_of_a_placed_symbol_instance_share_the_limits() {
         }
         let shown = vectorcraft_doc::symbol_overrides::instance_art(&art, &n);
         assert_eq!((crate::rasterize_stage(&shown), crate::raster::placed_image_end(&shown)), (at, end), "{what}");
+    }
+}
+
+/// In 20 places of a symbol instance, an object in its art, or a fill of that object, with two images in
+/// 20 places each keeps the last one. The first Transform effect copies the art of that image.
+#[test]
+fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
+    let pair = || [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 19}))];
+    let (outer, _) = instance(1, pair().to_vec());
+    let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
+    let in_stage = |art: &Node| vectorcraft_doc::symbol_overrides::instance_art(art, &stage);
+    let twice: Vec<Effect> = [pair(), pair()].concat();
+
+    let shown = in_stage(&square(2, twice.clone()));
+    assert_eq!(crate::rasterize_stage(&shown), Some(vec![3]));
+    let image = crate::staged(&shown, &[3]);
+    let marks = image.extras().image_marks.as_deref().expect("the images around it are counted");
+    // 20 places of the instance times 20 of the image.
+    assert_eq!((marks.draws, marks.images, marks.symbol_images, &marks.moves_art[..]), (400, 2, 1, &[1][..]));
+    assert_eq!(crate::rasterize_stage(&image), None);
+
+    let group = crate::item_image_group(&in_stage(&filled(vec![twice], vec![]))).expect("the last image of the fill fits");
+    let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
+    assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
+    assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
+/// own and those of a symbol instance that shows it, in the outlines of the type: 1001 × 4 draws fit and
+/// 1001 × 5 do not.
+#[test]
+fn images_in_an_outlined_inline_graphic_share_the_outer_image_limit() {
+    use vectorcraft_doc::{InlineArt, OpacityMask, TextObject, TextRun};
+
+    let placed = |copies: u32| vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+    let staged = |n: &Node| crate::staged(n, &crate::rasterize_stage(n).expect("the outer images fit on their own"));
+    let mut text = TextObject::point(Point::new(10.0, 60.0), "", Default::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Masked"), Default::default())];
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    let mut own = text.clone();
+    own.appearance.effects = placed(1000);
+    let (outer, _) = instance(1, placed(1000));
+    let in_instance = vectorcraft_doc::symbol_overrides::instance_art(&text, &staged(&outer));
+
+    for (what, shown, inner_copies, fits) in [
+        ("no images around the type", &text, 4, true),
+        ("the type's images", &staged(&own), 3, true),
+        ("the type's images", &staged(&own), 4, false),
+        ("the instance's images", &in_instance, 3, true),
+        ("the instance's images", &in_instance, 4, false),
+    ] {
+        let mut art = square(900, vec![]);
+        // An unlinked mask keeps the effects in it.
+        art.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(square(901, placed(inner_copies)), true) }));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        let outlines = crate::outline_text_with_graphics(&doc, shown).expect("the type draws its graphic");
+        let mut fit = vec![];
+        outlines.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                fit.push(crate::rasterize_stage(&mask.art).is_some());
+            }
+        });
+        assert_eq!(fit, [fits], "{what}, {} inner places", inner_copies + 1);
     }
 }
 

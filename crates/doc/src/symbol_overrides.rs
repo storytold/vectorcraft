@@ -12,6 +12,7 @@ use craft_geom::{Affine, FillRule};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
+use crate::appearance::RASTERIZE;
 use crate::pattern::MaskScope;
 use crate::{Appearance, AppearanceItem, Effect, ImageMarks, Node, NodeKind};
 
@@ -421,41 +422,66 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
     }
-    if let Some(around) = images_around(inst).filter(|_| holds_image_places(&a)) {
-        count_images_in(&mut a, around);
-    }
+    count_images_around(&mut a, inst);
     a
 }
 
-/// The marks of `inst` ([`ImageMarks`]) when it is in images that Transform effects place.
-fn images_around(inst: &Node) -> Option<&ImageMarks> {
-    inst.extras().image_marks.as_deref().filter(|marks| marks.images > 0)
+/// The marks of `n` ([`ImageMarks`]) when it is in images that Transform effects place.
+fn images_around(n: &Node) -> Option<&ImageMarks> {
+    n.extras().image_marks.as_deref().filter(|marks| marks.images > 0)
+}
+
+/// Count the images around `shown_by` for the objects of `art` that can place images of their own.
+/// `art` is a copy of the symbol art that `shown_by` shows: an instance, or type with an inline graphic
+/// of the symbol. Without such images, or such objects, `art` stays as it is.
+pub fn count_images_around(art: &mut Node, shown_by: &Node) {
+    if let Some(around) = images_around(shown_by).filter(|_| holds_image_places(art)) {
+        count_images_in(art, around);
+    }
+}
+
+/// A copy of `art`, the art of an inline graphic of type `n`, whose objects count the images around `n`
+/// ([`count_images_around`]). `None` when there is nothing to count: the type can then share the art.
+pub fn inline_art_in_images(art: &Node, n: &Node) -> Option<Node> {
+    let around = images_around(n).filter(|_| holds_image_places(art))?;
+    let mut counted = art.clone();
+    count_images_in(&mut counted, around);
+    Some(counted)
 }
 
 /// Whether `inst` is in images that Transform effects place and either `art` can place images of its
-/// own or the instance has fill or stroke effects to pass on. Those effects also use the instance's
+/// own or the instance has a fill or stroke Rasterize effect to pass on. Those effects also use the instance's
 /// image counts when attached to paths. Instances with different image counts cannot share the art
 /// or its bounds.
 pub fn counts_images(art: &Node, inst: &Node) -> bool {
-    images_around(inst).is_some() && (has_instance_row_effects(inst) || holds_image_places(art))
+    images_around(inst).is_some() && (has_instance_row_rasterize(inst) || holds_image_places(art))
 }
 
-/// Does the topmost fill or topmost stroke of `inst` have a visible effect to pass on to its art?
+/// Does the topmost fill or topmost stroke of `inst` have a visible Rasterize effect to pass on to its art?
 /// Each of those rows must be visible and have opacity above zero to pass on its effects.
-fn has_instance_row_effects(inst: &Node) -> bool {
-    inst.appearance.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && f.effects.iter().any(|e| e.visible))
-        || inst.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && s.effects.iter().any(|e| e.visible))
+fn has_instance_row_rasterize(inst: &Node) -> bool {
+    inst.appearance.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && has_rasterize(&f.effects))
+        || inst.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && has_rasterize(&s.effects))
 }
 
-/// Can `n` place images through its instance art or a visible effect on the object, on any fill or
-/// stroke, or on the painted frame or path of type ([`Node::type_path_shape`])?
+/// A list needs a visible Rasterize effect to place images.
+fn has_rasterize(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == RASTERIZE)
+}
+
+/// Can `n` place images through its instance art, the art of its inline graphics, or a visible Rasterize
+/// effect on the object, on any fill or stroke, or on the painted frame or path of type
+/// ([`Node::type_path_shape`])?
 fn places_images(n: &Node) -> bool {
-    let has_effects = |a: &Appearance| a.effects.iter().any(|e| e.visible) || a.items.iter().any(|item| item.effects().iter().any(|e| e.visible));
-    has_effects(&n.appearance)
+    let rasterizes = |a: &Appearance| has_rasterize(&a.effects) || a.items.iter().any(|item| has_rasterize(item.effects()));
+    rasterizes(&n.appearance)
         || match &n.kind {
             NodeKind::SymbolInstance { .. } => true,
             // Type in perspective draws no frame.
-            NodeKind::Text(t) => n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(has_effects),
+            NodeKind::Text(t) => {
+                t.runs.iter().any(|r| r.inline.is_some())
+                    || (n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(rasterizes))
+            }
             _ => false,
         }
 }
@@ -815,7 +841,7 @@ mod tests {
     #[test]
     fn the_objects_of_an_instances_art_count_the_images_around_the_instance() {
         let with_effect = |mut n: Node| {
-            n.appearance.effects = vec![Effect { id: "rasterize".into(), params: serde_json::json!({}), visible: true }];
+            n.appearance.effects = vec![Effect { id: RASTERIZE.into(), params: serde_json::json!({}), visible: true }];
             n
         };
         let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
@@ -862,6 +888,40 @@ mod tests {
 
         around.appearance.items.push(AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK))));
         assert!(!counts_images(&square(2), &around), "an instance fill below an effect-free fill passes on no effects");
+    }
+
+    /// Type with an inline graphic in the art of an instance counts the images around the instance, and
+    /// the art of the graphic counts those around the type. Type that no image is around, and art that
+    /// places no image, share the symbol's art.
+    #[test]
+    fn the_art_of_an_inline_graphic_counts_the_images_around_its_type() {
+        let type_with = |runs: Vec<crate::TextRun>| {
+            let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "", crate::CharStyle::default());
+            text.runs = runs;
+            Node::new(NodeId(2), NodeKind::Text(Box::new(text)))
+        };
+        let graphic = type_with(vec![crate::TextRun::inline(crate::InlineArt::new("S"), crate::CharStyle::default())]);
+        let mut image = (*square(4)).clone();
+        image.appearance.effects = vec![Effect { id: RASTERIZE.into(), params: serde_json::json!({}), visible: true }];
+        let marks = |n: &Node| n.extras().image_marks.as_ref().map(|m| (m.draws, m.images, m.symbol_images));
+
+        let mut around = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "T".into(), xf: craft_geom::Affine::IDENTITY });
+        around.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: 5, images: 2, ..Default::default() }));
+        assert!(!counts_images(&type_with(vec![]), &around), "type without a graphic places no image");
+        assert!(counts_images(&graphic, &around));
+        let shown = dynamic_art(&graphic, &around);
+        assert_eq!(marks(&shown), Some((5, 2, 2)));
+
+        let art = Node::group(NodeId(1), vec![square(3), Arc::new(image)]);
+        assert!(inline_art_in_images(&art, &graphic).is_none(), "no image is around the type");
+        assert!(inline_art_in_images(&square(3), &shown).is_none(), "a path without effects places no image");
+        let mut offset = (*square(5)).clone();
+        offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true });
+        let offset_art = Node::group(NodeId(6), vec![Arc::new(offset)]);
+        assert!(inline_art_in_images(&offset_art, &shown).is_none(), "art with only Offset Path shares the symbol's art");
+        let counted = inline_art_in_images(&art, &shown).expect("the graphic places an image in the images around the type");
+        let [plain, image] = &counted.children().unwrap()[..] else { panic!("two members") };
+        assert_eq!([&counted, &**plain, &**image].map(marks), [None, None, Some((5, 2, 2))]);
     }
 
     #[test]

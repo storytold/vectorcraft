@@ -8,7 +8,7 @@ use super::{
 use crate::view_items::ViewItems;
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::symbol_overrides::{
-    SymbolOverride, art_to_measure, changed_parts, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
+    SymbolOverride, art_to_measure, changed_parts, count_images_around, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
 use vectorcraft_effects::{glyphs_box, past_box};
 
@@ -2191,6 +2191,7 @@ fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::Tex
         work.remaining.set(left);
         let mut art = Node::clone(&symbol.art);
         art.visible = true;
+        count_images_around(&mut art, n);
         doc.inline_placement(name, resolved.xf * placed.xf).place(&mut art);
         work.inline_depth.set(depth + 1);
         let b = cull_bounds_in(symbols, &art, after_reshape, false, true, work);

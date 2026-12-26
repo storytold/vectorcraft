@@ -10,7 +10,8 @@ use craft_geom::{BezPath, FillRule, PathData, union_opt};
 use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
+use vectorcraft_doc::symbol_overrides::{count_images_around, counts_images, dynamic_art};
+use vectorcraft_doc::{Document, SymbolOverride};
 
 use super::bounds::{
     apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran, rasterize_stage,
@@ -99,6 +100,8 @@ struct SymbolBrushBounds {
     inline_depth: u32,
     /// Whether the template layers in the art count ([`reads_templates`]).
     templates: bool,
+    /// The counts of surrounding placed images ([`images_around`]), or the default when they do not affect image placement.
+    images_around: (usize, usize),
     changes: Vec<SymbolOverride>,
     plate_strokes: Option<Box<[Option<Paint>]>>,
     bounds: Option<Rect>,
@@ -353,7 +356,10 @@ impl Measure<'_, '_> {
         let b = crate::text_geom::text_geom(&t).inlines.iter().fold(None, |acc, ig| {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { return acc };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            let mut instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            if let Some(marks) = &n.extras().image_marks {
+                instance.extras_mut().image_marks = Some(marks.clone());
+            }
             union_opt(acc, self.symbol_instance(&instance, &art.symbol, placement.xf, Some(placement.stroke_scale)))
         });
         self.inline_depth.set(depth);
@@ -383,7 +389,9 @@ impl Measure<'_, '_> {
         let art = self.symbols.measure_art(symbol, |source| {
             if inline.is_some() {
                 let mut art = crate::node_checks::place(source, xf, inline, None);
-                Arc::make_mut(&mut art).visible = true;
+                let shown = Arc::make_mut(&mut art);
+                shown.visible = true;
+                count_images_around(shown, n);
                 Some(art)
             } else {
                 let make = || effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n)));
@@ -403,16 +411,24 @@ impl Measure<'_, '_> {
 
     /// Measures brush bounds and per-stroke reach once per set of appearance changes and inline
     /// nesting depth after the placement budget runs out. Stroke scaling is applied at placement, so
-    /// nested scales need no extra cache entries. The symbol boxes refuse recursive symbols, and an
-    /// empty entry guards reentry during measurement.
+    /// nested scales need no extra cache entries. The cache distinguishes counts of surrounding placed
+    /// images only when they affect which images the art places. The symbol boxes refuse recursive
+    /// symbols, and an empty entry guards reentry during measurement.
     fn symbol_brush_bounds(&self, symbol: &str, n: &Node) -> BrushMeasurement {
         let extras = n.extras();
         let changes = &extras.symbol_overrides;
         let plate_strokes = &extras.plate_override_strokes;
         let templates = reads_templates(n);
+        let images = images_around(n);
+        let images_around = if images.1 > 0 && !self.symbols.measure_art(symbol, |art| counts_images(art, n)).unwrap_or(false) {
+            (1, 0)
+        } else {
+            images
+        };
         let matches = |entry: &SymbolBrushBounds| {
             entry.inline_depth == self.inline_depth.get()
                 && entry.templates == templates
+                && entry.images_around == images_around
                 && entry.plate_strokes == *plate_strokes
                 && if plate_strokes.is_some() {
                     entry.changes == *changes
@@ -431,6 +447,7 @@ impl Measure<'_, '_> {
                 entries.push(SymbolBrushBounds {
                     inline_depth: self.inline_depth.get(),
                     templates,
+                    images_around,
                     changes: changes.clone(),
                     plate_strokes: plate_strokes.clone(),
                     bounds: None,
@@ -830,6 +847,16 @@ fn holds_shown_template(n: &Node) -> bool {
     holds
 }
 
+/// How often the placed images around `n`, which shows a symbol, draw it, and how many there are. Every
+/// count past [`effects::MAX_IMAGE_DRAWS`] is the same, as none leaves room for an image in the art.
+fn images_around(n: &Node) -> (usize, usize) {
+    match n.extras().image_marks.as_deref().filter(|marks| marks.images > 0) {
+        Some(marks) if marks.draws > effects::MAX_IMAGE_DRAWS => (usize::MAX, usize::MAX),
+        Some(marks) => (marks.draws, marks.images),
+        None => (1, 0),
+    }
+}
+
 /// Make the template layers in `n` ordinary layers.
 fn show_templates(n: &mut Node) {
     if let NodeKind::Layer { template, .. } = &mut n.kind {
@@ -879,6 +906,46 @@ mod tests {
 
     fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
         vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+    }
+
+    /// Past the placement budget, the brush art of a symbol whose object places an image is measured by
+    /// the images around the type or instance that shows it, whichever is measured first. Without room
+    /// for the image, its Transform effect enlarges the art directly. Art without image-placing effects
+    /// shares one cache entry across different image counts.
+    #[test]
+    fn estimated_brush_art_in_placed_images_does_not_depend_on_what_is_measured_first() {
+        let (mut doc, _) = inline_nib_file();
+        let shown = |marks: Option<(usize, usize)>| {
+            let mut n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+            n.extras_mut().image_marks =
+                marks.map(|(draws, images)| Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
+            n
+        };
+        let (none, few, many) = (shown(None), shown(Some((2, 1))), shown(Some((4004, 9))));
+        let measure = |symbols: &SymbolBoxes<'_>, first: &Node, second: &Node, entries| {
+            let mut second_box = None;
+            let first_box = measured_with(symbols, &Cell::new(0), None, |m| {
+                let b = m.symbol_brush_bounds("Nib", first).0;
+                second_box = m.symbol_brush_bounds("Nib", second).0;
+                assert_eq!(m.symbol_brushes.borrow()["Nib"].len(), entries);
+                b
+            });
+            (first_box.expect("the first box"), second_box.expect("the second box"))
+        };
+        let (plain_few, plain_many) = measure(&doc.symbol_boxes(), &few, &many, 1);
+        assert_eq!(plain_few, plain_many);
+
+        Arc::make_mut(&mut doc.symbols[0].art).appearance.effects = vec![
+            effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "addAround": 30})),
+            effect("distort.transform", serde_json::json!({"scaleH": 300, "scaleV": 300})),
+        ];
+        let symbols = doc.symbol_boxes();
+        let (few_first, many_second) = measure(&symbols, &few, &many, 2);
+        let (many_first, few_second) = measure(&symbols, &many, &few, 2);
+        assert_eq!([few_first, many_second], [few_second, many_first]);
+        assert!(few_first.width() > many_first.width() + 1.0, "the room is enlarged with the image: {few_first:?}, {many_first:?}");
+        let (alone, in_images) = measure(&symbols, &none, &many, 2);
+        assert_eq!([alone, in_images], [few_first, many_first]);
     }
 
     /// The brush art under a group's Drop Shadow is measured without the shadow's reach, and in a

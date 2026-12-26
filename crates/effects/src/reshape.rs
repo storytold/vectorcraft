@@ -26,7 +26,7 @@ use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
-use vectorcraft_doc::symbol_overrides::add_instance_image_marks;
+use vectorcraft_doc::symbol_overrides::{add_instance_image_marks, count_images_around};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
     PerspectiveAttachment, SymbolBoxes, TextObject,
@@ -1698,13 +1698,14 @@ pub fn outline_text_with_instances(doc: &Document, n: &Node) -> Option<Node> {
 fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let symbols = doc.symbol_boxes().quick();
-    let place = |symbol: &vectorcraft_doc::Symbol, placement| Ok(placed_inline(&symbols, n.id, symbol, placement, frame).map(Arc::new));
+    let place = |symbol: &vectorcraft_doc::Symbol, placement| Ok(placed_inline(&symbols, n, symbol, placement, frame).map(Arc::new));
     let rows = InstanceRowEffects::default();
     outline_text_art(Some(&symbols), n, &doc.inline_resolved(t), (true, false), &rows, |_| Ok::<_, Infallible>(()), place).ok().flatten()
 }
 
-/// The art of `symbol` that an inline graphic of type `id` shows, placed by `placement`, as a
-/// group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
+/// The art of `symbol` that an inline graphic of type `n` shows, placed by `placement`, as a
+/// group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`], whose objects count the
+/// images around `n` ([`count_images_around`]): the
 /// symbol instances and live objects in it given as their art ([`inline_member_art`], the live
 /// objects reshaped by their own geometry effects), the type in it outlined and its members' own
 /// geometry effects applied. Remove cycle edges back to `symbol`, preserving clipping paths and
@@ -1725,7 +1726,7 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// ([`INLINES_DROPPED`]).
 fn placed_inline(
     symbols: &SymbolBoxes,
-    id: NodeId,
+    n: &Node,
     symbol: &vectorcraft_doc::Symbol,
     placement: InlinePlacement,
     frame: &InlineFrame,
@@ -1742,6 +1743,7 @@ fn placed_inline(
     let mut placed = art.clone();
     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
     placed.visible = true;
+    count_images_around(&mut placed, n);
     placement.place(&mut placed);
     let nodes = SymbolNodes::with_drawn_instances();
     // `shown` starts with the graphic's own symbol, which finds the cycles back to it. The depth
@@ -1749,7 +1751,7 @@ fn placed_inline(
     let inside = std::slice::from_ref(&symbol.name);
     let shown = RefCell::new(inside.to_vec());
     let member = |m: &Node| inline_member_art(symbols, m, &nodes, &shown, frame);
-    let mut graphic = Node::group(id, vec![Arc::new(placed)]);
+    let mut graphic = Node::group(n.id, vec![Arc::new(placed)]);
     // What the live objects in the graphic draw and its other members share one total of placed art.
     let _total = crate::group::PlacedTotal::enter();
     let graphic = crate::group::in_symbols(inside, || {
@@ -4787,12 +4789,14 @@ impl<'a> ItemPieces<'a> {
 
     /// `item` as a path of its own whose image its effects and `n`'s place. Its raster effects follow the
     /// Transform effects of `n` that apply before them, as they do on `n` ([`crate::item_effects_in`]).
-    /// `None` when they place none, and past the limits on the images.
+    /// Past the limits on the images, the first Transform effects move the art, and as many of the last
+    /// images as fit are placed. `None` when the effects place none, and when not even the last one fits.
     fn image_of(&mut self, item: &AppearanceItem) -> Option<Node> {
         let effects = crate::item_effects_in(&self.before, item.effects(), self.n.id.0);
         let list: Vec<Effect> = self.before.iter().chain(&*effects).chain(&self.after).cloned().collect();
         let after = self.before.len() + effects.len();
         let moves_art: Vec<usize> = self.after_moves_art.iter().map(|i| after + i).collect();
+        let moves_art = self.room.moves_art(&list, &moves_art, self.n.id.0);
         let mut alone = item.clone();
         alone.effects_mut().clear();
         let mut image = self.piece(vec![alone], list);
