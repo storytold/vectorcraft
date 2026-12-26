@@ -901,7 +901,9 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     if let Some(out) = &out {
         let produced = if updated { edit_target(app, ui.ctx()) } else { target };
         remember_gesture(&mut app.ui.stroke_panel.scale_gesture, &scale_target, &out.edit.events, produced);
-    } else {
+    } else if !ui.is_sizing_pass() {
+        // A sizing pass (a floating panel measuring itself again after an edit) shows no field, but the field still
+        // holds its typing: dropping the gesture there would move its target and cancel the text being typed.
         app.ui.stroke_panel.scale_gesture.held = None;
     }
     let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, *tip).icon(IconId::new(icon))).collect();
@@ -1577,6 +1579,29 @@ mod tests {
         let now = gesture_target(&mut gesture, fresh);
         assert_ne!(shown(&now), shown(&start), "another selection ends the held target");
         assert!(gesture.held.is_none());
+    }
+
+    /// A floating panel that measures itself again in the pass that drew it shows no Scale field in that sizing run,
+    /// and the typing the field holds goes on (#11437).
+    #[test]
+    fn a_sizing_run_keeps_the_scale_gesture_the_shown_field_holds() {
+        /// The arrowhead rows shown, then measured again in the same pass with the same scope id.
+        fn shown_then_measured(app: &mut VectorcraftApp, ui: &mut Ui) {
+            let st = current_stroke(app);
+            let target = edit_target(app, ui.ctx());
+            arrow_rows(app, ui, st.as_ref(), target.clone());
+            let mut sizing = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).sizing_pass().invisible());
+            arrow_rows(app, &mut sizing, st.as_ref(), target);
+        }
+
+        let (mut app, _) = profiled_line(None);
+        app.run("stroke.set", json!({"startArrow": Arrowhead::ALL[0]})).unwrap();
+        let mut panel = Panel::new(app, shown_then_measured);
+        let target = edit_target(&panel.app(), panel.ctx());
+        let held = Some((target.clone(), target));
+        panel.app().ui.stroke_panel.scale_gesture.held = held.clone();
+        panel.frame();
+        assert_eq!(panel.app().ui.stroke_panel.scale_gesture.held, held, "the sizing run ends no gesture");
     }
 
     /// The Profile and arrowhead selects name a current value that is none of their choices on the closed face, and
