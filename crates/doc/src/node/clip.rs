@@ -640,8 +640,8 @@ fn pieces_of(n: &Node, fill: bool, plate: bool, shows: &dyn Fn(&crate::appearanc
     }
     *paints |= items.iter().any(shows);
     let drawn = |i: &AppearanceItem| match i {
-        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none(),
+        AppearanceItem::Fill(f) => f.visible && (!f.paint.is_none() || (plate && f.overprint)),
+        AppearanceItem::Stroke(s) => s.visible && (!s.paint.is_none() || (plate && s.overprint)),
     };
     let opposite_draws = items.iter().any(|i| i.is_fill() != fill && drawn(i));
     Some(match (opposite_draws, fill) {
