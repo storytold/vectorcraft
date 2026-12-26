@@ -1649,7 +1649,7 @@ fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
 /// The art of each symbol is searched once per `kind` for `symbols`, however many symbols show it and
 /// also when symbols hold each other: a search keeps the answer of every symbol it searches, and ends
 /// at the first one that holds such an object.
-fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+pub(super) fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0));
     if let Some(known) = kept(name) {
         return known;
@@ -1688,6 +1688,12 @@ fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static 
     found.get(name).is_some_and(|holds| *holds)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects in the art of symbols [`own_art_holds`] has looked at on this thread.
+    pub(super) static SYMBOL_OBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Is `wanted` true of an object in the art of the symbol named `name`, the art of other symbols left
 /// out? When it is false, `shows` gets the name of each symbol that the instances and inline graphics
 /// in that art show, once each, in the order of the art.
@@ -1696,6 +1702,8 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
     let Some(symbol) = symbols.symbol(name) else { return false };
     let mut listed = HashSet::new();
     let held = symbol.art.try_walk(&mut |c| {
+        #[cfg(test)]
+        SYMBOL_OBJECTS_SEARCHED.set(SYMBOL_OBJECTS_SEARCHED.get() + 1);
         if wanted(c) {
             return Break(());
         }
@@ -1712,11 +1720,15 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
 /// `wanted` accepts ([`symbol_art_holds`])?
-fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
-    let holds = |name: &str| symbol_art_holds(symbols, name, kind, wanted);
+pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
+}
+
+/// Does `wanted` accept the name of any symbol that `n` shows as an instance or inline graphic?
+pub(super) fn any_shown_symbol(n: &Node, wanted: impl Fn(&str) -> bool) -> bool {
     match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => holds(symbol),
-        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| holds(&i.symbol)),
+        NodeKind::SymbolInstance { symbol, .. } => wanted(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| wanted(&i.symbol)),
         _ => false,
     }
 }
