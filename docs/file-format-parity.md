@@ -364,7 +364,8 @@ private editing data. VectorCraft:
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
   kerning, language, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
-  options, tab stops, direction and built-in Mojikumi set, and
+  options, tab stops, direction and built-in Mojikumi set (Line-end Punctuation Half Width has no name there and reads
+  back as None, without a warning), and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only

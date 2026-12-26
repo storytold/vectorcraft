@@ -23934,7 +23934,10 @@ of the predefined sets opens with that set. An `.ai` save keeps every set in the
 it carries, which VectorCraft opens again. The editing copy for other apps (`editingData`) names the built-in set of each
 paragraph and paragraph style, except Line-end Punctuation Half Width, which it has no name for: such type reads back
 there with `none`, and the save doesn't report it. A custom set is written as the set it is based on, and the save
-reports it.
+reports it. When type stays text but the text document has no room for its optional attributes, paragraphs lose their own
+sets with those and open with the set of their paragraph style (one with None over its style's set keeps it). A paragraph
+style past the limits on names, count and size is left out. The save reports both (`docs/file-format-parity.md` has the
+limits).
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
