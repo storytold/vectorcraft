@@ -408,7 +408,7 @@ pub(super) fn type_head(m: &[u8], at: usize) -> Option<(usize, usize)> {
 
 /// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
 /// block as a `{` with its offset.
-fn scope_at(m: &[u8], at: usize) -> Vec<String> {
+pub(super) fn scope_at(m: &[u8], at: usize) -> Vec<String> {
     let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
     let mut scope: Vec<String> = around
         .map(|open| inline_module_name(&m[..open]).map_or_else(|| format!("{{{open}"), |name| String::from_utf8_lossy(name).into_owned()))
@@ -434,7 +434,7 @@ struct Import {
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
-fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+pub(super) fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
     let group = m[from..to].iter().position(|&c| c == b'{').map(|p| from + p);
     let text = norm_words(&m[from..group.unwrap_or(to)]);
     let (path, alias) = text.split_once(" as ").map_or((text.as_str(), None), |(path, alias)| (path, Some(alias)));
@@ -511,6 +511,13 @@ impl Scope {
         });
         let statics = functions.map(|at| [scope_at(m, at), vec![name.to_owned()]].concat()).collect();
         Scope { statics, ..Scope::of(file) }
+    }
+
+    /// The scope with the items `name` that an `include!` brings into the file, each by its scope
+    /// ([`scope_at`]) and its name.
+    pub(super) fn including(mut self, name: &str, included: &[Vec<String>]) -> Scope {
+        self.statics.extend(included.iter().filter(|path| path.last().is_some_and(|last| last == name)).cloned());
+        self
     }
 
     /// The path from the crate of the function `name` declared at `at`.
@@ -737,7 +744,7 @@ impl Scope {
     }
 
     /// The path from the crate of what `path` names from the top of the file.
-    fn crate_path(&self, path: &[String]) -> Vec<String> {
+    pub(super) fn crate_path(&self, path: &[String]) -> Vec<String> {
         [&["crate".to_owned()][..], &self.file, path].concat()
     }
 }
