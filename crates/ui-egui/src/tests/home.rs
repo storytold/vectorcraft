@@ -779,6 +779,62 @@ fn reopening_a_file_open_twice_stays_on_the_copy_in_front() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A file converted into an untitled document is not converted again either: Home › Recent Files,
+/// File › Open Recent, File › Open, the Finder and a drop bring that document to the front, unsaved
+/// edits and all, and wait for an open dialog as for any other open file.
+#[test]
+fn reopening_a_converted_file_focuses_its_tab() {
+    let (mut app, d, _) = saved_and_another("converted");
+    let path = d.join("photo.png").to_string_lossy().to_string();
+    std::fs::write(&path, crate::placing::tests::wide_gamut_png()).unwrap();
+    crate::io::open_path(&mut app, &path).unwrap();
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)));
+    assert_eq!(app.session.doc().unwrap().path, None, "Save asks for a name");
+    app.run("shape.rectangle", json!({"x": 1, "y": 2, "width": 5, "height": 5})).unwrap();
+    let edited = app.session.doc().unwrap().doc.clone();
+    let focused = |app: &mut VectorcraftApp, how: &str| {
+        assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)), "{how}: no second copy");
+        assert!(app.session.doc().unwrap().doc == edited, "{how}: the unsaved edit is kept");
+        app.run("document.activate", json!({"index": 0})).unwrap();
+    };
+    focused(&mut app, "opened");
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap()["activated"], true);
+    focused(&mut app, "open_reporting");
+    assert_eq!(app.run("file.open", json!({"path": path})).unwrap()["activated"], true);
+    focused(&mut app, "file.open");
+    crate::place::drop_files(&mut app, vec![(crate::place::DropTarget::Open, ("photo.png".into(), Some(path.clone()), vec![]))]);
+    focused(&mut app, "drop");
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap(), serde_json::Value::Null);
+    crate::opening::poll(&mut app);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "still the dialog's document");
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    focused(&mut app, "after the dialog");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A file that asks for import options asks again while a document opened with them is open: other
+/// options give another document.
+#[test]
+fn a_file_opened_with_import_options_asks_for_them_again() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let (app, d, _) = saved_and_another("options");
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let path = d.join("notes.txt").to_string_lossy().to_string();
+    std::fs::write(&path, "one two").unwrap();
+    for opened in 3..=4 {
+        crate::io::open_file(&mut app, &path, false).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let options = open_dialogs(&app).pop().expect("Text Import Options is asked").id;
+        answer_dialog(&mut app, options, &[], true);
+        assert_eq!(app.session.documents().len(), opened);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A document opened at once, by path or dropped with its bytes, goes on Open Recent with one note
 /// of its path, not one from the open and another from its caller.
 #[test]

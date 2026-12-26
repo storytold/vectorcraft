@@ -4877,6 +4877,7 @@ mod tests {
         let imported = app.session.active().ok_or("Missing imported font")?;
         assert_eq!(imported.doc.artboards[0].name, "U+0041");
         assert_eq!(imported.imported_from.as_deref(), Some(path));
+        assert_eq!(app.session.index_of_file(|file| file == path, true), None, "another import may take other characters");
         Ok(())
     }
 

@@ -282,7 +282,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     // Checked again after the wait, as in [`open_file_with`].
     vectorcraft_engine::file_access::check_read(path)?;
     let canonical = std::fs::canonicalize(path).ok();
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), &Value::Null)? {
         return Ok(r);
     }
     // A second read would open a second copy.
@@ -960,9 +960,10 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
-fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
-    let Some(index) = document_index_for_path(app, path, canonical) else {
+/// `p` is `document.open`'s params the file is asked for with. → [`vectorcraft_engine::Session::activated_reply`],
+/// or None when no tab is open from the file.
+fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Result<Option<Value>, String> {
+    let Some(index) = document_index_for_path(app, path, canonical, p) else {
         return Ok(None);
     };
     let Some(r) = app.session.activated_reply(index) else {
@@ -977,9 +978,10 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 }
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
-/// by the caller); of several, the active one if it is among them.
-fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
-    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
+/// by the caller), or converted from it, when `p` gives no import options
+/// ([`fileio::gives_import_options`]); of several, the active one if it is among them.
+fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Option<usize> {
+    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical), !fileio::gives_import_options(p))
 }
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
@@ -1067,7 +1069,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let mut canonical = std::fs::canonicalize(path).ok();
     if !app.opening.replaying_activation
         && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
-        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+        && document_index_for_path(app, path, canonical.as_deref(), p).is_some()
     {
         app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
         if !crate::opening::drain_activations(app) {
@@ -1079,7 +1081,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         vectorcraft_engine::file_access::check_read(path)?;
         canonical = std::fs::canonicalize(path).ok();
     }
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
     if being_read(app, path, canonical.as_deref()) {

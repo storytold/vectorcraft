@@ -276,9 +276,12 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let open_params = app.session.prefs.with_open_import_choices(&params);
     let scope = ScopeHandle::capture();
+    // `bytes` were just read; the job may start after another program replaced the file.
+    let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
     let reading = read_on_job(app, scope.clone(), move || {
         // A profile question Edit › Color Settings asks waits for the UI thread.
         fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
+            .map(|file| file.read_when(stamp))
     });
     track(app, path, reading, scope, false, hidden, then)
 }
