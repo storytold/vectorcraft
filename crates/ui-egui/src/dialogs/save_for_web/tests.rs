@@ -58,7 +58,7 @@ pub(super) fn host(app: &VectorcraftApp) -> WindowDialogs {
     app.dialogs().expect("the app has a window")
 }
 
-fn is_open(app: &VectorcraftApp) -> bool {
+pub(super) fn is_open(app: &VectorcraftApp) -> bool {
     host(app).with(|h| h.get::<HostedSaveForWeb>().is_some())
 }
 
@@ -78,14 +78,15 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
-/// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
+/// The dialog's options and its colour table give every setting the engine has but the output settings, which
+/// [`export_of`] adds: Save and Done lose none.
 #[test]
 fn the_dialog_gives_every_engine_setting() {
     let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
     let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
     let settings = engine.to_json();
     let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
-    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(missing, ["outputSettings"], "missing from {given}");
     assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
 }
 
@@ -115,7 +116,7 @@ pub(super) fn frame(app: &mut VectorcraftApp) {
 }
 
 /// Enough frames for a request to be filed, answered and shown.
-fn settle(app: &mut VectorcraftApp) {
+pub(super) fn settle(app: &mut VectorcraftApp) {
     for _ in 0..4 {
         frame(app);
     }
@@ -143,7 +144,7 @@ pub(super) fn save(app: &mut VectorcraftApp) {
 }
 
 /// Closes the dialog with Cancel.
-fn close(app: &mut VectorcraftApp) {
+pub(super) fn close(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().expect("the app has a window");
     let id = id(app);
     host(app).with(|h| h.cancel_by_id(&ctx, id));

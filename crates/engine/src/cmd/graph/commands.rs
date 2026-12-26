@@ -1,9 +1,17 @@
-use super::columns::set_column;
-use super::data::set_data;
-use super::designs::design;
-use super::edit::{create, set_type};
-use super::markers::set_marker;
-use super::{CommandSpec, cmd, has_doc, has_selection};
+use columns::set_column;
+use data::set_data;
+use designs::design;
+use edit::{create, set_type};
+use markers::set_marker;
+
+use crate::cmd::{CommandSpec, cmd, has_doc, has_selection};
+
+mod columns;
+pub(super) mod data;
+pub(super) mod designs;
+pub(super) mod edit;
+mod markers;
+mod series;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

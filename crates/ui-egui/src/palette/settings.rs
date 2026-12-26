@@ -111,6 +111,7 @@ const PANELS: &[(&str, &[&str])] = &[
         &[
             "Preset",
             "Enhanced",
+            "AI Enlarge",
             "View",
             "Divider",
             "Mode:",
@@ -1059,6 +1060,7 @@ const DIALOGS: &[Dialog] = &[
         "ui.hpglOptionsDialog",
         &["Version:", "Curve Tolerance:", "Origin:", "Pens:", "Pen color", "Draw the Nearest Path Next", "Draw Inner Paths First"],
     ),
+    dialog("type.addSelectionAsCharacters", &["Characters in order", "Fit the glyph artboards"]),
     dialog("type.findFont", &["Replace With Font From", "Find In"]),
     dialog(
         "ui.newCharStyle",
@@ -1347,6 +1349,7 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
         ) => prefs.show_east_asian_options,
         ("panel:character", "Kashidas" | "Character Direction" | "Horizontal Diacritic Position" | "Vertical Diacritic Position")
         | ("panel:paragraph", "Insert Kashidas" | "Direction") => prefs.show_indic_options,
+        ("panel:imageTrace", "AI Enlarge") => crate::ai_enlarge::offered(app),
         ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
         ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
