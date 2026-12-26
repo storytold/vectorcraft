@@ -50,6 +50,7 @@ mod marks;
 mod member_images;
 pub mod pixel;
 mod placed;
+mod placed_image;
 mod placement;
 pub mod preview;
 mod raster;
@@ -117,6 +118,7 @@ pub use member_images::drawn_container;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
+pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, below_only_from, blend_mode, color_param, effect_mode,

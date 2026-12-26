@@ -31,11 +31,12 @@ use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{
-    assemble, node_path, outlinable, replace_leaves, stroke_brush, styled_copy, try_outline_strokes, with_transparency, with_trim_param,
+    assemble, node_path, outlinable, replace_leaves, stand_in, stroke_brush, styled_copy, try_outline_strokes, with_transparency, with_trim_param,
 };
 use super::place::document::Passes;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
+use vectorcraft_render::effects::PlacedImage;
 pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
 
 const C: &str = "object.expand";
@@ -870,6 +871,11 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return None;
     }
+    if let Some(image) = PlacedImage::of(l) {
+        let placed = expanded_image(d, &image, usize::MAX, |d, art| expand_piece_fills(d, art, to))?;
+        return Some(stand_in(d, l, placed));
+    }
+    let images = item_images(l, |i| gradient_fill(i).is_some());
     let reshaped = reshaped(d, l);
     let placing = reshaped.as_ref().and_then(|_| placing_images(d, l));
     let l = reshaped.as_ref().unwrap_or(l);
@@ -880,11 +886,15 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     let mut expanded = false;
     for (at, item) in l.appearance.items.iter().enumerate() {
         // Items that paint nothing go; a gradient that can't be expanded stays.
-        let art = gradient_fill(item).and_then(|_| {
-            let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
-            let (f, g) = gradient_fill(&moved)?;
-            gradient_art(d, &fl, &path, bounds, f, g, to)
-        });
+        let art = if let Some(image) = image_at(&images, at) {
+            expanded_image(d, image, usize::MAX, |d, art| expand_piece_fills(d, art, to))
+        } else {
+            gradient_fill(item).and_then(|_| {
+                let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
+                let (f, g) = gradient_fill(&moved)?;
+                gradient_art(d, &fl, &path, bounds, f, g, to)
+            })
+        };
         let Some(art) = art else {
             if item.visible() && !item.paint().is_none() {
                 rest.push(at);
@@ -904,6 +914,30 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         parts.push(unexpanded_copy(d, l, placing.as_ref(), &rest));
     }
     assemble(d, l, parts)
+}
+
+/// A fill or stroke of a path by its index in the path's appearance, with the Rasterize image that
+/// Transform effects place of it.
+pub(super) type ItemImage = (usize, PlacedImage);
+
+/// The images that Transform effects place of the fills and strokes of path `l` that `taken_apart` picks
+/// ([`PlacedImage::of_items`]).
+pub(super) fn item_images(l: &Node, taken_apart: impl Fn(&AppearanceItem) -> bool) -> Vec<ItemImage> {
+    let mut images = PlacedImage::of_items(l);
+    images.retain(|(at, _)| l.appearance.items.get(*at).is_some_and(&taken_apart));
+    images
+}
+
+/// The image among `images` of the fill or stroke at index `at`.
+pub(super) fn image_at(images: &[ItemImage], at: usize) -> Option<&PlacedImage> {
+    images.iter().find(|(i, _)| *i == at).map(|(_, image)| image)
+}
+
+/// What `expand` makes of the art in `image`, where the Transform effects place the image
+/// ([`PlacedImage::placed`]). `None` when it makes nothing, or more than `limit` objects once placed.
+fn expanded_image(d: &mut Document, image: &PlacedImage, limit: usize, expand: impl FnOnce(&mut Document, &Node) -> Option<Node>) -> Option<Node> {
+    let art = expand(d, &image.art)?;
+    image.placed(d, art, limit)
 }
 
 /// Gradient fill `f` (gradient `g`) of path `l` (outline `path`, box `bounds`) as art, with the
@@ -1082,21 +1116,12 @@ pub(super) fn placing_images(doc: &Document, l: &Node) -> Option<Node> {
 
 /// The indices of the fills of path `l`, and of the strokes that Outline Stroke does not outline
 /// ([`outlinable`]), whose Rasterize image a Transform effect of theirs or of the path places
-/// ([`places_item_images`](vectorcraft_render::effects::places_item_images)).
+/// ([`PlacedImage::item_indices`]).
 pub(super) fn placed_image_items(l: &Node) -> Vec<usize> {
-    use vectorcraft_render::effects::places_item_images;
-    if !places_item_images(l) {
-        return vec![];
-    }
-    let mut probe = l.clone();
-    probe.appearance.items.clear();
-    let places = |item: &AppearanceItem| {
-        let mut alone = probe.clone();
-        alone.appearance.items = vec![item.clone()];
-        places_item_images(&alone)
-    };
     let stays = |item: &AppearanceItem| !matches!(item, AppearanceItem::Stroke(st) if outlinable(st));
-    l.appearance.items.iter().enumerate().filter(|(_, i)| stays(i) && places(i)).map(|(at, _)| at).collect()
+    let mut images = PlacedImage::item_indices(l);
+    images.retain(|at| l.appearance.items.get(*at).is_some_and(stays));
+    images
 }
 
 /// The fills and strokes of path `l` at the indices `items`, which stay beside its expanded fills or
@@ -1421,22 +1446,32 @@ fn expand_patterns(d: &mut Document, l: &Node) -> Option<Node> {
 
 /// [`expand_patterns`] for only the pattern fills `which` picks: the others stay like the other
 /// items, as does a pattern fill whose tiles would take the tiles of `l` past `budget` objects or
-/// whose tiles have a stroke that cannot be outlined for placement. A
+/// whose tiles have a stroke that cannot be outlined for placement. When Transform effects place the
+/// Rasterize image of the path or of a pattern fill, the fill expands in that image
+/// ([`expanded_image`]), and `l` or the fill stays when its copies do not fit. A
 /// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).
 fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
     if vectorcraft_render::effects::has_painted_effects(l) {
         return expand_pieces(d, l, budget, |d, piece, room| expand_piece_patterns(d, piece, &which, room));
     }
-    expand_piece_patterns(d, l, which, budget)
+    expand_piece_patterns(d, l, &which, budget)
 }
 
 /// [`expand_patterns_where`] of a path with no live-effect plug-in that paints what it returns.
-fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
+fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some() && which(d, i))
     {
         return None;
     }
+    if let Some(image) = PlacedImage::of(l) {
+        // The opacity mask of `l`, and the group that its transparency can need.
+        let around = l.count_with_masks().saturating_sub(l.count()) + usize::from(blended(l));
+        let room = budget.saturating_sub(around);
+        let placed = expanded_image(d, &image, room, |d, art| expand_piece_patterns(d, art, which, room))?;
+        return Some(stand_in(d, l, placed));
+    }
+    let images = item_images(l, |i| pattern_fill(d, i).is_some() && which(d, i));
     let reshaped = reshaped(d, l);
     let placing = reshaped.as_ref().and_then(|_| placing_images(d, l));
     let l = reshaped.as_ref().unwrap_or(l);
@@ -1469,7 +1504,10 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         let fill = pattern_fill(d, item).filter(|_| which(d, item)).map(|(f, def, xf)| (f, def.clone(), xf));
         later -= usize::from(fill.is_some());
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
-        let tiles = fill.filter(|_| !full).and_then(|(f, def, xf)| {
+        let image = image_at(&images, at).filter(|_| !full);
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room)));
+        full |= image.is_some() && placed.is_none() && budget < usize::MAX;
+        let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
             let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
             let Some(t) = pattern_tiles(d, &def, xf, bounds, room) else {
                 full = true;
@@ -1477,7 +1515,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
             };
             (!t.is_empty()).then_some((f, fl, t, def))
         });
-        let art = tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def));
+        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
             if item.visible() && !item.paint().is_none() {

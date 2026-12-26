@@ -510,6 +510,39 @@ pub(crate) fn fix_reference(e: &mut Effect, seed: u64, measure: impl Fn(Affine) 
     Some(())
 }
 
+/// Leaves out of Transform effect `e` the reference point ([`fix_reference`]) and the raster effects
+/// ([`crate::raster::pin_transforms`]) stored on it, so that it measures its reference point on the
+/// object it is on.
+pub(crate) fn forget_measured(e: &mut Effect) {
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(REFERENCE_POINT);
+        p.remove(vectorcraft_doc::random_transform::RASTER_BEFORE);
+    }
+}
+
+/// Adds `by` to the move of the Transform effect with params `p`, whose Random is off. `None`, with `p`
+/// as it was, when the sum is longer than [`MAX_MOVE`] along an axis.
+pub(crate) fn add_move(p: &mut Value, by: Vec2) -> Option<()> {
+    /// The rounding of the two reference points that `by` comes from.
+    const ROUNDING: f64 = 1e-9;
+    if by.x.abs().max(by.y.abs()) <= ROUNDING {
+        return Some(());
+    }
+    let own = move_values(p);
+    let to = move_map(p).map_or(own, |map| mapped_move(map, own)) + by;
+    if !to.is_finite() || to.x.abs().max(to.y.abs()) > MAX_MOVE {
+        return None;
+    }
+    if !p.is_object() {
+        *p = Value::Object(Map::new());
+    }
+    let p = p.as_object_mut()?;
+    p.remove(MOVE_MAP);
+    p.insert("moveH".into(), serde_json::json!(to.x));
+    p.insert("moveV".into(), serde_json::json!(to.y));
+    Some(())
+}
+
 /// The furthest (pt) from the origin that a stored reference point is used at, along each axis. Art within
 /// [`MAX_REACH`] and the room of its raster effects have their reference points well inside it.
 const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;

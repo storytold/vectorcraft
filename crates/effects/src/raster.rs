@@ -1120,6 +1120,36 @@ pub(crate) fn image_draws(effects: &[Effect], moves_art: &[usize], seed: u64) ->
     Some((draws.drawn(), draws.depth))
 }
 
+/// Gives the visible Rasterize effects of `effects` pixels `k` times as large. One that takes the
+/// document's resolution, `ppi`, gets a resolution of its own. Returns `None` if the new resolution
+/// or the room scaled by the placement falls outside the Rasterize options' ranges.
+pub(crate) fn scale_pixels(effects: &mut [Effect], k: f64, ppi: f64) -> Option<()> {
+    const ROUNDING: f64 = 1e-9;
+    if (k - 1.0).abs() <= ROUNDING {
+        return Some(());
+    }
+    for e in effects.iter_mut().filter(|e| e.visible && e.id == RASTERIZE) {
+        let params = merged_params(&e.id, &e.params);
+        let image = Rasterize::parse(&params);
+        let resolution = image.ppi.unwrap_or(ppi) / k;
+        if !(1.0 - ROUNDING..=2400.0 * (1.0 + ROUNDING)).contains(&resolution)
+            || !(0.0..=MAX_ADD_AROUND * (1.0 + ROUNDING)).contains(&(image.add_around * k))
+        {
+            return None;
+        }
+        if !e.params.is_object() {
+            e.params = Value::Object(Map::new());
+        }
+        e.params["useDocumentResolution"] = json!(false);
+        e.params["resolution"] = json!(resolution);
+        // Placement scales the room the image draws.
+        if num(&params, "addAround", 0.0) != image.add_around {
+            e.params["addAround"] = json!(image.add_around);
+        }
+    }
+    Some(())
+}
+
 /// The Transform effects in `n`'s own list that move the image of its Rasterize effect instead of the
 /// art it is made from: the indices of the visible Transform effects at the end of the list that
 /// move or copy the art, when a visible Rasterize effect is listed before them and the Transform
@@ -1364,7 +1394,16 @@ fn hide(effects: &mut [Effect], at: &[usize]) {
 /// for fail an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None` when
 /// the geometry before those Transform effects is empty or a map is not a number.
 pub fn stage_maps(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry)) -> Option<Vec<Affine>> {
-    let (mut maps, _) = placed_art((&n.appearance.effects, moves_art(n)), at, geometry, n.id.0)?;
+    stage_maps_with(n, at, geometry, &mut |_, _| Some(()))
+}
+
+/// What [`placed_art`] calls for each Transform effect: with its merged params, which the call can change
+/// before the effect applies, and the map they give for the next copy or the move. `None` stops there.
+type EachStep<'a> = &'a mut dyn FnMut(&mut Value, Affine) -> Option<()>;
+
+/// [`stage_maps`] that calls `each` for each of the Transform effects, in order.
+pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), each: EachStep<'_>) -> Option<Vec<Affine>> {
+    let (mut maps, _) = placed_art((&n.appearance.effects, moves_art(n)), at, geometry, n.id.0, each)?;
     maps.reverse();
     maps.iter().all(|m| m.is_finite()).then_some(maps)
 }
@@ -1388,7 +1427,7 @@ impl StagedArt {
         let paints = |s: &ImageStep| matches!(s, ImageStep::Paint | ImageStep::Image);
         let inner = last_image_run(effects, moves_art, seed).filter(|run| run.tail.iter().all(paints));
         match inner {
-            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed).map(|(_, art)| art),
+            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, &mut |_, _| Some(())).map(|(_, art)| art),
             None => {
                 let (path, carry) = geometry(effects);
                 Some(StagedArt { path, places: vec![Affine::IDENTITY], carry })
@@ -1448,12 +1487,13 @@ impl StagedArt {
 
 /// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
-/// ([`within_image_limits`]).
+/// ([`within_image_limits`]). `each` is called for each of those at `at`.
 fn placed_art(
     (effects, moves_art): (&[Effect], &[usize]),
     at: &[usize],
     geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
     seed: u64,
+    each: EachStep<'_>,
 ) -> Option<(Vec<Affine>, StagedArt)> {
     let mut stage = effects.to_vec();
     hide(&mut stage, at);
@@ -1469,6 +1509,7 @@ fn placed_art(
         let e = ran.get(i)?;
         let mut p = geometry_params(&ran, e, None, seed);
         crate::distort::pin_reference(&e.id, &mut p, seed, |back| art.bounds_moved(back));
+        each(&mut p, crate::distort::transform_map(b, &p, seed).0)?;
         let (m, copies) = crate::distort::transform_map(b, &p, seed);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
