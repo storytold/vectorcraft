@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{Lerp, blend_expand, blend_steps, blend_steps_made, depends_on_start, member_pairs_of};
+use vectorcraft_doc::blend::{Lerp, blend_expand, blend_expand_within, blend_steps, blend_steps_made, depends_on_start, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
@@ -203,14 +203,7 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
     if let NodeKind::Blend { children: keys, spec } = &n.kind
         && !same_steps_scaled(&n.kind, k)
     {
-        let counts = blend_steps(keys, spec);
-        let sizes: Vec<usize> = keys.iter().map(|key| key.count_with_masks()).collect();
-        // A step holds no more objects than the keys on both sides of it.
-        let between = sizes.windows(2).zip(&counts).map(|(pair, &steps)| steps.saturating_mul(pair.iter().sum()));
-        let cost = sizes.iter().copied().chain(between).fold(0, usize::saturating_add);
-        if !spend_from(left, cost) {
-            return kept;
-        }
+        let Some((laid, counts)) = blend_expand_within(keys, spec, left) else { return kept };
         // The keys' places among the steps.
         let mut next = 0usize;
         let places: HashSet<usize> = (0..keys.len())
@@ -221,7 +214,7 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
             })
             .collect();
         let step = |(i, s): (usize, Node)| Arc::new(if places.contains(&i) { s } else { reid(&s) });
-        let children = blend_expand(keys, spec).into_iter().enumerate().map(step).collect();
+        let children = laid.into_iter().enumerate().map(step).collect();
         n.kind = NodeKind::Group { children, clip: false };
         kept = true;
     }
@@ -229,13 +222,6 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
         kept |= keep_rescaled_steps(c, k, left, reid);
     }
     kept
-}
-
-/// Takes `cost` from `left`, where it is there.
-fn spend_from(left: &mut usize, cost: usize) -> bool {
-    let rest = left.checked_sub(cost);
-    *left = rest.unwrap_or(*left);
-    rest.is_some()
 }
 
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
@@ -1931,13 +1917,21 @@ fn same_state(a: &Node, b: &Node) -> bool {
             || !is_group(b)
             || (a.isolate == b.isolate
                 && (a.knockout == Knockout::On) == (b.knockout == Knockout::On)
-                && same_items(&a.appearance.items, &b.appearance.items)))
+                && same_items(&a.appearance.items, &b.appearance.items)
+                && painted_below(a) == painted_below(b)))
+}
+
+/// How many fills and strokes object `n` shows below its contents. Contents without a paint count as
+/// others do: color glyphs and inline graphics show without one.
+fn painted_below(n: &Node) -> usize {
+    n.appearance.split_contents().0.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).count()
 }
 
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
-/// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, paths
-/// of one outline ([`same_shape`], within `pairs`), and other objects that show the same
-/// ([`same_shown`])? What type says and how it is set is compared by [`same_type`].
+/// tolerance, with the same transparency, fills and strokes, as many of them below its contents, those
+/// that aren't type of one size, paths of one outline ([`same_shape`], within `pairs`), and other
+/// objects that show the same ([`same_shown`])? What type says and how it is set is compared by
+/// [`same_type`].
 fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
     let place = |a: Option<Point>, b: Option<Point>| match (a, b) {
@@ -1962,6 +1956,8 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
                 place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
+                    // A path has no contents, and the place it can store for them draws nothing.
+                    && (is_shape(x) || painted_below(x) == painted_below(y))
                     && same_shown(x, y)
                     && (!is_shape(x) || same_shape(x, y, round(&open).with(x), pairs))
             }
@@ -3077,6 +3073,41 @@ mod tests {
         }
     }
 
+    /// In a blend with type, a group or type with a fill below its contents isn't the one with that fill
+    /// above them. A path has no contents, so the place it stores for them doesn't count, nor does a fill
+    /// at 0% opacity.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_contents_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let look = |fill: &Paint| vectorcraft_doc::Appearance::basic(fill.clone(), Paint::None, 0.0);
+        let square = |fill: &Paint| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0, 40.0, 1_020.0, 60.0));
+            Node::path(NodeId(100), path, look(fill))
+        };
+        let group = Node::group(NodeId(101), vec![Arc::new(square(&red))]);
+        let mut word = TextObject::point((1_000.0, 60.0).into(), "Word", CharStyle::default());
+        crate::import::file_fonts::remeasure(&mut word);
+        let word = Node::new(NodeId(102), NodeKind::Text(Box::new(word)));
+        for (what, n, opacity, alike) in [
+            ("a group", &group, 1.0, false),
+            ("type", &word, 1.0, false),
+            ("a path", &square(&red), 1.0, true),
+            ("a group with a clear fill", &group, 0.0, true),
+        ] {
+            let steps = [0, usize::MAX].map(|k| {
+                let mut n = n.clone();
+                n.appearance = look(&blue).into();
+                n.appearance.fill_mut().expect("a fill").opacity = opacity;
+                n.appearance.set_contents_at(k);
+                n
+            });
+            let [above, below] = &steps;
+            assert_ne!(above.appearance.contents_at(), below.appearance.contents_at(), "{what}");
+            assert!(drawn_alike(std::slice::from_ref(below), std::slice::from_ref(below)), "{what}");
+            assert_eq!(drawn_alike(std::slice::from_ref(above), std::slice::from_ref(below)), alike, "{what}");
+        }
+    }
+
     /// In a blend with type, steps that overlap are the steps laid out only when they are painted in the
     /// same order; steps apart, and steps alike and close, are whichever is painted first.
     #[test]
@@ -3135,8 +3166,8 @@ mod tests {
             });
             (n, kept, left)
         };
-        // The keys, and for each step the objects of the two keys beside it.
-        let cost = 2 + 2 * steps;
+        // The keys and the steps, each one path.
+        let cost = 2 + steps;
         let (n, kept, left) = run(&simple, cost);
         let ids: Vec<u64> = n.children().expect("steps").iter().map(|s| s.id.0).collect();
         assert_eq!((ids.len(), ids[0], ids[steps + 1]), (steps + 2, 1, 2), "{ids:?}");
@@ -3275,7 +3306,7 @@ mod tests {
             ("tapered", true, |s| s.profile = Some(vectorcraft_doc::WidthProfile::taper_end())),
             ("with a brush", true, |s| s.brush = Some("Brush".into())),
             ("with a rough stroke", true, |s| {
-                s.effects = vec![Effect { id: "distort.roughen".into(), params: Default::default(), visible: true }];
+                s.effects = vec![vectorcraft_doc::Effect { id: "distort.roughen".into(), params: Default::default(), visible: true }];
             }),
         ];
         let order = [0.0, 40.0];

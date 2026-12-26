@@ -2300,7 +2300,8 @@ impl<'a> Reader<'a> {
     /// The art read that isn't in the document: the art of the brushes `lib`, the looks of warped
     /// type, the type with dashes aligned to corners in its style, the parts of the envelopes that
     /// wait for their type, the drawn art of the live ones and the looks kept for objects in opacity
-    /// masks.
+    /// masks. The remembered drawn steps of blends are shared art, which the callers go through on
+    /// their own.
     fn art_apart<'s>(&'s mut self, lib: Option<&'s mut Vec<vectorcraft_brush::Brush>>) -> impl Iterator<Item = &'s mut Node> {
         lib.into_iter()
             .flatten()

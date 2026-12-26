@@ -1798,11 +1798,7 @@ impl<'a> Writer<'a> {
                         art.name = None;
                         self.nest += 1;
                         self.drawn += 1;
-                        self.copied += 1;
-                        let copy = self.copy_start();
                         self.placed_symbol_art(art, full);
-                        self.copy_whole(copy);
-                        self.copied -= 1;
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
@@ -1882,12 +1878,19 @@ impl<'a> Writer<'a> {
     }
 
     /// Write `art`, a symbol's art placed for an instance or an inline graphic, where
-    /// [`Self::symbol_placement`] (`full`: true with it) puts it.
-    fn placed_symbol_art(&mut self, art: Node, full: bool) {
+    /// [`Self::symbol_placement`] (`full`: true with it) puts it. True when this copy of the art was
+    /// written whole ([`Self::copy_whole`]).
+    fn placed_symbol_art(&mut self, art: Node, full: bool) -> bool {
+        self.copied += 1;
+        let copy = self.copy_start();
         if full {
-            return self.node_on_canvas(Arc::new(art));
+            self.node_on_canvas(Arc::new(art));
+        } else {
+            self.node(&art);
         }
-        self.node(&art);
+        let kept = self.copy_whole(copy);
+        self.copied -= 1;
+        kept
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
@@ -2057,8 +2060,11 @@ impl<'a> Writer<'a> {
             // Art that would come out different at the canvas's scale, such as blends with other
             // steps, is drawn at its own size and then scaled, an object at a time.
             let full = self.at_full_size(n);
-            let (doc, drawn) = full.as_deref().map_or((self.doc, n), |full| (self.symbol_doc, full));
-            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, drawn, written, Affine::IDENTITY);
+            let (doc, drawn, placed) = match &full {
+                Some(full) => (self.symbol_doc, &**full, Affine::scale(1.0 / self.canvas_scale)),
+                None => (self.doc, n, Affine::IDENTITY),
+            };
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, drawn, written, placed);
             let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
             self.take_made_copies(made);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
@@ -3344,11 +3350,7 @@ impl<'a> Writer<'a> {
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
-                self.copied += 1;
-                let copy = self.copy_start();
-                self.placed_symbol_art(art_node, full);
-                let kept = self.copy_whole(copy);
-                self.copied -= 1;
+                let kept = self.placed_symbol_art(art_node, full);
                 self.drawn -= 1;
                 self.nest -= 1;
                 if !kept && self.copied > 0 {
