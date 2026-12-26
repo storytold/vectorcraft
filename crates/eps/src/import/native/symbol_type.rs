@@ -382,14 +382,14 @@ pub(super) struct LeftOut {
     reason: &'static str,
     /// The top-level objects that show one of their instances, for the page's art to replace.
     unread: Vec<NodeId>,
-    /// Was an instance that doesn't show taken out?
+    /// Was an instance that does not show taken out?
     hidden: bool,
 }
 
 impl LeftOut {
     /// Adds the objects to those the reader left unread (`unread`, `hidden_unread`,
-    /// [`ai::Structure`]). An error when the art kept for live envelopes and blends uses one of the
-    /// symbols (`aside`, [`symbols_aside`]).
+    /// [`ai::Structure`]). Returns an error when art set aside for envelopes, styled type, or blends
+    /// uses a symbol being left out (`aside`, [`ai::WarpedType::symbols_aside`]).
     pub(super) fn mark(
         self,
         unread: &mut Vec<(NodeId, Vec<String>)>,
@@ -413,14 +413,17 @@ impl LeftOut {
     }
 }
 
-/// The symbols used by the drawn art kept for live envelopes (`drawn`) and by the key objects of the
-/// blends that wait for their type (`keys`). None where the symbols' art is at the scale of the data
-/// (`scale` is 1), as no symbol is left out there.
-pub(super) fn symbols_aside(scale: f64, drawn: &[(NodeId, Node)], keys: Vec<&Node>) -> HashSet<String> {
-    if scale == 1.0 {
-        return HashSet::new();
+impl ai::WarpedType {
+    /// The symbols used by art waiting for type ([`Self::waiting_art`]), drawn art kept for live
+    /// envelopes (`drawn`), and the key objects of blends waiting for type (`keys`). The flag
+    /// `compared` indicates whether the layers have a page for comparison. At the data's scale
+    /// (`scale` is 1), the set is empty because all symbols stay in the document.
+    pub(crate) fn symbols_aside(&self, scale: f64, compared: bool, drawn: &[(NodeId, Node)], keys: Vec<&Node>) -> HashSet<String> {
+        if scale == 1.0 {
+            return HashSet::new();
+        }
+        drawn.iter().map(|(_, art)| art).chain(keys).chain(self.waiting_art(compared)).flat_map(references).collect()
     }
-    drawn.iter().map(|(_, art)| art).chain(keys).flat_map(references).collect()
 }
 
 /// Names [`SYMBOLS`] among the unread `kinds` of an object, once.
@@ -437,25 +440,49 @@ struct Leaving {
     out: LeftOut,
 }
 
+/// Visibility and outline use along the path to the current node.
+#[derive(Clone, Copy)]
+struct LeavingState {
+    /// Whether all nodes on the path are visible.
+    visible: bool,
+    /// Whether opacity lets the current shape draw or knock out art.
+    opaque: bool,
+    /// Whether the enclosing container knocks out overlapping art.
+    knockout: bool,
+    /// Whether text wrap or a container's appearance uses the outline.
+    outline_used: bool,
+}
+
 impl Leaving {
     /// `n` without the instances in it, `None` when it is one and leaves the layers. `top` is the
-    /// top-level object it is in, and `shown` says whether its ancestors show. An error when `n`
-    /// uses one of the symbols other than by instances in plain groups.
-    fn node(&mut self, n: &Arc<Node>, top: Option<NodeId>, shown: bool) -> Result<Option<Arc<Node>>, &'static str> {
-        let shown = shown && n.visible;
+    /// top-level object it is in. Hidden objects hide their contents. Zero opacity suppresses
+    /// drawing unless the object's shape can knock out objects below it. Text wrap on a
+    /// non-layer object uses its outline and those of its visible contents regardless of opacity.
+    /// A group or layer with appearance items or effects also uses its visible members' outlines
+    /// regardless of opacity.
+    /// Returns an error when `n` uses one of the symbols other than by instances in plain groups.
+    fn node(&mut self, n: &Arc<Node>, top: Option<NodeId>, mut state: LeavingState) -> Result<Option<Arc<Node>>, &'static str> {
+        let layer = n.is_layer();
+        let transparent = n.opacity <= 0.0 && (!state.knockout || n.knockout_shape);
+        state.visible &= n.visible;
+        state.opaque &= !transparent;
+        state.outline_used |= !layer && n.extras().wrap.is_some();
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
             && let Some(art) = self.boxes.get(symbol).copied()
         {
+            let shown = state.visible && (state.opaque || state.outline_used);
             return self.instance(n, art.map(|b| xf.transform_rect_bbox(b)), top, shown);
         }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
             return if references(n).is_disjoint(&self.out.symbols) { Ok(Some(Arc::clone(n))) } else { Err(self.out.reason) };
         };
         self.look(n)?;
-        let top = if n.is_layer() { None } else { top.or(Some(n.id)) };
+        let top = if layer { None } else { top.or(Some(n.id)) };
+        state.knockout = n.knocks_out(state.knockout);
+        state.outline_used |= !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
         let mut kept = Vec::with_capacity(children.len());
         for child in children {
-            kept.extend(self.node(child, top, shown)?);
+            kept.extend(self.node(child, top, state)?);
         }
         if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
             return Ok(Some(Arc::clone(n)));
@@ -467,9 +494,9 @@ impl Leaving {
         Ok(Some(Arc::new(changed)))
     }
 
-    /// What the instance `n` of one of the symbols leaves, its art drawing in `drawn`: nothing when it
-    /// doesn't show, else its box, for the page's art to replace the box or the group it is in. An
-    /// error when it shows in no group and has no box.
+    /// What the instance `n` of one of the symbols leaves. An instance that does not show is
+    /// removed. An instance that shows leaves its box (`drawn`) for the page's art to replace, or
+    /// marks the group it is in. Returns an error when it shows in no group and has no box.
     fn instance(&mut self, n: &Arc<Node>, drawn: Option<Rect>, top: Option<NodeId>, shown: bool) -> Result<Option<Arc<Node>>, &'static str> {
         if !shown {
             self.out.hidden = true;
@@ -528,8 +555,9 @@ impl SymbolText {
         let out = LeftOut { symbols: self.omitted.clone(), reason: self.reason, ..Default::default() };
         let mut leaving = Leaving { boxes, out };
         let mut layers = Vec::with_capacity(doc.layers.len());
+        let state = LeavingState { visible: true, opaque: true, knockout: doc.page_knockout, outline_used: false };
         for layer in &doc.layers {
-            layers.extend(leaving.node(layer, None, true)?);
+            layers.extend(leaving.node(layer, None, state)?);
         }
         Ok(Some((layers, leaving.out)))
     }
@@ -651,8 +679,9 @@ fn fill_symbol_type(
 /// Removes the unread definitions and their symbol properties. The variants of a removed symbol
 /// become ordinary symbols, their art as it is.
 fn remove_unread_symbols(doc: &mut Document, omitted: &HashSet<String>, notes: &mut Vec<String>) {
+    let variants = doc.variant_bases();
     doc.symbols.retain(|s| !omitted.contains(&s.name));
-    for (name, base) in doc.variant_bases() {
+    for (name, base) in variants {
         if omitted.contains(&base) {
             doc.set_symbol_variant(&name, None);
         }
@@ -1359,7 +1388,7 @@ fn covered_area(mut rects: Vec<Rect>, checks: &mut Checks) -> Result<f64, &'stat
 #[cfg(test)]
 mod tests {
     use craft_geom::shapes;
-    use vectorcraft_doc::{Appearance, Symbol};
+    use vectorcraft_doc::{Appearance, Knockout, Symbol};
 
     use super::*;
 
@@ -1471,8 +1500,9 @@ mod tests {
         assert_eq!(hidden_unread, BTreeSet::from([symbols()]));
 
         let drawn = [(group_id, Node::clone(&top))];
-        assert_eq!(symbols_aside(1.0, &drawn, vec![&*top]), HashSet::new());
-        for aside in [symbols_aside(10.0, &drawn, vec![]), symbols_aside(10.0, &[], vec![&*top])] {
+        let warped = ai::WarpedType::default();
+        assert_eq!(warped.symbols_aside(1.0, false, &drawn, vec![&*top]), HashSet::new());
+        for aside in [warped.symbols_aside(10.0, false, &drawn, vec![]), warped.symbols_aside(10.0, false, &[], vec![&*top])] {
             let (_, left) = text.leave_out(&doc).unwrap().unwrap();
             assert_eq!(left.mark(&mut vec![], &mut BTreeSet::new(), &aside), Err(SYMBOL_TYPE_TOO_LARGE));
         }
@@ -1485,6 +1515,163 @@ mod tests {
         assert_eq!(fail_base(&doc, &mut SymbolText::new()), Err(SYMBOL_TYPE_TOO_LARGE));
     }
 
+    /// Transparent instances outside knockout leave the layers without page replacements.
+    #[test]
+    fn transparent_instances_leave_the_layers_without_page_replacements() {
+        for grouped in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+            let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+            let plain = page_object(&mut doc, Rect::new(100.0, 0.0, 110.0, 10.0)).remove(0);
+            let object = if grouped {
+                let mut group = Node::group(doc.alloc_id(), vec![placed, plain.clone()]);
+                group.opacity = 0.0;
+                Arc::new(group)
+            } else {
+                Arc::make_mut(&mut placed).opacity = 0.0;
+                placed
+            };
+            *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![object];
+
+            let mut text = SymbolText::new();
+            assert_eq!(fail_base(&doc, &mut text), Ok(None));
+            let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+            assert!(left.unread.is_empty(), "grouped: {grouped}");
+            assert!(left.hidden, "grouped: {grouped}");
+            let objects = layers[0].children().unwrap();
+            if grouped {
+                assert_eq!(objects.len(), 1);
+                let members = objects[0].children().unwrap();
+                assert_eq!(members.len(), 1);
+                assert!(Arc::ptr_eq(&members[0], &plain));
+            } else {
+                assert!(objects.is_empty());
+            }
+        }
+    }
+
+    /// A visible transparent instance marks its top-level object when its outline wraps area type.
+    #[test]
+    fn transparent_instances_that_contribute_to_text_wrap_mark_page_replacements() {
+        let cases = [
+            ("instance wrap", 1.0, None, true),
+            ("opaque group wrap", 1.0, Some((1.0, true)), false),
+            ("transparent group wrap", 1.0, Some((0.0, true)), false),
+            ("instance wrap in transparent group", 1.0, Some((0.0, false)), true),
+            ("instance wrap in transparent layer", 0.0, None, true),
+            ("group wrap in transparent layer", 0.0, Some((1.0, true)), false),
+        ];
+        let visibility = [(true, true, true), (true, true, false), (true, false, true), (false, true, true)];
+        for (case, layer_opacity, group, instance_wrap) in cases {
+            for (layer_visible, group_visible, instance_visible) in visibility {
+                if group.is_none() && !group_visible {
+                    continue;
+                }
+                let mut doc = Document::new(200.0, 100.0);
+                let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+                doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+                let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+                let placed_node = Arc::make_mut(&mut placed);
+                placed_node.opacity = 0.0;
+                placed_node.visible = instance_visible;
+                placed_node.extras_mut().wrap = instance_wrap.then(Default::default);
+                let object = if let Some((opacity, wraps)) = group {
+                    let mut node = Node::group(doc.alloc_id(), vec![placed]);
+                    node.opacity = opacity;
+                    node.visible = group_visible;
+                    node.extras_mut().wrap = wraps.then(Default::default);
+                    Arc::new(node)
+                } else {
+                    placed
+                };
+                let object_id = object.id;
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                layer.opacity = layer_opacity;
+                layer.visible = layer_visible;
+                *layer.children_mut().unwrap() = vec![object];
+
+                let mut text = SymbolText::new();
+                assert_eq!(fail_base(&doc, &mut text), Ok(None));
+                let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+                let shown = layer_visible && group_visible && instance_visible;
+                assert_eq!(left.hidden, !shown, "{case}");
+                let objects = layers[0].children().unwrap();
+                let members = if group.is_some() { objects[0].children().unwrap() } else { objects };
+                if shown {
+                    assert_eq!(left.unread, [object_id], "{case}");
+                    assert!(matches!(members[0].kind, NodeKind::Path { .. }), "{case}");
+                } else {
+                    assert!(left.unread.is_empty(), "{case}");
+                    assert!(members.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A visible transparent instance marks its group when a live effect uses its outline.
+    #[test]
+    fn transparent_instances_in_groups_with_live_effects_mark_page_replacements() {
+        for visible in [true, false] {
+            let mut doc = Document::new(200.0, 100.0);
+            let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+            let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+            let placed_node = Arc::make_mut(&mut placed);
+            placed_node.opacity = 0.0;
+            placed_node.visible = visible;
+            let mut group = Node::group(doc.alloc_id(), vec![placed]);
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+            let group_id = group.id;
+            *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+
+            let mut text = SymbolText::new();
+            assert_eq!(fail_base(&doc, &mut text), Ok(None));
+            let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+            let members = layers[0].children().unwrap()[0].children().unwrap();
+            assert_eq!(left.hidden, !visible);
+            if visible {
+                assert_eq!(left.unread, [group_id]);
+                assert!(matches!(members[0].kind, NodeKind::Path { .. }));
+            } else {
+                assert!(left.unread.is_empty());
+                assert!(members.is_empty());
+            }
+        }
+    }
+
+    /// A transparent instance marks its knockout group unless opacity defines its shape.
+    #[test]
+    fn transparent_instances_in_knockout_groups_mark_page_replacements() {
+        for knockout_shape in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: base });
+            let mut placed = instance(&mut doc, "Base", Affine::IDENTITY);
+            let placed_node = Arc::make_mut(&mut placed);
+            placed_node.opacity = 0.0;
+            placed_node.knockout_shape = knockout_shape;
+            let plain = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
+            let mut group = Node::group(doc.alloc_id(), vec![plain.clone(), placed]);
+            group.knockout = Knockout::On;
+            let group_id = group.id;
+            *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+
+            let mut text = SymbolText::new();
+            assert_eq!(fail_base(&doc, &mut text), Ok(None));
+            let (layers, left) = text.leave_out(&doc).unwrap().unwrap();
+            assert_eq!(left.hidden, knockout_shape);
+            if knockout_shape {
+                assert!(left.unread.is_empty());
+                let members = layers[0].children().unwrap()[0].children().unwrap();
+                assert_eq!(members.len(), 1);
+                assert!(Arc::ptr_eq(&members[0], &plain));
+            } else {
+                assert_eq!(left.unread, [group_id]);
+            }
+        }
+    }
+
     /// A variant whose own art doesn't show its base symbol stays, as an ordinary symbol, when the base
     /// is left out, also when the layers place it. A placed symbol whose art shows the base is left out
     /// with it.
@@ -1493,7 +1680,7 @@ mod tests {
         let mut doc = Document::new(200.0, 100.0);
         let base = page_object(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0)).remove(0);
         let own = page_object(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0)).remove(0);
-        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base });
+        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base.clone() });
         doc.symbols.push(Symbol { dynamic: true, name: "Variant".into(), art: own });
         doc.set_symbol_variant("Variant", Some(&vectorcraft_doc::SymbolVariant { of: "Base".into(), swaps: vec![] }));
         let placed = instance(&mut doc, "Variant", Affine::IDENTITY);
@@ -1516,6 +1703,7 @@ mod tests {
         let mut notes = vec![];
         remove_unread_symbols(&mut doc, &text.omitted, &mut notes);
         assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Variant"]);
+        doc.symbols.push(Symbol { dynamic: true, name: "Base".into(), art: base });
         assert_eq!(doc.symbol_variant("Variant"), None);
         assert_eq!(notes, [SYMBOLS_LEFT_OUT]);
     }

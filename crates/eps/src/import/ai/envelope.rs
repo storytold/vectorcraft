@@ -1067,17 +1067,32 @@ pub struct WarpedType {
 }
 
 impl WarpedType {
+    /// Keeps envelope contents for type settlement if a page comparison is available or [`Self::open_alone`] enabled standalone settlement.
+    fn keeps_envelopes(&self, compared: bool) -> bool {
+        compared || self.alone.is_some()
+    }
+
+    /// Art held outside the document until its type is laid out, including only envelope contents
+    /// that [`Self::compared`] keeps for this value of `compared`.
+    pub(crate) fn waiting_art(&self, compared: bool) -> impl Iterator<Item = &Node> {
+        let envelopes = if self.keeps_envelopes(compared) { self.envelopes.as_slice() } else { &[] };
+        envelopes
+            .iter()
+            .flat_map(|envelope| envelope.before.iter().chain(&envelope.inner))
+            .chain(self.looks.iter().map(|look| &look.look))
+            .chain(self.dashed.iter().map(|look| look.styled.as_ref()))
+    }
+
     /// Are envelopes of type waiting for their type?
     pub(crate) fn has_envelopes(&self) -> bool {
         !self.envelopes.is_empty()
     }
 
-    /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
-    /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
-    /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
-    /// then they all wait, as with a page, and only those named may stay live.
+    /// Keeps waiting envelopes for layers `compared` with a page or configured by [`Self::open_alone`].
+    /// Otherwise, any waiting envelopes keep their drawn art and hidden type, and [`TYPE_DRAWN`]
+    /// is added to `notes` once.
     pub(crate) fn compared(mut self, compared: bool, notes: &mut Vec<String>) -> Self {
-        if !compared && self.alone.is_none() && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
+        if !self.keeps_envelopes(compared) && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
             notes.push(TYPE_DRAWN.into());
         }
         self
@@ -1944,6 +1959,20 @@ mod tests {
     use super::*;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{CharStyle, Dash, LineJoin, TextObject};
+
+    #[test]
+    fn symbols_aside_includes_instances_in_waiting_envelope_contents() {
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Base".into(), xf: Affine::IDENTITY });
+        let expected = HashSet::from(["Base".to_string()]);
+        for (before, inner) in [(Some(instance.clone()), vec![]), (None, vec![instance])] {
+            let envelope = TypedEnvelope { obj: Obj::default(), before, inner, drawn: NodeId(2), scale: 10.0 };
+            let mut warped = WarpedType { envelopes: vec![envelope], ..Default::default() };
+            assert!(warped.symbols_aside(10.0, false, &[], vec![]).is_empty());
+            assert_eq!(warped.symbols_aside(10.0, true, &[], vec![]), expected);
+            warped.open_alone(&[0], 1);
+            assert_eq!(warped.symbols_aside(10.0, false, &[], vec![]), expected);
+        }
+    }
 
     /// An envelope of `content` with Distort Appearance, on a flat one-patch mesh.
     fn envelope_of(content: Vec<Arc<Node>>) -> NodeKind {
