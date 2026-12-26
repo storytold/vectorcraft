@@ -189,8 +189,7 @@ fn a_smooth_curve_steeper_than_offsets_can_hold_comes_back() {
         });
         let svg = export(&d, &ExportOptions::default());
         if what == "plain" {
-            let grays: Vec<u8> =
-                svg.split("stop-color=\"#").skip(1).filter_map(|s| s.get(..2)).filter_map(|s| u8::from_str_radix(s, 16).ok()).collect();
+            let grays: Vec<u8> = svg.split("stop-color=\"#").skip(1).map(|s| u8::from_str_radix(&s[..2], 16).expect("a hexadecimal color")).collect();
             assert!(grays.len() > 4 && grays.windows(2).all(|w| w[1].abs_diff(w[0]) < 64), "a jump in {grays:?}: {svg}");
         }
         let read = imported_gradients(&svg);
