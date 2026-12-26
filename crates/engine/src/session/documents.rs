@@ -1328,10 +1328,12 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     if let Some(warning) = cmd::textwrap::refresh_stored_after_measurement(&before, d) {
         log::warn!("{warning}");
     }
-    // As after an edit: area type follows its wrap objects, threads with a frame that changed
-    // flow again, and the symbol or opacity mask being edited takes what its editing layer
-    // has now.
-    cmd::textwrap::refresh(&before, d);
+    // As after an edit: area type follows its wrap objects within the limit on the wrap work, threads
+    // with a frame that changed flow again, and the symbol or opacity mask being edited takes what
+    // its editing layer has now.
+    if let Some(warning) = cmd::textwrap::refresh_layers_after_measurement(&before, d) {
+        log::warn!("{warning}");
+    }
     // A thread flows again when a frame of it is another node than in `before`.
     for id in flowing {
         let _ = d.node_mut(id);

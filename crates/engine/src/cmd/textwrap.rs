@@ -527,6 +527,17 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) {
     refresh_layout_bounds(doc, changed);
 }
 
+/// [`refresh`] after measuring the type of `before` again. The type on the layers keeps its shapes when
+/// the layers that changed would take more than [`MAX_WRAP_WORK`]. The other layers are not wrapped
+/// again, so they don't count.
+pub(crate) fn refresh_layers_after_measurement(before: &Document, doc: &mut Document) -> Option<&'static str> {
+    if vectorcraft_doc::text::changed_wrap_copy_units(before, doc) > MAX_WRAP_WORK {
+        return Some(KEPT_SHAPES);
+    }
+    refresh(before, doc);
+    None
+}
+
 fn refresh_layout_bounds(doc: &mut Document, changed: Vec<NodeId>) {
     for id in changed {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {

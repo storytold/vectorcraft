@@ -872,6 +872,52 @@ fn a_symbol_whose_wrap_does_not_change_is_kept() {
     assert_ne!(text(&s, area).wrap, fallback.wrap, "on its layer the type wraps around the wider type");
 }
 
+/// Area type on a layer whose wrap shapes take more work than the limit keeps them when a face comes
+/// in. The type it wraps around is measured in the face, and area type on another layer follows it as
+/// long as the layer past the limit has nothing to measure.
+#[test]
+fn layers_past_the_wrap_limit_keep_their_shapes_when_type_is_measured_again() {
+    let _serial = serial();
+    // Each family is a face of its own: one that came in stays.
+    past_the_wrap_limit("Relayout Wrap Limit Sans", true);
+    past_the_wrap_limit("Relayout Wrap Room Sans", false);
+}
+
+/// Brings in face `family` with a layer past the wrap limit, whose type to wrap around is in it only
+/// when `measured`, and a layer with little to wrap, whose type always is.
+fn past_the_wrap_limit(family: &str, measured: bool) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", if measured { family } else { "Source Sans 3" });
+    let short = id_of(
+        &s.execute("text.create", &json!({"x": 0, "y": 450, "text": "a", "font": "Source Sans 3", "area": {"width": 50, "height": 50}})).unwrap(),
+    );
+    let many = id_of(&s.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 10, "height": 10})).unwrap());
+    s.execute("select.set", &json!({"ids": [many]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", family);
+    // An edit past the limit is refused, so the outlines and the type below them are put in directly.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(NodeId(many)).unwrap().kind else { panic!("no path") };
+    path.subpaths = path.subpaths.iter().cycle().take(5000).cloned().collect();
+    let layer = doc.parent_of(NodeId(area));
+    let short = doc.node(NodeId(short)).unwrap().clone();
+    for _ in 0..100 {
+        let copy = doc.reid(&short);
+        doc.insert(layer, 0, copy).unwrap();
+    }
+    assert!(vectorcraft_doc::text::wrap_copy_units(doc) > vectorcraft_doc::text::MAX_WRAP_WORK);
+    let widths = |s: &Session| [group, other_group].map(|id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().width());
+    let (saved, saved_other, fallback) = (text(&s, area).wrap, text(&s, other).wrap, widths(&s));
+    assert!(!saved.is_empty() && !saved_other.is_empty());
+    install(&mut s, family);
+    let own = widths(&s);
+    assert_eq!([own[0] > fallback[0] + 1.0, own[1] > fallback[1] + 1.0], [measured, true], "the face is wider than the fallback");
+    assert_eq!(text(&s, area).wrap, saved, "past the limit");
+    assert_eq!(text(&s, other).wrap == saved_other, measured, "the other layer");
+}
+
 /// A document in the back is measured in its own composite fonts, not in those of the front
 /// document, which defines one of the same name otherwise.
 #[test]
