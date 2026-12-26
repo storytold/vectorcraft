@@ -160,8 +160,7 @@ impl Drag {
         Self { doc: app.session.active().map(|d| d.uid), trim_view: app.ui.view.trim_view, cancelled: false }
     }
 
-    /// Whether the drag can no longer edit: cancelled, or the document or Trim View changed since it began. The snap
-    /// targets gathered at its start hold the guides or leave them out, so the origin could snap to a guide nobody sees.
+    /// Whether the drag can no longer edit: cancelled, or the document or Trim View changed since it began.
     fn stale(&self, app: &VectorcraftApp) -> bool {
         self.cancelled || self.doc != app.session.active().map(|d| d.uid) || self.trim_view != app.ui.view.trim_view
     }

@@ -189,21 +189,28 @@ fn wide_view() -> CanvasView {
 }
 
 /// The dragged zero point snaps to the art the canvas shows in this pass, also where the app's view, which takes the
-/// canvas's after the pass, does not show it yet.
+/// canvas's after the pass, does not show it yet. Art that comes into view during the drag is a target from then on,
+/// and art that leaves it no longer is.
 #[test]
 fn a_ruler_origin_drag_snaps_to_art_the_canvas_shows_for_the_first_time() {
     let (mut app, ctx) = (app(), crate::testing::ui_context());
     app.ui.view.smart_guides = true;
     app.session.execute("shape.rectangle", &json!({"x": 700, "y": 110, "width": 100, "height": 100})).unwrap();
     app.session.execute("select.none", &json!({})).unwrap();
+    let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
     let view = app.view_mut().unwrap();
-    view.rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+    view.rect = narrow;
     (view.zoom, view.center) = (1.0, Point::new(200.0, 150.0));
+    let narrow = CanvasView::new(narrow, Point::new(200.0, 150.0), 1.0);
     // Near the line of the rectangle's top edge, away from every edge and center of the artboard.
-    zero(&mut app, &ctx, |app, ui| {
-        let at = snap_zero(app, ui.ctx(), Point::new(300.0, 111.5), &wide_view());
-        assert!(at.distance(Point::new(300.0, 110.0)) < 1e-4, "{at:?}");
-    });
+    let (at, line) = (Point::new(300.0, 111.5), Point::new(300.0, 110.0));
+    zero(&mut app, &ctx, zero_begin);
+    for (view, want) in [(narrow, at), (wide_view(), line), (narrow, at)] {
+        zero(&mut app, &ctx, |app, ui| {
+            let to = snap_zero(app, ui.ctx(), at, &view);
+            assert!(to.distance(want) < 1e-4, "{to:?} {want:?}");
+        });
+    }
 }
 
 /// A zero-point drag edits nothing until the release, which is one history step.
