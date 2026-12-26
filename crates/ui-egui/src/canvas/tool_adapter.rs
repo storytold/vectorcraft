@@ -67,18 +67,26 @@ const DIGITS: &[Chord] = &[
     Chord::plain(Key::Num8),
     Chord::plain(Key::Num9),
 ];
-const BRACKETS_PLANES: &[Chord] = &[
+const BRACKETS_CURLY_PLANES: &[Chord] = &[
     Chord::plain(Key::OpenBracket),
     Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
     Chord::plain(Key::Num1),
     Chord::plain(Key::Num2),
     Chord::plain(Key::Num3),
     Chord::plain(Key::Num4),
     Chord::plain(Key::Num5),
 ];
-const BRACKETS_DIGITS: &[Chord] = &[
+const BRACKETS_CURLY_DIGITS: &[Chord] = &[
     Chord::plain(Key::OpenBracket),
     Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
     Chord::plain(Key::Num0),
     Chord::plain(Key::Num1),
     Chord::plain(Key::Num2),
@@ -720,15 +728,15 @@ impl CanvasTool for SessionTool<'_> {
         // shortcut: the sets are the combinations the tools have; a tool with another mix needs its own slice.
         let keys = match (left, right, curly, c) {
             (true, true, true, true) => BRACKETS_CURLY_C,
-            (true, true, true, false) => BRACKETS_CURLY,
-            (true, true, false, true) => BRACKETS_C,
             // Presentation Mode only shows the document: its number keys edit nothing, nor do the Paintbrush's brackets,
             // which step the stroke weight.
-            (true, true, false, false) if app.ui.screen_mode == 3 && app.session.tool_id() == "paintbrush" => &[],
-            (true, true, false, false) if app.ui.screen_mode == 3 => BRACKETS,
+            (true, true, true, false) if app.ui.screen_mode == 3 && app.session.tool_id() == "paintbrush" => &[],
+            (true, true, true, false) if app.ui.screen_mode == 3 => BRACKETS_CURLY,
             // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
-            (true, true, false, false) if claim(&mut app, EngineKey::Digit(0)) => BRACKETS_DIGITS,
-            (true, true, false, false) if claim(&mut app, EngineKey::Digit(1)) => BRACKETS_PLANES,
+            (true, true, true, false) if claim(&mut app, EngineKey::Digit(0)) => BRACKETS_CURLY_DIGITS,
+            (true, true, true, false) if claim(&mut app, EngineKey::Digit(1)) => BRACKETS_CURLY_PLANES,
+            (true, true, true, false) => BRACKETS_CURLY,
+            (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
             _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],

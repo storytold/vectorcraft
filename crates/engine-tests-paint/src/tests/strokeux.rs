@@ -414,11 +414,32 @@ fn a_weight_step_dropped_with_a_dialog_preview_leaves_new_art() {
         s.begin_interaction("Weight").unwrap();
         s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
         s.preview(command, &params).unwrap();
-        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        let shown = s.paint.stroke_width;
+        assert!(s.execute("stroke.weightUp", &json!({"target": "bogus"})).is_err());
+        assert_eq!(s.paint.stroke_width, shown, "{command}: a refused command leaves the preview on show");
+        let made = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 10, "width": 20, "height": 20}));
         s.commit_interaction().unwrap();
-        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "{command}");
+        let width = |id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width();
+        assert_eq!((width(a.0), width(made["id"].as_u64().unwrap())), (3.0, 1.0), "{command}");
         assert_eq!(s.paint.stroke_width, 1.0, "{command}");
     }
+}
+
+/// The same with a stroke at its lightest, which the step leaves as it is while new art takes its weight.
+#[test]
+fn a_dropped_preview_of_a_step_on_the_lightest_stroke_leaves_new_art() {
+    let (mut s, a) = three_point_stroke();
+    run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 0.25}));
+    run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+    s.begin_interaction("Weight").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("command.batch", &json!({"commands": [{"command": "stroke.weightDown", "params": {}}]})).unwrap();
+    assert_eq!(s.paint.stroke_width, 0.25, "previewed");
+    let made = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 10, "width": 20, "height": 20}));
+    s.commit_interaction().unwrap();
+    let width = |id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width();
+    assert_eq!((width(a.0), width(made["id"].as_u64().unwrap())), (0.25, 1.0));
+    assert_eq!(s.paint.stroke_width, 1.0);
 }
 
 /// In the preview of a batch, an object drawn after a weight step takes the stepped weight, as it does when the batch

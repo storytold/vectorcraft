@@ -280,6 +280,9 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// New art had the weight that steps of the preview gave it ([`Interaction::new_art_weight`]): the command runs with
+    /// the one from before them, and the preview on show again gives it back.
+    pub(crate) weight_set_aside: bool,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
     /// The journal's length before the command's selection steps and the command's own entries, or `None` once the

@@ -1408,6 +1408,9 @@ impl Session {
             }
             interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
         }
+        // The steps of a preview can change new art's weight and leave the document as it is: a stroke at its lightest.
+        let weight_set_aside =
+            interaction.new_art_weight.is_some_and(|(before, after)| crate::history::turn_new_art_weight(&mut self.paint, after, before));
         let paint = self.paint.clone();
         if previewed
             && let Some(row) = interaction.active_appearance_item.as_ref()
@@ -1442,6 +1445,7 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
@@ -1524,6 +1528,7 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
@@ -1605,6 +1610,9 @@ impl Session {
                 st.revision += 1;
                 cmd::globaledit::follow_history(st);
             }
+            if weight_set_aside && let Some((before, after)) = it.new_art_weight {
+                crate::history::turn_new_art_weight(&mut self.paint, before, after);
+            }
             let restore_item =
                 previewed && active && it.active_appearance_item.as_ref().is_some_and(|row| row.before != row.after && baseline_item == row.before);
             st.interaction = Some(it);
@@ -1649,10 +1657,6 @@ impl Session {
         });
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art), false);
         self.restore_baseline_text_place(text_place);
-        // The weight steps go with the strokes they stepped, so new art does not keep the weight they gave it.
-        if let Some((before, after)) = it.new_art_weight.take() {
-            crate::history::turn_new_art_weight(&mut self.paint, after, before);
-        }
         if ends {
             self.clear_deferred_overlay_cache();
             return;
@@ -1661,6 +1665,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.new_art_weight = None;
         it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
