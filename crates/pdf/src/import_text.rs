@@ -422,10 +422,10 @@ struct ReplacedRun {
     alike: bool,
     /// The whitespace they drew so far is the text's own, each character of it.
     spaces_alike: bool,
-    /// The glyph noted last draws whitespace.
-    space: bool,
-    /// A glyph that draws whitespace has an outline.
-    inked_space: bool,
+    /// The whitespace the glyph noted last draws, if it draws no other character.
+    space: Option<char>,
+    /// The whitespace the last such glyph with an outline draws, and its advance (points).
+    inked_space: Option<(char, f64)>,
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -1085,10 +1085,12 @@ impl TextLine {
         self.ink.push(outline.bounding_box());
         self.ink_areas.push(OutlineArea::of(outline));
         self.ink_chars.push(self.authored.len().saturating_sub(1));
+        let advance = (self.next - self.last).hypot();
         if let Some(replaced) = self.replaced.last_mut()
             && self.authored.last().copied().unwrap_or(false)
+            && let Some(space) = replaced.space
         {
-            replaced.inked_space |= replaced.space;
+            replaced.inked_space = Some((space, advance));
         }
     }
 
@@ -1098,12 +1100,12 @@ impl TextLine {
         if !text.is_empty() {
             let start = self.authored.len().saturating_sub(text.chars().count());
             let run = self.runs.len().saturating_sub(1);
-            self.replaced.push(ReplacedRun { run, start, drawn: 0, alike: true, spaces_alike: true, space: false, inked_space: false });
+            self.replaced.push(ReplacedRun { run, start, drawn: 0, alike: true, spaces_alike: true, space: None, inked_space: None });
         } else if !self.authored.last().copied().unwrap_or(false) {
             return;
         }
         let Some(replaced) = self.replaced.last_mut() else { return };
-        replaced.space = !draws.is_empty() && draws.trim().is_empty();
+        replaced.space = draws.chars().next().filter(|_| draws.trim().is_empty());
         if !replaced.alike {
             return;
         }
@@ -1530,16 +1532,19 @@ impl TextLine {
     }
 
     /// The ink of each run's text (document space): [`EVERYWHERE`] for a run whose ink isn't known,
-    /// [`NOWHERE`] for one of spaces, unless its font [draws them](draws_spaces). Replacement text has
-    /// the ink of the file's glyphs only where they draw its characters: others, such as a `W` for an
-    /// `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks). Where a glyph drew
-    /// a space with an outline, that goes for the spaces too, each of them: the ink of others, such as
-    /// two spaces for one, isn't known.
+    /// [`NOWHERE`] for one of spaces, unless its font [draws them](draws_spaces). Replacement text
+    /// has the ink of the file's glyphs only where they draw its characters: others, such as a `W` for
+    /// an `i`, may be wider, and have the ink they are [laid out with](Self::laid_inks). Where a glyph
+    /// drew a space with an outline, that goes for the spaces too, each of them: two spaces for one, in
+    /// a font kept with the document, may have ink anywhere within the line's largest em, an advance and
+    /// the glyphs' ink for each from there, and that of other spaces isn't known.
     fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut replaced = self.replaced.iter().peekable();
         let mut end = 0usize;
         let mut laid: Option<Vec<Rect>> = None;
+        // The largest em on the line: its tracking may come from there.
+        let em = self.runs.iter().map(|(look, ..)| look.size.abs() * (look.h_scale.abs() / 100.0).max(1.0)).fold(0.0, f64::max);
         let run_ink = |(i, (look, _, text)): (usize, &(Look, f64, String))| {
             let replaces = !text.is_empty() && self.authored.get(end).copied().unwrap_or(false);
             end = end.saturating_add(text.chars().count());
@@ -1554,20 +1559,27 @@ impl TextLine {
             // Where the glyphs draw other spaces than the text has, or another number of them, and the font
             // draws those of the text, the glyphs' ink doesn't tell where they are.
             let spaces_drawn = own.is_some_and(|run| run.alike && run.spaces_alike && rest(run).is_empty());
-            let inked = if blank { ink.is_some() } else { own.is_some_and(|run| run.inked_space) };
-            if replaces && !spaces_drawn && inked {
+            let inked_space = own.and_then(|run| run.inked_space);
+            let mut around = 0.0;
+            if replaces && !spaces_drawn && ink.is_some() && (blank || inked_space.is_some()) {
                 let spaces: String = text.chars().filter(|c| c.is_whitespace()).collect();
                 if draws_spaces(self.file_font, look, &spaces) {
-                    return EVERYWHERE;
+                    // Another kind of space, or that of an installed font, may have ink of any size.
+                    let kept = self.file_font && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style);
+                    let same = inked_space.filter(|(space, _)| kept && spaces.chars().all(|c| c == *space));
+                    let (Some(ink), Some((space, advance))) = (ink, same) else {
+                        return EVERYWHERE;
+                    };
+                    around = spaces.matches(space).count() as f64 * (em + advance + ink.width().max(ink.height()));
                 }
             }
             if blank {
-                return ink.filter(|_| draws_spaces(self.file_font, look, text)).unwrap_or(NOWHERE);
+                return ink.filter(|_| draws_spaces(self.file_font, look, text)).map_or(NOWHERE, |ink| ink.inflate(around, around));
             }
             if replaces && !drawn {
-                return laid.get_or_insert_with(|| self.laid_inks()).get(i).copied().unwrap_or(EVERYWHERE);
+                return laid.get_or_insert_with(|| self.laid_inks()).get(i).map_or(EVERYWHERE, |ink| ink.inflate(around, around));
             }
-            ink.unwrap_or(EVERYWHERE)
+            ink.map_or(EVERYWHERE, |ink| ink.inflate(around, around))
         };
         self.runs.iter().enumerate().map(run_ink).collect()
     }
