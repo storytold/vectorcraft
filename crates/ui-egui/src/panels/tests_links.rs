@@ -982,8 +982,12 @@ fn placement_options_dialog_keeps_the_options_that_differ() {
         app.run("ui.placementOptionsDialog", json!({"ids": [first, second]})).unwrap();
         let open = open_dialogs(app);
         assert_eq!(open.len(), 1, "the dialog is open");
+        let journal = app.session.journal.len();
         answer_dialog(app, open[0].id, fields, true);
         assert!(open_dialogs(app).is_empty(), "OK closes the dialog");
+        if fields.is_empty() {
+            assert_eq!(app.session.journal.len(), journal, "no command runs, so none is recorded");
+        }
         [first, second].map(|id| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone())
     };
 

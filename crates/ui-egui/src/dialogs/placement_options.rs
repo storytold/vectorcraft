@@ -106,6 +106,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                 params["clip"] = json!(clip);
             }
         }
+        // With nothing picked there is nothing to change, and no command to record.
+        if params.as_object().is_none_or(|p| p.len() == 1) {
+            return Ok(());
+        }
         app.run(CMD, params).map(|_| ())
     })
     .ok_or("no window")?;
