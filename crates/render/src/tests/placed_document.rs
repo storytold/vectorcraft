@@ -643,7 +643,7 @@ fn a_file_on_a_layer_that_does_not_print_does_not_define_an_ink_that_prints() {
     };
 
     let printed = above(in_group(false));
-    assert_eq!(printed.placed_swatches(proof::PlacedFiles::Drawn).swatches, [process.clone()], "the layer in the group prints");
+    assert_eq!(printed.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(&process), "the layer in the group prints");
     assert_eq!(plate_names(&printed), ["Cyan", "Magenta", "Yellow", "Black"]);
 
     for (case, child) in [("template", layer(true)), ("template in a group", in_group(true)), ("Print off", layer(false))] {
@@ -660,7 +660,7 @@ fn a_file_on_a_layer_that_does_not_print_does_not_define_an_ink_that_prints() {
         assert!(proof::sample_plate(&mut renderer, &doc, &setup, "Magenta", at).unwrap() < 1.0);
 
         doc.remove(NodeId(50)).unwrap();
-        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, [process.clone()]);
+        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(&process));
     }
 }
 
