@@ -1394,10 +1394,10 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
 
 /// Group or layer `n` with its own geometry and Pathfinder effects, fills and strokes evaluated as the
 /// canvas draws them ([`effects::drawn_container_before_raster`]), when it holds a Rasterize image that
-/// Transform effects move ([`holds_stage`]): those effects reshape the path that the image is made of, and
+/// Transform effects move ([`holds_shown_stage`]): those effects reshape the path that the image is made of, and
 /// those fills and strokes paint its shape, which the image alone would lose. `None` for any other object.
 fn drawn_before_images(d: &Document, n: &Node) -> Option<Node> {
-    let holds = effects::draws_members(n) && n.children()?.iter().any(|c| holds_stage(c));
+    let holds = effects::draws_members(n) && n.children()?.iter().any(|c| holds_shown_stage(c));
     if holds { effects::drawn_container_before_raster(d, n) } else { None }
 }
 
@@ -1460,11 +1460,22 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
 /// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
+    lists_stage(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
+}
+
+/// [`holds_stage`] without hidden objects and template layers, which [`staged`] leaves as they are.
+fn holds_shown_stage(n: &Node) -> bool {
+    n.visible
+        && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+        && (lists_stage(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_shown_stage(c))))
+}
+
+/// [`holds_stage`] of `n` without its members.
+fn lists_stage(n: &Node) -> bool {
     effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
 }
 
 /// Make the images of `which` in `out` ones its file can hold: SVG has no spot inks to keep.
@@ -1692,6 +1703,7 @@ pub fn export_pdf_with_report(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+    let effects_left_out = effects::group_effects_left_out();
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
     report.png_compression = PngCompression::Fast;
@@ -1705,6 +1717,7 @@ pub fn export_pdf_with_report(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
+    note_group_effects(effects_left_out, &mut exported.warnings);
     Ok(exported)
 }
 
@@ -1916,6 +1929,12 @@ mod tests {
             });
             assert_eq!(offsets, left, "opacity {opacity}");
             assert!(images > 0, "opacity {opacity}: the member is an image");
+
+            // Without a member that shows, no image is made and the group is not evaluated.
+            let mut group = Node::clone(&d.layers[0].children().unwrap()[0]);
+            assert!(super::drawn_before_images(&d, &group).is_some());
+            std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = false;
+            assert!(super::drawn_before_images(&d, &group).is_none());
         }
     }
 
