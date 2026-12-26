@@ -14,7 +14,7 @@ fn names() -> MutexGuard<'static, Vec<String>> {
 }
 
 /// Note that no file is at `path`: the next write there creates the file and never replaces one. A
-/// link whose target is missing is not noted, since a write there goes through the link.
+/// link whose target is missing is not noted: the writers follow links, and fail there.
 pub fn expect_new(path: &str) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !std::path::Path::new(path).exists() {
         return settle_new(path);
@@ -103,7 +103,8 @@ mod tests {
         assert!(!expects_new(path));
     }
 
-    /// A link to a missing file is written through as before.
+    /// A write to a link whose file is missing fails and keeps the link, and does not say that another
+    /// program created a file.
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_missing_file_is_not_noted() {
@@ -113,8 +114,10 @@ mod tests {
         let path = link.to_str().unwrap();
         expect_new(path);
         assert!(!expects_new(path));
-        write_file(path, b"through").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"through");
+        let refused = write_file(path, b"ours").unwrap_err().to_string();
+        assert!(!refused.contains(NAME_TAKEN), "{refused}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
     }
 
     /// A link another program puts at a free name, to a file that is there, is kept like a file.
