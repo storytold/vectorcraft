@@ -56,6 +56,153 @@ fn image_maps_list_the_objects_with_a_url() {
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
 
+/// The group that Expand Appearance makes of an ellipse and its copies has the URL, and with the Polygon
+/// shape one area for each outline in it that the image shows: the fill and the stroke of a copy share
+/// one, a clip group has that of its clipping path, and a path one for each subpath. With type in it,
+/// the area of the group is a rectangle.
+#[test]
+fn an_image_map_follows_the_outlines_of_expanded_pieces() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
+
+    let mut s = session();
+    s.execute("shape.ellipse", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    s.execute("attributes.set", &json!({"url": "https://example.com/round", "imageMap": "polygon"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 30, "copies": 2}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let areas = |s: &mut Session| {
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        String::from_utf8(b64(&r["linked"][0])).unwrap()
+    };
+    let map = areas(&mut s);
+    assert_eq!(map.matches("poly https://example.com/round ").count(), 2, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    let insert = |s: &mut Session, make: &dyn Fn(&mut Document) -> Node| {
+        s.edit("Insert", |d, _| {
+            let n = make(d);
+            let group = d.layers[0].children().unwrap()[0].id;
+            d.insert(Some(group), 0, n).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    };
+    insert(&mut s, &|d| {
+        // Two squares in one path clip the group.
+        let mut squares = shapes::rectangle(Rect::new(5.0, 20.0, 10.0, 25.0));
+        squares.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 25.0, 25.0)).subpaths);
+        let mut clip = Node::path(d.alloc_id(), squares, Default::default());
+        clip.set_clipping_path(true);
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(clip)]);
+        group.set_clips(true);
+        group
+    });
+    let map = areas(&mut s);
+    assert_eq!(map.matches("poly https://example.com/round ").count(), 4, "{map}");
+
+    insert(&mut s, &|d| {
+        let text = TextObject::point(craft_geom::Point::new(5.0, 35.0), "a", Default::default());
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    });
+    let map = areas(&mut s);
+    assert_eq!((map.matches("rect https://example.com/round ").count(), map.contains("poly ")), (1, false), "{map}");
+}
+
+/// A line whose stroke the image shows makes the area a rectangle. A line outside the artboard or
+/// without a stroke leaves the square's polygon.
+#[test]
+fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ImageMap, Node, StrokeAlign};
+
+    let areas = |line_y, appearance| {
+        let mut s = session();
+        s.edit("Insert", |d, _| {
+            let mut path = shapes::line(Point::new(5.0, line_y), Point::new(15.0, line_y));
+            path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
+            let mut node = Node::path(d.alloc_id(), path, appearance);
+            node.edit_attrs(|attrs| {
+                attrs.url = "https://example.com/path".into();
+                attrs.image_map = ImageMap::Polygon;
+            });
+            d.insert(Some(d.layers[0].id), 0, node).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        String::from_utf8(b64(&r["linked"][0])).unwrap()
+    };
+
+    let map = areas(5.0, Appearance::default_art());
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
+
+    let map = areas(100.0, Appearance::default_art());
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    // The path of the line is 2 pt below the artboard and its stroke reaches 4 pt.
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    let map = areas(42.0, Appearance::basic(red.clone(), red.clone(), 8.0));
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
+
+    // A 3 pt stroke ends 0.5 pt below the artboard. Aligned outside it is drawn twice as wide along the
+    // line too, because the path ends with a closed subpath, and reaches 1 pt into the image.
+    for (align, shape) in [(StrokeAlign::Center, "poly"), (StrokeAlign::Outside, "rect")] {
+        let mut look = Appearance::basic(red.clone(), red.clone(), 3.0);
+        look.stroke_mut().unwrap().align = align;
+        let map = areas(42.0, look);
+        assert_eq!(map.matches(&format!("{shape} https://example.com/path ")).count(), 1, "{align:?}: {map}");
+        assert_eq!(map.matches("https://example.com/path ").count(), 1, "{align:?}: {map}");
+    }
+
+    // A line has no corner for a miter to reach out of, so this stroke ends 1.5 pt below the artboard.
+    let map = areas(42.0, Appearance::default_art());
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    let map = areas(5.0, Appearance::basic(red.clone(), Paint::None, 0.0));
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    // A stroke at 0% opacity draws nothing.
+    let mut clear = Appearance::basic(red.clone(), red, 8.0);
+    clear.stroke_mut().unwrap().opacity = 0.0;
+    let map = areas(5.0, clear);
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+}
+
+/// A line of three anchors outlines no area: with a stroke in the image the area is a rectangle, as it
+/// is for a line of two.
+#[test]
+fn an_image_map_area_covers_a_line_with_an_anchor_in_the_middle() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_doc::{Appearance, ImageMap, Node};
+
+    let mut s = session();
+    s.edit("Insert", |d, _| {
+        let mut path = shapes::line(Point::new(5.0, 5.0), Point::new(15.0, 5.0));
+        let middle = shapes::line(Point::new(10.0, 5.0), Point::new(15.0, 5.0)).subpaths[0].anchors[0];
+        path.subpaths[0].anchors.insert(1, middle);
+        path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
+        let mut node = Node::path(d.alloc_id(), path, Appearance::default_art());
+        node.edit_attrs(|attrs| {
+            attrs.url = "https://example.com/path".into();
+            attrs.image_map = ImageMap::Polygon;
+        });
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+    let map = String::from_utf8(b64(&r["linked"][0])).unwrap();
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
+}
+
 /// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
 /// the same art outside a symbol does. So does the area of a group that holds the instance.
 #[test]

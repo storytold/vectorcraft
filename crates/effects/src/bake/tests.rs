@@ -1057,6 +1057,91 @@ fn reshaped_images_and_instances_keep_their_attributes() {
     }
 }
 
+/// The copies that a Transform effect makes of a group or clip group with a shadow leave the
+/// group's attributes and slice options on the group around them.
+#[test]
+fn a_groups_copies_leave_its_attributes_on_the_group() {
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    for clip in [false, true] {
+        let mut first = square(51, if clip { Appearance::default() } else { Appearance::default_art() });
+        first.set_clipping_path(clip);
+        let children = vec![Arc::new(first), Arc::new(square(52, Appearance::default_art()))];
+        let mut n = Node::new(NodeId(50), NodeKind::Group { children, clip });
+        n.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 60, "copies": 2}))];
+        n.edit_attrs(|a| {
+            a.svg_id = Some("sun".into());
+            a.events = vec![("onclick".into(), "hit()".into())];
+        });
+        n.extras_mut().slice = Some(Box::default());
+        let baked = bake_document(&doc_with(n.clone())).unwrap();
+        let out = baked.node(NodeId(50)).unwrap();
+        assert_eq!(out.children().unwrap().len(), 3, "clip {clip}: the original and two copies");
+        assert_eq!((&out.extras().attrs, &out.extras().slice), (&n.extras().attrs, &n.extras().slice), "clip {clip}");
+        let (mut attrs, mut slices) = (0, 0);
+        out.walk(&mut |c| {
+            attrs += usize::from(c.extras().attrs.is_some());
+            slices += usize::from(c.extras().slice.is_some());
+        });
+        assert_eq!((attrs, slices), (1, 1), "clip {clip}");
+    }
+}
+
+/// Type, a path and an image in a group whose Transform effect copies each of them in its place leave
+/// their attributes and slice options on the group of their copies.
+#[test]
+fn members_copied_in_their_place_leave_their_attributes_on_the_group_of_copies() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut path = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default_art());
+    // Two fills paint the copies apart, so each copy is an object.
+    let fill = path.appearance.items[0].clone();
+    path.appearance.items.push(fill);
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 150.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut members = [type_node(51), path, Node::new(NodeId(53), NodeKind::Image(Box::new(image)))];
+    for n in &mut members {
+        let id = n.id;
+        n.edit_attrs(|a| a.svg_id = Some(format!("member{}", id.0)));
+        n.extras_mut().slice = Some(Box::default());
+    }
+    let mut g = Node::group(NodeId(50), members.into_iter().map(Arc::new).collect());
+    g.appearance.effects = vec![fx("distort.transform", json!({"moveH": 200, "copies": 1}))];
+    let baked = bake_document(&doc_with(g)).unwrap();
+    for id in [51, 52, 53] {
+        let member = baked.node(NodeId(id)).unwrap();
+        assert!(matches!(member.kind, NodeKind::Group { .. }), "{id}: {member:?}");
+        assert_eq!(member.children().unwrap().len(), 2, "{id}: the original and its copy");
+        let (mut attrs, mut slices) = (vec![], vec![]);
+        member.walk(&mut |c| {
+            attrs.extend(c.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+            slices.extend(c.extras().slice.is_some().then_some(c.id));
+        });
+        assert_eq!((attrs, slices), (vec![format!("member{id}")], vec![NodeId(id)]));
+    }
+}
+
+/// The fills and strokes that Expand Appearance makes objects of leave the path's slice options on
+/// their group.
+#[test]
+fn expanded_fills_and_strokes_leave_the_slice_on_their_group() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    n.extras_mut().slice = Some(Box::default());
+    let mut d = doc_with(n.clone());
+    let out = expand_leaf(&mut d, &n, &mut |_: &mut Document, _: &PathData, _: FillRule, _: &StrokeLayer| None).unwrap();
+    assert_eq!(out.children().unwrap().len(), 2, "the fill and the stroke");
+    let mut holders = vec![];
+    out.walk(&mut |c| holders.extend(c.extras().slice.is_some().then_some(c.id)));
+    assert_eq!(holders, [NodeId(50)]);
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {

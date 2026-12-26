@@ -698,7 +698,7 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     }
     let mut m = crate::expanded_live_group(Some(d), n);
     take_live_effects(d, &mut m, n, baking_clipping_path());
-    m.extras_mut().attrs = n.extras().attrs.clone();
+    let mut m = crate::reshape::with_attributes(m, n);
     m.knockout = Knockout::Off;
     Some(bake_node(d, &m).unwrap_or(m))
 }
@@ -1094,9 +1094,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
 /// `placed`, the art symbol instance `n` places, in a group with `n`'s id, name, visibility,
 /// transparency, opacity mask, raster effects and attributes.
 fn group_of_placed(n: &Node, placed: Node) -> Node {
-    let mut g = dressed(Node::group(n.id, vec![Arc::new(placed)]), n);
-    g.extras_mut().attrs = n.extras().attrs.clone();
-    g
+    crate::reshape::with_attributes(dressed(Node::group(n.id, vec![Arc::new(placed)]), n), n)
 }
 
 /// During export preparation, track a fallback with the geometry it produced.
@@ -2062,9 +2060,9 @@ fn apart(offsets: &[Vec2], b: Rect) -> bool {
 }
 
 /// Type `n` whose own geometry effects only move it ([`transform_moves`]) as a group of the moved
-/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask and
-/// remaining (raster) effects, and the type in it has none of them. `None` otherwise, and for type
-/// whose copies each carry the raster effects listed before their Transform effect
+/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask,
+/// attributes and remaining (raster) effects, and the type in it has none of them. `None` otherwise,
+/// and for type whose copies each carry the raster effects listed before their Transform effect
 /// ([`crate::outer_effects`]), which is baked through its outlines as the canvas draws it.
 fn moved_type_group(n: &Node) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) || crate::reshape::copied_raster_at(n).is_some() {
@@ -2078,6 +2076,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     plain.isolate = false;
     plain.knockout_shape = false;
     plain.extras_mut().mask = None;
+    crate::reshape::drop_attributes(&mut plain);
     plain.appearance.effects.clear();
     let copies = moved_type(&plain, &moves)?;
     let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).collect());
@@ -2094,7 +2093,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
         g.extras_mut().graph_design_art = true;
     }
     g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
-    Some(g)
+    Some(crate::reshape::with_attributes(g, n))
 }
 
 /// Does `n` hold type, itself included? Type in a placed document is not seen.
@@ -2122,7 +2121,8 @@ fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
 
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
-/// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
+/// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]) with its
+/// attributes.
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
@@ -2154,7 +2154,13 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                     *kept = true;
                     match copies.pop() {
                         Some(only) if copies.is_empty() => Some(only),
-                        last => Some(Node::group(c.id, copies.into_iter().chain(last).map(Arc::new).collect())),
+                        last => {
+                            let copies = copies.into_iter().chain(last).map(|mut copy| {
+                                crate::reshape::drop_attributes(&mut copy);
+                                Arc::new(copy)
+                            });
+                            Some(crate::reshape::with_attributes(Node::group(c.id, copies.collect()), c))
+                        }
                     }
                 }
                 None if clipping => clipping_text_outline(c),
@@ -2230,9 +2236,9 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
     extras.trace = None;
     extras.wrap = None;
     extras.graph = None;
-    // The group keeps the URL (one link around the pieces).
-    extras.attrs = None;
     drop(extras);
+    // The group keeps the URL (one link around the pieces) and the slice options (one slice).
+    crate::reshape::drop_attributes(&mut out);
     out
 }
 

@@ -897,13 +897,23 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
 /// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
 /// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
-/// the group shown and unlocked, and the clip group's clipping path does not clip the image.
+/// the group shown and unlocked, and the clip group's clipping path does not clip the image. The
+/// group alone has the object's attributes (SVG id, data, events, URL, tags) and slice options, but
+/// the art keeps the data that tools read from a path itself ([`vectorcraft_doc::ObjectAttributes::tool_data`]).
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
         NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
         _ => {
+            // Taken before the copy is made, as tags can hold megabytes of text.
+            let mut extras = m.extras_mut();
+            let (attrs, slice) = (extras.attrs.take(), extras.slice.take());
+            drop(extras);
             let mut inner = m.clone();
+            if let Some(tool_data) = attrs.as_deref().and_then(vectorcraft_doc::ObjectAttributes::tool_data) {
+                inner.extras_mut().attrs = Some(tool_data);
+            }
+            (m.extras_mut().attrs, m.extras_mut().slice) = (attrs, slice);
             d.set_fresh_id(&mut inner);
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
