@@ -26,6 +26,8 @@ mod focal;
 mod fx;
 mod import_color;
 pub(super) mod import_fidelity;
+mod import_knockout;
+mod import_knockout_images;
 mod import_layers;
 mod import_lines;
 mod import_options;
