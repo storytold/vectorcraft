@@ -18,6 +18,9 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 # panels and dialogs draw in egui's built-in fonts, which lack some symbols they show (→ ▾ ● ✓);
 # `theme::install_fonts` binds their families either way.
 interface-fonts = []
+# The harness of the interface's tests (`src/testing.rs`), for `vectorcraft-ui-egui-tests`. Only
+# dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
 
 [dependencies]
 craft = { workspace = true, features = [
@@ -182,6 +185,4 @@ reads = [
     "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
-    "packaging/macos/nightly-lib.sh",
-    "packaging/macos/nightly_plist.py",
 ]

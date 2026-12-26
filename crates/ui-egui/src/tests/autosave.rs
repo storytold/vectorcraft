@@ -6,15 +6,7 @@ use vectorcraft_engine::Session;
 
 use crate::{Services, VectorcraftApp, autosave, background, io};
 
-/// An app that reads and writes real files.
-fn app() -> VectorcraftApp {
-    let services = Services {
-        read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))),
-        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
-        ..Default::default()
-    };
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
-}
+include!("../tests/support/tests/autosave.rs");
 
 /// A fresh folder for one test.
 fn dir(tag: &str) -> std::path::PathBuf {
@@ -897,16 +889,4 @@ fn a_mail_attachments_temporary_copy_is_left_for_file_save() {
     app.session.prefs.save_to_file_automatically = true;
     assert!(io::save::save_in_place_unasked(&mut app).is_err(), "the unasked save refuses it");
     assert!(!autosave::save_front(&mut app), "the timer leaves it");
-}
-
-#[test]
-fn the_file_menu_toggle_turns_automatic_saves_on_and_off() {
-    let mut app = app();
-    assert!(!app.session.prefs.save_to_file_automatically);
-    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(true));
-    assert!(app.session.prefs.save_to_file_automatically);
-    assert_eq!(crate::menus::checked(&app, "file.saveToFileAutomatically", &json!({})), Some(true));
-    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(false));
-    assert!(!app.session.prefs.save_to_file_automatically);
-    assert!(crate::menus::UI_COMMANDS.iter().any(|c| c.0 == "file.saveToFileAutomatically" && c.2.is_empty()), "assignable, no default key");
 }

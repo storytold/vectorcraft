@@ -712,6 +712,19 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   no session goes beside its reader there. The engine's own tests that open or place such a file stay
   in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
   `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
+- The library tests of `vectorcraft-ui-egui` that use only its public items are in
+  `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
+  window of its own, the panel harness, scripted file pickers, key frames and painted text) is in
+  `crates/ui-egui/src/testing.rs` and `crates/ui-egui/src/testing/`, behind the feature `testing`,
+  which only dev-dependencies turn on, so no shipped app has it; `cargo xtask layers` fails when
+  anything else does.
+  Add a new test there when it needs only public items. A test that names a private item or field, or
+  something that exists only in the interface's own test build, stays in `crates/ui-egui`; do not make
+  an item public for a test. Helpers that tests of both crates use are in
+  `crates/ui-egui/src/tests/support`. Inside the interface, code that runs otherwise in a test asks
+  `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
+  has the test crate. After a change to the interface, run both:
+  `cargo nextest run -p vectorcraft-ui-egui -p vectorcraft-ui-egui-tests`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.

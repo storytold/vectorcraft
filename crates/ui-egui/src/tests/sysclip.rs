@@ -18,6 +18,8 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
 use crate::{Services, VectorcraftApp, background};
 
+include!("../tests/support/tests/sysclip.rs");
+
 /// The fake clipboard's contents: what the app wrote, or what "another app" copied.
 #[derive(Default)]
 pub(super) struct Board {
@@ -374,10 +376,6 @@ pub(super) fn copy_during_next_write(board: &Arc<Mutex<Board>>, mime: &'static s
     b.race_with_our_formats = our_formats;
 }
 
-pub(super) fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
-    app.run(id, p).unwrap_or_else(|e| panic!("{id}: {e}"))
-}
-
 pub(super) fn copy_rect(app: &mut VectorcraftApp) {
     let id = run(app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
     run(app, "paint.setFill", json!({"color": "#ff0000"}));
@@ -412,11 +410,6 @@ pub(super) fn written(board: &Arc<Mutex<Board>>) -> Vec<&'static str> {
 pub(super) fn pasted(app: &VectorcraftApp) -> Vec<Node> {
     let st = app.session.active().unwrap();
     st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().clone()).collect()
-}
-
-/// The objects on the first layer (its ruler guides left out).
-pub(super) fn count(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count()
 }
 
 /// An egui `PasteImage` from the host is the signal to read the rich system clipboard: it must
@@ -508,24 +501,9 @@ pub(crate) fn blue_png() -> Vec<u8> {
     png
 }
 
-/// One headless frame of the app delivering `events` (its tick, then its pass: shortcuts too, from
-/// the second frame on), then the commands the frame fired, which the window runs before its next
-/// frame; in the test's one context (in a new one the app starts its fonts over).
-pub(super) fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::FullOutput {
-    thread_local! {
-        static CTX: egui::Context = crate::testing::ui_context();
-    }
-    let ctx = CTX.with(Clone::clone);
-    crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() })
-}
-
 /// The paste egui sends for a clipboard with a picture and no text.
 fn picture_paste() -> egui::Event {
     egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE)))
-}
-
-fn key(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
-    egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
 }
 
 /// [`app`] with the background worker of a host that writes from any thread, as the desktop app's.
@@ -2253,23 +2231,6 @@ fn keyboard_paste_of_a_bitmap_without_a_paste_event() {
     copy_elsewhere(&board, vec![(TEXT, b"words".to_vec())]);
     frame(&mut app, vec![egui::Event::Paste("words".into())]);
     assert_eq!(count(&app), 2);
-}
-
-/// An app on a host that reads its clipboard only inside a paste event (the web).
-fn web_app() -> VectorcraftApp {
-    let clipboard = EventClipboard::new(|| 0, |_| Ok(0));
-    VectorcraftApp::new(Session::new(), Services { clipboard: Some(Box::new(clipboard)), ..Default::default() })
-}
-
-#[test]
-fn on_the_web_plain_text_is_still_not_pasted() {
-    // The web: SVG text through the paste event only (see shortcuts' copy_and_paste_events_use_the_system_clipboard).
-    let mut app = web_app();
-    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![key(egui::Key::V, false, egui::Modifiers::COMMAND)]);
-    frame(&mut app, vec![egui::Event::Paste("hello".into())]);
-    assert_eq!(count(&app), 0);
 }
 
 #[test]
