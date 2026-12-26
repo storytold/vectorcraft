@@ -1,4 +1,4 @@
-//! Tests for `addon.cutting.nest`: packing the selected objects onto a sheet or a roll.
+//! Packing parts onto a sheet or a roll.
 
 use super::{Skyline, pack};
 

@@ -65,6 +65,8 @@ vectorcraft-render = { workspace = true }
 vectorcraft-engine-art = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
 vectorcraft-graph = { workspace = true }
+# The add-ons' geometry, pixels, checks and document edits (cmd/addons.rs has their commands).
+vectorcraft-addons = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
@@ -192,6 +194,8 @@ vectorcraft-zip = { workspace = true, features = ["test-access"] }
 # The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+# The counters and internals that the tests of the add-on commands read.
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks

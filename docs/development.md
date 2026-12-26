@@ -732,6 +732,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   no session goes beside its reader there. The engine's own tests that open or place such a file stay
   in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
   `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
+- The part of the built-in add-ons that needs no session (cutting, packaging, print marks, cleanup,
+  color masks and path tools) is in `crates/addons`, and a test that needs no session goes beside its
+  module there. The `addon.*` commands and their tests stay in `crates/engine/src/cmd/addons` and
+  reach the crate's counters and private items through the `test-access` feature of
+  `vectorcraft-addons`, which only dev-dependencies turn on. After a change to a command, run the
+  engine's tests; after a change to `crates/addons`, run both.
 - The library tests of `vectorcraft-ui-egui` that use only its public items are in
   `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
   window of its own, the panel harness, scripted file pickers, key frames and painted text) is in

@@ -13,29 +13,29 @@ use std::cell::Cell;
 use craft_geom::{BezPath, FillRule, PathEl, Point, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::super::super::super::pathops::node_path;
+use vectorcraft_engine_art::outlines::node_path;
 
 /// How closely curves are followed, in points.
 const TOLERANCE: f64 = 0.02;
 /// The most points the outlines of one selection are measured by, once curves are followed in
 /// straight segments (each subpath's points, its first one included).
-pub(super) const MAX_POINTS: usize = 200_000;
+pub(crate) const MAX_POINTS: usize = 200_000;
 /// The most tests of a segment against another one measuring a clip group's outlines takes.
 const MAX_PAIRS: usize = 40_000_000;
 /// The deepest groups, symbol instances and live objects are opened inside one another: as deep
 /// as any object is drawn.
-pub(super) const MAX_DEPTH: usize = vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+pub(crate) const MAX_DEPTH: usize = vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 /// The most pairs of an outline segment and a weeding line it comes near that one run measures.
 const MAX_NEAR: usize = 10_000_000;
 /// Pieces of weeding line shorter than this, in points, are left out.
 const MIN_PIECE: f64 = 0.01;
 
 /// A straight segment.
-pub(super) type Segment = (Point, Point);
+pub type Segment = (Point, Point);
 
 /// One subpath followed in straight segments.
 #[derive(Clone, Debug)]
-pub(super) struct Poly {
+pub struct Poly {
     points: Vec<Point>,
     closed: bool,
     /// The box around `points`.
@@ -52,7 +52,7 @@ impl Poly {
 
 /// The selected art as the outlines a cutter cuts.
 #[derive(Clone, Debug)]
-pub(super) enum Region {
+pub enum Region {
     /// A path, compound path or type: its subpaths with the rule its closed ones fill by.
     Shape { polys: Vec<Poly>, rule: FillRule },
     /// Everything its members draw.
@@ -62,18 +62,19 @@ pub(super) enum Region {
 }
 
 /// Reads the selected objects into a [`Region`], keeping count of the outline points.
-pub(super) struct Reader<'a> {
+pub struct Reader<'a> {
     doc: &'a Document,
     points: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(doc: &'a Document) -> Self {
+    /// A reader of the objects of `doc`.
+    pub fn new(doc: &'a Document) -> Self {
         Self { doc, points: 0 }
     }
 
     /// The region of `nodes` together, `None` when they hold no outlines.
-    pub(super) fn read(&mut self, nodes: &[&Node]) -> Result<Option<Region>, String> {
+    pub(crate) fn read(&mut self, nodes: &[&Node]) -> Result<Option<Region>, String> {
         let mut parts = vec![];
         for n in nodes {
             parts.extend(self.node(n, 0)?);
@@ -156,7 +157,7 @@ impl<'a> Reader<'a> {
     /// and layers around it (an object selected inside a clip group shows only within its clipping
     /// path, and not at all inside a hidden group or layer; a clipping path is measured as its clip
     /// group), `None` when they show no outlines.
-    pub(super) fn read_ids(&mut self, ids: &[NodeId]) -> Result<Option<Region>, String> {
+    pub fn read_ids(&mut self, ids: &[NodeId]) -> Result<Option<Region>, String> {
         let doc = self.doc;
         let clips = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
         // Every object's place in the tree, found in one walk.
@@ -367,11 +368,11 @@ fn filled(crossings: impl IntoIterator<Item = (f64, i32)>, rule: FillRule) -> Ve
 /// Where the closed outlines of a region's shapes cross a set of weeding lines: for each line, the
 /// crossings as (shape, place along the line, direction), sorted by shape and then by place. Shapes
 /// are numbered in the order [`Region::shapes`] lists them.
-pub(super) type Crossings = Vec<Vec<(usize, f64, i32)>>;
+pub(crate) type Crossings = Vec<Vec<(usize, f64, i32)>>;
 
 /// Where the shapes of each part of a region are numbered among its [`Crossings`].
 #[derive(Debug)]
-pub(super) enum Layout {
+pub(crate) enum Layout {
     Shape,
     /// The number of each part's first shape, from the union's first, and the parts' layouts.
     Union {
@@ -388,7 +389,7 @@ pub(super) enum Layout {
 
 impl Layout {
     /// The layout of `region` and how many shapes it has.
-    pub(super) fn of(region: &Region) -> (Layout, usize) {
+    pub(crate) fn of(region: &Region) -> (Layout, usize) {
         match region {
             Region::Shape { .. } => (Layout::Shape, 1),
             Region::Union(parts) => {
@@ -411,7 +412,7 @@ impl Layout {
 
 /// The [`Crossings`] of `region` with the lines `across` = v0 + (k + 1)·step, k < `count`. Errs
 /// past [`MAX_NEAR`] crossings in all.
-pub(super) fn crossings(region: &Region, vertical: bool, v0: f64, step: f64, count: usize) -> Result<Crossings, String> {
+pub(crate) fn crossings(region: &Region, vertical: bool, v0: f64, step: f64, count: usize) -> Result<Crossings, String> {
     let mut shapes = vec![];
     region.shapes(&mut shapes);
     let at = |k: usize| v0 + step * (k as f64 + 1.0);
@@ -449,7 +450,7 @@ pub(super) fn crossings(region: &Region, vertical: bool, v0: f64, step: f64, cou
 impl Region {
     /// The stretches of the line `across` = `c` (horizontal: y = c, along x; vertical: x = c,
     /// along y) inside the region's area, sorted and joined.
-    pub(super) fn spans(&self, vertical: bool, c: f64) -> Vec<(f64, f64)> {
+    pub(crate) fn spans(&self, vertical: bool, c: f64) -> Vec<(f64, f64)> {
         match self {
             Region::Shape { polys, rule } => {
                 let mut crossings: Vec<(f64, i32)> = vec![];
@@ -482,7 +483,7 @@ impl Region {
     /// [`Region::spans`] on a weeding line, from `line`, the line's [`Crossings`] with the
     /// region's shapes, numbered from `base` (`layout` is the region's [`Layout`]). Only the parts
     /// the line crosses are visited: a part it doesn't cross has no stretch inside its area.
-    pub(super) fn spans_on(&self, layout: &Layout, line: &[(usize, f64, i32)], base: usize) -> Vec<(f64, f64)> {
+    pub(crate) fn spans_on(&self, layout: &Layout, line: &[(usize, f64, i32)], base: usize) -> Vec<(f64, f64)> {
         if line.is_empty() {
             return vec![];
         }
@@ -526,7 +527,7 @@ impl Region {
     /// and in a clip group the members' outlines inside the clipping path and the clipping path's
     /// outline where the members' area or outlines are. Errs past [`MAX_PAIRS`], counted over
     /// every clip group in the region together.
-    pub(super) fn outline(&self) -> Result<Vec<Segment>, String> {
+    pub fn outline(&self) -> Result<Vec<Segment>, String> {
         self.outline_counted(&mut 0)
     }
 
@@ -701,8 +702,10 @@ fn near(a: Point, b: Point, vertical: bool, c: f64, gap: f64) -> Option<(f64, f6
 
 /// How many weeding lines run each way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Counts {
+pub struct Counts {
+    /// How many lines run from left to right.
     pub horizontal: usize,
+    /// How many lines run from top to bottom.
     pub vertical: usize,
 }
 
@@ -712,7 +715,7 @@ pub(super) struct Counts {
 /// line, the horizontal lines first, top to bottom. Errs past [`MAX_NEAR`] pairs of an outline
 /// segment and a line it comes within `gap` of, past [`MAX_NEAR`] crossings of the region's
 /// outlines with the lines one way, or past `max_pieces` pieces.
-pub(super) fn lines(region: &Region, outline: &[Segment], frame: Rect, n: Counts, gap: f64, max_pieces: usize) -> Result<Vec<Segment>, String> {
+pub fn lines(region: &Region, outline: &[Segment], frame: Rect, n: Counts, gap: f64, max_pieces: usize) -> Result<Vec<Segment>, String> {
     let mut out = vec![];
     let (layout, _) = Layout::of(region);
     for (vertical, count) in [(false, n.horizontal), (true, n.vertical)] {
@@ -767,4 +770,48 @@ pub(super) fn lines(region: &Region, outline: &[Segment], frame: Rect, n: Counts
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{PathData, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::Appearance;
+
+    /// An outline that lies on a weeding line stops it even when the line's position rounds just past
+    /// the outline's: the one line across 0.1 to 0.5 lies at 0.1 + 0.2, which is 0.30000000000000004,
+    /// and (0.30000000000000004 - 0.1) / 0.2 is 1.0000000000000002.
+    #[test]
+    fn an_outline_on_a_rounded_line_position_stops_the_line() {
+        let doc = vectorcraft_doc::Document::new(800.0, 600.0);
+        let c = 0.1 + 0.2;
+        let mut p = BezPath::new();
+        p.move_to((20.0, c));
+        p.line_to((80.0, c));
+        let n = Node::path(NodeId(1), PathData::from_bezpath(&p), Appearance::default());
+        let region = Reader::new(&doc).read(&[&n]).unwrap().unwrap();
+        let outline = region.outline().unwrap();
+        let counts = Counts { horizontal: 1, vertical: 0 };
+        let pieces = lines(&region, &outline, Rect::new(0.0, 0.1, 100.0, 0.5), counts, 0.0, 100).unwrap();
+        assert_eq!(pieces, [(Point::new(0.0, c), Point::new(20.0, c)), (Point::new(80.0, c), Point::new(100.0, c))]);
+    }
+
+    #[test]
+    fn art_nested_too_deep_is_refused() {
+        // A rectangle inside `levels` groups, each holding the next. A document keeps none this deep,
+        // but the art symbol instances and live objects draw nests further.
+        let doc = vectorcraft_doc::Document::new(800.0, 600.0);
+        let nested = |levels: usize| {
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 140.0)), Appearance::default());
+            for i in 0..levels {
+                n = Node::group(NodeId(i as u64 + 2), vec![Arc::new(n)]);
+            }
+            n
+        };
+        let read = |n: &Node| Reader::new(&doc).read(&[n]);
+        assert!(read(&nested(MAX_DEPTH)).unwrap().is_some());
+        let e = read(&nested(MAX_DEPTH + 1)).unwrap_err();
+        assert!(e.contains("nested more than"), "{e}");
+    }
 }

@@ -9,12 +9,14 @@ const CHORD_SEARCH_STEPS: usize = 24;
 const TOO_COMPLEX: &str = "the cut contour is too complex to measure its clearance";
 const NONFINITE: &str = "choose a nonempty, finite cut contour";
 
-pub(super) struct Contour {
+/// The outline of a closed contour about a center, in straight pieces.
+pub struct Contour {
     vertices: Vec<Vec2>,
     tolerance: f64,
 }
 
 impl Contour {
+    /// The contour `path` about `center`. An error unless it is one closed subpath of a size that can be measured.
     pub fn new(path: &PathData, center: Point) -> Result<Self, &'static str> {
         let [part] = path.subpaths.as_slice() else { return Err("choose one closed cut contour to measure") };
         if !part.closed {

@@ -2,9 +2,10 @@
 //! orders, removed objects, one undo step, and bad params refused without a change.
 
 use serde_json::{Value, json};
+use vectorcraft_addons::typetools::numbers::text_passes;
 use vectorcraft_doc::{NodeId, NodeKind, TextObject, TextRun};
 
-use super::{COMMAND as C, Options, apply, edits, number_spans, placeholder_spans, sequence, text_passes};
+use super::{COMMAND as C, Options, apply, edits, number_spans, placeholder_spans, sequence};
 use crate::Session;
 
 fn session() -> Session {

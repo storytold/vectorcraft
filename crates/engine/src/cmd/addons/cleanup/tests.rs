@@ -3,29 +3,15 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::Session;
 
 include!("../../../tests/support/cmd/addons/cleanup/tests.rs");
 
-#[test]
-fn replacing_roots_takes_each_found_object_at_its_first_place() {
-    use super::checks::replace_roots;
-    let n = |id: u64| Node::new(NodeId(id), NodeKind::Group { children: vec![], clip: false });
-    let ids = |v: &[u64]| v.iter().map(|i| NodeId(*i)).collect::<Vec<_>>();
-    let roots = ids(&[1, 2, 1, 3]);
-    assert_eq!(replace_roots(&roots, &[(NodeId(1), vec![n(10), n(11)])]), ids(&[10, 11, 2, 1, 3]));
-    assert_eq!(replace_roots(&roots, &[(NodeId(1), vec![]), (NodeId(1), vec![])]), ids(&[2, 3]), "listed twice: both places");
-    assert_eq!(replace_roots(&roots, &[(NodeId(3), vec![]), (NodeId(2), vec![n(20)])]), ids(&[1, 20, 1]));
-    // A found object inside a root leaves the roots as they are.
-    assert_eq!(replace_roots(&roots, &[(NodeId(7), vec![n(70)])]), roots);
-    assert_eq!(replace_roots(&[], &[(NodeId(7), vec![])]), ids(&[]));
-}
-
 /// How many scope roots fixing `n` selected stray points above `n` selected clean objects looks at.
 fn roots_seen_removing(n: usize) -> usize {
-    use super::checks::ROOTS_SEEN;
+    use vectorcraft_addons::cleanup::checks::ROOTS_SEEN;
     let mut s = session();
     let mut ids: Vec<NodeId> = (0..n).map(|i| rect(&mut s, (i % 20) as f64 * 15.0, (i / 20) as f64 * 15.0, 10.0, 10.0)).collect();
     ids.extend((0..n).map(|i| path(&mut s, json!([{"x": i % 300, "y": i / 300}]), false)));
