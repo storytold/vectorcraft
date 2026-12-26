@@ -4200,23 +4200,30 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
-  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
+  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). A CMYK PSD or PSB file
+  read with its layers can hold both kinds: when an opaque layer keeps its inks, the choice is about the file's CMYK
+  profile, and a CMYK profile that it assigns also converts the inks of the layers with transparency. `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
   changes when its image changed. When Color Settings change while
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
   off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
   profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
   goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
-  again when the working CMYK space or the black point compensation those inks went through changed, or
-  opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
-  bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
-  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. It does not
-  cover a CMYK image with transparency in an SVG or Word file (one that the SVG file links to included), or one that a
-  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
-  links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
-  Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
-  links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
-  that takes them in. The policies also apply
+  again when the working CMYK space or the black point compensation those inks went through changed, and also when
+  `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
+  can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
+  layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
+  warning. A CDR, FreeHand or Affinity drawing with bitmaps whose inks were converted to RGB when it was read is decoded
+  again the same way, and the linked files of a document are read again when the settings their inks went through
+  changed. That is VectorCraft's own rule. It does not cover a CMYK image with transparency in an SVG or Word file (one
+  that the SVG file links to included), or one that a placed document links to: such an image keeps the colors it was
+  first read in. The inks of a file that a document links to go through that document's own settings also when
+  `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
+  in front. The inks of a file that a placed document links to, or that the defaults `file.newProfiles.applyDefaults`
+  takes use, go through the settings of the document that takes them in. In each of these cases, inks of a linked file
+  that are converted to RGB go through the CMYK profile the file embeds when that profile is usable, and through that
+  document's CMYK space otherwise, with the black point compensation of Color Settings both times (the profile of a
+  JPEG 2000 file is used without it). The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and

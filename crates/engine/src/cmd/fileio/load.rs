@@ -64,6 +64,8 @@ pub struct Loaded {
     /// as it was decoded, which happens to an image whose inks can't be kept, such as one with
     /// transparency. A drawing's are noted only when it opens as a document of its own.
     pub(crate) inks: Option<InkSource>,
+    /// A PSD or PSB file read as its merged image because its layers couldn't be read.
+    pub(crate) layers_unread: bool,
     /// The placeholders SVG import made for linked images it didn't read, whose warnings
     /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
     pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
@@ -1023,6 +1025,9 @@ std::thread_local! {
     /// How many times this thread decoded the image or the layers of a file, or a drawing it opens
     /// ([`noting_inks`]).
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What to run once this thread has decoded a file again, before its answer is applied again
+    /// ([`ReadFile::decode_again`]).
+    pub(crate) static AFTER_DECODE_AGAIN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `decode`, which reads the image or the layers of a file, or a drawing, with `through` as the
@@ -1095,6 +1100,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
     let mut svg_physical_size = false;
     let mut svg_placeholders = vec![];
     let mut inks = None;
+    let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -1394,7 +1400,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             (doc, warnings, false)
         }
         "psd" | "psb" if opts.layers => {
-            let (doc, warnings) = noting_inks(&mut inks, &raster_inks, || layered_doc(&title, bytes, opts))?;
+            let (doc, warnings, unread) = noting_inks(&mut inks, &raster_inks, || layered_doc(&title, bytes, opts))?;
+            layers_unread = unread;
             (doc, warnings, false)
         }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
@@ -1500,6 +1507,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
         icc_left_out,
         image_profile,
         inks,
+        layers_unread,
         svg_placeholders,
     })
 }
@@ -1704,6 +1712,21 @@ impl InkFile {
         let inks = loaded.inks.clone()?;
         Some(Self { name: name.to_owned(), bytes: kept_bytes(bytes), rest, inks })
     }
+}
+
+/// What a [`ReadFile`] with its answer applied held before it was decoded again, to put back when the
+/// answer can't be applied any more ([`ReadFile::decode_again`]).
+struct Applied {
+    loaded: Loaded,
+    links: Resolved,
+    policy_changed: bool,
+    left: Option<Left>,
+    type_left: bool,
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+    taken: Option<Box<TakenImages>>,
+    tagged: Option<Box<TaggedDocument>>,
+    decoded: Option<Box<DecodedImages>>,
+    linked: Option<Box<LinkedInks>>,
 }
 
 /// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
@@ -1985,6 +2008,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         icc_left_out: false,
         image_profile: None,
         inks: None,
+        layers_unread: false,
         svg_placeholders: vec![],
     })
 }
@@ -2276,9 +2300,7 @@ impl ReadFile {
         self.decode_again()?;
         self.apply_answer()?;
         // An answer that assigns the document a CMYK profile changes what its inks go through.
-        if self.decode_again()? {
-            self.apply_answer()?;
-        }
+        self.decode_again()?;
         self.read_links_again();
         self.finish_left()?;
         self.take_images_again()?;
@@ -2301,40 +2323,73 @@ impl ReadFile {
     }
 
     /// Decode a raster image file or a drawing again when the color settings its inks went through
-    /// changed, and leave the rest to do as after the first time → whether it did. The answer to its
-    /// profile question stays the answer to the question it was given to. A cancel, an error, leaves
-    /// the file as it was. When the file can't be decoded again, such as for lack of memory, or the
-    /// profile its answer assigned is no longer loaded, it keeps the colors it was decoded in, with a
-    /// note ([`OLD_INK_COLORS`]).
-    fn decode_again(&mut self) -> Result<bool> {
-        let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
+    /// changed, and leave the rest to do as after the first time. Policies and an answer that were
+    /// applied to it ([`Self::apply_answer`]) are applied again, the answer to the question it was given
+    /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
+    /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
+    /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
+    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers.
+    fn decode_again(&mut self) -> Result<()> {
+        let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
-        let loaded = bytes.map(|bytes| load_through(&source.name, bytes, &opts, Some(&through)));
-        vectorcraft_doc::cancel::check()?;
-        let Some(Ok(loaded)) = loaded else {
-            self.source = None;
-            self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
-            if let Some(decoded) = &mut self.decoded {
-                decoded.warnings.push(OLD_INK_COLORS.to_owned());
-            }
-            if let Some(linked) = &mut self.linked {
-                linked.warnings.push(OLD_INK_COLORS.to_owned());
-            }
-            return Ok(false);
-        };
-        self.rest = Some(source.rest);
-        match &loaded.inks {
-            Some(inks) => source.inks = inks.clone(),
-            None => self.source = None,
+        let loaded = bytes
+            .and_then(|bytes| load_through(&source.name, bytes, &opts, Some(&through)).ok())
+            .filter(|again| self.loaded.layers_unread || !again.layers_unread);
+        let rest = source.rest;
+        #[cfg(test)]
+        if let Some(run) = AFTER_DECODE_AGAIN.take() {
+            run();
         }
-        self.loaded = loaded;
-        self.links = Resolved::default();
-        self.policy_changed = false;
-        self.type_left = false;
-        self.document_fonts = None;
-        (self.left, self.taken, self.tagged, self.decoded, self.linked) = (None, None, None, None, None);
-        Ok(true)
+        vectorcraft_doc::cancel::check()?;
+        let Some(loaded) = loaded else {
+            self.keep_ink_colors();
+            return Ok(());
+        };
+        let inks = loaded.inks.clone();
+        let applied = self.rest.replace(rest).is_none();
+        let before = Applied {
+            loaded: std::mem::replace(&mut self.loaded, loaded),
+            links: std::mem::take(&mut self.links),
+            policy_changed: std::mem::take(&mut self.policy_changed),
+            left: self.left.take(),
+            type_left: std::mem::take(&mut self.type_left),
+            document_fonts: self.document_fonts.take(),
+            taken: self.taken.take(),
+            tagged: self.tagged.take(),
+            decoded: self.decoded.take(),
+            linked: self.linked.take(),
+        };
+        if applied && self.apply_answer().is_err() {
+            self.put_back(before);
+            vectorcraft_doc::cancel::check()?;
+            self.keep_ink_colors();
+            return Ok(());
+        }
+        self.source = self.source.take().zip(inks).map(|(source, inks)| InkFile { inks, ..source });
+        Ok(())
+    }
+
+    /// Put the file back as it was `before` it was decoded again, with its answer applied.
+    fn put_back(&mut self, before: Applied) {
+        let Applied { loaded, links, policy_changed, left, type_left, document_fonts, taken, tagged, decoded, linked } = before;
+        self.rest = None;
+        (self.loaded, self.links, self.policy_changed) = (loaded, links, policy_changed);
+        (self.left, self.type_left, self.document_fonts) = (left, type_left, document_fonts);
+        (self.taken, self.tagged, self.decoded, self.linked) = (taken, tagged, decoded, linked);
+    }
+
+    /// Leave a raster image file or a drawing in the colors it was decoded in, with a note, and don't
+    /// decode it again.
+    fn keep_ink_colors(&mut self) {
+        self.source = None;
+        self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
+        if let Some(decoded) = &mut self.decoded {
+            decoded.warnings.push(OLD_INK_COLORS.to_owned());
+        }
+        if let Some(linked) = &mut self.linked {
+            linked.warnings.push(OLD_INK_COLORS.to_owned());
+        }
     }
 
     /// Put a document back as it was before its linked files were read, for [`Self::finish_left`] to
@@ -2582,6 +2637,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         icc_left_out: false,
         image_profile: None,
         inks: None,
+        layers_unread: false,
         svg_placeholders: vec![],
     })
 }
@@ -3373,22 +3429,22 @@ fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String
 }
 
 /// The layers of the PSD or PSB file `bytes` as layers (`layers` on in `opts`), or its merged image
-/// when it has none or they can't be read, and the warnings. A `layerComp` the file doesn't list is an
-/// error.
-fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>)> {
+/// when it has none or they can't be read, the warnings, and whether the layers couldn't be read
+/// ([`Loaded::layers_unread`]). A `layerComp` the file doesn't list is an error.
+fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>, bool)> {
     let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
     let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
     // A canceled read isn't layers that can't be read.
     vectorcraft_doc::cancel::check()?;
     match layers {
-        Ok(Some(read)) => Ok(read),
+        Ok(Some((doc, warnings))) => Ok((doc, warnings, false)),
         Ok(None) => {
             let (doc, note) = noted_raster_doc(name, bytes)?;
-            Ok((doc, note.into_iter().collect()))
+            Ok((doc, note.into_iter().collect(), false))
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
         Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")])),
+        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
     }
 }
 

@@ -288,7 +288,7 @@ fn finish_open(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, choice: 
             }
             Some(q) => {
                 // The new question can read the same as the one that was answered.
-                app.status(tl!("Color Settings changed while the profile question was open. Choose again."));
+                app.status("Color Settings changed while the profile question was open. Choose again.");
                 ask(app, pending, &q)
             }
             None => open_pending(app, pending, scope),
