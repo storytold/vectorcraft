@@ -634,9 +634,14 @@ private editing data. VectorCraft:
   tick marks and text, the set values of an axis that isn't shown stay with the graph, and a graph that shows the right
   axis' values on both sides has separate scales with its series on the right, so that a series added to it is measured
   on the left; a scatter or pie graph keeps one scale, with no series on the right. A graph stays plain when its series differ in another setting of the style. A paint style given to the
-  series, their marks or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick
-  marks leaves the graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
-  that stroke's miter limit must not cut off a corner that the graph draws pointed. A paint style given to a series that
+  series, their marks or their legend swatches leaves the paint the art draws, except that by VectorCraft's own rule a series
+  the art shows in the graph's default paint takes the solid colors, weight, caps, joins, miter limit, dashes and overprint
+  given to all of the series or to its marks (printed pp. 153–158). A series drawn as connected lines has one stroke for
+  its lines and marks, so a stroke given to its marks alone is not kept unless its lines are filled. With filled lines, the marks' fill
+  and overprint must match the bands' to replace the drawn fill, with an exception for bands in the series stroke color and
+  marks in the default color. An unfilled line series whose marks the art does not show takes their fill from the records.
+  A stroke given to an axis' line or tick marks leaves the graph the solid stroke its axis lines have, which must have no dashes, and
+  whose miter limit must not cut off a corner that the graph draws pointed. A paint style given to a series that
   is drawn with copies of a design keeps the graph plain, even when its paint is solid. A paint style or a character
   style given to the value labels, the category labels or the legend, or to one of them, leaves the graph the character
   style its labels of that kind are drawn in, which new data is then drawn with. By VectorCraft's own rule such labels
@@ -653,6 +658,8 @@ private editing data. VectorCraft:
   as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. The records
+  give the solid fill and stroke of each series painted otherwise than the graph draws it by default, as a paint style of
+  the series and, for one drawn as lines, another of its marks. They
   do not hold the overprint of labels and axis lines: the saved art shows it, and the opened graph draws them without it
   the next time it is drawn again. Nor do they hold the empty stroke that a type change set aside for a series: when the
   opened graph changes to another type, its columns take the stroke its series keeps from the line the art showed, and a
@@ -660,7 +667,10 @@ private editing data. VectorCraft:
   designs a graph uses are written as pattern definitions when their art is groups, guides and single paths with a
   solid fill and a plain solid stroke. The object names and groups inside a design are not kept.
   A fill or stroke kept for a series that is drawn with a design is left out, with a warning, when no other mark of
-  the series shows it. A design with other art, such as type, gradients, compound paths or transparency, or with a
+  the series shows it. The graph records also leave out a series' paint customization, with a warning, when it uses
+  a gradient, a pattern, a swatch name longer than 255 bytes, a dash pattern too complex to store, or dashes fitted
+  to corners. A stroke without a width that no part of the series is drawn with is left out with the same warning. So
+  are its caps, joins, miter limit and dashes when only its color is used, for the bands of filled lines. A design with other art, such as type, gradients, compound paths or transparency, or with a
   name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
   canvas or beside a pattern of the same name. The reader reads 4,096 pattern definitions (VectorCraft's own limit), so
   a graph whose designs and the document's patterns, used or not, come to more is written as art too. (A legacy `.ai`

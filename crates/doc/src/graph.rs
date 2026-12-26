@@ -84,6 +84,16 @@ impl GraphKind {
         let horizontal = |k| matches!(k, Bar | StackedBar);
         self == graph || (vertical(self) && vertical(graph)) || (horizontal(self) && horizontal(graph))
     }
+
+    /// The weight in points of the white line around the filled marks of a series of this type that keeps no stroke of
+    /// its own: between stacked segments, area bands and pie wedges. 0 for the types whose marks have none.
+    pub fn default_mark_stroke_width(self) -> f64 {
+        match self {
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => 0.25,
+            GraphKind::Pie => 0.5,
+            GraphKind::Column | GraphKind::Bar | GraphKind::Line | GraphKind::Scatter | GraphKind::Radar => 0.0,
+        }
+    }
 }
 
 /// A graph design (Object › Graph › Design…): named art that graphs draw in place of their default marks.

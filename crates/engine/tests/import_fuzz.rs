@@ -9996,13 +9996,15 @@ fn the_fuzzed_graph_with_a_design_is_live() {
     assert_eq!(doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bar"]);
 }
 
-/// [`live_graph_text`] with a second series, a line on the right axis, and painted axis lines.
+/// [`live_graph_text`] with a second series, a line on the right axis, painted axis lines, and a paint for the first
+/// series.
 fn customized_graph_text() -> String {
     live_graph_text("2", "3")
         .replace(
             "(East) Gc (Q1) Gc 5 Gc GC\n",
             "(East) Gc (West) Gc (Q1) Gc 5 3 Gc GC\n%_2 Gt\n%_1 Gl\n%_7 0 0 14 0 1 0 0 6 45 Gy\n%_2 1 Gx\n%_GX\n\
-             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n%_GT\n",
+             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n\
+             %_0 Gl\n%_0 1 1 0 k\n%_[4 2] 1 d\n%_1 1 1 1 0 Gf\n%_2 0 Gx\n%_GX\n%_GT\n",
         )
         .replace("%_2 1 0 0 Go\n", "%_2 1 0 0 Go\nu\n0 0 0 1 K\n50 10 m\n70 50 L\nS\nU\n%_2 2 0 4 Go\n")
 }
@@ -10053,6 +10055,10 @@ fn the_fuzzed_graph_with_customizations_is_live() {
     let g = &graphs[0];
     assert_eq!([g.series_kind(0).id(), g.series_kind(1).id()], ["column", "line"]);
     assert_eq!((g.right_series.as_slice(), g.label_styles.axis_rows.is_some()), (&[1][..], true));
+    let slot = &g.series_paints[0];
+    assert_eq!(slot.fill, Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+    let dashes = slot.stroke_style.as_ref().and_then(|s| s.dash.as_ref()).map(|d| d.pattern.clone());
+    assert_eq!((slot.stroke_width, dashes), (Some(1.0), Some(vec![4.0, 2.0])));
 }
 
 /// [`live_graph_text`] with every series on the right axis, `useBothAxis` 1, set values on both value axes, and

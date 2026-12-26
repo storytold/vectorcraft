@@ -38,6 +38,40 @@ fn sets_stroke_style(w: &str) -> bool {
     matches!(w, "J" | "j" | "w" | "M" | "d" | "XR")
 }
 
+/// The cap `J` sets with its operands `vals`.
+pub(super) fn line_cap(vals: &[V]) -> LineCap {
+    match vals.iter().rev().find_map(V::num).map(|v| v as i64) {
+        Some(1) => LineCap::Round,
+        Some(2) => LineCap::Square,
+        _ => LineCap::Butt,
+    }
+}
+
+/// The join `j` sets with its operands `vals`.
+pub(super) fn line_join(vals: &[V]) -> LineJoin {
+    match vals.iter().rev().find_map(V::num).map(|v| v as i64) {
+        Some(1) => LineJoin::Round,
+        Some(2) => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    }
+}
+
+/// The miter limit `M` sets with its operands `vals`; `None` for one under 1.
+pub(super) fn miter_limit(vals: &[V]) -> Option<f64> {
+    vals.iter().rev().find_map(V::num).filter(|v| v.is_finite() && *v >= 1.0).map(|v| v.min(500.0))
+}
+
+/// The dashes of `[dashes] phase d`, 64 lengths at most; `None` for a solid line.
+pub(super) fn dashes(vals: &[V]) -> Option<Dash> {
+    let pattern: Vec<f64> = vals.iter().rev().find_map(|v| if let V::Arr(a) = v { Some(Reader::nums(a)) } else { None })?;
+    let offset = vals.iter().rev().find_map(V::num).unwrap_or(0.0);
+    (!pattern.is_empty() && pattern.len() <= 64 && pattern.iter().all(|v| v.is_finite() && *v >= 0.0)).then(|| Dash {
+        pattern,
+        offset: if offset.is_finite() { offset } else { 0.0 },
+        align_corners: false,
+    })
+}
+
 /// Count `slots` that `[` or `]` looked at in [`ARRAY_SLOTS`]; nothing outside tests.
 fn array_slots_looked_at(slots: usize) {
     #[cfg(test)]
@@ -384,26 +418,10 @@ impl<'a> Reader<'a> {
                     self.gs.width = *v;
                 }
             }
-            "J" => {
-                self.gs.cap = match Self::nums(&vals).last().map(|v| *v as i64) {
-                    Some(1) => LineCap::Round,
-                    Some(2) => LineCap::Square,
-                    _ => LineCap::Butt,
-                }
-            }
-            "j" => {
-                self.gs.join = match Self::nums(&vals).last().map(|v| *v as i64) {
-                    Some(1) => LineJoin::Round,
-                    Some(2) => LineJoin::Bevel,
-                    _ => LineJoin::Miter,
-                }
-            }
-            "M" => {
-                if let Some(v) = Self::nums(&vals).last().filter(|v| v.is_finite() && **v >= 1.0) {
-                    self.gs.miter = v.min(500.0);
-                }
-            }
-            "d" => self.dash(&vals),
+            "J" => self.gs.cap = line_cap(&vals),
+            "j" => self.gs.join = line_join(&vals),
+            "M" => self.gs.miter = miter_limit(&vals).unwrap_or(self.gs.miter),
+            "d" => self.gs.dash = dashes(&vals),
             "D" => {
                 // The published Adobe Illustrator File Format Specification (version 3.0), §6.8,
                 // permits `u` groups of compound members.
@@ -672,17 +690,6 @@ impl<'a> Reader<'a> {
                 head.missing_stroke = false;
             }
         }
-    }
-
-    /// `[dashes] phase d`.
-    fn dash(&mut self, vals: &[V]) {
-        let pattern: Vec<f64> = vals.iter().rev().find_map(|v| if let V::Arr(a) = v { Some(Self::nums(a)) } else { None }).unwrap_or_default();
-        let offset = Self::nums(vals).last().copied().unwrap_or(0.0);
-        self.gs.dash = (!pattern.is_empty() && pattern.len() <= 64 && pattern.iter().all(|v| v.is_finite() && *v >= 0.0)).then(|| Dash {
-            pattern,
-            offset: if offset.is_finite() { offset } else { 0.0 },
-            align_corners: false,
-        });
     }
 
     /// Operator `w` ends what follows an object (its name, transparency and style) unless it is part

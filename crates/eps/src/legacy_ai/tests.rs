@@ -4034,6 +4034,36 @@ fn graphs_are_written_with_their_records_and_open_live() {
     }
 }
 
+/// The paint a graph keeps for a series is in its records too: with the art drawn as the graph draws it by default,
+/// the file opens with that paint, for each kind of series, and the graph is written with it again.
+#[test]
+fn a_series_paint_opens_from_a_graphs_records_alone() {
+    use crate::ai_graph::sample;
+    let mut checked = vec![];
+    for (what, doc) in sample::painted_kinds() {
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{what}: {:?}", out.warnings);
+        let read = crate::import(&out.bytes).unwrap();
+        let graphs = sample::graphs(&read.document);
+        assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
+        let mut want = sample::by_hand();
+        if what == "filled lines" {
+            // The outline of a band is the graph's own, so an empty stroke is none.
+            want[1].stroke = None;
+        }
+        assert_eq!(graphs[0].0.series_paints, want, "{what}");
+        let customs = |bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            text.split_once("%_2 Gt\n").and_then(|(_, rest)| rest.split_once("%_GT\n")).map(|(customs, _)| customs.to_string())
+        };
+        let first = customs(&out.bytes);
+        assert!(first.is_some(), "{what}: customizations");
+        assert_eq!(customs(&write(&read.document).bytes), first, "{what}: written again");
+        checked.push(what);
+    }
+    assert_eq!(checked, ["column", "stacked column", "area", "pie", "line", "filled lines", "scatter"]);
+}
+
 /// A design two graphs use is defined once in the setup, before the art, and a design no graph uses
 /// isn't written. The definition names the design, gives its frame with y up, and holds each object as
 /// its colors and its path.

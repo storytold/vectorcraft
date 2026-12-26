@@ -105,8 +105,7 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const SERIES_PAINT: &str =
-    "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
+pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -1708,6 +1707,11 @@ impl<'a> Writer<'a> {
             let body = std::mem::take(&mut self.body);
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
+        });
+        records.paint_series(|p, stroke| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, stroke);
+            std::mem::replace(&mut self.body, body)
         });
         let Some((definitions, objects)) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);

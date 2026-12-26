@@ -3,8 +3,9 @@
 //! Specification, version 7.0, §17 and appendix A): `%_Gs`, the functional records on `%_` lines
 //! (`Gb`, `Gy`, `Gd`, three `Ga` … `GA` axes, `Gz`, `Gc` cells and `GC`, then `Gt` … `GT` with a
 //! customization for each graph design, for each series of another type or on another axis than the
-//! graph's style gives, for the paint of the axis lines, and for the character style of the graph's
-//! labels), the drawn art in one group
+//! graph's style gives, for the paint of the axis lines, for the character style of the graph's
+//! labels, and for each series painted otherwise than the graph draws it by default ([`series`])), the
+//! drawn art in one group
 //! with each series' group followed by `%_2 column 0 axis Go`, then `%_GS`. The setup holds each
 //! design's art as a pattern definition.
 //!
@@ -30,6 +31,7 @@
 
 mod designs;
 mod labels;
+mod series;
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -47,6 +49,7 @@ use vectorcraft_doc::{
 
 pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
+pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
 use crate::ps;
 
@@ -100,14 +103,15 @@ pub(crate) struct Records {
     /// The graph designs the records name, each once: the setup holds their definitions
     /// ([`definition`]).
     pub(crate) designs: Vec<String>,
-    /// The graph keeps a fill or stroke for a series that is drawn with a design and doesn't show it: the
-    /// records don't hold it.
+    /// The graph records leave out a fill or stroke the graph keeps for a series.
     pub(crate) paint_left_out: bool,
     /// The paint and weight of the axis lines and tick marks of a graph that keeps one for them, and
     /// whether its bottom axis is a value axis: [`Self::paint_axes`] adds its customizations.
     axis_line: Option<(Paint, f64, bool)>,
     /// The character styles the graph keeps for its labels: [`Self::style_labels`] adds their customizations.
     labels: Option<labels::Kept>,
+    /// The paint the graph keeps for its series: [`Self::paint_series`] adds their customizations.
+    series: Vec<series::SeriesLook>,
     /// The copies the file's graphs had taken before this one took its own ([`Designs::give_back`]).
     copies_before: Copies,
 }
@@ -119,26 +123,35 @@ impl Records {
     /// (`Gf`, `1 Gp`).
     pub(crate) fn paint_axes(&mut self, color: impl FnOnce(&Paint) -> String) {
         let Some((paint, width, scatter)) = self.axis_line.take() else { return };
+        self.open_customizations();
+        let set = color(&paint);
+        for line in set.lines() {
+            let _ = writeln!(self.head, "%_{line}");
+        }
+        let _ = writeln!(self.head, "%_{} w\n%_0 1 0 {} 0 Gf\n%_1 Gp", real(width), ink_style(&set));
+        for (axis, main) in [(1, if scatter { 17 } else { 10 }), (2, 17), (4, 17)] {
+            let _ = writeln!(self.head, "%_{axis} Gi\n%_{main} 0 Gx\n%_GX\n%_23 0 Gx\n%_GX");
+        }
+        self.head.push_str(END_CUSTOM);
+    }
+
+    /// Leave the list of customizations open for more, or start it. [`END_CUSTOM`] ends it.
+    fn open_customizations(&mut self) {
         if self.head.ends_with(END_CUSTOM) {
             self.head.truncate(self.head.len() - END_CUSTOM.len());
         } else {
             self.head.push_str("%_2 Gt\n");
         }
-        let set = color(&paint);
-        for line in set.lines() {
-            let _ = writeln!(self.head, "%_{line}");
-        }
-        // `strokeStyle`: 0 black or white, 1 process, 3 custom color.
-        let style = match set.split_whitespace().next_back() {
-            Some("G") => 0,
-            Some("K" | "XA") => 1,
-            _ => 3,
-        };
-        let _ = writeln!(self.head, "%_{} w\n%_0 1 0 {style} 0 Gf\n%_1 Gp", real(width));
-        for (axis, main) in [(1, if scatter { 17 } else { 10 }), (2, 17), (4, 17)] {
-            let _ = writeln!(self.head, "%_{axis} Gi\n%_{main} 0 Gx\n%_GX\n%_23 0 Gx\n%_GX");
-        }
-        self.head.push_str(END_CUSTOM);
+    }
+}
+
+/// `Gf`'s `fillStyle` or `strokeStyle` of the paint that the operators `ops` set: 0 black or white, 1 process, 3 custom
+/// color.
+fn ink_style(ops: &str) -> u8 {
+    match ops.split_whitespace().next_back() {
+        Some("g" | "G") => 0,
+        Some("k" | "K" | "Xa" | "XA") => 1,
+        _ => 3,
     }
 }
 
@@ -214,6 +227,8 @@ pub(crate) fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Design
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
+    let (painted, customization_paint_left_out) = series::looks(g, series, designs.document().color_mode);
+    let paint_left_out = paint_left_out || customization_paint_left_out;
     let copies_before = designs.copies();
     let (designed, designs) = designs::customizations(g, width, designs)?;
 
@@ -314,7 +329,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Design
     if !styled.is_empty() || !designed.is_empty() {
         let _ = write!(head, "%_2 Gt\n{styled}{designed}{END_CUSTOM}");
     }
-    Some(Records { head, tags, designs, paint_left_out, axis_line, labels, copies_before })
+    Some(Records { head, tags, designs, paint_left_out, axis_line, labels, series: painted, copies_before })
 }
 
 /// Whether each of the `series` series of graph `g` is measured against the right axis, and `useBothAxis`:
@@ -1169,13 +1184,16 @@ fn series_groups(
 /// `cmyk`: the lines are as the editing data of a CMYK document holds them, which has the RGB default
 /// colors in CMYK, taken as [`cmyk_default`] takes them within this much of a channel.
 pub(crate) fn default_strokes(series: usize, lines: &[Option<Line>], marks: &[Option<Line>], cmyk: Option<f32>) -> bool {
-    let colors = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| as_written(default_series_color(series, mode)));
-    let default = |paint: &Paint| {
-        matches!(paint, Paint::Solid { color: c, swatch: None, .. } if colors.contains(&as_written(*c)))
-            || cmyk.is_some_and(|within| cmyk_default(series, paint, within))
-    };
-    lines.iter().all(|line| line.as_ref().is_some_and(|(paint, width, _)| default(paint) && (width - SERIES_LINE_WIDTH).abs() < 5e-5))
-        && marks.iter().all(Option::is_none)
+    let default = |(paint, width, _): &Line| default_series_fill(series, paint, cmyk) && (width - SERIES_LINE_WIDTH).abs() < 5e-5;
+    lines.iter().all(|line| line.as_ref().is_some_and(default)) && marks.iter().all(Option::is_none)
+}
+
+/// Whether `paint` is the default color of series `series` in either color mode, as written, or with `cmyk`, within
+/// this much of a channel, its CMYK equivalent ([`cmyk_default`]).
+pub(crate) fn default_fill(series: usize, paint: &Paint, cmyk: Option<f32>) -> bool {
+    let Paint::Solid { color, swatch: None, .. } = paint else { return false };
+    [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| as_written(default_series_color(series, mode)) == as_written(*color))
+        || cmyk.is_some_and(|within| cmyk_default(series, paint, within))
 }
 
 /// Whether `paint` is the CMYK equivalent of the default color of series `series` in an RGB document,
@@ -1527,8 +1545,8 @@ pub(crate) mod sample {
     use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{
-        ColorMode, ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, Node, PiePosition, PieSort,
-        TickLength, ValueAxisSide,
+        ColorMode, ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, LineCap, LineJoin, Node, PiePosition,
+        PieSort, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
     };
 
     use super::labels::sample as labels;
@@ -1709,6 +1727,82 @@ pub(crate) mod sample {
         let layer = doc.layers[0].id;
         doc.insert(Some(layer), usize::MAX, n).unwrap();
         doc
+    }
+
+    /// The graph `g` keeping the paints `paints` for its series, whose marks are drawn as the graph draws them by
+    /// default, so that only its records tell those paints.
+    pub(crate) fn painted_in_records(mut g: GraphSpec, paints: Vec<SeriesPaint>) -> Document {
+        let mut doc = Document::new(400.0, 300.0);
+        g.series_paints = paints;
+        let filled_lines = g.filled_lines;
+        let kinds: Vec<GraphKind> = (0..g.series_count()).map(|s| g.series_kind(s)).collect();
+        let mut n = graph(&mut doc, g);
+        for c in n.children_mut().into_iter().flatten() {
+            let Some(s) = c.extras().series_index.and_then(|s| usize::try_from(s).ok()) else { continue };
+            let (color, width) = (Paint::solid(default_series_color(s)), kinds[s].default_mark_stroke_width());
+            let mark = if width > 0.0 {
+                Appearance::basic(color.clone(), Paint::solid(Color::WHITE), width)
+            } else {
+                Appearance::basic(color.clone(), Paint::None, 0.0)
+            };
+            let line = match (draws_lines(kinds[s]), filled_lines) {
+                (false, _) => None,
+                (true, false) => Some(Appearance::basic(Paint::None, color, 1.0)),
+                (true, true) => Some(Appearance::basic(color, Paint::solid(Color::BLACK), super::FILLED_LINE_OUTLINE_WIDTH)),
+            };
+            let marker = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(150.0, 150.0, 155.0, 155.0)), mark.clone());
+            let Some(marks) = Arc::make_mut(c).children_mut() else { continue };
+            for (i, m) in marks.iter_mut().enumerate() {
+                Arc::make_mut(m).appearance = line.clone().filter(|_| i == 0).unwrap_or_else(|| mark.clone()).into();
+            }
+            if line.is_some() {
+                marks.push(Arc::new(marker));
+            }
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc
+    }
+
+    /// A paint for the first series, red with a dashed blue stroke 3 points wide, and one for the second, green
+    /// without a stroke.
+    pub(crate) fn by_hand() -> Vec<SeriesPaint> {
+        let dash = Some(vectorcraft_doc::Dash { pattern: vec![6.0, 3.0], offset: 1.0, align_corners: false });
+        vec![
+            SeriesPaint {
+                fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))),
+                stroke: Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))),
+                stroke_width: Some(3.0),
+                stroke_style: Some(SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Bevel, miter_limit: 4.0, dash }),
+                fill_overprint: true,
+                stroke_overprint: true,
+                ..SeriesPaint::default()
+            },
+            SeriesPaint { fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), stroke: Some(Paint::None), ..SeriesPaint::default() },
+        ]
+    }
+
+    /// Graphs of each kind of series, each series painted as [`by_hand`] says and drawn by default
+    /// ([`painted_in_records`]).
+    pub(crate) fn painted_kinds() -> Vec<(&'static str, Document)> {
+        let mut filled = spec(GraphKind::Line);
+        filled.filled_lines = true;
+        let mut pairs = spec(GraphKind::Scatter);
+        pairs.series = vec!["East".into(), String::new(), "West".into(), String::new()];
+        pairs.set_cells(vec![vec![Some(5.0), Some(3.0), Some(1.0), Some(2.0)], vec![Some(7.0), Some(8.0), Some(4.0), Some(9.0)]]);
+        pairs.categories.truncate(2);
+        [
+            ("column", spec(GraphKind::Column)),
+            ("stacked column", spec(GraphKind::StackedColumn)),
+            ("area", spec(GraphKind::Area)),
+            ("pie", spec(GraphKind::Pie)),
+            ("line", spec(GraphKind::Line)),
+            ("filled lines", filled),
+            ("scatter", pairs),
+        ]
+        .into_iter()
+        .map(|(what, g)| (what, painted_in_records(g, by_hand())))
+        .collect()
     }
 
     /// The name of the design the graphs [`designed`] makes use.
@@ -2856,7 +2950,7 @@ mod tests {
     fn default_lines_in_a_cmyk_documents_file() {
         let default = |color: Color, cmyk: Option<f32>| default_strokes(1, &[Some((Paint::solid(color), 1.0, None))], &[None], cmyk);
         let [rgb, ink] = [ColorMode::Rgb, ColorMode::Cmyk].map(|mode| default_series_color(1, mode));
-        for color in [rgb, ink] {
+        for color in [rgb, ink, Color::gray(0.45)] {
             assert!([None, Some(0.0), Some(NEAR_DEFAULT)].into_iter().all(|cmyk| default(color, cmyk)), "{color:?}");
         }
         let written = in_mode(rgb, ColorMode::Cmyk);
