@@ -334,8 +334,27 @@ pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener>
     }
 }
 
-/// Opens the dialogs for Envelope, Variables, Pathfinder, snapping options, type, graph and View commands without
-/// params. Reports why a set of construction guide angles cannot be chosen. Returns whether it handled the command.
+/// Reports why a set of construction guide angles cannot be chosen, and asks for the set when none is given. Returns
+/// whether it handled the command.
+fn open_guide_angles(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    // A shortcut also runs a dimmed row: a set of angles says why it can't be chosen and stays as it is.
+    if let Some(why) = super::smart_guides::off_reason(&app.session.prefs, id) {
+        app.status(why);
+        return true;
+    }
+    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
+    // same way.
+    if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
+        let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
+        let _ = app.run("ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
+        return true;
+    }
+    false
+}
+
+/// Opens the dialogs for Envelope, Variables, Pathfinder, snapping options, type, graph and View commands, Playback
+/// Options and AI Integrations without params, and handles the guide angles ([`open_guide_angles`]). Returns whether it
+/// handled the command.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
     if crate::dialogs::envelope::opens(id) && p.as_object().is_none_or(|o| o.is_empty()) {
@@ -478,19 +497,20 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
         return true;
     }
-    // A shortcut also runs a dimmed row: a set of angles says why it can't be chosen and stays as it is.
-    if let Some(why) = super::smart_guides::off_reason(&app.session.prefs, id) {
-        app.status(why);
+    // Playback Options with no options opens its dialog, as the Actions panel's menu does. The command run directly
+    // reports the options in use.
+    if id == crate::panels::actions::PLAYBACK_OPTIONS && p.as_object().is_none_or(|o| o.is_empty()) {
+        crate::dialogs::action_playback::open(app);
         return true;
     }
-    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
-    // same way.
-    if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
-        let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
+    // AI Integrations with no settings opens Preferences on that page. A window without the page runs the command,
+    // which says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "prefs.agents" && app.agents.is_some() && p.as_object().is_none_or(|o| o.is_empty()) {
+        crate::prefs_dialog::open(app, Some(crate::agents::PAGE_TITLE));
         return true;
     }
-    false
+    open_guide_angles(app, id, p)
 }
 
 /// The dialogs the Repeat commands open when called without params, Repeater Style included; whether `id` was one of

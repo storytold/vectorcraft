@@ -248,12 +248,18 @@ private editing data. VectorCraft:
   object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
-  link, opacity mask, color and transparency: its drawn look is the image without them. A Gaussian Blur together with a
-  shadow or a glow, or listed before a Feather, is left out with the image's other effects, and so is a Gaussian Blur in
-  linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an ink with
-  transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of one
-  whose pixels don't fit twice within the 512 MB limit; where other images don't fit within that limit, or other art, a
-  symbol, a pattern or a brush doesn't fit within the object limit, all images are written without these effects. Other objects with
+  link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
+  Transform effects, copies included, alone or with those, or, without an opacity mask, with one Warp and those: its
+  drawn look is the moved images or the bent pieces without them, and both saving and opening keep the effects only where
+  the image draws with them as that look, for at most 256 envelopes and images with a Warp or Transforms. A random Transform
+  and a Warp with a Transform are applied to the drawn art. A Gaussian Blur together with a
+  shadow or a glow, or listed before a Feather, a Warp or a Transform, is left out with the image's other effects, and so
+  is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an
+  ink with transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of
+  one whose pixels don't fit within the 512 MB limit in its drawn look and once more; where other images, or their
+  copies for these effects, don't fit within that limit, or other art, a symbol, a pattern or a brush doesn't fit within the
+  object limit, the images with Transforms, or with a Warp and these effects, are all written as their drawn look, and only
+  where that doesn't make enough room are the other images written without these effects too. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
@@ -421,7 +427,7 @@ private editing data. VectorCraft:
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
   256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
   layers, the placement of pattern swatches that
-  move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
+  flatten their pattern to a line or a point or whose numbers are too large or too small, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
@@ -485,7 +491,8 @@ private editing data. VectorCraft:
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
   scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
   app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
-  §15.4.12), without its mojikumi, kinsoku and burasagari settings; an installed font must have kana and the type's
+  §15.4.12), without its mojikumi, kinsoku and Regular burasagari settings (each paragraph's Force burasagari and
+  Kurikaeshi Moji Shori are written as `Tg`, §15.3.4); an installed font must have kana and the type's
   Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
   or full-width characters in that family (Greek or Cyrillic alone becomes outlines). Characters outside
   Windows-1252 and that encoding, vertical type, ruby, warichu (except on a path), inline graphics and gradient or pattern fills make that
@@ -888,7 +895,7 @@ streams in the page-piece dictionary. [#3558](https://github.com/storytold/vecto
 | 2026-11-06 | minor | EPS and `.ai` editing data: `Q` restores the painting state but not the transparency (`Xy`), which the writer only sets when the next object's differs from the last one written. A Screen glow followed by a clipping group set back to Normal no longer leaves the type after the group in Screen: two users' Illustrator 26.5 and 30 EPS posters (used locally, not committed) now show their gold heading and crescent, and both open from their layers (2.5% and 2.7% from the page before, under the limit after). Scores and estimates unchanged. |
 | 2026-11-06 | minor | EPS and `.ai` editing data: a blend whose spine was never edited, written with its keys and no spine part, comes in as a live blend along the straight lines between its keys' centres (in its record's order) instead of as its drawn steps. Checked on six users' Illustrator EPS files (used locally, not committed): every blend in four of them now comes in live, their renders unchanged; two still have blends the reader can't match to their drawn steps. Scores and estimates unchanged. |
 | 2026-11-06 | minor | EPS and `.ai` editing data: the art styles are found before the art is read, so objects in symbols defined ahead of `%AI9_BeginArtStyles` (as Illustrator 24 writes it) come in as themselves with their style instead of their drawn look. Checked on two users' EPS files (used locally, not committed): one's Symbols panel gains live Feather and Round Corners, its drawn-look count drops from 5 to 2, and both render unchanged; own-fixture test in `import::ai::tests`; scores and hours unchanged |
-| 2026-11-06 | minor | Legacy `.ai` (version 7) export: the clipping path around a flattened transparent image followed 2 pt cells, a staircase that was visibly jagged at the image's resolution. It now follows the image's own pixels (in blocks only past 4 million pixels), grown by one pixel so the whole anti-aliased edge is inside, and runs through the middle of each pixel edge with Douglas–Peucker simplification, so slopes and curves are sloped lines instead of steps (#5264). Version 7 images have no alpha channel (§8.1 of the published format specification), so the image itself is still opaque. Test `legacy_ai::a_flattened_images_clip_follows_its_edge_smoothly` (crate `vectorcraft-engine`); scores unchanged |
+| 2026-11-06 | minor | Legacy `.ai` (version 7) export: the clipping path around a flattened transparent image followed 2 pt cells, a staircase that was visibly jagged at the image's resolution. It now follows the image's own pixels (in blocks only past 4 million pixels), grown by one pixel so the whole anti-aliased edge is inside, and runs through the middle of each pixel edge with Douglas–Peucker simplification, so slopes and curves are sloped lines instead of steps (#5264). Version 7 images have no alpha channel (§8.1 of the published format specification), so the image itself is still opaque. Test `legacy_ai::a_flattened_images_clip_follows_its_edge_smoothly` (crate `vectorcraft-engine-tests-files`); scores unchanged |
 | 2026-11-06 | minor | Paste: cells copied from Excel, Google Sheets, LibreOffice Calc or Numbers (tab-separated text, quoted cells too) paste as a group of point type, one object per cell in columns and rows, over 0.5 pt gridlines; other text pastes as before; scores and estimates unchanged (#5296) |
 | 2026-11-06 | minor | EPS import: a gradient the page paints as a row of abutting one-colour strips imports as one object filled with a linear gradient through the strips' colours (fewer stops where the colours change evenly), its clip path filled with it when it was the clip's only art. Drawn one by one, the strips left seams where the art below showed through each shared edge (PDF 32000-1 §10.6.4, conflation), a pale tint across strips a pixel or two wide; an Illustrator EPS whose page drew its gradients that way differed from its layers and opened as its page. At least 6 strips side by side, each a small colour step from the last; abutting blocks of distinct colours stay apart. Tests `import::tests::abutting_strips_of_a_gradient_become_one_gradient`, `turned_strips_become_a_gradient_across_them`, `abutting_blocks_of_distinct_colours_stay_apart`; scores unchanged |
 | 2026-11-06 | minor | SVG import: filter and mask regions clip (SVG 1.1 §15.5, §14.4). An object whose imported blur, shadow or glow reaches past its filter's region comes in inside a clip group cut to the region (#5876), and a mask's art is cut to the mask's region, in user space or the object's bounding box (#5875). Objects that fit their regions, and our own exports, are unchanged; primitive subregions are still ignored. Tests `import_live::a_blur_is_cut_at_its_filter_region`, `import_live::a_mask_counts_only_inside_its_region` (crate `vectorcraft-svg`); scores unchanged |
