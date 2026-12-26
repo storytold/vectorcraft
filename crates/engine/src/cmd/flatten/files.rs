@@ -8,7 +8,7 @@ use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::apply::{paints_stroke, stroked};
+use super::apply::{LiveArt, paints_stroke, stroked};
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
@@ -71,6 +71,27 @@ pub(super) struct Files {
     stay: HashSet<NodeId>,
     /// How many more objects the files' art may make.
     left: u64,
+    /// What was done to art of the opened files that nested too deep, each once.
+    nested: Vec<String>,
+}
+
+/// What applying a plan tells of the files that an outline option looks into.
+#[derive(Default)]
+pub(super) struct FileNotes {
+    /// How many placed documents, those in symbol instances included, still hold art that an outline
+    /// option leaves as it is ([`Holds::unread`]).
+    pub(super) unread: usize,
+    /// The objects with symbol instances that stay once the files are opened.
+    pub(super) live: Vec<LiveArt>,
+    /// What was done to art of the opened files that nested too deep, each once.
+    pub(super) nested: Vec<String>,
+}
+
+impl FileNotes {
+    /// The warnings for these.
+    pub(super) fn warnings(self) -> Vec<String> {
+        self.nested.into_iter().chain(unread_warning(self.unread)).collect()
+    }
 }
 
 impl Files {
@@ -83,7 +104,13 @@ impl Files {
             opened: HashMap::new(),
             stay: HashSet::new(),
             left: MAX_EXPAND_NODES as u64,
+            nested: vec![],
         }
+    }
+
+    /// What was done to art of the opened files that nested too deep, each once.
+    pub(super) fn into_nested(self) -> Vec<String> {
+        self.nested
     }
 
     /// Whether `id` is art of a file that took the place of its placed document.
@@ -306,7 +333,7 @@ impl Files {
         // The box that the art gets counts too.
         let made = read.art.count_with_masks() as u64 + if boxed { box_nodes(&p, &read) } else { 0 };
         let left = self.left.checked_sub(made).ok_or_else(too_many)?;
-        if expand_read(d, id, &read, boxed, C)? {
+        if expand_read(d, id, &read, boxed, &mut self.nested, C)? {
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
@@ -390,7 +417,7 @@ fn too_many() -> EngineError {
 }
 
 /// The warning for `count` placed documents with art that stays as it is ([`Holds::unread`]).
-pub(super) fn unread_warning(count: usize) -> Option<String> {
+fn unread_warning(count: usize) -> Option<String> {
     match count {
         0 => None,
         1 => Some(
@@ -428,7 +455,7 @@ mod tests {
     use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Symbol, TextObject, TextRun};
 
     use super::super::FlattenOptions;
-    use super::super::apply::{LeftArt, apply, plan};
+    use super::super::apply::{apply, plan};
     use super::*;
     use crate::tests_links::{Folder, session, write};
 
@@ -534,10 +561,10 @@ mod tests {
         let plan = plan(&d, &[id], &o, true, None).unwrap();
         assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
         d.images.clear();
-        let mut left = LeftArt::default();
-        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut left).unwrap();
+        let mut notes = FileNotes::default();
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut notes).unwrap();
         assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-        assert_eq!((left.unread, left.live.len()), (1, 0));
+        assert_eq!((notes.unread, notes.live.len()), (1, 0));
     }
 
     /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the

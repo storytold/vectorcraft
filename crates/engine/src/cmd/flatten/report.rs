@@ -6,10 +6,10 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::analysis::painted;
 use super::apply::{
-    LeftArt, Plan, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, opaque,
+    Plan, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, opaque,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers, stroked,
 };
-use super::files::Files;
+use super::files::{FileNotes, Files};
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, effects,
@@ -460,7 +460,7 @@ fn report_with_plan(
             if o.in_layers {
                 group_flattened_layers(&mut d, &mut plan, o)?;
             }
-            apply_with_repeat_placement(&mut d, &mut Selection::default(), plan, o, expansion, &mut LeftArt::default())?;
+            apply_with_repeat_placement(&mut d, &mut Selection::default(), plan, o, expansion, &mut FileNotes::default())?;
         }
         Ok(r)
     });
