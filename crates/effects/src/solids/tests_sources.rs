@@ -772,9 +772,14 @@ fn a_gradient_on_type_fits_the_layout() {
         Node::new(NodeId(33), NodeKind::Text(Box::new(t)))
     });
     let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
-    // Another gradient fits the frame as an effect leaves it.
-    let grown = mesh_fit(&with(with(linear, "path.offsetPath", json!({"offset": 10.0})), EXTRUDE, json!({})));
+    // Another gradient fits the frame as an effect leaves it, not the letters, whose sharp corners
+    // reach past it, and a later move takes the gradient along from there.
+    let offset = with(linear, "path.offsetPath", json!({"offset": 10.0}));
+    let grown = mesh_fit(&with(offset.clone(), EXTRUDE, json!({})));
     assert!(grown.is_some_and(|fit| close(fit, frame.inflate(10.0, 10.0), 1e-3)), "{grown:?}");
+    let moved = mesh_gradient(&with(with(offset, "distort.transform", json!({"moveH": 50.0})), EXTRUDE, json!({}))).unwrap();
+    let want = fitted(frame.inflate(10.0, 10.0) + craft_geom::Vec2::new(50.0, 0.0)).unwrap();
+    assert!(moved.start.distance(want.start) < 1e-3 && moved.end.distance(want.end) < 1e-3, "{moved:?}, not {want:?}");
     let cases = [
         ("fill", n, layout),
         ("stroke", stroked, layout.inflate(0.25, 0.25)),
@@ -793,6 +798,92 @@ fn a_gradient_on_type_fits_the_layout() {
     let [r, g, b, a] = made[0].color;
     assert!((r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01 && a == 1.0, "{:?}", made[0].color);
     assert!(made[0].paint.is_none() && made[0].averaged);
+}
+
+/// The gradient of a painted type path lies on each solid where flat art with the same effects places
+/// it, although a raised letter reaches past the path: one fitted to the path fits it as the effects
+/// leave it, and Free Distort and Warp move one with a place along with the box of the whole type.
+#[test]
+fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, baseline_shift: 30.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "x", style);
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 40.0)) };
+    let type_with = |fill: Paint| {
+        let type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(vectorcraft_doc::TextObject { type_path_paint, ..text.clone() })))
+    };
+    let mut at_a_place = red_to_blue();
+    if let Paint::Gradient(g) = &mut at_a_place {
+        g.pin(Rect::new(30.0, 65.0, 90.0, 95.0));
+    }
+    let offset = ("path.offsetPath", json!({"offset": 10.0}));
+    let turn = ("distort.transform", json!({"rotate": 30.0, "moveH": 50.0}));
+    let copies = ("distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let shift = ("distort.transform", json!({"moveH": 50.0}));
+    let corners = ("distort.freeDistort", json!({"corners": [[0.1, 0.0], [0.9, 0.1], [1.5, 1.0], [0.0, 0.8]]}));
+    let arc = ("warp.arc", json!({"bend": 40}));
+    let after_offset = [
+        vec![turn.clone()],
+        vec![corners.clone()],
+        vec![turn.clone(), arc.clone()],
+        vec![shift, arc.clone()],
+        vec![copies.clone(), corners.clone()],
+        vec![copies, arc.clone()],
+    ]
+    .map(|list| (red_to_blue(), [vec![offset.clone()], list].concat()));
+    let with_a_place = [vec![turn.clone()], vec![corners], vec![turn, arc]].map(|list| (at_a_place.clone(), list));
+    let sorted = |mut places: Vec<GradientGeom>| {
+        places.sort_by(|a, b| a.start.x.total_cmp(&b.start.x));
+        places
+    };
+    for (fill, effects) in after_offset.into_iter().chain(with_a_place) {
+        let n = effects.iter().fold(type_with(fill), |n, (id, params)| with(n, id, params.clone()));
+        let mut flat = vec![];
+        crate::reshape::reshape(None, &n, None).unwrap().walk(&mut |c| {
+            if let (Some(path), Some(Paint::Gradient(g))) = (c.path_data(), c.appearance.items.first().map(AppearanceItem::paint)) {
+                let mut g = g.clone();
+                g.pin(path.bounds().unwrap());
+                flat.extend(g.geom);
+            }
+        });
+        let n = with(n, EXTRUDE, json!({}));
+        // Each face on the canvas shows its part of the gradient, not one of its own.
+        let mut faces = 0;
+        solid_art_in(None, &n).unwrap().walk(&mut |c| {
+            for item in &c.appearance.items {
+                if let Paint::Gradient(g) = item.paint() {
+                    faces += 1;
+                    assert!(g.geom.is_some(), "{effects:?}: a face without a place for its gradient");
+                }
+            }
+        });
+        assert!(faces > 0, "{effects:?}");
+        let made = three_d_meshes(&n).unwrap();
+        let placed = made.iter().filter_map(|m| if let Paint::Gradient(g) = &m.paint.as_ref()?.paint { g.geom } else { None });
+        let (placed, flat) = (sorted(placed.collect()), sorted(flat));
+        assert!(!flat.is_empty() && placed.len() == flat.len(), "{effects:?}: {placed:?}, not {flat:?}");
+        // A Warp effect fits its curves anew to the outlines it is given.
+        for (p, f) in placed.iter().zip(&flat) {
+            assert!(p.start.distance(f.start) < 0.01 && p.end.distance(f.end) < 0.01, "{effects:?}: {placed:?}, not {flat:?}");
+        }
+    }
+}
+
+/// The gradient of a type path that an effect leaves nothing of keeps its last box, and moves from there.
+#[test]
+fn the_gradient_of_a_type_path_that_an_effect_removed_moves_with_the_letters() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 44.0));
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape =
+        Profile { fit: Some(frame), frame: Some(shapes::rectangle(frame)), ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill) };
+    let effects = [("path.offsetPath", json!({"offset": -5.0})), ("distort.transform", json!({"moveH": 50.0}))];
+    let effects = effects.map(|(id, params)| crate::new_effect(id, &params).unwrap());
+    let mut made = vec![shape];
+    let room = Room { most: 0, drawn: carried::Drawn::Every };
+    carried::reshape(&effects, &mut made, &GeomContext::default(), room);
+    assert_eq!((made.len(), made[0].path.bounds()), (1, Some(Rect::new(55.0, 5.0, 145.0, 95.0))));
+    let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+    assert!(same_place(g.geom, fitted(frame + craft_geom::Vec2::new(50.0, 0.0))), "{:?}", g.geom);
 }
 
 /// The original shapes of a Shaper group make no solid, hidden or not, when the group holds art that

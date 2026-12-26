@@ -241,6 +241,7 @@ impl Renderer {
             host_outline_images: None,
             in_warp_piece: false,
             inline_depth: 0,
+            open_symbols: Vec::new(),
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
             isolation_settled: false,
@@ -666,6 +667,7 @@ impl Renderer {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.open_symbols.clear();
         self.ink_retry = false;
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).

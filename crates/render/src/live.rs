@@ -577,10 +577,12 @@ impl Renderer {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
             None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
-        });
+        };
+        let ((v, fallback), solids) = crate::effects::counting_three_d_members(|| with_lobe_fallback(expand));
+        self.stats.three_d_built += solids;
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
             self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
