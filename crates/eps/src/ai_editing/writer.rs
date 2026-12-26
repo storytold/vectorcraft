@@ -1243,7 +1243,7 @@ impl<'a> Writer<'a> {
             // its knockout settings. The added art is outside the layer's clipping.
             let layer = Node {
                 name: l.name.clone().or_else(|| n.name.clone()),
-                visible: n.visible && l.visible,
+                visible: n.visible,
                 opacity: n.opacity,
                 blend: n.blend,
                 isolate: n.isolate,
@@ -3315,11 +3315,12 @@ impl<'a> Writer<'a> {
 /// Can `l`, the first member of the top-level group `n`, be written as a layer with the transparency
 /// and the opacity mask of `n` that holds the group's other members, `added`, too? It is the layer in
 /// the group its Crop Marks make ([`vectorcraft_effects::crop_marks_art`]): the group has no clipping
-/// or knockout settings, and the layer no other transparency and no opacity mask.
+/// or knockout settings, and the layer is shown and has no other transparency and no opacity mask.
 fn takes_group_look(n: &Node, l: &Node, added: &[Arc<Node>]) -> bool {
     let group = Xy::of(n);
     let own = Xy { knockout: Knockout::Neutral, shape: false, ..Xy::of(l) };
     l.is_layer()
+        && l.visible
         && !added.iter().any(|c| c.is_layer())
         && !n.clips()
         && (group.knockout, group.shape) == (Knockout::Neutral, false)

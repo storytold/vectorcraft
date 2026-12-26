@@ -4084,8 +4084,8 @@ fn a_group_of_layers_at_the_top_level_keeps_them_all() {
 }
 
 /// A group at the top level of a layer and a path that one layer can't stand for is written whole, in a
-/// layer of its own: one that clips, one with a knockout setting, and one whose layer has an opacity or an
-/// opacity mask of its own.
+/// layer of its own: one that clips, one with a knockout setting, and one whose layer is hidden or has an
+/// opacity or an opacity mask of its own.
 #[test]
 fn a_group_of_a_layer_and_a_path_keeps_the_settings_of_both() {
     fn half() -> Node {
@@ -4094,7 +4094,8 @@ fn a_group_of_a_layer_and_a_path_keeps_the_settings_of_both() {
     }
     // The group and the layer in it.
     type Setting = (&'static str, fn(&mut Node, &mut Node));
-    let settings: [Setting; 5] = [
+    let settings: [Setting; 6] = [
+        ("a hidden layer beside a shown path", |_, l| l.visible = false),
         ("a clipping group", |g, _| g.kind = NodeKind::Group { children: vec![], clip: true }),
         ("a knockout group", |g, _| g.knockout = Knockout::On),
         ("a group whose opacity defines the knockout shape", |g, _| g.knockout_shape = true),
