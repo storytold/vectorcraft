@@ -1084,7 +1084,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
         let beside: Vec<(String, String)> = kept.chain(before).collect();
         let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
-        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, ..base_ctx }
+        let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
+        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, ..base_ctx }
     };
     let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.0.as_str())).collect();
     let base_hits = base_hits(paths, &read_verbatim, &base_ctx);

@@ -860,6 +860,17 @@ mod tests {
     }
 
     #[test]
+    fn words_that_become_a_message_with_the_move_make_a_new_hit() {
+        let code = "crates/a/src/load.rs";
+        let to = "crates/a/src/load/tests.rs";
+        let test = "#[test]\nfn cuts() {\n    assert!(notes()[0].contains(\"the rest was left out\"));\n}\n";
+        let message = |text: &str| format!("pub(crate) const CUT: &str = \"{text}\";\n");
+        let (same, other) = (message("the rest was left out at the limit"), message("some of the rows were dropped"));
+        assert_eq!(since(&[(code, &same), (A, test)], &[(code, &same), (to, test)]), [], "a message before the move");
+        assert_eq!(since(&[(code, &other), (A, test)], &[(code, &same), (to, test)]), [(to.to_owned(), 3, "copied-message")]);
+    }
+
+    #[test]
     fn other_line_breaks_are_the_same_code() {
         let test = |call: &str| format!("#[test]\nfn waits() {{\n    let n = {call};\n    assert_eq!(n, 1);\n}}\n");
         let (long, short) = (test("run(\n        first,\n        thread::sleep(D),\n    )"), test("run(first, thread::sleep(D))"));
