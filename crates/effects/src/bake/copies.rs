@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_geom::PathData;
-use vectorcraft_color::{GradientKind, Paint};
+use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::{
     gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room_of,
     without_copies,
