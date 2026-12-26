@@ -1294,6 +1294,24 @@ mod tests {
     #[test]
     fn spatial_grid_handles_many_contours() {
         let doc = Document::new(1000.0, 1000.0);
+        let base_ap = Appearance::basic(Paint::solid(Color::rgb8(90, 150, 210)), Paint::None, 0.0);
+        let effect = Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "chiseled", "size": 10.0}), visible: true };
+        let count_subpaths = |art: &Node| -> usize {
+            art.children()
+                .unwrap()
+                .iter()
+                .map(|c| match &c.kind {
+                    NodeKind::Path { path, .. } => path.subpaths.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let mut single_node = Node::path(NodeId(69), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), base_ap.clone());
+        single_node.appearance.effects.push(effect.clone());
+        let single_art = vector_bevel_art(&doc, &single_node).expect("1-contour bevel");
+        let single_subpaths = count_subpaths(&single_art);
+        assert!(single_subpaths > 0);
+
         let mut subpaths = Vec::new();
         for gx in 0..10 {
             for gy in 0..10 {
@@ -1302,9 +1320,10 @@ mod tests {
                 subpaths.extend(shapes::rectangle(Rect::new(x, y, x + 60.0, y + 60.0)).subpaths);
             }
         }
-        let mut n = Node::path(NodeId(70), PathData::new(subpaths), Appearance::basic(Paint::solid(Color::rgb8(90, 150, 210)), Paint::None, 0.0));
-        n.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "chiseled", "size": 10.0}), visible: true });
+        let mut n = Node::path(NodeId(70), PathData::new(subpaths), base_ap);
+        n.appearance.effects.push(effect);
         let art = vector_bevel_art(&doc, &n).expect("100-contour bevel");
-        assert!(!art.children().unwrap().is_empty());
+        assert_eq!(art.children().unwrap().len(), single_art.children().unwrap().len());
+        assert_eq!(count_subpaths(&art), single_subpaths * 100);
     }
 }
