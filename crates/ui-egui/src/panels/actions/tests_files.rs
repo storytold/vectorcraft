@@ -103,17 +103,15 @@ fn the_built_in_reflect_follows_the_page() {
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     let angle = |app: &VectorcraftApp| app.session.active().unwrap().doc.bbox_angle(&[id]);
-    let bounds = |app: &VectorcraftApp| {
-        let rect = app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
-        [rect.x0, rect.y0, rect.x1, rect.y1]
-    };
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     let before = bounds(&app);
     let reflect = default_sets().actions.iter().position(|a| a.name == "Reflect Horizontal").unwrap();
     app.ui.actions = default_list();
     play(&mut app, 0, reflect).unwrap();
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
     let after = bounds(&app);
-    assert!(before.into_iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} became {after:?}");
+    assert!((before.x0 - after.x0).abs() < 1e-6 && (before.x1 - after.x1).abs() < 1e-6, "{before:?} became {after:?}");
+    assert!((before.y0 - after.y0).abs() < 1e-6 && (before.y1 - after.y1).abs() < 1e-6, "{before:?} became {after:?}");
     let step = |params: Value| action("Reflect", &[("object.reflect", params)]);
     app.ui.actions = ActionList::new();
     push_set(&mut app, "Old", vec![step(json!({"axis": "vertical", "basis": "box"})), step(json!({"axis": "vertical"}))]);
