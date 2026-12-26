@@ -7,8 +7,8 @@ use vectorcraft_color::{BlendMode as Blend, Paint};
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
-    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject, TypeAntiAlias,
-    fx, kurbo, live,
+    Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, NodeKind, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject,
+    TypeAntiAlias, fx, kurbo, live,
 };
 
 /// Hasher for pointer-keyed caches: a multiply-xorshift (SipHash showed up in frame profiles).
@@ -120,9 +120,57 @@ pub(crate) struct GeomEntry {
     pub(crate) stamp: u64,
 }
 
-/// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
-/// a trimmed stroke fell back to keeping its lobes.
-pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
+/// A clipping path (kept alive so its address can't be reused), the region it clips to, whether a
+/// trimmed stroke fell back to keeping its lobes, whether it holds type, and the sizes its type
+/// was laid out with.
+pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool, bool, InlineSizes);
+
+/// The art is held weakly so its address cannot be reused. The entry also holds the clip region,
+/// whether a trimmed stroke fell back to keeping its lobes, and the sizes its type was laid out with.
+pub(crate) type SnappedClipEntry = (std::sync::Weak<Node>, Option<Arc<(BezPath, FillRule)>>, bool, InlineSizes);
+
+/// The names of the symbols that the inline graphics in some art show, each once, with the bounds
+/// of their art in the document. Type is laid out around those bounds.
+#[derive(Clone, Default)]
+pub(crate) struct InlineSizes(Box<[(String, Option<Rect>)]>);
+
+impl InlineSizes {
+    /// Those of the type in `art` of `doc`.
+    pub(crate) fn of(doc: &Document, art: &Node) -> Self {
+        let mut names: Vec<&str> = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+            }
+        });
+        if names.is_empty() {
+            return Self::default();
+        }
+        names.sort_unstable();
+        names.dedup();
+        let inline_bounds = doc.inline_bounds();
+        Self(names.into_iter().map(|name| (name.to_owned(), inline_bounds.bounds(name))).collect())
+    }
+
+    /// Whether the art holds no inline graphic.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the symbols have the same bounds in `doc`.
+    pub(crate) fn hold_in(&self, doc: &Document) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let inline_bounds = doc.inline_bounds();
+        self.0.iter().all(|(name, bounds)| inline_bounds.bounds(name) == *bounds)
+    }
+
+    /// The bytes held on the heap.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&*self.0) + self.0.iter().map(|(name, _)| name.capacity()).sum::<usize>()
+    }
+}
 
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
@@ -432,6 +480,12 @@ pub(crate) fn source_symbols_read() -> usize {
     SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
 }
 
+/// Text space → device pixels where a drawing through a view, with the edge smoothing `anti_alias`,
+/// snaps type `t` to the pixel grid ([`AntiAlias::Type`]).
+pub(crate) fn text_snap((view, anti_alias): (Affine, AntiAlias), t: &TextObject) -> Option<Affine> {
+    (anti_alias == AntiAlias::Type).then(|| view * t.xf)
+}
+
 impl Frame<'_> {
     /// The size of this frame's own pixels in document units, which raster effects measure in.
     pub(crate) fn own_px(&self) -> f64 {
@@ -580,9 +634,20 @@ impl Frame<'_> {
         self.patch.is_some_and(std::cell::Cell::get)
     }
 
-    /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
+    /// [`text_snap`] of `t` in this frame.
     pub(crate) fn text_snap(&self, t: &TextObject) -> Option<Affine> {
-        (self.opts.anti_alias == AntiAlias::Type).then(|| self.view * t.xf)
+        text_snap((self.view, self.opts.anti_alias), t)
+    }
+
+    /// Where the view puts the document's origin between whole pixels, when the frame snaps type to
+    /// the pixel grid and what it draws holds type (`text`). Two frames at one zoom and rotation move
+    /// each glyph by the same part of a pixel when this is the same. The steps of 2^-30 pixels are
+    /// wider than the rounding errors that a pan by whole pixels adds.
+    pub(crate) fn type_phase(&self, text: bool) -> Option<[i64; 2]> {
+        const STEPS: i64 = 1 << 30;
+        let part = |v: f64| ((v - v.floor()) * STEPS as f64).round() as i64 % STEPS;
+        let at = self.view.translation();
+        (text && self.opts.anti_alias == AntiAlias::Type).then(|| [part(at.x), part(at.y)])
     }
 
     /// Stroke `st` as this frame draws it: a copy without its dashes when the frame draws dashed

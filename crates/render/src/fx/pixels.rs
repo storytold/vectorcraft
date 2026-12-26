@@ -5,8 +5,8 @@ use super::entries::{
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_owner, image_size, linear_key, margin_view,
-    note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_owner, image_size, linear_key,
+    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
     restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap, view_margin,
 };
 #[cfg(test)]
@@ -319,6 +319,7 @@ impl Renderer {
         rfx: &[RasterFx],
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
+        content.set_seen_letters_grid(None);
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         if self.draw_split_raster(ctx, f, content) {
             return;
@@ -474,6 +475,7 @@ impl Renderer {
                 tile_side.filter(|_| crop_margin.is_some()),
             ))
         });
+        let phase = inputs.as_ref().and_then(|inputs| f.type_phase(inputs.reads.text));
         let interacting = f.opts.interacting;
         let exact_pans = self.exact_pixel_pans(f);
         let in_place = |e: &PixelEntry, exact_pans: bool| match e.view {
@@ -487,6 +489,7 @@ impl Renderer {
         let exact = |e: &PixelEntry| {
             e.linear == linear
                 && in_place(e, exact_pans)
+                && (e.pan.is_some() || e.phase == phase)
                 && e.band_request == band_request
                 && e.charge.repeats_in(&work)
                 && e.valid.is_none_or(|v| f.opts.dragging && holds(v, shown(full, screen, f.view * e.anchor, e.k)))
@@ -507,10 +510,11 @@ impl Renderer {
         }
         if let Some(e) = key.and_then(|key| self.pixel_fx.get_mut(&key)).filter(|e| exact(e)) {
             let fractional = !in_place(e, true);
-            e.stamp = stamp;
+            (e.stamp, e.phase) = (stamp, phase);
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge.clone());
+            content.set_seen_letters_grid(e.drawn);
             e.failed.count_again();
             if e.lobe_fallback {
                 note_lobe_fallback();
@@ -621,7 +625,7 @@ impl Renderer {
         if let Some((kept, place)) = split_place {
             *kept.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Raster(
                 image.clone(),
-                place,
+                (place, content.seen_letters_grid()),
                 failed.clone(),
                 image_left_out,
                 nesting,
@@ -659,6 +663,8 @@ impl Renderer {
                 valid,
                 pan: low.then(|| (f.view.translation(), f.output.translation(), linear_key(f.output))),
                 exact_pans: f.exact_pans,
+                phase,
+                drawn: content.seen_letters_grid(),
                 shown: None,
                 made,
                 inputs,
@@ -695,6 +701,7 @@ impl Renderer {
         else {
             return false;
         };
+        let (place, drawn) = place;
         if let Some(kept) = content.kept {
             self.charge_kept_image(kept, KeptMode::of(f.opts));
         }
@@ -709,6 +716,7 @@ impl Renderer {
         if image_left_out {
             self.image_left_out = self.image_left_out.map(|_| true);
         }
+        content.set_seen_letters_grid(drawn);
         draw_placed(ctx, image, f.view * place);
         true
     }
@@ -851,6 +859,8 @@ impl Renderer {
             }
             nesting.note();
             self.stats.contour_fallbacks += contour_fallbacks;
+            let (image, drawn) = image;
+            content.set_seen_letters_grid(drawn);
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
@@ -866,7 +876,7 @@ impl Renderer {
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(KeptMode::of(f.opts)).borrow_mut() = Some(KeptImage::Grid(
-                image.clone(),
+                (image.clone(), content.seen_letters_grid()),
                 crate::paint::DecodeFailures::since(failures),
                 left_out,
                 nesting,
@@ -1015,6 +1025,7 @@ impl Renderer {
                 }
                 && e.node.id() == content.node.id
                 && e.inputs == *inputs
+                && e.phase == f.type_phase(inputs.reads.text)
                 && e.made.fits(chain, content.reach.size(), Some(channels), outline.as_ref())
         };
         let Some((old, rel, k, w, h)) =
@@ -1049,6 +1060,7 @@ impl Renderer {
         }
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
+            e.drawn = e.drawn.map(|(view, anti_alias)| (view * Affine::translate(e.anchor - anchor), anti_alias));
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
             (e.contour_fallbacks, e.charge, e.failed) = (contour_fallbacks, charge, failed);
             self.pixel_fx.insert(key, e);
@@ -1353,13 +1365,7 @@ impl Renderer {
         #[cfg(test)]
         RASTERIZED.with(|n| n.set(n.get() + 1));
         let cell = r.cell(line);
-        let view = Affine::scale(1.0 / cell) * Affine::translate(-rect.origin().to_vec2());
-        // The effect's own anti-aliasing, whatever the view or the export draws with.
-        let anti_alias = match (r.anti_alias, r.hinted) {
-            (false, _) => crate::AntiAlias::None,
-            (true, true) => crate::AntiAlias::Type,
-            (true, false) => crate::AntiAlias::Art,
-        };
+        let (view, anti_alias) = image_grid(r, rect, line);
         // A transparent Bitmap on its own grid reads live colors and opacity for its cutoff.
         // Pattern tiles inherit the output's banding mode and its band pixels, and use their own
         // symbol and image-stack allowances.
@@ -1562,6 +1568,33 @@ impl Renderer {
         Some(art)
     }
 
+    /// [`Self::letters_outline`] of `content` for the effects of `chain` that clip to it, on the
+    /// grid that drew its type: that of an earlier part of a split stack, else that of the source of
+    /// the chain at `grid`, which is the image that a Rasterize first in the chain made, or `frame`
+    /// ([`Self::content_raster`]). Notes that grid for the effects after the chain
+    /// ([`super::entries::Letters::seen`]).
+    fn chain_letters_outline(
+        &mut self,
+        frame: &Frame,
+        content: &Content,
+        chain: &[&RasterFx],
+        space: &effects::PixelSpace,
+        grid: &SourceGrid,
+    ) -> Option<Arc<(BezPath, FillRule)>> {
+        let letters = content.letters?;
+        let source = match (grid, chain.first()) {
+            (SourceGrid::Image(..) | SourceGrid::Composed, Some(RasterFx::Rasterize(r))) => {
+                image_grid(r, r.image(content.bounds.unwrap_or(content.reach), space.line), space.line)
+            }
+            _ if hard_edged(chain, space.px) => (frame.view, crate::AntiAlias::None),
+            _ => (frame.view, frame.opts.anti_alias),
+        };
+        let drawn = letters.seen.get().or(letters.grid).unwrap_or(source);
+        letters.seen.set(Some(drawn));
+        let clips = |fx: &&RasterFx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask);
+        chain.iter().any(clips).then(|| self.letters_outline(frame.doc, content, drawn)).flatten()
+    }
+
     /// Apply the stack's pixel effects in order on the source or Rasterize image. `art` is that of
     /// [`Self::feather_art`].
     fn apply_pixel_chain(
@@ -1580,13 +1613,15 @@ impl Renderer {
         let source_anti_alias = frame.opts.anti_alias != crate::AntiAlias::None && !hard_edged(chain, space.px);
         // What the content covers after the effects run so far: Rasterize makes its image over it.
         let mut bounds = content.bounds.unwrap_or(content.reach);
+        let snapped = self.chain_letters_outline(frame, content, chain, space, &grid);
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
         for (i, fx) in chain.iter().enumerate() {
             let before = bounds;
             bounds = fx.spread(before, space.line);
-            let outline = image_outline.as_ref().map(|g| (g, FillRule::NonZero)).or(content.outline);
+            let letters = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline);
+            let outline = image_outline.as_ref().map(|g| (g, FillRule::NonZero)).or(letters);
             match fx {
                 RasterFx::GaussianBlur { radius, linear } => {
                     #[cfg(test)]
@@ -2095,6 +2130,7 @@ impl Renderer {
                 reach,
                 object: reach,
                 outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
+                letters: None,
                 loose: brushed.is_some_and(|(_, loose)| *loose),
                 bounds,
                 kept: None,

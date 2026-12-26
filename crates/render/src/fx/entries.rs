@@ -1,4 +1,4 @@
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -12,6 +12,21 @@ use super::{
     Rect, Size, Weak, effects,
 };
 use crate::pattern::Nesting;
+
+/// The view and edge smoothing that type is drawn with, which decide the pixels it is put on.
+pub(super) type LettersGrid = (Affine, crate::AntiAlias);
+
+/// The art of an object whose live type can be drawn on whole pixels.
+#[derive(Clone, Copy)]
+pub(super) struct Letters<'a> {
+    pub(super) art: &'a Arc<Node>,
+    /// The grid on which the first Rasterize before these effects in a split stack draws the art
+    /// ([`Renderer::letters_grid`]). `None` when no Rasterize comes before them.
+    pub(super) grid: Option<LettersGrid>,
+    /// The grid that the last raster of the content drew the art on, when there is one. It counts
+    /// instead of `grid`: a Rasterize image over its limits can fall back to the frame's resolution.
+    pub(super) seen: &'a Cell<Option<LettersGrid>>,
+}
 
 /// What [`Renderer::raster_fx`] paints effects around.
 pub(super) struct Content<'a> {
@@ -29,6 +44,9 @@ pub(super) struct Content<'a> {
     /// Its silhouette: Feather and Inner Glow clip to it (without one, Feather only blurs and
     /// Inner Glow is skipped).
     pub(super) outline: Option<(&'a BezPath, FillRule)>,
+    /// The art that `outline` is the silhouette of. Where that art's type is drawn on whole pixels,
+    /// the effects clip to those glyphs ([`Renderer::letters_outline`]).
+    pub(super) letters: Option<Letters<'a>>,
     /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
     /// the pixels it draws there.
     pub(super) loose: bool,
@@ -41,6 +59,20 @@ pub(super) struct Content<'a> {
     /// The image of the part of a split stack before these effects, which drawing this content
     /// draws: a raster of the content can hold its charge ([`super::work`]).
     pub(super) split: Option<&'a Kept>,
+}
+
+impl Content<'_> {
+    /// The grid that the last raster of the content drew its type on ([`Letters::seen`]).
+    pub(super) fn seen_letters_grid(&self) -> Option<LettersGrid> {
+        self.letters.and_then(|letters| letters.seen.get())
+    }
+
+    /// Set [`Letters::seen`] to `drawn`.
+    pub(super) fn set_seen_letters_grid(&self, drawn: Option<LettersGrid>) {
+        if let Some(letters) = self.letters {
+            letters.seen.set(drawn);
+        }
+    }
 }
 
 /// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]). It
@@ -302,20 +334,25 @@ impl Kept {
     }
 }
 
+/// The pixels, width and height of a Rasterize image, and the grid that its type was drawn on.
+pub(super) type GridImage = (std::rc::Rc<(Vec<u8>, usize, usize)>, Option<LettersGrid>);
+
 #[derive(Clone)]
 pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
     /// content that failed to decode while it was made: each draw of the image from here counts
     /// them again ([`crate::paint::DecodeFailures::count_again`]).
-    /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
-    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
+    /// The image comes with the grid that effects before the Rasterize drew its type on
+    /// ([`Letters::seen`]). The remaining values record omitted images, the pattern tiles drawn, a
+    /// stroke lobe fallback, contour fallbacks and band fallbacks, including whether they depend on
+    /// the frame's allowance.
+    Grid(GridImage, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images, the pattern
-    /// tiles drawn, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether
-    /// they depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
+    /// document space with the grid that drew its type ([`Letters::seen`]). The remaining values
+    /// record decode failures, omitted images, the pattern tiles drawn, a stroke lobe fallback,
+    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, (Affine, Option<LettersGrid>), crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -327,6 +364,9 @@ pub(crate) struct ShadowEntry {
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// The part of a pixel that the type in the silhouette was put on whole pixels for
+    /// ([`crate::Frame::type_phase`]): the raster is made again at another one.
+    pub(super) phase: Option<[i64; 2]>,
     /// View pixels per raster pixel: more than 1 for a glow made coarser to fit the budget.
     pub(super) scale: f64,
     /// `None` for a raster of the whole silhouette's reach: it draws after a pan too. For one

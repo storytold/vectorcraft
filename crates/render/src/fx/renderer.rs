@@ -11,15 +11,16 @@ use super::bounds::{
     group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
-    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
+    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow,
+    ShadowEntry, StagePlaces,
 };
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, grid_start, image_size, linear_key, margin_view, note_band_work_fallback,
-    pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, tile_raster_side, tile_scale,
-    transparent_bitmap,
+    doc_raster_ppi, draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, linear_key,
+    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette,
+    split_window, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -230,6 +231,7 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         // The least stroke width in the silhouette follows the full-size frame's pixels.
         let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
+        let phase = f.type_phase(reads.text);
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let tile_side = self.tile_side;
@@ -237,6 +239,7 @@ impl Renderer {
             e.linear == linear
                 && e.node.is(n)
                 && e.inputs == inputs
+                && e.phase == phase
                 && e.band_request == band_request
                 && e.charge.repeats_in(&work)
                 && e.short == short
@@ -427,6 +430,7 @@ impl Renderer {
                     anchor,
                     rel,
                     image: image.clone(),
+                    phase,
                     scale,
                     view,
                     tile_side: self.tile_side,
@@ -556,6 +560,7 @@ impl Renderer {
                 && e.view.is_none()
                 && e.node.id() == n.id
                 && e.inputs == *inputs
+                && e.phase == f.type_phase(inputs.reads.text)
                 && e.made.fits(&[fx], size, None, None)
         };
         let Some((old, rel, w, h, scale)) =
@@ -944,7 +949,7 @@ impl Renderer {
             return outline.clone();
         }
         let key = Arc::as_ptr(group) as usize;
-        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback, ..)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, group)
         {
             if *fallback {
@@ -961,7 +966,8 @@ impl Renderer {
         let outline = outline?;
         if kept {
             let bytes = size_of::<crate::ClipEntry>() + crate::lru::path_bytes(&outline.0);
-            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
+            let text = crate::holds_type(group);
+            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback, text, Default::default()), bytes, self.stamp);
         }
         Some(outline)
     }
@@ -1041,6 +1047,7 @@ impl Renderer {
             reach,
             object: reach,
             outline: Some((g, rule)),
+            letters: None,
             loose: false,
             bounds,
             kept,
@@ -1244,7 +1251,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -1279,6 +1286,7 @@ impl Renderer {
                     None if measured.is_some() => reach,
                     None => with_brush_art(f.symbols, art, reach),
                 };
+                let seen = std::cell::Cell::new(None);
                 let content = Content {
                     node: a,
                     owner: Some(a),
@@ -1286,6 +1294,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
+                    letters: (clipped && !group).then_some(Letters { art, grid: None, seen: &seen }),
                     loose: false,
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
@@ -1743,6 +1752,35 @@ impl Renderer {
         adjusted.unwrap_or(art)
     }
 
+    /// The view and edge smoothing that Rasterize `r` (the effect `fx`), whose image covers `rect`,
+    /// draws its art with in frame `f`: those of the image's own grid, or for an image over the
+    /// limits that is not drawn in bands, the frame's ([`Self::rasterize_image`]).
+    fn letters_grid(&self, f: &Frame, (fx, r): (&RasterFx, &effects::Rasterize), rect: Rect, line: f64) -> LettersGrid {
+        if image_size(r, rect, line).is_some() || (draws_in_bands(f.opts) && self.rasterize_band.is_none()) {
+            image_grid(r, rect, line)
+        } else if hard_edged(&[fx], f.own_px()) {
+            (f.view, crate::AntiAlias::None)
+        } else {
+            (f.view, f.opts.anti_alias)
+        }
+    }
+
+    /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
+    /// expected Rasterize grid, or the supplied view and edge smoothing. `None` leaves [`Content::outline`].
+    pub(super) fn letters_outline(
+        &mut self,
+        doc: &vectorcraft_doc::Document,
+        content: &Content,
+        drawn: LettersGrid,
+    ) -> Option<Arc<(BezPath, FillRule)>> {
+        let letters = content.letters?;
+        let (view, anti_alias) = letters.seen.get().or(letters.grid).unwrap_or(drawn);
+        if anti_alias != crate::AntiAlias::Type {
+            return None;
+        }
+        self.clip_with_view(doc, letters.art, Some(view))
+    }
+
     /// Paint `content` with raster effects `rfx` (see the module docs): shadows and outer glows
     /// below it, the content blurred or feathered, inner glows above it (clipped to its outline).
     /// `paint` draws the content in the frame it is given.
@@ -1805,10 +1843,14 @@ impl Renderer {
                 // limits. Such an image is kept only as far as the view needs it, so the effects
                 // after the split are not cached.
                 let (mut over, mut last_over) = (false, false);
+                // Where the first Rasterize before the split draws the art ([`Letters::grid`]).
+                let mut grid = None;
                 for fx in before {
                     if let RasterFx::Rasterize(r) = fx {
-                        last_over = image_size(r, r.image(spread.unwrap_or(reach), line), line).is_none();
+                        let rect = r.image(spread.unwrap_or(reach), line);
+                        last_over = image_size(r, rect, line).is_none();
                         over |= last_over;
+                        grid = Some(grid.unwrap_or_else(|| self.letters_grid(f, (fx, r), rect, line)));
                     }
                     let o = fx.outset(reach);
                     reach = reach.inflate(o, o);
@@ -1848,6 +1890,7 @@ impl Renderer {
                     reach: content.reach,
                     object: content.object,
                     outline: content.outline,
+                    letters: content.letters,
                     loose: content.loose,
                     bounds: content.bounds,
                     kept: kept.as_ref(),
@@ -1863,6 +1906,7 @@ impl Renderer {
                     reach,
                     object: content.object,
                     outline,
+                    letters: content.letters.filter(|_| image.is_none()).map(|l| Letters { grid: l.grid.or(grid), ..l }),
                     loose: content.loose && image.is_none(),
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
@@ -1991,6 +2035,8 @@ impl Renderer {
             // Then those that the content paints below its art.
             return paint(self, ctx, f);
         }
+        // Discard grids recorded while drawing the content for shadows.
+        content.set_seen_letters_grid(None);
         // The content itself (blurred / feathered / filtered), on its pixels: a filter layer's blur
         // works on a coarser grid tied to the canvas, so the blurred art shifted by up to a pixel
         // and looked blocky as the view moved by parts of a pixel (#755).
@@ -2003,7 +2049,10 @@ impl Renderer {
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths.
-        let Some((g, rule)) = content.outline else { return };
+        let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
+        let snapped = glows.then(|| self.letters_outline(f.doc, content, (f.view, f.opts.anti_alias))).flatten();
+        let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
+        let drawn = content.seen_letters_grid();
         let pixels = content.loose || paints_image(content.node);
         // Brush art casts its glow at full opacity, as the outline of paths does.
         let solid = content.loose.then(|| crate::RenderOptions { coverage_opacity: true, ..f.opts.clone() });
@@ -2087,6 +2136,8 @@ impl Renderer {
             ctx.pop_layer();
             ctx.pop_layer();
         }
+        // Keep the grid of the content draw for effects after a split.
+        content.set_seen_letters_grid(drawn);
     }
 }
 

@@ -659,6 +659,8 @@ impl TextLayout {
     /// Snap type to the pixel grid (type-optimized anti-aliasing): move each glyph so its pen
     /// position on the baseline lands on a whole device pixel, given `to_device` (text space →
     /// device pixels). Whole baselines and glyph starts keep small type crisp and evenly spaced.
+    /// Round each coordinate to the nearest integer, with half pixels rounding toward positive
+    /// infinity on both sides of zero.
     /// Only text that is neither rotated nor skewed nor on a path is snapped; returns whether
     /// the layout changed.
     pub fn snap_to_pixels(&mut self, to_device: Affine) -> bool {
@@ -670,7 +672,7 @@ impl TextLayout {
         let mut shifts = vec![];
         for (gi, g) in self.glyphs.iter_mut().enumerate().filter(|(_, g)| g.angle == 0.0) {
             let p = to_device * g.origin;
-            let shift = Vec2::new((p.x.round() - p.x) / a, (p.y.round() - p.y) / d);
+            let shift = Vec2::new(((p.x + 0.5).floor() - p.x) / a, ((p.y + 0.5).floor() - p.y) / d);
             if shift == Vec2::ZERO {
                 continue;
             }

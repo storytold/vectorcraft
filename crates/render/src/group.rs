@@ -550,7 +550,7 @@ impl Renderer {
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
         // overlap it, at full coverage whatever the image's own alpha there.
         if shape && let Some(outline) = c.knockout_outline() {
-            if let Some(region) = self.clip_of(outline) {
+            if let Some(region) = self.clip_of(f.doc, outline) {
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
                 ctx.set_fill_rule(fill_rule(region.1));
