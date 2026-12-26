@@ -896,6 +896,7 @@ fn footer_disables_unavailable_actions_and_enables_valid_targets() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Expand All Layers"));
     assert!(!panel.enabled("Locate Object"));
     assert!(!panel.enabled("Make/Release Clipping Mask"));
     assert!(!panel.enabled("Delete Selection"));

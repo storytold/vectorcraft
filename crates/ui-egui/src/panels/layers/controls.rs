@@ -25,6 +25,27 @@ const NEW_LAYER: usize = 1;
 const NEW_SUBLAYER: usize = 2;
 const MASK: usize = 3;
 pub(super) const LOCATE: usize = 4;
+const TOGGLE_ALL: usize = 5;
+
+/// Only top-level layers with children can expose rows when the whole tree is closed.
+/// Ignore open descendants behind closed triangles and empty layers (open by default).
+fn expand_next(st: &vectorcraft_engine::DocState) -> Option<bool> {
+    let mut expand = None;
+    for layer in &st.doc.layers {
+        if layer.children().is_some_and(|children| !children.is_empty()) {
+            if st.layers_open.contains(layer.id) {
+                return Some(false);
+            }
+            expand = Some(true);
+        }
+    }
+    expand
+}
+
+/// Searches force matches open. Avoid changing unseen rows in a restricted view.
+fn whole_tree(st: &vectorcraft_engine::DocState, layers_only: bool, filtered: bool) -> bool {
+    st.isolation.is_none() && !layers_only && !filtered
+}
 
 /// One row of the panel menu with the state its command has.
 enum Item {
@@ -72,6 +93,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
     let has_sel = !st.selection.is_empty();
     let isolated = st.isolation.is_some();
     let layers_only = app.ui.layers_panel.layers_only;
+    let all_rows = whole_tree(st, layers_only, app.ui.layers_ui.filter.active()) && expand_next(st).is_some();
     let targets: Vec<NodeId> = if rows.is_empty() { listed_current_layer(st).into_iter().collect() } else { rows.clone() };
     let ids: Vec<u64> = targets.iter().map(|i| i.0).collect();
     let (new_layer_ok, new_sublayer_ok) = (!new_layer_unlisted(st, false, false), !new_layer_unlisted(st, true, false));
@@ -180,6 +202,9 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
     items.extend([
         Item::Separator,
         toggle("layer.pasteRemembersLayers", json!({"on": !remembers}), tl!("Paste Remembers Layers"), remembers),
+        Item::Separator,
+        command("ui.layersExpand", json!({"open": true}), tl!("Expand All Layers"), all_rows),
+        command("ui.layersExpand", json!({"open": false}), tl!("Collapse All Layers"), all_rows),
         Item::Separator,
         command("ui.layersPanelOptions", json!({}), tl!("Panel Options…"), true),
     ]);
@@ -429,6 +454,7 @@ pub(super) fn footer_pick(tree: &DocLayers, index: usize, mods: Mods) -> Option<
             (true, false) => ("ui.newLayer", json!({"sublayer": true})),
             _ => ("layer.newSublayer", json!({})),
         },
+        TOGGLE_ALL => ("ui.layersExpand", json!({"open": expand_next(tree.state())?})),
         MASK => ("layer.clippingMask.toggle", json!({})),
         LOCATE => ("layer.locate", json!({ "layersOnly": tree.layers_only() })),
         _ => return None,
@@ -462,7 +488,7 @@ pub(super) fn footer_drop(tree: &DocLayers, index: usize, drop: FooterPayload<'_
 }
 
 /// The panel's footer: the layer count and the buttons. A press or a drop adds its command to `out`.
-pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
+pub(crate) fn footer(tree: &DocLayers, filtered: bool, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
     let st = tree.state();
     let mods = ui.input(|i| i.modifiers);
     // In isolation mode New Layer and New Sublayer are off while the layer they make would be
@@ -487,6 +513,12 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
         own(drag) && !nodes.is_empty() && guides.is_empty() && !root.is_some_and(|r| nodes.contains(&r.0))
     };
     let (uid, reverts) = (st.uid, st.reverts);
+    let expand = expand_next(st);
+    let toggle = if expand == Some(false) {
+        FooterAction::new(icon("dc-folder"), tl!("Collapse All Layers").to_string())
+    } else {
+        FooterAction::new(icon("folder-open"), tl!("Expand All Layers").to_string())
+    };
     let actions = [
         FooterAction::new(icon("trash-2"), tl!("Delete Selection").to_string())
             .enabled(delete_ok)
@@ -498,6 +530,7 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
         FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()).enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
+        toggle.enabled(whole_tree(st, layers_only, filtered) && expand.is_some()),
     ];
     let count = crate::i18n::tn(tree.doc().layers.len() as u64, "{n} Layer", "{n} Layers").to_string();
     // The count is a unit of the footer's row, centred on its buttons' line in the text ink.
