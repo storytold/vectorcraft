@@ -1081,24 +1081,52 @@ type PlacedInlines = HashMap<*const TextObject, Vec<usize>>;
 /// The placement and the name by which a stroke names its brush.
 type BrushName = (Option<Arc<str>>, String);
 
-/// Resolves brushes and caches blend detection for each tile by the brush placement and name on the stroke.
+/// The blending tiles of each brush, by the placement and name on the stroke.
+type BlendingTiles = HashMap<BrushName, HashSet<usize>>;
+
+/// The path a brush can follow when checking which tiles it draws.
+#[derive(Clone, Copy)]
+enum BrushPath<'a> {
+    /// The stroke belongs to the exported document, which stays fixed during export.
+    Stored(&'a Node),
+    /// The stroke belongs to generated art whose address can be reused.
+    Temporary(&'a Node),
+    /// The rendered path can differ from the source, so every tile counts.
+    Changed,
+}
+
+/// Resolves brushes and records which tiles and stored strokes blend with the art below them.
 #[derive(Default)]
 struct BrushBlends {
     lookup: BrushLookup,
-    tiles: RefCell<HashMap<BrushName, HashSet<usize>>>,
+    tiles: RefCell<BlendingTiles>,
+    strokes: RefCell<HashMap<(*const Node, *const StrokeLayer), bool>>,
 }
 
 impl BrushBlends {
-    /// Whether any tile drawn by the stroke blends with the art below it.
-    fn stroke_blends(&self, n: &Node, stroke: &StrokeLayer, boxes: &SymbolBoxes, changed_paths: bool) -> bool {
+    /// Whether any tile drawn by the stroke blends. A brush with no blending tiles needs no path. The
+    /// answer for a stored path is kept by the addresses of the object and the stroke, because
+    /// objects can share one appearance. It is kept only once the brush is found: a brush in a
+    /// placed file is not found until the file is read.
+    fn stroke_blends(&self, stroke: &StrokeLayer, boxes: &SymbolBoxes, path: BrushPath<'_>) -> bool {
         let Some(name) = &stroke.brush else { return false };
         let Some(brush) = self.lookup.stroke(boxes.document(), stroke) else { return false };
         let mut cache = self.tiles.borrow_mut();
         let tiles = cache.entry((stroke.brush_placement.clone(), name.clone())).or_insert_with(|| {
             brush.numbered_art().into_iter().filter_map(|(number, tile)| boxes.brush_tile_blends(tile).then_some(number)).collect()
         });
-        let path = || if changed_paths { None } else { n.stroke_path() };
-        !tiles.is_empty() && brush.drawn_art(n, stroke, path).into_iter().any(|(number, _)| tiles.contains(&number))
+        if tiles.is_empty() {
+            return false;
+        }
+        let drawn = |n: &Node| brush.drawn_art(n, stroke, || n.stroke_path()).into_iter().any(|(number, _)| tiles.contains(&number));
+        match path {
+            BrushPath::Stored(n) => {
+                let key = (std::ptr::from_ref(n), std::ptr::from_ref(stroke));
+                *self.strokes.borrow_mut().entry(key).or_insert_with(|| drawn(n))
+            }
+            BrushPath::Temporary(n) => drawn(n),
+            BrushPath::Changed => true,
+        }
     }
 }
 
@@ -1191,14 +1219,14 @@ fn blends_through(n: &Node, by: Blending) -> bool {
     let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
     let inside = |c: &Node, by| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
     match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some() || brush_blends(n, &n.appearance, by),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some() || brush_blends(&n.appearance, by, BrushPath::Stored(n)),
         NodeKind::Text(t) => {
             let type_path = |path: Node| {
                 let owner = if n.appearance.effects.is_empty() { &path } else { n };
-                path.appearance.items.iter().any(|i| item_blends(&path, i)) || brush_blends(owner, &path.appearance, by)
+                path.appearance.items.iter().any(|i| item_blends(&path, i)) || brush_blends(&path.appearance, by, BrushPath::Temporary(owner))
             };
             items().next().is_some()
-                || brush_blends(n, &n.appearance, by)
+                || brush_blends(&n.appearance, by, BrushPath::Stored(n))
                 || n.type_path_shape().is_some_and(type_path)
                 || inline_blends(t, by)
         }
@@ -1231,15 +1259,20 @@ fn blends_through(n: &Node, by: Blending) -> bool {
     }
 }
 
-/// Does the brush art that the painted strokes of `look` draw blend? `n` supplies the stroke path
-/// and its object effects. A stroke that is translucent or has a blend mode draws its brush art in
-/// an isolated group. Art that no stroke draws doesn't count ([`vectorcraft_brush::Brush::drawn_art`]).
-fn brush_blends(n: &Node, look: &Appearance, by: Blending) -> bool {
-    let mut brushed = look.items.iter().filter(|i| effects::paints(i)).filter_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
+/// The painted brush stroke whose art can reach the backdrop. Translucent strokes and strokes with
+/// a blend mode draw their brush art in an isolated group.
+fn backdrop_brush(item: &AppearanceItem) -> Option<&StrokeLayer> {
+    match item {
+        AppearanceItem::Stroke(s) if s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal && effects::paints(item) => Some(s),
         _ => None,
-    });
-    brushed.any(|s| by.brushes.stroke_blends(n, s, by.boxes, by.changed_paths))
+    }
+}
+
+/// Whether the painted strokes of `look` draw any blending brush tiles. When the path can change,
+/// every tile counts ([`vectorcraft_brush::Brush::drawn_art`]).
+fn brush_blends(look: &Appearance, by: Blending, path: BrushPath<'_>) -> bool {
+    let path = if by.changed_paths { BrushPath::Changed } else { path };
+    look.items.iter().filter_map(backdrop_brush).any(|s| by.brushes.stroke_blends(s, by.boxes, path))
 }
 
 /// Does an inline graphic of type `t` blend? Only the ones the layout places are drawn: one past
