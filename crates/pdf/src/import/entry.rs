@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::collections::hash_map::Entry;
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
@@ -203,13 +202,10 @@ type Nesting = HashMap<usize, Vec<usize>>;
 fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesting) {
     let placed = nesting.contains_key(&g);
     nesting.entry(g).or_default().push(g);
-    if !placed {
-        link_group(g, ocgs, slots, nesting);
+    if placed {
+        return;
     }
-}
-
-/// Link a new layer under its parent, or put it in `slots` if it is at the top level.
-fn link_group(mut child: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesting) {
+    let mut child = g;
     // Each parent is placed before its sublayers, so the chain ends (within the nesting depth).
     for _ in 0..=MAX_NESTING {
         let Some(parent) = ocgs.list.get(child).and_then(|o| o.parent) else { break };
@@ -225,32 +221,44 @@ fn link_group(mut child: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mu
 
 /// `slots`, stacked as `order` says, with a layer for each group of `order` that no art was drawn in,
 /// right below the next group of `order` that has one: the layers with art keep their places among the
-/// pages' own. The layers that art was moved out of ([`Ocgs::left_out`]) are kept in the same way, a
-/// sublayer at the top of its layer. A group with several layers ([`Ocgs::group_of_layer`]) gets an
-/// empty one only when none of them has art.
+/// pages' own. The groups that art was moved out of ([`Ocgs::left_out`]) get one in the same way, a
+/// sublayer at the top of the layer of the group it is listed under. A group that has a layer already,
+/// its own or a copy ([`Ocgs::group_of_layer`]), gets no empty one.
 fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
-    let mut has_layer: HashSet<usize> = nesting.keys().map(|&g| ocgs.group_of_layer(g)).collect();
-    // The top-level ones are in `order` too ([`marked_groups`]).
-    let mut top_level = vec![];
-    for g in 0..ocgs.list.len() {
-        if !nesting.contains_key(&g) {
+    // The first layer of each group: its own comes before the copies.
+    let mut layers = HashMap::new();
+    let placed: Vec<usize> = (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)).collect();
+    for &g in &placed {
+        layers.entry(ocgs.group_of_layer(g)).or_insert(g);
+    }
+    for &ancestor in placed.iter().flat_map(|&g| ocgs.left_out(g)) {
+        if layers.contains_key(&ancestor) {
             continue;
         }
-        for &ancestor in ocgs.left_out(g) {
-            if let Entry::Vacant(entry) = nesting.entry(ancestor) {
-                entry.insert(vec![]);
-                link_group(ancestor, ocgs, &mut top_level, nesting);
-            }
+        layers.insert(ancestor, ancestor);
+        nesting.insert(ancestor, vec![]);
+        // The group round it is a layer above the same art, so it has a layer by now. A top-level
+        // ancestor is in `order` ([`marked_groups`]).
+        let round = ocgs.list.get(ancestor).and_then(|o| o.parent).and_then(|p| layers.get(&p));
+        if let Some(&layer) = round {
+            nesting.entry(layer).or_default().push(ancestor);
         }
     }
+    let mut has_layer: HashSet<usize> = layers.into_keys().collect();
     let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
     let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut empty = vec![];
     for &g in order {
         if with_art.contains(&g) {
             below.insert(g, std::mem::take(&mut empty));
-        } else if nesting.contains_key(&g) || has_layer.insert(ocgs.group_of_layer(g)) {
+        } else if nesting.contains_key(&g) {
             empty.push(g);
+        } else {
+            // A copy has the print state of the content it was marked in: an empty layer is the group's own.
+            let own = top_group(ocgs.group_of_layer(g), ocgs);
+            if has_layer.insert(own) {
+                empty.push(own);
+            }
         }
     }
     let mut all = Vec::with_capacity(slots.len());

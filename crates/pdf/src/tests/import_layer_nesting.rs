@@ -125,7 +125,7 @@ fn only_the_hidden_layers_of_a_deeper_order_are_left() {
     assert_eq!(opened("{2}"), (low_off.to_vec(), false));
 }
 
-/// A layer that art is moved out of stays in the document, empty.
+/// A group listed above moved art that has no layer with art or sublayers of its own opens as an empty layer.
 #[test]
 fn skipped_ancestors_without_art_keep_their_layers() {
     let groups = [("Top", ""), ("Mid", ""), ("Low", "")];
@@ -135,6 +135,37 @@ fn skipped_ancestors_without_art_keep_their_layers() {
     assert_eq!(opened("{1}"), (mid_off.to_vec(), false));
     let top_off = ["0 Top hidden", "0 Mid", "1 Low", "2 red"].map(String::from);
     assert_eq!(opened("{0}"), (top_off.to_vec(), false));
+}
+
+/// A group whose art is on a copy of its layer gets no empty layer beside it, and the empty layer of a
+/// group listed under it goes in the copy.
+#[test]
+fn skipped_ancestors_with_a_layer_get_no_empty_one() {
+    const NO_PRINT: &str = "/Usage << /Print << /PrintState /OFF >> >>";
+    let parent = [("Parent", NO_PRINT), ("Child", "")];
+    let any = "<< /Type /OCMD /OCGs [{0} {1}] >>";
+    let content = format!("/OC /M BDC {BLUE} EMC /OC /G1 BDC {RED} EMC");
+    let opened = open(&file(&parent, any, &content, NESTED));
+    assert_eq!(opened, (["0 Parent", "1 blue", "0 Child", "1 red"].map(String::from).to_vec(), false));
+
+    let withheld = [("Top", ""), ("Mid", NO_PRINT), ("Low", "")];
+    let content = format!("/OC /G0 BDC {RED} EMC /OC /G1 BDC {BLUE} EMC /OC /G2 BDC {GREEN} EMC");
+    let opened = open(&file(&withheld, "", &content, "/OFF [{0}] /Order [{0} [{1} [{2}]]]"));
+    let expected = ["0 Top hidden", "1 red", "0 Mid withheld", "1 blue", "0 Low", "1 green"].map(String::from);
+    assert_eq!(opened, (expected.to_vec(), false));
+
+    let hidden_twice = [("Top", ""), ("A", ""), ("B", ""), ("C", "")];
+    let content = format!("/OC /G1 BDC {RED} EMC /OC /G3 BDC {BLUE} EMC");
+    let opened = open(&file(&hidden_twice, "", &content, "/OFF [{0} {2}] /Order [{0} [{1} [{2} [{3}]]]]"));
+    let expected = ["0 Top hidden", "0 A", "1 red", "1 C", "2 blue", "1 B hidden"].map(String::from);
+    assert_eq!(opened, (expected.to_vec(), false));
+
+    let hidden_in_withheld = [("Parent", NO_PRINT), ("Mid", ""), ("Low", "")];
+    let any = "<< /Type /OCMD /OCGs [{0} {2}] >>";
+    let content = format!("/OC /M BDC {BLUE} EMC /OC /G2 BDC {RED} EMC");
+    let opened = open(&file(&hidden_in_withheld, any, &content, "/OFF [{1}] /Order [{0} [{1} [{2}]]]"));
+    let expected = ["0 Parent", "1 blue", "1 Mid hidden", "0 Low", "1 red"].map(String::from);
+    assert_eq!(opened, (expected.to_vec(), false));
 }
 
 /// An empty layer, of a group marked before the others or one that art was moved out of, leaves the other
@@ -161,6 +192,18 @@ fn an_empty_tag_adds_no_layer_to_a_group_with_art() {
     assert_eq!(opened, (["0 Child", "1 red", "0 Parent hidden"].map(String::from).to_vec(), false));
 }
 
+/// A group that only marks empty content opens as its own top-level layer, whatever the content round it does.
+#[test]
+fn a_group_without_art_opens_with_its_own_states() {
+    let notes = [("Child", ""), ("Notes", "/Usage << /Print << /PrintState /OFF >> >>")];
+    let content = format!("{GREEN} /OC /G1 BDC /OC /G0 BDC EMC EMC");
+    let expected = ["0 Page 1", "1 green", "0 Notes withheld", "0 Child"].map(String::from);
+    assert_eq!(open(&file(&notes, "", &content, "")), (expected.to_vec(), false));
+    let content = format!("{GREEN} /OC /G1 BDC EMC");
+    let expected = ["0 Page 1", "1 green", "0 Parent hidden"].map(String::from);
+    assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, &format!("/OFF [{{0}}] {NESTED}"))), (expected.to_vec(), false));
+}
+
 /// Print states follow the content like the visibility. A lock only keeps a viewer's user from changing
 /// a group's state, so it moves no layer.
 #[test]
@@ -172,6 +215,9 @@ fn print_states_follow_the_content_and_locks_the_order() {
     // A membership that needs both groups prints only where the parent does.
     let both = "<< /Type /OCMD /OCGs [{1} {0}] /P /AllOn >>";
     let content = format!("/OC /M BDC {BLUE} EMC");
+    assert_eq!(opened(&withheld, both, &content, NESTED), ["0 Parent withheld", "1 Child", "2 blue"]);
+    // A visibility expression decides before the policy, which any of the groups would satisfy.
+    let both = "<< /Type /OCMD /OCGs [{1} {0}] /VE [/And {1} {0}] >>";
     assert_eq!(opened(&withheld, both, &content, NESTED), ["0 Parent withheld", "1 Child", "2 blue"]);
     // One that needs any of them prints with the child, also when it names the parent first.
     let any = "<< /Type /OCMD /OCGs [{0} {1}] >>";
