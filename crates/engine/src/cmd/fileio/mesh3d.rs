@@ -1080,32 +1080,53 @@ fn traced_pixels(
 }
 
 /// For each pixel of an image `width` pixels wide, itself where `coverage` is at least `FAINTEST`
-/// (or the most in the image, when that is less), else the nearest such pixel. `None` when nothing is
-/// covered.
+/// (or the most in the image, when that is less), else the nearest such pixel, measured in a straight
+/// line. `None` when nothing is covered.
 fn nearest_covered(coverage: &[u8], width: usize) -> Option<Vec<u32>> {
     /// The least coverage, of 255, from which a premultiplied pixel gives its color back closely.
     const FAINTEST: u8 = 16;
     const NONE: u32 = u32::MAX;
     let least = coverage.iter().copied().max().filter(|most| *most > 0)?.min(FAINTEST);
     let mut source: Vec<u32> = coverage.iter().zip(0..).map(|(c, k)| if *c >= least { k } else { NONE }).collect();
-    let len = source.len();
-    let beside = |k: usize| {
-        let x = k % width;
-        let sides = [(x > 0).then(|| k - 1), (x + 1 < width).then_some(k + 1), k.checked_sub(width), Some(k + width).filter(|n| *n < len)];
-        sides.into_iter().flatten()
-    };
-    let mut ring: Vec<usize> = (0..len).filter(|k| source[*k] != NONE && beside(*k).any(|n| source[n] == NONE)).collect();
-    while !ring.is_empty() {
-        let mut next = vec![];
-        for k in ring {
-            for n in beside(k) {
-                if source[n] == NONE {
-                    source[n] = source[k];
-                    next.push(n);
+    // The nearest covered pixel of the column: the one above first, then the one below when it is nearer.
+    let rows_to = |k: usize, from: u32| (k / width).abs_diff(from as usize / width);
+    for k in width..source.len() {
+        if source[k] == NONE {
+            source[k] = source[k - width];
+        }
+    }
+    for k in (0..source.len().saturating_sub(width)).rev() {
+        let below = source[k + width];
+        if below != NONE && (source[k] == NONE || rows_to(k, below) < rows_to(k, source[k])) {
+            source[k] = below;
+        }
+    }
+    // The nearest in the whole image is one of those that the columns have in this row. Each span is a
+    // pixel, its column, its squared distance in rows, and the first column it is the nearest one for.
+    let mut spans: Vec<(u32, i64, i64, i64)> = vec![];
+    for (y, row) in source.chunks_exact_mut(width).enumerate() {
+        spans.clear();
+        for (x, from) in (0_i64..).zip(row.iter().copied()).filter(|(_, from)| *from != NONE) {
+            let rows = y.abs_diff(from as usize / width) as i64;
+            let (far, mut start) = (rows * rows, 0);
+            while let Some((_, x0, far0, start0)) = spans.last().copied() {
+                // The first column nearer to this pixel than to the one before it.
+                start = ((x * x - x0 * x0 + far - far0).div_euclid(2 * (x - x0)) + 1).max(0);
+                if start > start0 {
+                    break;
                 }
+                spans.pop();
+                start = 0;
+            }
+            if start < width as i64 {
+                spans.push((from, x, far, start));
             }
         }
-        ring = next;
+        let mut end = width;
+        for (from, _, _, start) in spans.iter().rev() {
+            row[*start as usize..end].fill(*from);
+            end = *start as usize;
+        }
     }
     Some(source)
 }
