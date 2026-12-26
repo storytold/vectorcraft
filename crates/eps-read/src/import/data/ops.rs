@@ -1488,7 +1488,7 @@ impl Interp<'_> {
             self.unalloc(bytes);
             return Ok(None);
         };
-        Ok(Some(Plates { names: names.clone(), equivalents, amounts, pixels }))
+        Ok(Some(Plates { names: names.to_vec(), equivalents, amounts, pixels }))
     }
 
     /// Check that a probe uses only its own operands and runs each object at most once.

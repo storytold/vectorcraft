@@ -26,9 +26,9 @@ mod path;
 mod state;
 mod strips;
 
-pub(crate) use paint::{collapse, spot_bytes};
 #[cfg(test)]
 pub(crate) use paint::{TILINGS_COMPARED, tilings_compared};
+pub(crate) use paint::{collapse, spot_bytes};
 pub(crate) use state::{GState, Out, Space, paint_bytes, process};
 pub(crate) use strips::merge_strips;
 
