@@ -1812,7 +1812,8 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
         "ui.find" => find_control(app, ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
-            // Create Object Mosaic and Width Point convert against the selection as it is now.
+            // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
+            // moves by the canvas as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
