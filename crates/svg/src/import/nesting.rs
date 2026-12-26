@@ -22,6 +22,14 @@
 //! marker of it at most once, and each other linked element at most once before each such change and
 //! once after the last. A circle counts as deep as all of that together. A way that stays in a circle
 //! usvg doesn't leave out isn't measured.
+//!
+//! `context-fill` and `context-stroke` take a paint of the nearest `<use>` that shows an element or is
+//! clipped, masked or filtered by it, or of the shape whose marker holds it. The tree usvg makes then
+//! holds the pattern of that paint under the element, and is read and dropped by recursion too. So a
+//! paint also counts under the elements that could take it, fill or stroke alike ([`Deep::taken`]). A
+//! pattern, mask or filter whose own art takes a paint from outside is converted once, and keeps what
+//! it took wherever it is used again. What that was isn't known here, so every pattern that could have
+//! been taken, one in another, counts ([`Tree::taken_and_kept`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +41,15 @@ use super::depth::{by_id, urls};
 
 /// Properties whose value an element's descendants use too: what they name is converted at each
 /// descendant, under everything between.
-const PAINTS: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marker-mid", "marker-end"];
+const PAINTS: [&str; 2] = ["fill", "stroke"];
+
+/// Properties used as [`PAINTS`] are, which name markers.
+const MARKERS: [&str; 4] = ["marker", "marker-start", "marker-mid", "marker-end"];
+
+/// Is `value`, of one of [`PAINTS`], a paint taken from what shows the element?
+fn is_context(value: &str) -> bool {
+    matches!(value.trim(), "context-fill" | "context-stroke")
+}
 
 /// Properties an element's descendants use only with the value `inherit`.
 const GROUP_LINKS: [&str; 3] = ["clip-path", "mask", "filter"];
@@ -48,6 +64,10 @@ const FOLLOWED: [&str; 5] = ["linearGradient", "radialGradient", "pattern", "fil
 struct Links<'a, 'i> {
     /// What [`PAINTS`] name.
     paints: Vec<XNode<'a, 'i>>,
+    /// One of [`PAINTS`] could be `context-fill` or `context-stroke`.
+    takes: bool,
+    /// What [`MARKERS`] name.
+    markers: Vec<XNode<'a, 'i>>,
     /// What [`GROUP_LINKS`] and a followed `href` name.
     own: Vec<XNode<'a, 'i>>,
     /// One of [`GROUP_LINKS`] could be the parent's.
@@ -58,7 +78,10 @@ impl<'a, 'i> Links<'a, 'i> {
     /// Adds what property `name` leads to with `value`.
     fn add(&mut self, name: &str, value: &str, ids: &HashMap<&'a str, XNode<'a, 'i>>) {
         let into = if PAINTS.contains(&name) {
+            self.takes |= is_context(value);
             &mut self.paints
+        } else if MARKERS.contains(&name) {
+            &mut self.markers
         } else if GROUP_LINKS.contains(&name) {
             self.inherits |= value == "inherit";
             &mut self.own
@@ -69,12 +92,19 @@ impl<'a, 'i> Links<'a, 'i> {
         let read = |id: &&str| name == "filter" || !id.contains(['"', '\'']);
         into.extend(urls(value).filter(read).filter_map(|id| ids.get(id)));
     }
+
+    fn is_empty(&self) -> bool {
+        !self.takes && !self.inherits && self.paints.is_empty() && self.markers.is_empty() && self.own.is_empty()
+    }
 }
 
 /// Could declaration `d` lead somewhere? Most rules set colors, and needn't be matched.
 fn sets_link(d: &simplecss::Declaration) -> bool {
+    if PAINTS.contains(&d.name) {
+        return d.value.contains("url") || is_context(d.value);
+    }
     let group = GROUP_LINKS.contains(&d.name);
-    (group || PAINTS.contains(&d.name)) && (d.value.contains("url") || group && d.value == "inherit")
+    (group || MARKERS.contains(&d.name)) && (d.value.contains("url") || group && d.value == "inherit")
 }
 
 /// The links of element `n`: `rules` are the style sheets' rules in `sheets` that set any.
@@ -98,6 +128,11 @@ fn links_of<'a, 'i>(
     for d in declared.chain(n.attribute("style").into_iter().flat_map(simplecss::DeclarationTokenizer::from)) {
         links.add(d.name, d.value, ids);
     }
+    // Many rules can name one element.
+    for to in [&mut links.paints, &mut links.markers, &mut links.own] {
+        let mut seen = HashSet::new();
+        to.retain(|n| seen.insert(*n));
+    }
     links
 }
 
@@ -112,12 +147,49 @@ enum Place<'a, 'i> {
     LinksOf(XNode<'a, 'i>),
 }
 
+/// What a step leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// An element the place holds.
+    Part,
+    /// The element a `<use>` shows.
+    Shown,
+    /// What one of [`PAINTS`] names.
+    Paint,
+    /// What one of [`MARKERS`] names, or one of [`GROUP_LINKS`] of a `<use>`.
+    Marker,
+    /// What one of [`GROUP_LINKS`] of another element, or an `href`, names.
+    Link,
+    /// [`Place::PaintsOf`] the elements around.
+    PaintsAround,
+    /// [`Place::LinksOf`] the elements around a `<use>`.
+    UseLinksAround,
+    /// [`Place::LinksOf`] the elements around another element.
+    LinksAround,
+}
+
+impl By {
+    /// A link, to the element of the SVG itself and not to a copy a `<use>` shows.
+    fn follows_link(self) -> bool {
+        matches!(self, By::Paint | By::Marker | By::Link)
+    }
+
+    /// What the step leads to takes the context paint of the place, a `<use>` or a marked element.
+    fn gives_paint(self) -> bool {
+        matches!(self, By::Shown | By::Marker | By::UseLinksAround)
+    }
+
+    /// The paints and markers of what the step leads to, and those of the place, can be of one element.
+    fn keeps_paints(self) -> bool {
+        matches!(self, By::Part | By::Shown | By::PaintsAround)
+    }
+}
+
 /// A step from one place to another, down `levels` elements.
 struct Step<'a, 'i> {
     to: Place<'a, 'i>,
     levels: usize,
-    /// It follows a link, to the element of the SVG itself and not to a copy a `<use>` shows.
-    follows_link: bool,
+    by: By,
 }
 
 /// How deep the ways from a place go.
@@ -127,6 +199,13 @@ struct Deep {
     whole: usize,
     /// Those after the first link they follow.
     linked: usize,
+    /// Those to an element that could take a context paint, by what elements hold, `<use>`s show or are
+    /// clipped, masked and filtered by, and markers draw: a paint of the place could be the one it
+    /// takes. 0 without one.
+    taken: usize,
+    /// What the paints named by the place, what it holds and shows, and the elements around it lead
+    /// to: a marker or mask of the place could take one of them. 0 without one.
+    paint: usize,
 }
 
 /// The elements of an SVG with what usvg may convert at each.
@@ -157,8 +236,8 @@ impl<'a, 'i> Tree<'a, 'i> {
                 continue;
             }
             let links = links_of(n, &sheets, &rules, &ids);
-            tree.linked.extend(links.paints.iter().chain(&links.own));
-            if links.inherits || !(links.paints.is_empty() && links.own.is_empty()) {
+            tree.linked.extend(links.paints.iter().chain(&links.markers).chain(&links.own));
+            if !links.is_empty() {
                 tree.links.insert(n, links);
             }
             if svg_name(n) != Some("use") {
@@ -213,42 +292,78 @@ impl<'a, 'i> Tree<'a, 'i> {
         self.links.get(&n).is_some_and(|l| l.inherits)
     }
 
+    /// Could element `n` give itself, or what it holds, a context paint?
+    fn takes(&self, n: XNode<'a, 'i>) -> bool {
+        self.links.get(&n).is_some_and(|l| l.takes)
+    }
+
     /// The steps a way can take from `place`.
     fn steps(&self, place: Place<'a, 'i>) -> Vec<Step<'a, 'i>> {
-        let follow = |to: &[XNode<'a, 'i>], levels: usize| -> Vec<Step<'a, 'i>> {
-            to.iter().map(|t| Step { to: Place::At(*t), levels, follows_link: true }).collect()
+        let follow = |to: &[XNode<'a, 'i>], levels: usize, by: By| -> Vec<Step<'a, 'i>> {
+            to.iter().map(|t| Step { to: Place::At(*t), levels, by }).collect()
         };
-        let to = |to, levels| Step { to, levels, follows_link: false };
+        let painted = |l: &Links<'a, 'i>, levels: usize| {
+            let mut steps = follow(&l.paints, levels, By::Paint);
+            steps.extend(follow(&l.markers, levels, By::Marker));
+            steps
+        };
         match place {
             Place::At(n) => {
                 let depth = self.depth(n);
-                let mut steps: Vec<_> = self.parts(n).map(|c| to(Place::At(c), 1)).collect();
+                let part = |c, by| Step { to: Place::At(c), levels: 1, by };
+                let mut steps: Vec<_> = n.children().filter(XNode::is_element).map(|c| part(c, By::Part)).collect();
+                steps.extend(self.shown.get(&n).map(|c| part(*c, By::Shown)));
+                let shows = self.shown.contains_key(&n);
                 if let Some(links) = self.links.get(&n) {
-                    steps.extend(follow(&links.paints, depth));
+                    steps.extend(painted(links, depth));
                     let taken = self.parts(n).any(|c| self.inherits(c));
-                    steps.extend(follow(&links.own, if taken { depth } else { 1 }));
+                    steps.extend(follow(&links.own, if taken { depth } else { 1 }, if shows { By::Marker } else { By::Link }));
                 }
-                // Reached by a link: no way passes the elements around it.
-                if self.linked.contains(&n)
-                    && !matches!(svg_name(n), Some("linearGradient" | "radialGradient"))
-                    && let Some(around) = n.parent_element()
-                {
-                    steps.push(to(Place::PaintsOf(around), depth));
-                    steps.extend(self.inherits(n).then(|| to(Place::LinksOf(around), depth)));
+                if let Some(around) = n.parent_element() {
+                    // Reached by a link: no way passes the elements around it.
+                    let linked = self.linked.contains(&n) && !matches!(svg_name(n), Some("linearGradient" | "radialGradient"));
+                    if linked {
+                        steps.push(Step { to: Place::PaintsOf(around), levels: depth, by: By::PaintsAround });
+                    }
+                    if (linked || shows) && self.inherits(n) {
+                        let by = if shows { By::UseLinksAround } else { By::LinksAround };
+                        steps.push(Step { to: Place::LinksOf(around), levels: depth, by });
+                    }
                 }
                 steps
             }
             Place::PaintsOf(n) => {
-                let mut steps = self.links.get(&n).map_or_else(Vec::new, |l| follow(&l.paints, 0));
-                steps.extend(n.parent_element().map(|around| to(Place::PaintsOf(around), 0)));
+                let mut steps = self.links.get(&n).map_or_else(Vec::new, |l| painted(l, 0));
+                steps.extend(n.parent_element().map(|around| Step { to: Place::PaintsOf(around), levels: 0, by: By::PaintsAround }));
                 steps
             }
             Place::LinksOf(n) => {
-                let mut steps = self.links.get(&n).map_or_else(Vec::new, |l| follow(&l.own, 0));
-                steps.extend(n.parent_element().filter(|_| self.inherits(n)).map(|around| to(Place::LinksOf(around), 0)));
+                let mut steps = self.links.get(&n).map_or_else(Vec::new, |l| follow(&l.own, 0, By::Link));
+                let around = n.parent_element().filter(|_| self.inherits(n));
+                steps.extend(around.map(|around| Step { to: Place::LinksOf(around), levels: 0, by: By::LinksAround }));
                 steps
             }
         }
+    }
+
+    /// [`Deep::taken`] for a paint set at `place` itself, a context paint.
+    fn taken_at(&self, place: Place<'a, 'i>) -> usize {
+        match place {
+            Place::At(n) if self.takes(n) => self.depth(n),
+            Place::PaintsOf(n) if self.takes(n) => 1,
+            _ => 0,
+        }
+    }
+
+    /// [`Deep::taken`] by `step` from `place`, when `beyond` is how deep it leads.
+    fn taken_by(place: Place<'a, 'i>, step: &Step<'a, 'i>, beyond: Deep) -> usize {
+        let passes = match step.by {
+            By::Paint => false,
+            // The element that inherits the links gives them its paint.
+            By::Link | By::LinksAround => matches!(place, Place::LinksOf(_)),
+            _ => true,
+        };
+        if passes && beyond.taken > 0 { step.levels.saturating_add(beyond.taken) } else { 0 }
     }
 
     /// How deep the places of `circle` go, which all lead to one another: `deep` holds every other
@@ -257,32 +372,150 @@ impl<'a, 'i> Tree<'a, 'i> {
         let inside: HashSet<_> = circle.iter().copied().collect();
         let mut entered = HashSet::new();
         let mut after = 0;
-        for step in circle.iter().flat_map(|place| self.steps(*place)) {
+        let mut taken = circle.iter().map(|place| self.taken_at(*place)).max().unwrap_or(0);
+        // The deepest element a paint names, by what it holds.
+        let mut painted = None;
+        for (place, step) in circle.iter().flat_map(|place| self.steps(*place).into_iter().map(move |step| (*place, step))) {
+            let mut beyond = Deep::default();
             if !inside.contains(&step.to) {
-                let beyond = deep.get(&step.to).copied().unwrap_or_default();
-                after = after.max(if step.follows_link { beyond.whole } else { beyond.linked });
-            } else if step.follows_link {
+                beyond = deep.get(&step.to).copied().unwrap_or_default();
+                after = after.max(if step.by.follows_link() { beyond.whole } else { beyond.linked });
+                taken = taken.max(Self::taken_by(place, &step, beyond));
+            } else if step.by.follows_link() {
                 entered.insert(step.to);
+            }
+            if step.by == By::Paint {
+                painted = painted.max(Some(self.own_depth(step.to)));
+            } else if step.by.keeps_paints() && beyond.paint > 0 {
+                painted = painted.max(Some(0));
             }
         }
         let named = |place: &Place, name| matches!(place, Place::At(n) if svg_name(*n) == Some(name));
         let (markers, others): (Vec<_>, Vec<_>) = entered.into_iter().partition(|place| named(place, "marker"));
         let depth = |places: &[Place<'a, 'i>]| places.iter().map(|place| self.own_depth(*place)).fold(0, usize::saturating_add);
         let times = 1 + markers.len() + usize::from(others.iter().any(|place| named(place, "clipPath")));
-        let linked = depth(&markers).saturating_add(depth(&others).saturating_mul(times)).saturating_add(after);
-        circle.iter().map(|place| Deep { whole: self.own_depth(*place).saturating_add(linked), linked }).collect()
+        // Through the markers of the circle to an element that takes a context paint. A paint is converted
+        // outside the markers, but held under that element: each pattern of the circle, and what the
+        // circle leads to, can come after such a way.
+        let to_taken = if taken > 0 { depth(&markers).saturating_add(taken) } else { 0 };
+        let patterns = others.iter().filter(|place| named(place, "pattern")).count();
+        let turns = if painted.is_some() { 1 + patterns.saturating_mul(times) } else { 0 };
+        let linked =
+            depth(&markers).saturating_add(depth(&others).saturating_mul(times)).saturating_add(to_taken.saturating_mul(turns)).saturating_add(after);
+        let paint = painted.map_or(0, |own: usize| own.saturating_add(linked));
+        let deep = |place: &Place<'a, 'i>| {
+            let own = self.own_depth(*place);
+            let taken = if taken > 0 { own.saturating_add(to_taken) } else { 0 };
+            Deep { whole: own.saturating_add(linked), linked, taken, paint }
+        };
+        circle.iter().map(deep).collect()
     }
 
     /// How deep a place goes that no way leads back to, by its `steps`.
     fn single(&self, place: Place<'a, 'i>, steps: &[Step<'a, 'i>], deep: &HashMap<Place<'a, 'i>, Deep>) -> Deep {
-        let mut found = Deep { whole: self.own_depth(place), linked: 0 };
+        let beyond = |step: &Step<'a, 'i>| deep.get(&step.to).copied().unwrap_or_default();
+        let taken = steps.iter().map(|step| Self::taken_by(place, step, beyond(step))).fold(self.taken_at(place), usize::max);
+        let mut found = Deep { whole: self.own_depth(place), linked: 0, taken, paint: 0 };
+        // How deep a paint goes in a marker of this place, or of the elements around it, or in what clips,
+        // masks or filters it.
+        let mut by_marker = 0;
         for step in steps {
-            let beyond = deep.get(&step.to).copied().unwrap_or_default();
-            found.whole = found.whole.max(step.levels.saturating_add(beyond.whole));
-            found.linked = found.linked.max(if step.follows_link { beyond.whole } else { beyond.linked });
+            let beyond = beyond(step);
+            if step.by == By::Paint {
+                found.paint = found.paint.max(beyond.whole);
+            } else if step.by.keeps_paints() {
+                found.paint = found.paint.max(beyond.paint);
+            }
+            if matches!(step.by, By::Marker | By::PaintsAround | By::UseLinksAround) {
+                by_marker = by_marker.max(Self::taken_by(place, step, beyond));
+            }
+            // An element inside, or in a marker drawn inside, may take a paint of this one.
+            let paints = matches!(place, Place::At(_)) && matches!(step.by, By::Paint | By::PaintsAround);
+            let levels = if paints { step.levels.max(taken) } else { step.levels };
+            found.whole = found.whole.max(levels.saturating_add(beyond.whole));
+            found.linked = found.linked.max(if step.by.follows_link() { beyond.whole } else { beyond.linked });
+        }
+        // The marker's line can be anywhere inside, with a paint of its own.
+        if by_marker > 0 && found.paint > 0 {
+            found.whole = found.whole.max(by_marker.saturating_add(found.paint));
         }
         found
     }
+
+    /// How deep the context paints go that patterns, masks and filters could take and keep, under
+    /// everything `deep` holds: 0 when none takes one.
+    ///
+    /// The pattern taken can hold one that took another, and so on. usvg converts each once, so all
+    /// that could be taken and lead on to another count once each, and then the deepest of the rest
+    /// that could be taken.
+    fn taken_and_kept(&self, deep: &HashMap<Place<'a, 'i>, Deep>) -> usize {
+        let gives = !self.shown.is_empty() || self.links.values().any(|l| !l.markers.is_empty());
+        if !gives || !self.links.values().any(|l| l.takes) || !self.linked.iter().any(|n| keeps_paint(*n)) {
+            return 0;
+        }
+        // The steps from each place, and those to it.
+        let (mut on, mut back) = (Steps::new(), Steps::new());
+        for from in deep.keys() {
+            for step in self.steps(*from) {
+                on.entry(*from).or_default().push((step.to, step.by));
+                back.entry(step.to).or_default().push((*from, step.by));
+            }
+        }
+        // Art in what a `<use>` shows or is masked by, or a marker draws, takes the paint of that one.
+        let taking = reached(&back, deep.keys().copied().filter(|place| self.taken_at(*place) > 0), |by| !by.gives_paint());
+        // Only what is converted under a `<use>` or marked element has a paint to take.
+        let shown = on.values().flatten().filter(|(_, by)| by.gives_paint()).map(|(to, _)| *to);
+        let under = reached(&on, shown, |_| true);
+        let keeps = |place: &Place<'a, 'i>| matches!(place, Place::At(n) if keeps_paint(*n)) && under.contains(place);
+        let keeping: Vec<_> = taking.into_iter().filter(keeps).collect();
+        if keeping.is_empty() {
+            return 0;
+        }
+        let holding = reached(&back, keeping, |_| true);
+        // Where a paint can be named that something leading there takes: by a `<use>` that shows it or
+        // the elements the `<use>` is in, or by those a marker is for, which can be inside too.
+        let givers = |of: By| back.iter().filter(|(to, _)| holding.contains(*to)).flat_map(|(_, from)| from).filter(move |(_, by)| *by == of);
+        let marking = givers(By::Marker).chain(givers(By::UseLinksAround)).map(|(from, _)| *from);
+        let marked = reached(&back, marking, |by| by == By::PaintsAround);
+        let using = givers(By::Shown).map(|(from, _)| *from);
+        let above = reached(&back, using.chain(marked.iter().copied()), By::keeps_paints);
+        let mut naming = reached(&on, above, |by| by == By::PaintsAround);
+        naming.extend(reached(&on, marked, By::keeps_paints));
+        let named = naming.iter().filter_map(|place| on.get(place)).flatten().filter(|(_, by)| *by == By::Paint);
+        let given: HashSet<_> = named.map(|(to, _)| *to).collect();
+        let (mut all, mut deepest) = (0usize, 0);
+        for place in given {
+            let whole = deep.get(&place).map_or(0, |d| d.whole);
+            if holding.contains(&place) {
+                all = all.saturating_add(whole);
+            } else {
+                deepest = deepest.max(whole);
+            }
+        }
+        all.saturating_add(deepest)
+    }
+}
+
+/// Is `n` an element usvg converts once, with any context paint its art took then?
+fn keeps_paint(n: XNode) -> bool {
+    matches!(svg_name(n), Some("pattern" | "mask" | "filter"))
+}
+
+/// The steps between places: the places at the other end of each one's, with what they follow.
+type Steps<'a, 'i> = HashMap<Place<'a, 'i>, Vec<(Place<'a, 'i>, By)>>;
+
+/// The places reached from `first`, those included, by the `steps` that `by` picks.
+fn reached<'a, 'i>(steps: &Steps<'a, 'i>, first: impl IntoIterator<Item = Place<'a, 'i>>, by: impl Fn(By) -> bool) -> HashSet<Place<'a, 'i>> {
+    let mut found: HashSet<_> = first.into_iter().collect();
+    let mut todo: Vec<_> = found.iter().copied().collect();
+    while let Some(place) = todo.pop() {
+        for (next, _) in steps.get(&place).into_iter().flatten().filter(|(_, step)| by(*step)) {
+            if found.insert(*next) {
+                todo.push(*next);
+            }
+        }
+    }
+    found
 }
 
 /// A place on the way being followed.
@@ -341,7 +574,7 @@ pub(super) fn deepest(xml: &roxmltree::Document) -> usize {
             deep.extend(circle.into_iter().zip(measured));
         }
     }
-    deep.get(&root).map_or(0, |d| d.whole)
+    deep.get(&root).map_or(0, |d| d.whole).saturating_add(tree.taken_and_kept(&deep))
 }
 
 #[cfg(test)]
@@ -403,6 +636,151 @@ mod tests {
         let deep = MAX_ELEMENT_DEPTH / 3;
         let found = depth(&format!("{markers}<g id='g'>{}</g>", groups(deep, path)));
         assert!(found > 4 * deep, "{found}");
+    }
+
+    /// Two patterns are filled with each other, and one leads on to the next two. usvg drops only the
+    /// link from the second back to the first.
+    #[test]
+    fn a_chain_of_patterns_that_use_each_other_counts_every_pair() {
+        let file = |n: usize| {
+            let pairs: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "<pattern id='a{i}'><rect fill='url(#b{i})'/></pattern>\
+                         <pattern id='b{i}'><rect fill='url(#a{i})'/><rect fill='url(#a{})'/></pattern>",
+                        i + 1
+                    )
+                })
+                .collect();
+            // The rectangle first, as usvg converts it before anything else uses a pattern.
+            format!("<rect fill='url(#a0)'/>{pairs}")
+        };
+        assert!(depth(&file(3)) <= 34, "{}", depth(&file(3)));
+        for n in [MAX_ELEMENT_DEPTH / 4, 1000] {
+            // A pattern and its rectangle, twice a pair.
+            assert!(depth(&file(n)) >= 2 + 4 * n, "{n}: {}", depth(&file(n)));
+        }
+    }
+
+    /// The tree usvg makes holds each pattern in the one that takes it as a context paint. Neither the
+    /// patterns nor what uses them are too deep without it.
+    #[test]
+    fn a_pattern_taken_as_a_context_paint_counts_under_what_takes_it() {
+        let n = MAX_ELEMENT_DEPTH / 12;
+        let leaf = |set: &str| format!("<rect {set}/>");
+        let both = |i: usize| format!("fill='url(#p{i})' stroke='url(#p{i})'");
+        let patterns = |set: &str| -> String { (0..n).map(|i| format!("<pattern id='p{i}'>{}</pattern>", groups(n, &leaf(set)))).collect() };
+        // `<use>`s in one another, each filled with a pattern that takes the fill of the one around it.
+        let nested = |set: &str| {
+            let uses: String = (0..n).map(|i| format!("<g id='u{i}'><use href='#u{}' {}/></g>", i + 1, both(i))).collect();
+            format!("<defs>{}{uses}<g id='u{n}'><rect fill='context-fill'/></g></defs><use href='#u0'/>", patterns(set))
+        };
+        // Beside one another: each pattern has kept the one before when the next takes it.
+        let beside = |set: &str| {
+            let shown: String = (1..n).map(|i| format!("<g id='s{i}'><use href='#r' {}/></g>", both(i))).collect();
+            let uses: String = (1..n).map(|i| format!("<use href='#s{i}' {}/>", both(i - 1))).collect();
+            format!("<defs>{}{shown}<g id='r'><rect/></g></defs>{uses}", patterns(set))
+        };
+        // Masks keep the pattern they took, and each is in the pattern the next one takes.
+        let masks = |set: &str| -> String {
+            let art = groups(n, &leaf(set));
+            let mask =
+                |i: usize| format!("<mask id='m{i}' maskUnits='userSpaceOnUse'>{art}</mask><pattern id='p{i}'><rect mask='url(#m{i})'/></pattern>");
+            (0..n).map(mask).collect()
+        };
+        let masked = |set: &str| {
+            let masks = masks(set);
+            let shown: String = (1..n).map(|i| format!("<g id='s{i}'><rect mask='url(#m{i})'/></g>")).collect();
+            let uses: String = (1..n).map(|i| format!("<use href='#s{i}' {}/>", both(i - 1))).collect();
+            format!("<defs>{masks}{shown}</defs>{uses}")
+        };
+        // The masks are of the `<use>`s themselves, or taken from groups around them.
+        let used = |set: &str| {
+            let uses: String = (1..n).map(|i| format!("<use href='#r' {} mask='url(#m{i})'/>", both(i - 1))).collect();
+            format!("<defs>{}<g id='r'><rect/></g></defs>{uses}", masks(set))
+        };
+        let inherited = |set: &str| {
+            let uses: String = (1..n).map(|i| format!("<g mask='url(#m{i})'><use href='#r' {} mask='inherit'/></g>", both(i - 1))).collect();
+            format!("<defs>{}<g id='r'><rect/></g></defs>{uses}", masks(set))
+        };
+        // A marker takes the paint of its line deep inside, and each line is in the pattern of the last.
+        let marked = |set: &str| {
+            let line = |i: usize| format!("<path {} marker-start='url(#m)'/>", both(i));
+            let lines: String = (0..n).map(|i| format!("<pattern id='p{i}'>{}</pattern>", line(i + 1))).collect();
+            format!("<marker id='m'>{}</marker>{lines}{}", groups(n, &leaf(set)), line(0))
+        };
+        // The marker is set on a group, and the paint on the line inside.
+        let grouped = |set: &str| {
+            let line = |i: usize| format!("<g marker-start='url(#m)'><path {}/></g>", both(i));
+            let lines: String = (0..n).map(|i| format!("<pattern id='p{i}'>{}</pattern>", line(i + 1))).collect();
+            format!("<marker id='m'>{}</marker>{lines}{}", groups(n, &leaf(set)), line(0))
+        };
+        type File<'f> = (&'f str, &'f dyn Fn(&str) -> String);
+        let files: [File; 7] = [
+            ("nested", &nested),
+            ("beside", &beside),
+            ("masked", &masked),
+            ("used", &used),
+            ("inherited", &inherited),
+            ("marked", &marked),
+            ("grouped", &grouped),
+        ];
+        for (name, file) in files {
+            let without = depth(&file("fill='red'"));
+            assert!(without <= MAX_ELEMENT_DEPTH, "{name}: {without}");
+            for set in ["fill='context-fill'", "stroke='context-stroke'", "style='fill: context-stroke'"] {
+                let taken = depth(&file(set));
+                assert!(taken > n * n, "{name} {set}: {taken}");
+            }
+            let by_rule = format!("<style>.c {{ stroke: context-fill }}</style>{}", file("class='c'"));
+            assert!(depth(&by_rule) > n * n, "{name}: {}", depth(&by_rule));
+        }
+        // From the elements around the patterns.
+        let around = format!("<g fill='context-fill'>{}</g>", nested(""));
+        assert!(depth(&around) > n * n, "{}", depth(&around));
+    }
+
+    /// Arrowheads in the color of their line, on lines hatched with hundreds of patterns, and icons in
+    /// the colors of what shows them: the patterns don't take paints, so they don't count together.
+    #[test]
+    fn arrowheads_and_icons_beside_hatches_stay_shallow() {
+        let many = 300;
+        let arrow = "<marker id='a'><path fill='context-stroke'/></marker>";
+        let hatches: String = (0..many).map(|i| format!("<pattern id='h{i}'><path stroke='red'/></pattern>")).collect();
+        let lines: String = (0..many).map(|i| format!("<g><path stroke='url(#h{i})' marker-end='url(#a)'/></g>")).collect();
+        let hatched = format!("<defs>{arrow}{hatches}</defs>{lines}");
+        // The hatches' own lines have arrowheads.
+        let pointed: String = (0..many).map(|i| format!("<pattern id='h{i}'><path stroke='red' marker-end='url(#a)'/></pattern>")).collect();
+        let pointed = format!("<defs>{arrow}{pointed}</defs>{lines}");
+        // The icon has a mask that takes the color too.
+        let icon = "<mask id='m'><path fill='context-fill'/></mask><symbol id='i'><path fill='context-fill' mask='url(#m)'/></symbol>";
+        let uses: String = (0..many).map(|i| format!("<use href='#i' fill='url(#h{i})'/>")).collect();
+        let icons = format!("<defs>{icon}{hatches}</defs>{uses}");
+        // The tiles show the icon too, but nothing takes a tile.
+        let tiles: String = (0..many)
+            .map(|i| format!("<pattern id='t{i}'><use href='#i' fill='red'/></pattern>"))
+            .chain((0..many).map(|i| format!("<rect fill='url(#t{i})'/>")))
+            .collect();
+        let tiled = format!("<defs>{icon}</defs>{tiles}");
+        // The arrowhead and the hatch are in the group that uses both.
+        let grouped = format!("<g fill='url(#h0)' marker-end='url(#a)'><defs>{arrow}{hatches}</defs><path/></g>");
+        // Three arrowheads in the group that uses them, with no hatch to take.
+        let heads: String = ["a", "b", "c"].iter().map(|id| format!("<marker id='{id}'><g><path fill='context-stroke'/></g></marker>")).collect();
+        let headed = format!("<g marker-start='url(#a)' marker-mid='url(#b)' marker-end='url(#c)'>{heads}<path stroke='red'/></g>");
+        // The root, the group with what it holds, a marker, and the three once around.
+        assert!(depth(&headed) <= 1 + 4 + 3 + 3 * 3, "{}", depth(&headed));
+        // Hatches in the color of what shows them, on icons with a hatched border of their own.
+        let tinted: String = (0..many).map(|i| format!("<pattern id='h{i}'><path stroke='context-fill'/></pattern>")).collect();
+        let bordered = "<g id='i'><rect fill='context-fill' stroke='url(#h0)'/></g>";
+        let tinted = format!("<defs>{tinted}{bordered}</defs>{uses}");
+        // An id only looks like a context paint.
+        let named: String = (0..many).map(|i| format!("<pattern id='h{i}'><rect fill='url(#context-fill)'/></pattern>")).collect();
+        let shown: String = (0..many).map(|i| format!("<use href='#r' fill='url(#h{i})'/>")).collect();
+        let named = format!("<defs><linearGradient id='context-fill'/>{named}<g id='r'><rect fill='url(#h0)'/></g></defs>{shown}");
+        for body in [hatched, pointed, icons, tiled, grouped, tinted, named] {
+            // The least the limit is on any platform.
+            assert!(depth(&body) <= 34, "{} {}", depth(&body), &body[..60]);
+        }
     }
 
     #[test]

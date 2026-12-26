@@ -320,6 +320,32 @@ fn pictures_count_once_toward_their_limits() {
     assert_eq!(draw(3, 2).unwrap_err(), TOO_LARGE);
 }
 
+/// A canceled export draws no picture it does not have yet and prepares no material.
+#[test]
+fn a_canceled_export_draws_no_more_pictures() {
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
+    let mut runs = 0;
+    let mut draw = |factor: f32| {
+        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[factor]), |_| {
+            runs += 1;
+            Ok(vec![png_header(1, 0)])
+        })
+    };
+    assert_eq!(draw(0.0).unwrap(), [0]);
+    let base = SurfaceMaterial { base_color: Some(WHITE), ..Default::default() };
+    let (doc, surface) = textured(base, &[(Role::BaseColor, [[10, 20, 30, 255], [200, 100, 50, 255]])]);
+    let parts = [covered(WHITE, &surface)];
+    assert!(LibrarySurfaces::new(&doc, "usda", &parts, &[]).unwrap().is_some());
+    token.cancel();
+    vectorcraft_doc::cancel::scope(&token, None, || {
+        assert_eq!(draw(0.0).unwrap(), [0], "the picture is there");
+        assert_eq!(draw(1.0).unwrap_err(), "cancelled");
+        assert_eq!(LibrarySurfaces::new(&doc, "usda", &parts, &[]).err().as_deref(), Some("cancelled"));
+    });
+    assert_eq!(runs, 1);
+}
+
 /// Pictures that may still draw `left` pixels.
 fn pictures_with(left: u64) -> pictures::Pictures {
     let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);

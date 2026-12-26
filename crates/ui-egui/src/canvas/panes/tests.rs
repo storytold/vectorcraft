@@ -819,6 +819,7 @@ fn a_drag_released_off_a_panes_art_area_or_after_escape_changes_nothing() {
         if escape {
             let key = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
             app_frame(&mut app, &ctx, vec![key]);
+            assert!(!crate::canvas::press_in_progress(&app), "{case}: no work waits for the release");
         }
         app_frame(&mut app, &ctx, vec![button(at, false)]);
         app_frame(&mut app, &ctx, vec![]);

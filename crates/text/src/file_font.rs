@@ -457,16 +457,21 @@ fn postscript_name(name: &str) -> String {
 
 /// A `name` table of Windows English (US) records (name id, string).
 pub(crate) fn name_table(records: &[(u16, &str)]) -> Option<Vec<u8>> {
+    localized_name_table(&records.iter().map(|&(id, s)| (0x0409, id, s)).collect::<Vec<_>>())
+}
+
+/// A `name` table of Windows records (language id, name id, string).
+pub(crate) fn localized_name_table(records: &[(u16, u16, &str)]) -> Option<Vec<u8>> {
     let mut records = records.to_vec();
-    records.sort_by_key(|r| r.0);
+    records.sort_by_key(|r| (r.0, r.1));
     let n = u16::try_from(records.len()).ok()?;
     let (mut head, mut strings) = (Vec::new(), Vec::new());
     for v in [0, n, 6 + 12 * n] {
         head.extend_from_slice(&v.to_be_bytes());
     }
-    for (id, s) in records {
+    for (language, id, s) in records {
         let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3, 1, 0x0409, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
+        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
             head.extend_from_slice(&v.to_be_bytes());
         }
         strings.extend(bytes);

@@ -16,7 +16,7 @@
 use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
-use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+use vectorcraft_color::cms::{IccProfile, Intent, Lab, lab::lab_to_srgb};
 use vectorcraft_doc::cmyk::{TooLarge, copied, reserved, zeroed};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
@@ -185,6 +185,12 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
         Mode::Indexed => h.palette.get(..768).is_some_and(|p| p[..256] == p[256..512] && p[256..512] == p[512..]),
         Mode::Rgb | Mode::Cmyk | Mode::Lab | Mode::Multichannel => false,
     })
+}
+
+/// Whether a Photoshop document stores its merged image as 8- or 16-bit RGB samples or in a palette
+/// of RGB colors, with no ICC profile that can be used for them ([`rgb_profile`]).
+pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
+    header(&mut Reader::new(bytes)).is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && rgb_profile(&h).is_none())
 }
 
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
@@ -614,7 +620,8 @@ pub(super) fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// The sRGB color of a pixel whose color channels `v` gives (0..1, as stored), in `h`'s mode.
+/// The RGB color of a pixel whose color channels `v` gives (0..1, as stored), in `h`'s mode: the
+/// file's own numbers in an RGB or Indexed document ([`rgb_profile`]), sRGB otherwise.
 pub(super) fn to_rgb(h: &Header<'_>, v: impl Fn(usize) -> f32, cmyk: &impl Fn([f32; 4]) -> [f32; 3]) -> [f32; 3] {
     match h.mode {
         // A Multichannel document's channels are drawn together by [`print`].
@@ -753,6 +760,42 @@ pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
         .find(|(id, _, _)| *id == 1039)
         .map(|(_, _, data)| data)
         .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
+}
+
+/// The ICC profile (image resource 1039) the RGB numbers of a document are in, as stored and as
+/// read: an RGB or Indexed document's, when it is a well-formed profile of RGB colors
+/// ([`vectorcraft_doc::cmyk::valid_icc`]) of less than 10 MiB ([`IccProfile::from_bytes`]) that
+/// converts to sRGB. `None` for a 32-bit document, whose linear samples get sRGB's curve
+/// ([`sample`]).
+pub(super) fn rgb_profile<'a>(h: &Header<'a>) -> Option<(&'a [u8], IccProfile)> {
+    if !matches!(h.mode, Mode::Rgb | Mode::Indexed) || h.depth == 32 {
+        return None;
+    }
+    let (_, _, icc) = resources(h.resources, false).find(|(id, _, _)| *id == 1039)?;
+    if !vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB ") {
+        return None;
+    }
+    let profile = IccProfile::from_bytes(None, icc).ok()?;
+    profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric)?;
+    Some((icc, profile))
+}
+
+/// The conversion of ink amounts (0..1) to sRGB for a document's colors that don't keep their inks:
+/// through a CMYK document's own profile when it has a usable one, else through the active color
+/// settings ([`vectorcraft_doc::source_icc::cmyk_source`]). The profile is read when the first
+/// color converts.
+pub(super) fn ink_converter(h: &Header<'_>) -> impl Fn([f32; 4]) -> [f32; 3] {
+    let icc = (h.mode == Mode::Cmyk).then(|| cmyk_profile(h)).flatten();
+    let cms = std::cell::LazyCell::new(move || vectorcraft_doc::source_icc::cmyk_source(icc));
+    move |inks| cms.cmyk_to_srgb(inks, false)
+}
+
+/// [`decode`] with CMYK converted by [`ink_converter`], and the profile an RGB document's pixels
+/// are in ([`rgb_profile`]).
+pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
+    let h = header(&mut Reader::new(bytes))?;
+    let img = decode(bytes, max_alloc, ink_converter(&h))?;
+    Ok((img, rgb_profile(&h).map(|(icc, _)| icc.to_vec())))
 }
 
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,

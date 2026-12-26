@@ -44,6 +44,11 @@ pub(crate) fn menu_items() -> Vec<Node> {
         .collect()
 }
 
+/// Whether the menu item that runs `id` with `params` is the read-only Custom row.
+pub(crate) fn is_status(id: &str, params: &Value) -> bool {
+    id == COMMAND && params.get("preset").and_then(Value::as_str) == Some("custom")
+}
+
 /// Apply a preset to the existing settings, or query the current combination with no parameters.
 /// Validate the name before changing any switch; the document and all other preferences stay as they are.
 pub(super) fn run(view: &mut ViewFlags, params: &Value) -> Result<Value, String> {

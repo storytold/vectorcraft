@@ -197,6 +197,85 @@ fn reset_retype_panel_stops_the_panel_s_search() {
     retype_runs::wait(&mut app);
 }
 
+/// A marquee of the Retype panel's scan mode is searched off the UI thread too: its fonts replace the list once the
+/// search is done, and a word picked or Exit before that stops it.
+#[test]
+fn a_marquee_is_searched_in_the_background_and_a_pick_or_exit_stops_it() {
+    let (mut app, _) = outlined();
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let picked = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap()["picked"].clone();
+    let (word, listed) = (picked(&mut app), app.run("retype.list", json!({})).unwrap());
+    let sides: Vec<f64> = word["area"].as_array().unwrap().iter().filter_map(serde_json::Value::as_f64).collect();
+    let [x0, y0, x1, y1] = sides[..] else { panic!("{word}") };
+    // The "R" alone.
+    let area = json!([x0 - 1.0, y0 - 1.0, x0 + 18.0, y1 + 1.0]);
+    let search = |app: &mut VectorcraftApp| retype_runs::start(app, "type.retypeScan", json!({"count": 96, "area": area}), true).unwrap();
+    assert_eq!(search(&mut app)["background"], json!(true));
+    assert!(app.run("retype.pick", json!({"area": [300, 150, 20, 250]})).is_err());
+    assert!(app.retype_runs.running.is_some(), "a bad area leaves the search running");
+    assert_eq!(app.run("retype.list", json!({})).unwrap(), listed, "nothing new yet");
+    app.run("retype.pick", json!({"at": [(x0 + x1) / 2.0, (y0 + y1) / 2.0]})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "the pick stops the search");
+    search(&mut app);
+    retype_runs::wait(&mut app);
+    assert_eq!(picked(&mut app), json!({"group": null, "area": area}));
+    assert_eq!(app.run("retype.list", json!({})).unwrap()["shapes"], json!(1));
+    search(&mut app);
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "Exit stops the search");
+}
+
+/// A new search of the whole selection, still running, does not undo a pick or Exit made meanwhile. Outside the mode
+/// `retype.exitScan` leaves the search running.
+#[test]
+fn a_pick_or_exit_stops_a_new_search_of_the_selection() {
+    let (mut app, _) = outlined();
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let scan = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap();
+    let area = scan(&mut app)["picked"]["area"].clone();
+    let side = |i: usize| area[i].as_f64().unwrap();
+    let at = json!([(side(0) + side(2)) / 2.0, (side(1) + side(3)) / 2.0]);
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    assert!(app.retype_runs.running.is_some());
+    assert!(app.run("retype.pick", json!({"at": [-500, -500]})).is_err());
+    assert!(app.retype_runs.running.is_some(), "a pick that is none leaves the search running");
+    app.run("retype.pick", json!({ "at": at })).unwrap();
+    assert!(app.retype_runs.running.is_none(), "the pick stops it");
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "Exit stops it");
+    assert_eq!(scan(&mut app)["scanning"], json!(false));
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_some(), "there is no mode to end");
+    retype_runs::wait(&mut app);
+    assert_eq!(scan(&mut app)["scanning"], json!(true));
+}
+
+/// A marquee's search that is done in the frame another tool ends the mode in does not replace the list.
+#[test]
+fn a_marquee_found_after_another_tool_was_chosen_is_dropped() {
+    let (mut app, _) = outlined();
+    app.select_tool("selection");
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let fonts = |app: &mut VectorcraftApp| {
+        let list = app.run("retype.list", json!({})).unwrap();
+        (list["fonts"].clone(), list["shapes"].clone())
+    };
+    let listed = fonts(&mut app);
+    let area = app.run("retype.scan", json!({})).unwrap()["picked"]["area"].clone();
+    let side = |i: usize| area[i].as_f64().unwrap();
+    // The "R" alone.
+    let marquee = json!([side(0) - 1.0, side(1) - 1.0, side(0) + 18.0, side(3) + 1.0]);
+    retype_runs::start(&mut app, "type.retypeScan", json!({"count": 96, "area": marquee}), true).unwrap();
+    retype_runs::wait_until_done(&mut app);
+    app.select_tool("rectangle");
+    app.poll_finished_work();
+    assert!(app.retype_runs.running.is_none());
+    assert_eq!(fonts(&mut app), listed, "the list is still the words'");
+    assert_eq!(app.run("retype.scan", json!({})).unwrap()["scanning"], json!(false));
+}
+
 #[test]
 fn choosing_another_script_stops_the_panel_s_search() {
     let (mut app, _) = outlined();

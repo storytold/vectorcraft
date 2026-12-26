@@ -1,6 +1,6 @@
 //! Select menu.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Type Path",
             [],
             None,
-            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected, the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected itself; with other objects selected they deselect those objects first; set starts a new selection. Removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected, the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected together with another object or a ruler guide; with other objects selected they deselect those objects first; set starts a new selection. Removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
             has_doc,
             type_path
         ),
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
+            "{items: [{id, anchors, segments?: [[subpath, segment]…] (mode replace only)}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors, and the listed segments with their endpoints; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -1296,7 +1296,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
+    // `add: true` is the older spelling of mode add.
+    let mode = match str_param(p, "mode") {
+        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
+        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
+        None if bool_or(p, "add", false) => "add",
+        None => "set",
+    };
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
+    let mut segments: HashMap<NodeId, BTreeSet<(usize, usize)>> = HashMap::new();
     let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
         .iter()
         .map(|it| {
@@ -1306,17 +1314,32 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 checked_id(s, id, C)?
             };
-            let refs = checked_refs(it.get("anchors"), C)?;
-            Ok((id, refs.into_iter().collect()))
+            let mut refs: BTreeSet<_> = checked_refs(it.get("anchors"), C)?.into_iter().collect();
+            // Items apply in order: a later one replaces the picks of an earlier one on the same path.
+            segments.remove(&id);
+            if let Some(picks) = it.get("segments") {
+                if mode != "replace" {
+                    return Err(bad(C, "`segments` needs mode replace"));
+                }
+                if !picks.is_array() {
+                    return Err(bad(C, "`segments` must be an array of [subpath, segment] pairs"));
+                }
+                let picks: BTreeSet<_> = checked_refs(Some(picks), C)?.into_iter().collect();
+                if !picks.is_empty() {
+                    match segment_endpoints(&s.doc()?.doc, id, &picks, C) {
+                        Ok(endpoints) => {
+                            refs.extend(endpoints);
+                            segments.insert(id, picks);
+                        }
+                        // Playback leaves out segments the path no longer has.
+                        Err(_) if s.restoring_selection => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok((id, refs))
         })
         .collect::<Result<_>>()?;
-    // `add: true` is the older spelling of mode add.
-    let mode = match str_param(p, "mode") {
-        Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
-        Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
-        None if bool_or(p, "add", false) => "add",
-        None => "set",
-    };
     if s.restoring_selection {
         let doc = &s.doc()?.doc;
         let editable = doc.editable();
@@ -1334,6 +1357,8 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             open_groups(d, sel, &parts);
         }
         select_anchor_items(d, sel, items, mode, drop_non_paths);
+        // A listed path that is not selected has no picked anchors, and takes no segments.
+        sel.segments.extend(segments.into_iter().filter(|(id, _)| sel.anchors.contains_key(id)));
     })?;
     ok()
 }

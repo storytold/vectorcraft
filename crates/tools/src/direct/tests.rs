@@ -4110,6 +4110,130 @@ fn a_dragged_segment_lands_its_anchors_on_the_grid() {
     assert_eq!(drag(&mut t, &c, (300.0, 300.0), (322.0, 323.0), Mods::default()).0, json!({"dx": 24.0, "dy": 24.0}));
 }
 
+/// With Snap to Pixel on, a dragged straight segment lands its anchors on whole pixels, and Smart
+/// Guides show the edge it lines up with there: B's top edge goes up onto the line of A's bottom
+/// edge (y = 200).
+#[test]
+fn a_dragged_segment_on_whole_pixels_shows_the_guide_of_what_it_lines_up_with() {
+    let (d, _, b) = two_squares();
+    let p = paint();
+    let mut s = anchors_of(b, &[(0, 0), (0, 1)]);
+    s.segments.insert(b, [(0, 0)].into_iter().collect());
+    for smart_guides in [true, false] {
+        let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+        for shift in [false, true] {
+            let mods = Mods { shift, ..Mods::default() };
+            let mut t = DirectSelectionTool::new(false);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0));
+            let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 350.2, 200.3).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let (x, y) = (v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap());
+            assert!(x.abs() < 1e-9 && (y + 100.0).abs() < 1e-9, "shift={shift}: {v}");
+            let level = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.y - 200.0).abs() < 1e-9 && (b.y - 200.0).abs() < 1e-9));
+            assert_eq!(level, smart_guides, "shift={shift}: {:?}", t.guides);
+        }
+    }
+}
+
+/// With Snap to Pixel, Smart Guides and Snap to Point on, a dragged segment whose end comes to a ruler
+/// guide on a whole pixel shows that it lines up with it: B's top edge ends at x = 420.
+#[test]
+fn a_dragged_segment_on_whole_pixels_shows_the_ruler_guide_it_lines_up_with() {
+    let (mut d, _, b) = two_squares();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 420.0));
+    let p = paint();
+    let mut s = anchors_of(b, &[(0, 0), (0, 1)]);
+    s.segments.insert(b, [(0, 0)].into_iter().collect());
+    for (smart_guides, snap_to_point) in [(true, true), (true, false), (false, true)] {
+        let c = ToolContext { snap_to_pixel: true, smart_guides, snap_to_point, ..cx(&d, &s, &p) };
+        for (shift, down, dy) in [(false, 30.2, 30.0), (true, 0.0, 0.0)] {
+            let mut t = DirectSelectionTool::new(false);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0));
+            let mods = Mods { shift, ..Mods::default() };
+            let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 370.2, 300.0 + down).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let moved = Vec2::new(v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap());
+            assert!((moved - Vec2::new(20.0, dy)).hypot() < 1e-9, "shift={shift}: {v}");
+            let on_guide = |p: &Point| (p.x - 420.0).abs() < 1e-9;
+            let shown = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if on_guide(a) && on_guide(b)));
+            assert_eq!(shown, smart_guides && snap_to_point, "shift={shift} snap_to_point={snap_to_point}: {:?}", t.guides);
+        }
+    }
+}
+
+/// With Use Preview Bounds on, a drag that moves a 1 pt stroked square selected whole and an anchor
+/// of another path inside it puts the square's drawn edge on a whole pixel. Smart Guides show the
+/// geometric edge half a point beside it lining up, and nothing for the drawn edge.
+#[test]
+fn a_mixed_selection_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
+    use vectorcraft_color::{Color, Paint};
+    for (left, lines_up) in [(300.5, true), (301.0, false)] {
+        // An artboard whose edges and center are out of reach.
+        let mut d = vectorcraft_doc::Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let hairline = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), hairline)).unwrap();
+            id
+        };
+        let whole = add(Rect::new(100.5, 100.5, 200.5, 200.5));
+        let inside = add(Rect::new(120.25, 120.25, 130.25, 130.25));
+        add(Rect::new(left, 400.25, 370.25, 450.25));
+        let mut s = anchors_of(inside, &[(0, 0)]);
+        s.objects.insert(0, whole);
+        let p = paint();
+        let c = ToolContext { snap_to_pixel: true, preview_bounds: true, ..cx(&d, &s, &p) };
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 170.0, 150.5));
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 269.8, 150.5));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v, &json!({"dx": 100.0, "dy": 0.0}), "{left}");
+        let shown = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.x - left).abs() < 1e-6 && (b.x - left).abs() < 1e-6));
+        assert_eq!(shown, lines_up, "{left}: {:?}", t.guides);
+    }
+}
+
+/// With Measure Type by Glyph Bounds, point type selected whole and moved with an anchor inside it
+/// lines up on whole pixels by the ink of its glyphs: Smart Guides show an edge the ink meets, and
+/// nothing for one between pixels that the em box meets.
+#[test]
+fn a_mixed_selection_with_type_measured_by_glyph_bounds_lines_up_by_its_ink() {
+    use vectorcraft_doc::{Appearance, CharStyle, TextObject};
+    // An artboard whose edges and center are out of reach.
+    let mut d = vectorcraft_doc::Document::new(2000.0, 2000.0);
+    let (l, text) = (d.layers[0].id, d.alloc_id());
+    let type_object = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 0, Node::new(text, NodeKind::Text(Box::new(type_object)))).unwrap();
+    let p = paint();
+    let whole = Selection { objects: vec![text], ..Default::default() };
+    let measured = |glyph_bounds| selection_bounds(&ToolContext { glyph_bounds, ..cx(&d, &whole, &p) }).unwrap();
+    let (em, ink) = (measured(false), measured(true));
+    let on_pixel = (ink.x0 + 80.2).round();
+    let between = em.x0 + (on_pixel - ink.x0);
+    assert!((between - between.round()).abs() > 1e-3, "the em box lies between pixels: {between}");
+    let inside = d.alloc_id();
+    let small = craft_geom::shapes::rectangle(Rect::from_center_size(ink.center(), (4.0, 4.0)));
+    d.insert(Some(l), 0, Node::path(inside, small, Appearance::default_art())).unwrap();
+    let mut s = anchors_of(inside, &[(0, 0)]);
+    s.objects.insert(0, text);
+    for (edge, lines_up) in [(on_pixel, true), (between, false)] {
+        let mut d = d.clone();
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(Rect::new(edge, 700.0, edge + 500.0, 760.0));
+        d.insert(Some(l), 0, Node::path(other, square, Appearance::default_art())).unwrap();
+        let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, ..cx(&d, &s, &p) };
+        let snap = PointSnap::moving(&c, || Targets::for_move(&c, &[text, inside]));
+        for shift in [false, true] {
+            let (moved, guides) = partial_grid(&c).snap_grid_only(&c, &snap, ink.center(), Vec2::new(80.2, 0.0), shift);
+            assert!((ink.x0 + moved.x - on_pixel).abs() < 1e-9, "edge {edge}, shift {shift}: {moved:?}");
+            let at = |p: &Point| (p.x - edge).abs() < 1e-6;
+            let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
+            assert_eq!(shown, lines_up, "edge {edge}, shift {shift}: {guides:?}");
+        }
+    }
+}
+
 /// Group Selection and Direct Selection on a whole path keep a Shift-constrained move on its
 /// line when it snaps, as the Selection tool does: level by 13.04 with Snap to Grid on, B's
 /// right side (413.04) lands on the gridline 414, and its top stays at 300, between 297 and
