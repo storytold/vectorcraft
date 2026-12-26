@@ -3313,14 +3313,22 @@ fn insert_on_segment(d: &mut Document, sel: &mut Selection, id: NodeId, (si, seg
     Ok((idx, cut && kept.is_none()))
 }
 
-/// When one of `segments` is straight, puts the handles of the others that lie within the shared
-/// points' tolerance of their ends on them, so that the anchors added to them are alike.
-fn straighten_listed<'a>(d: &mut Document, segments: impl Iterator<Item = &'a (NodeId, usize, usize)> + Clone) {
+/// When one of `segments` that runs between the ends of `split`, either way, is straight, puts the
+/// handles of the others that do, and that lie within the shared points' tolerance of their ends, on
+/// them, so that the anchors added to them are alike. A segment elsewhere keeps its shape.
+fn straighten_listed<'a>(d: &mut Document, split: (NodeId, usize, usize), segments: impl Iterator<Item = &'a (NodeId, usize, usize)>) {
+    let (id, si, seg) = split;
+    let sp = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).filter(|sp| seg < sp.segment_count());
+    let Some(edge) = sp.map(|sp| sp.segment(seg)) else { return };
     let mut near = vec![];
     let mut straight = false;
     for &(id, si, seg) in segments {
         let Some(sp) = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).filter(|sp| seg < sp.segment_count()) else { continue };
         let c = sp.segment(seg);
+        let between = |a: Point, b: Point| c.p0.distance(a) <= COINCIDENCE && c.p3.distance(b) <= COINCIDENCE;
+        if !between(edge.p0, edge.p3) && !between(edge.p3, edge.p0) {
+            continue;
+        }
         if sp.segment_is_line(seg) {
             straight = true;
         } else if c.p0.distance(c.p1) <= COINCIDENCE && c.p3.distance(c.p2) <= COINCIDENCE {
@@ -3352,17 +3360,22 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         let mut expanded = false;
-        straighten_listed(d, at.keys());
+        straighten_listed(d, (id, si, seg), at.keys());
         let mut added: BTreeMap<(NodeId, usize, usize), usize> = BTreeMap::new();
-        // A path's last segment first, so that the ones still to split keep their numbers. The anchors
-        // added before on its subpath go up by one.
+        // A path's last segment first, so that the ones still to split keep their numbers.
         for (&(on, sub, split), &t) in at.iter().rev() {
             let (new, plain) = insert_on_segment(d, sel, on, (sub, split), t)?;
-            for (_, later) in added.range_mut((on, sub, 0)..=(on, sub, usize::MAX)) {
-                *later += 1;
-            }
             added.insert((on, sub, split), new);
             expanded |= plain;
+        }
+        // Each anchor goes up by the number of those added after it on its subpath, on earlier segments.
+        let (mut current, mut earlier) = (None, 0);
+        for (&(on, sub, _), new) in &mut added {
+            if current != Some((on, sub)) {
+                (current, earlier) = (Some((on, sub)), 0);
+            }
+            *new += earlier;
+            earlier += 1;
         }
         let is_text = |d: &Document, id: NodeId| matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)));
         // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
