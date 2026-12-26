@@ -290,8 +290,8 @@ pub(crate) fn carried_names_hidden_file(format: &str, copied: bool, d: &vectorcr
 /// ([`names_linked_scripts`]) also hold the art of placed documents with the files of the linked
 /// images in it? A native file or template does in a version without placed documents, and a copy of
 /// the art for other apps does: a `.ai` or `.ait` file has one unless its `editingData` is off or its
-/// form is version 14's, which embeds the images, an EPS file has one with `editableEps`, and a PDF
-/// can have one. Options the encoder refuses count as holding it.
+/// form is an older version's, which embeds the images, an EPS file has one with `editableEps`, and a
+/// PDF can have one. Options the encoder refuses count as holding it.
 pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
     match format {
         "vectorcraft" | "template" => {
@@ -299,7 +299,7 @@ pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
         }
         "ai" | "ait" => {
             let version = super::format(format).and_then(|f| super::legacy_ai::editing_version(cmd, f, p).ok());
-            p.get("editingData").and_then(Value::as_bool) != Some(false) && version != Some(vectorcraft_eps::AiVersion::V14)
+            p.get("editingData").and_then(Value::as_bool) != Some(false) && version.is_none_or(|v| v.number().is_none())
         }
         "eps" => p.get("editableEps").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
         "pdf" => true,
@@ -359,6 +359,11 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
     f()
+}
+
+/// The limit [`with_read_limit`] set on the calling thread, to set on a thread that reads for it.
+pub(crate) fn read_limit() -> Option<usize> {
+    READ_LIMIT.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -628,6 +633,22 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
 }
 
+/// [`write_file`] for a file whose contents the session keeps too, and takes back when the write
+/// fails: a file that is in place counts as written, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]), which is logged.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
+    may_write(path)?;
+    match write_checked(path, |f| std::io::Write::write_all(f, bytes)) {
+        Err(e) if vectorcraft_format::put_in_place(&e) => {
+            log::warn!("{e}");
+            Ok(())
+        }
+        written => written.map_err(|e| write_error(path, e)),
+    }
+}
+
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
 /// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
@@ -678,9 +699,19 @@ pub(crate) fn write_export_file(
 /// checked again as it is opened, and the file goes into that open folder
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
-/// ([`crate::file_access::with_write_record`]).
+/// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
+/// created: a file there by now is kept, and the write after that refusal replaces it.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if super::expects_new(path) {
+        return create_checked(path, fill).map_err(|e| {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return e;
+            }
+            super::settle_new(path);
+            std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
+        });
+    }
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -823,6 +854,14 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    create_checked(path, fill)
+}
+
+/// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
+/// name ([`super::settle_new`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let name = path;
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -838,6 +877,9 @@ pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> 
         })
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        super::settle_new(name);
+    }
     written
 }
 
@@ -1130,6 +1172,11 @@ pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_placed_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
 }
 

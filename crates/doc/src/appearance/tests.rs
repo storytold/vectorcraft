@@ -38,6 +38,27 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// A style's gradient that names no swatch is the one of an object whose fitted gradient names one;
+/// not when the object's is placed, the style's names another or their angles differ.
+#[test]
+fn a_style_is_the_one_of_an_object_that_names_a_swatch() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let filled = |swatch: Option<&str>, edit: &dyn Fn(&mut GradientPaint)| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.swatch = swatch.map(Into::into);
+        edit(&mut g);
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)
+    };
+    let (plain, named) = (filled(None, &|_| {}), filled(Some("Sky"), &|_| {}));
+    assert!(plain.is_style_of(&plain) && plain.is_style_of(&named));
+    assert!(!named.is_style_of(&plain) && !filled(Some("Sun"), &|_| {}).is_style_of(&named));
+    assert!(!plain.is_style_of(&filled(Some("Sky"), &|g| g.angle = 30.0)));
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let placed = filled(Some("Sky"), &|g| g.geom = Some(geom));
+    assert!(!plain.is_style_of(&placed) && !filled(None, &|g| g.geom = Some(geom)).is_style_of(&placed));
+}
+
 /// The gradients kept for a print plate follow a move between boxes and a warp of the linear
 /// gradients, when the fill and stroke themselves have no gradient.
 #[test]
@@ -181,6 +202,16 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
     let spin = AngleProfile::from_samples((0..=40).map(|i| (f64::from(i) / 40.0, f64::from(i * 30) - 180.0))).unwrap();
     assert!((spin.points.last().unwrap().1 - 1380.0).abs() < 1e-9, "{spin:?}");
     assert!((spin.at(1.0) + 60.0).abs() < 1e-9 && spin.points.len() == 2, "{spin:?}");
+    // Half a turn goes counter-clockwise, whichever way its two ends round.
+    for from in [0.0, 0.02, -0.02, 90.01, -90.01, 179.98, -359.98] {
+        for to in [from + 180.0, from - 180.0] {
+            let half = AngleProfile::from_samples([(0.0, from), (1.0, to)]).unwrap();
+            assert!((half.points[1].1 - half.points[0].1 - 180.0).abs() < 1e-9, "{from}° to {to}°: {half:?}");
+        }
+    }
+    // A sample at ±180° reads exactly that after others, on the side it was reached from.
+    let to_the_end = AngleProfile::from_samples([(0.0, -90.01), (1.0, -180.0)]).unwrap();
+    assert_eq!((to_the_end.points[1].1, to_the_end.at(1.0)), (-180.0, 180.0));
     // Junk is dropped; nothing at all is no profile, and no profile reads 0°.
     let junk = AngleProfile::from_samples([(f64::NAN, 5.0), (0.5, f64::INFINITY), (0.2, 400.0)]).unwrap();
     assert_eq!(junk.points, vec![(0.2, 40.0)]);

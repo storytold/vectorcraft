@@ -1,6 +1,5 @@
 use super::command_sets::{DRAWS_SHAPE, JOURNALED_READS, SELECTS_GIVEN_IDS, TAKES_GUIDE_IDS, given_ids, strip_replay_only, waits_for_tool_edit};
 use super::doc_state::DocState;
-use super::error::{EngineError, Result};
 use super::history::NamedStep;
 use super::interaction::{BatchSteps, Interaction, LastTransform, UndoGroup, UndoScope};
 use super::prefs::{DrawMode, Prefs};
@@ -9,13 +8,16 @@ use super::{
     Arc, Clipboard, Color, CommandInfo, CommandSpec, Document, GradientPaint, Journal, NodeId, NodeKind, PaintDefaults, Selection, Session, Value,
     ViewInfo, cmd, command_specs, file_access, find_command, guard,
 };
+use super::{EngineError, Result};
 
+pub(crate) mod closed;
 mod documents;
 mod edit;
 mod execute;
 mod plugin_art;
 mod undo;
 
+pub(crate) use documents::{each_text_in, each_text_where, has_text_where};
 pub(crate) use edit::{Edit, EditValidation, TextAffinity, committed_matrix_transform, finish_snap_candidate, previews_copy, settle};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

@@ -797,16 +797,16 @@ fn relative_colorimetric_maps_black_to_the_black_of_the_perceptual_table() {
 }
 
 /// The file of a built-in press has the black of that press, though its version 4 tables start at
-/// zero and not at the reference medium's black. So has one of an earlier version, with somewhat
-/// different tables.
+/// zero and not at the reference medium's black. So has a file whose inks show as somewhat different
+/// colors, which is not recognized as that press.
 #[test]
 fn the_file_of_a_builtin_press_keeps_its_black() {
     let rel = Intent::RelativeColorimetric;
     let current = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    let mut earlier = current.clone();
+    let mut similar = current.clone();
     let slightly = craft_cms::Curve::Gamma(1.001);
-    earlier.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 4]));
-    for (file, profile, same) in [("current", current, true), ("earlier", earlier, false)] {
+    similar.a2b[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 3]));
+    for (file, profile, same) in [("current", current, true), ("similar", similar, false)] {
         let press = IccProfile::from_profile(None, profile).unwrap();
         assert_eq!(press.builtin_cmyk().is_some(), same, "{file}");
         let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;
@@ -844,8 +844,11 @@ fn inks_stay_as_they_are_between_spaces_with_one_profile() {
     for gamma in [0.8, 1.3] {
         let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
         profile.description = "Bent".into();
-        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
-        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        // Bent in the table's own input curves: a file has no room for curves before them.
+        let table = profile.b2a[1].as_mut().unwrap();
+        let Some(craft_cms::pipeline::Stage::Curves(curves)) = table.stages.first_mut() else { panic!("{:?}", table.kind) };
+        let lightness = curves[0].clone();
+        curves[0] = craft_cms::Curve::Table((0..4096).map(|i| lightness.eval((i as f32 / 4095.0).powf(gamma))).collect());
         let bytes = IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap().bytes().unwrap();
         let loaded = || Cms::new(&ColorSettings { bpc: true, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
         let (source, dest) = (loaded(), loaded());
@@ -1419,6 +1422,53 @@ fn a_tone_curve_without_a_positive_gamma_is_refused() {
             assert!(error.to_string().contains(&format!("curve with gamma {gamma}")), "{error}");
         }
     }
+}
+
+/// The copy keeps the primaries, chromatic adaptation, and media white. A different white or
+/// different primaries require a copy. Ink profiles and profiles with noninvertible colorants have no copy.
+#[test]
+fn a_profile_with_srgbs_curve_keeps_its_primaries() {
+    let srgb = parse(&icc_bytes(SRGB).unwrap());
+    let copy = |p: &craft_cms::Profile| IccProfile::from_profile(None, p.clone().with_encoded_bytes()).unwrap().with_srgb_curve().map(|b| parse(&b));
+    for (name, adapted) in [(DISPLAY_P3, true), (PROPHOTO_RGB, false)] {
+        let source = parse(&icc_bytes(name).unwrap());
+        let made = copy(&source).unwrap();
+        assert_eq!((made.matrix, made.chad), (source.matrix, source.chad), "{name}");
+        assert_eq!((made.trc, made.chad.is_some()), (srgb.trc.clone(), adapted), "{name}");
+    }
+    assert!(copy(&srgb).is_none());
+    let assert_white = |made: &craft_cms::Profile, source: &craft_cms::Profile| {
+        for (i, (actual, expected)) in made.white_point.into_iter().zip(source.white_point).enumerate() {
+            assert!((actual - expected).abs() < 1e-4, "media white component {i}: expected {expected}, got {actual}");
+        }
+    };
+    let mut input = srgb.clone();
+    input.class = craft_cms::ProfileClass::Input;
+    input.white_point = [0.9505, 1.0, 1.0891];
+    let made = copy(&input).unwrap();
+    assert_eq!(made.class, input.class);
+    assert_white(&made, &input);
+    let mut output = input.clone();
+    output.class = craft_cms::ProfileClass::Output;
+    output.pcs = craft_cms::Pcs::Lab;
+    let made = copy(&output).unwrap();
+    assert_eq!(made.class, craft_cms::ProfileClass::Input);
+    assert_eq!(made.pcs, craft_cms::Pcs::Xyz);
+    assert_white(&made, &output);
+    let mut near = srgb.clone();
+    let mut matrix = near.matrix.unwrap();
+    for row in &mut matrix {
+        row[0] += 0.0025 * row[1];
+    }
+    near.matrix = Some(matrix);
+    assert!(copy(&near).is_some());
+    let mut singular = srgb.clone();
+    singular.matrix = Some([[0.0; 3]; 3]);
+    assert!(copy(&singular).is_none());
+    singular.matrix = Some(srgb.matrix.unwrap().map(|[r, _, b]| [r, r, b]));
+    assert!(copy(&singular).is_none());
+    let press = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    assert!(press.with_srgb_curve().is_none());
 }
 
 /// A tone curve whose inverse is infinite at black measures no black, though it is straight over the

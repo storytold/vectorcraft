@@ -59,8 +59,8 @@ mod report;
 mod underlap;
 
 pub(crate) use analysis::{
-    Clips, LiveClipWork, carry, clips_by, in_clipping_path, instance_group_as_drawn, outline_text_in_place, see_through_images,
-    separate_clipping_type,
+    Clips, LayersShow, LiveClipWork, carry, clips_by, holds_graphics, in_clipping_path, instance_group_as_drawn, needs_graphics_art,
+    outline_text_in_place, see_through_images, separate_clipping_type, shows_faces,
 };
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
@@ -81,6 +81,7 @@ pub(crate) fn scratch_constructions() -> usize {
 pub use commands::specs;
 #[cfg(test)]
 pub(crate) use compose::with_source_preparations;
+pub(crate) use files::live_instance_warning;
 pub use options::{FlattenOptions, OverWhite};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use report::{FlattenReport, Highlight, Overprints, report};

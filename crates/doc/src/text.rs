@@ -17,6 +17,7 @@ mod mojikumi_set;
 mod object;
 mod para_style;
 mod runs;
+mod style_layers;
 mod tabs_lists;
 mod wrap;
 
@@ -38,19 +39,22 @@ pub use fragment::{TypeFragment, round_drawn_length};
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
 pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
+pub(crate) use object::is_similarity;
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
 };
 pub use runs::PATH_LEAD_MAX;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
+pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
 pub use wrap::{
-    MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded,
-    same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap,
+    resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_outline_units,
+    wrap_source_objects, wrap_sources, wrap_work,
 };
 
 /// A text object. `runs` split into paragraphs at `\n`.
@@ -175,6 +179,12 @@ pub struct TextObject {
     /// text edits, and stale once `cached_bounds` differs ([`Self::ink`]). Not serialized.
     #[serde(skip)]
     pub cached_ink: Option<(Rect, Option<Rect>)>,
+    /// The factor the layout scaled the characters' sizes by (Dynamic Text on a path, Shrink Text
+    /// to Fit), with the `cached_bounds` it was laid out with: filled in by [`Self::cache_fit`],
+    /// `None` at the stored sizes, and stale once `cached_bounds` differs ([`Self::fit_scale`]). Not
+    /// serialized.
+    #[serde(skip)]
+    pub cached_fit: Option<(Rect, f64)>,
 }
 
 /// Conversion from stored character attributes to document-space type controls.

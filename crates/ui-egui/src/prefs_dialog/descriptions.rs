@@ -97,6 +97,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "wholeInkPercents",
         "CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.",
     ),
+    (
+        "showSelectionCountInControlBar",
+        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses.",
+    ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
@@ -115,10 +119,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
-        "cornerToolUsesLastRadius",
-        "While the Corner Tool is active, its next click cuts with the corner radius or kind you last set in a panel, the Control bar, the Contextual Task Bar or the Corners pop-up, or with the radius you last dragged. When off, the tool keeps the radius and kind set in the Anchor Inspector panel or loaded from a cut corner you press.",
-    ),
-    (
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
@@ -127,10 +127,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
     ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
-    (
-        "repeaterResizeChangesCount",
-        "Resizing a Grid Repeater with its bounding box, the Scale tool or the Transform panel resizes only its boundary, so its copies keep their size and more or fewer of them fit. Fixed Tile Count fits the spacing to the new boundary. Rotating, shearing or reflecting a Repeater, and resizing one with a template, still transform its copies. When off, resizing a Repeater stretches its copies.",
-    ),
     (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
@@ -285,6 +281,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.",
     ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
+    (
+        "arrowKeysNudgeAfterLayersClick",
+        "After any click on a row of the Layers panel, the arrow keys nudge the selected art. Off, they do so after a click that selects art, and after other clicks they move the highlight through the rows. After a click that selects art, a click on the selection square or target circle of a row with no art to select leaves the arrow keys as they are.",
+    ),
     (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
@@ -467,7 +467,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     // User Interface
     ("uiBrightness", "How light or dark the interface is."),
     ("uiColorScheme", "The set of colors the interface is drawn in."),
-    ("uiContrast", "Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls."),
+    (
+        "uiContrast",
+        "High uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls. System uses High while the system's own settings ask for more contrast.",
+    ),
     ("uiAccent", "The color of controls that are on, chosen or focused; the menu is dimmed while the Color Scheme has an accent of its own."),
     (
         "canvasColor",
@@ -513,11 +516,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
-    ("largeTabs", "Makes the document tabs taller and their names larger."),
-    (
-        "regularWidthTabTitles",
-        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
-    ),
+    ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
@@ -571,7 +571,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("backgroundSave", "On the desktop, a save to a file is written in the background while you keep editing; off, you wait until it is written."),
     (
         "backgroundExport",
-        "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
+        "On the desktop, exports to files and packages are written in the background while you keep editing; off, you wait for them.",
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
@@ -655,7 +655,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
     ("copyAsPdf", "On the desktop, Copy and Cut also give other apps a PDF of the art."),
-    ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
+    ("copyAicb", "VectorCraft stores this choice. Windows Copy and Cut offer simple paths independently of it."),
     (
         "aicbMode",
         "Preserve Paths or Preserve Appearance and Overprints for the legacy vector clipboard; VectorCraft stores the choice but does not use it yet.",

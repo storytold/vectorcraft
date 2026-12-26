@@ -8,6 +8,8 @@ use super::{
 
 use crate::import::FACE;
 
+mod own_paint;
+
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
 fn unicode_range(chars: &BTreeSet<char>) -> String {
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -87,8 +89,11 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let fill = self.paint(&st.fill, Some(bounds));
+        let (fill, opacity) = self.paint_at_opacity(&st.fill, Some(bounds), 1.0);
         p.push(("fill", fill));
+        if opacity < 1.0 {
+            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
+        }
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -108,7 +113,9 @@ impl Writer<'_> {
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
     /// below the Characters row under the characters, the others over them. The type path paints
-    /// behind the characters through the path writer, including its stack filters.
+    /// behind the characters through the path writer, including its stack filters. The object's own
+    /// fill and stroke over characters without paint, and its own stroke under filled ones, are the
+    /// paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -167,16 +174,55 @@ impl Writer<'_> {
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
-        let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
-        let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+        // Fonts the file was to embed that can't be, or that draw the type differently once they are,
+        // leave the own paint on the outlines, and so do substitute fonts in a file without embedded fonts.
+        let to_user = self.xf * t.xf;
+        let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
+            if self.opts.embed_fonts {
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay)
+            } else {
+                own_paint::named_fonts_draw(t, &lay)
+            }
+        });
+        let t = own.as_ref().map_or(t, |own| &own.text);
+        let fade = own.as_ref().map_or(1.0, |own| own.opacity);
+        let stroke_first = own.as_ref().is_some_and(|own| own.stroke_first);
+        // Text that stands for the outlines is placed as exactly as they are, as type on a path always is.
+        let [a, b, c, d, ..] = to_user.as_coeffs();
+        let exact = own.is_some() && !matches!(t.kind, TextKind::OnPath { .. }) && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+        // A reader adds up the size and the letter spacing over a line, and their rounding with them:
+        // two lengths for each glyph.
+        let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
+        let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
+        let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
+        let chars = |w: &mut Self, n: &Node| {
+            let saved = (w.stroke_first, w.exact_type, w.decimals);
+            (w.stroke_first, w.exact_type) = (stroke_first, exact);
+            w.decimals = w.decimals.saturating_add(extra_decimals);
+            if outlined {
+                w.text_outlines(n, t, &lay);
+            } else {
+                w.text(n, t, &lay);
+            }
+            (w.stroke_first, w.exact_type, w.decimals) = saved;
+        };
+        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
         // The type path's own fills and strokes paint behind the characters, in the group.
         let framed = n.type_path_shape();
-        if !painted && !inline && !apart && framed.is_none() {
+        // SVG Source shows the object's opacity alone on the element that stands for the object, so
+        // the opacity of its fill or stroke goes on the text inside a group there.
+        let nested = self.opts.editor_markers && fade < 1.0;
+        if !painted && !inline && !apart && !nested && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
+            if fade < 1.0 {
+                let mut faded = n.clone();
+                faded.opacity *= fade;
+                return chars(self, &faded);
+            }
             return chars(self, n);
         }
         let id = self.id_attr(n);
@@ -196,7 +242,7 @@ impl Writer<'_> {
         let pd = PathData::from_bezpath(&all).transformed(t.xf);
         let d = self.path_d(&pd, self.xf);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
-        let (below, above) = n.appearance.split_contents();
+        let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
@@ -208,7 +254,7 @@ impl Writer<'_> {
         glyphs(self, below);
         // The group carries the id and the object's transparency.
         let mut bare = n.clone();
-        (bare.opacity, bare.blend, bare.isolate) = (1.0, BlendMode::Normal, false);
+        (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
         for ig in &lay.inlines {
@@ -373,7 +419,11 @@ impl Writer<'_> {
                 self.depth += 1;
                 self.glyph_space(xf, scale);
             }
-            self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
+            let mut appearance = run.style.appearance();
+            if self.stroke_first {
+                appearance.items.reverse();
+            }
+            self.glyphs_path(bp, appearance, lay.bounds, scale);
             if matrix.is_some() {
                 (self.xf, self.decimals) = (xf, saved.1);
                 self.depth -= 1;
@@ -430,9 +480,30 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             }
             // `<textPath>` has a start offset only: an end bracket, Align to Path and Spacing
-            // keep their look as outlines.
-            if end.is_some() || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
+            // keep their look as outlines. An end bracket that takes the type once round a closed
+            // path draws type that fits as type with no end bracket. Type that overflows it is cut
+            // before the first glyph that ends past the bracket, and starts at the start bracket
+            // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
+            // middles and aligns the whole text.
+            let once_round = path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            if (end.is_some() && (!once_round || lay.overflow)) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // A line that runs on past a closed path's start is outlined, with an end bracket or
+            // without one: an SVG 1.1 reader draws no glyph past the path's end.
+            if once_round && !stays_on_closed_path(path, lay) {
+                self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // The `<textPath>` writes a paragraph break as a space, for which the layout leaves no
+            // room: the space moves the type after it and can take it past the path's end. A break
+            // that ends the text moves only a line that is centered or right-aligned.
+            let plain = t.plain_text();
+            let from_end = matches!(t.para_at(0).justify, Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
+            let broken = if from_end { plain.as_str() } else { plain.trim_end_matches('\n') };
+            if once_round && broken.contains('\n') {
+                self.warn("type on a closed path with a paragraph break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
@@ -468,6 +539,16 @@ impl Writer<'_> {
             // Tsume does as well.
             if t.runs.iter().any(|r| r.style.tsume != 0.0) {
                 self.warn("type on a path with Tsume is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Optical kerning is the layout's own: a reader sets the font's. A kerning value replaces it.
+            if t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none()) {
+                self.warn("type on a path with Optical kerning is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Whole-point advances are the layout's: a reader sets the font's own widths.
+            if t.system_layout || !t.fractional_widths {
+                self.warn("type on a path with System Layout on or Fractional Widths off is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // The font size, which carries the Vertical Scale, widens the characters as well: type
@@ -569,16 +650,26 @@ impl Writer<'_> {
     /// transparency. It carries the first line's position `at` too, so readers that place text by
     /// its own x/y start where the first line does.
     fn text_tag(&mut self, n: &Node, t: &TextObject, mut props: Props, at: Option<(f64, f64)>) -> String {
+        self.paint_order(&mut props);
         props.extend(css::transparency(n));
         let id = self.id_attr(n);
         let a = self.attrs(&props);
         let m = self.xf * t.xf;
-        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+        let matrix = if self.exact_type { super::paint::exact_matrix(m) } else { self.matrix(m) };
+        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{matrix}\"") };
         let at = match at {
             Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)),
             None => String::new(),
         };
         format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>")
+    }
+
+    /// Paint the stroke of a `<text>` under its fill, when the type being written has it there
+    /// (<https://www.w3.org/TR/SVG2/painting.html#PaintOrder>).
+    fn paint_order(&self, props: &mut Props) {
+        if self.stroke_first {
+            props.push(("paint-order", "stroke".into()));
+        }
     }
 
     /// Bidirectional point and area type `t`, laid out as `lay`: its `lines` ([`bidi_lines`]) in
@@ -677,7 +768,10 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
+        let around = self.around_stretch;
+        self.around_stretch *= scale.map_or(1.0, |s| s.stretch);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.around_stretch = around;
         self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
@@ -909,6 +1003,7 @@ impl Writer<'_> {
         // As for straight text, decorations belong to individual runs, not their ancestor.
         base.retain(|(k, _)| *k != "text-decoration");
         let mut props = base.clone();
+        self.paint_order(&mut props);
         let (from, to) = t.kind.path_span().unwrap_or((start, 1.0));
         // Type on an open path may start before the path: a negative `startOffset`, and a reader
         // does not draw the characters before the path's start, as the layout does not.
@@ -933,12 +1028,21 @@ impl Writer<'_> {
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
+        // A closed path's span runs past its start point; `startOffset` can't, so it is counted from
+        // the turn the line starts in, and wrapped when the anchor is past that turn. A line that
+        // ends at the path's end keeps its end there, and one that starts there starts at 0. On an
         // open path the tracking can take the anchor past the path's end.
-        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
+        let at = if path.is_closed() {
+            let at = at - turns_before(lay, len);
+            if (-SAME_TURN..=1.0 + SAME_TURN).contains(&at) { at.clamp(0.0, 1.0) } else { at.rem_euclid(1.0) }
+        } else {
+            at
+        };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
-        let offset = fmt_num(at * 100.0, 3);
+        // On a closed path the offset is written as closely as `stays_on_closed_path` judges the
+        // line, so rounding takes no glyph's middle past the path's end.
+        let offset = fmt_num(at * 100.0, if path.is_closed() { 8 } else { 3 });
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
         }
@@ -1003,6 +1107,8 @@ fn aligned(st: &CharStyle) -> bool {
 
 #[derive(Clone, Copy)]
 struct StrokeScale {
+    /// How much the group's transform enlarges what is in it.
+    stretch: f64,
     /// How strokes on glyph outlines are outlined. `None` for type scaled evenly to a smaller size,
     /// whose strokes are planned as any others.
     outline_scale: Option<OutlineScale>,
@@ -1026,7 +1132,7 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
     let scale = a.hypot(c).max(b.hypot(d));
     let scale = if scale.is_finite() { scale } else { 1.0 };
     let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
-    Some(StrokeScale { outline_scale, extra_decimals })
+    Some(StrokeScale { stretch: vectorcraft_doc::image_quad::max_stretch(xf), outline_scale, extra_decimals })
 }
 
 #[cfg(test)]
@@ -1055,6 +1161,34 @@ fn handed<'a>(
     #[cfg(not(test))]
     let _ = (t, again);
     lay
+}
+
+/// Two places on a closed path, as shares of its length, are the same within this.
+const SAME_TURN: f64 = 1e-9;
+
+/// How many whole turns of its closed path, `len` long, lie before the start of the line of type
+/// laid out as `lay`: 1 when its alignment starts it at the path's start again or past it, else 0.
+fn turns_before(lay: &vectorcraft_text::TextLayout, len: f64) -> f64 {
+    lay.path_start.map(|s| (s / len + SAME_TURN).floor()).filter(|n| n.is_finite()).unwrap_or(0.0)
+}
+
+/// Does the line of type laid out as `lay` on the closed path `path` stay between the path's start
+/// and its end, in the turn it starts in? A line that does not runs on past the path's start.
+/// Negative tracking or kerning can take a line past either and back, and can leave a glyph whose
+/// middle is past the path's end an advance that ends before it, so each glyph is looked at.
+fn stays_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
+    let len = craft_geom::ArcPath::new(path).len();
+    // A path with no length draws no type.
+    let Some(start) = lay.path_start else { return lay.glyphs.is_empty() };
+    let turns = turns_before(lay, len);
+    let on_path = |at: f64| (-SAME_TURN..=1.0 + SAME_TURN).contains(&(at / len - turns));
+    let mut pen = start;
+    on_path(pen)
+        && lay.glyphs.iter().all(|g| {
+            let middle = pen + g.width_start + g.width * 0.5;
+            pen += g.advance;
+            on_path(middle) && on_path(pen)
+        })
 }
 
 /// Does type on a path `t`, laid out as `lay`, hang glyphs outside its brackets? It does when
@@ -1110,7 +1244,7 @@ fn initial_value(k: &str) -> Option<&'static str> {
     Some(match k {
         "font-weight" | "font-style" | "font-stretch" | "font-feature-settings" | "font-variation-settings" => "normal",
         "stroke" | "stroke-dasharray" => "none",
-        "stroke-width" | "stroke-opacity" => "1",
+        "fill-opacity" | "stroke-width" | "stroke-opacity" => "1",
         "stroke-linecap" => "butt",
         "stroke-linejoin" => "miter",
         "stroke-miterlimit" => "4",
@@ -1649,6 +1783,21 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
 /// left-to-right line of one run has neither: it is drawn as in left-to-right type, which is live with
 /// a subset whether the font kerns it or not.
 fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    embedded_fonts_draw_lines(t, lay, |line| line.iter().all(|g| !g.rtl) && line.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run)))
+}
+
+/// Whether the embedded fonts draw every character of type `t` as its layout `lay` does, as
+/// [`embedded_fonts_draw_bidi`] asks of all but its plain lines.
+fn embedded_fonts_draw(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    !lay.lines.is_empty() && embedded_fonts_draw_lines(t, lay, |_| false)
+}
+
+/// [`embedded_fonts_draw_bidi`], with the lines that `spared` picks out taken to be drawn alike.
+fn embedded_fonts_draw_lines(
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    spared: impl Fn(&[&vectorcraft_text::PositionedGlyph]) -> bool,
+) -> bool {
     use vectorcraft_text::embed::Embedding;
     let db = FontDb::global();
     let plain = t.plain_text();
@@ -1695,8 +1844,7 @@ fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) 
         let end = line.start + written_text(&plain, line).unwrap_or("").len();
         let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         let written: Vec<_> = glyphs.iter().filter(|g| g.byte < end).collect();
-        let alone = written.iter().all(|g| !g.rtl) && written.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run));
-        alone || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
+        spared(&written) || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
     })
 }
 

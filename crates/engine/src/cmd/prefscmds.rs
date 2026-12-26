@@ -201,11 +201,17 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
-    p!("cornerToolUsesLastRadius", "General", "Options", "Corner Tool Uses Last Corner Radius", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
-    p!("repeaterResizeChangesCount", "General", "Repeat", "Resize Repeater Grids by Changing the Copy Count", bool),
+    p!(
+        at "Repeater panel: Resize Changes Copy Count",
+        "repeaterResizeChangesCount",
+        "General",
+        "Repeat",
+        "Resize Repeater Grids by Changing the Copy Count",
+        bool
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -238,6 +244,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
+    p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -279,6 +286,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
+    p!(
+        "arrowKeysNudgeAfterLayersClick",
+        "Selection & Anchor Display",
+        "Selection",
+        "Arrow Keys Nudge Artwork After a Click in the Layers Panel",
+        bool
+    ),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
@@ -434,20 +448,34 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[
             ("en-US", "English: USA"),
             ("en-GB", "English: UK"),
+            ("en-CA", "English: Canadian"),
             ("de", "German"),
             ("de-CH", "German: Swiss"),
             ("fr", "French"),
+            ("fr-CA", "French: Canadian"),
             ("it", "Italian"),
             ("es", "Spanish"),
             ("ca", "Catalan"),
             ("pt", "Portuguese"),
+            ("pt-BR", "Portuguese: Brazilian"),
             ("nl", "Dutch"),
             ("da", "Danish"),
             ("sv", "Swedish"),
             ("fi", "Finnish"),
             ("nb", "Norwegian"),
+            ("nn", "Norwegian: Nynorsk"),
+            ("is", "Icelandic"),
+            ("et", "Estonian"),
+            ("lv", "Latvian"),
+            ("lt", "Lithuanian"),
             ("pl", "Polish"),
             ("cs", "Czech"),
+            ("sk", "Slovak"),
+            ("sl", "Slovenian"),
+            ("hu", "Hungarian"),
+            ("ro", "Romanian"),
+            ("el", "Greek"),
+            ("uk", "Ukrainian"),
             ("ru", "Russian"),
             ("bg", "Bulgarian"),
             ("sr-Cyrl", "Serbian: Cyrillic"),
@@ -498,7 +526,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
-    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High"), ("system", "System")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -1124,7 +1152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside, cornerToolUsesLastRadius) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -1149,7 +1177,7 @@ pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPri
 pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
-const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
+const REMOVED_PREFS: [&str; 2] = ["addToolMenuBeside", "cornerToolUsesLastRadius"];
 
 /// The scratch disk choices that are not folders.
 pub const SCRATCH_CHOICES: [&str; 2] = ["Startup", "None"];
@@ -1260,14 +1288,17 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
-/// left out. An empty value (the default folder) and a scratch
+/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
+/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
     if let Some(all) = all.as_object_mut() {
         all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+        // Also for a script's command, which `webExport.settings` answers by the same rule.
+        super::webexport::leave_out_hidden_backgrounds(all);
     }
     if crate::file_access::current().is_none() {
         return all;

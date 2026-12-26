@@ -7,6 +7,22 @@ use vectorcraft_doc::NodeId;
 use crate::VectorcraftApp;
 use crate::tests_synthetic::key_frame;
 
+/// The right Alt key counts for a chord by its state at the chord's place, whatever it does later in the pass.
+#[test]
+fn right_alt_state_at_the_chord() {
+    let chord = Some(2);
+    for (name, changes, place, down_after, expected) in [
+        ("held from before the pass", vec![], chord, true, true),
+        ("pressed before the chord", vec![(0, true)], chord, true, true),
+        ("pressed and released before the chord", vec![(0, true), (1, false)], chord, false, false),
+        ("pressed after the chord", vec![(3, true)], chord, true, false),
+        ("released after the chord", vec![(3, false)], chord, false, true),
+        ("no chord place", vec![(0, true)], None, true, true),
+    ] {
+        assert_eq!(super::RightAlt { as_ctrl_alt: true, changes, down_after }.held_at(place), expected, "{name}");
+    }
+}
+
 /// What egui reports for the command key: Cmd on a Mac, Ctrl elsewhere. The keymap reads a
 /// Mac's Ctrl as a key of its own, so Ctrl+L there is not Cmd+L.
 fn cmd() -> Modifiers {
@@ -1034,6 +1050,41 @@ fn a_shortcut_runs_what_its_menu_item_runs() {
     }
 }
 
+/// A shortcut given to a menu item with params of its own runs the item, and the menu shows it for that item alone: the
+/// Screen Mode items show no F, which steps through the modes.
+#[test]
+fn a_shortcut_of_an_item_with_params_runs_that_item() {
+    let mut app = new_app();
+    bind(&mut app, r#"view.rotate {"angle":15.0}"#, "Cmd+Alt+Shift+F9");
+    frame(&mut app, tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+    let rotation = app.view_mut().unwrap().rotation;
+    assert_eq!(rotation, 15.0, "{}", app.ui.status);
+    assert_eq!(item_shortcut(&app, "view.rotate", json!({"angle": 15.0})).as_deref(), Some("Cmd+Alt+Shift+F9"));
+    assert_eq!(item_shortcut(&app, "view.rotate", json!({"angle": 30.0})), None);
+
+    let screen_mode = |label: &str| {
+        let entries = crate::menus::menu_entries(&app);
+        entries.iter().find(|e| e.path.last().is_some_and(|p| p == "Screen Mode") && e.label == label).map(|e| e.shortcut.clone())
+    };
+    assert_eq!(screen_mode("Full Screen Mode").as_deref(), Some(""));
+}
+
+/// A shortcut given to an item of Type › Size or of an Insert submenu acts at the Type tool's caret while it types.
+#[test]
+fn a_size_and_an_insert_key_run_while_the_type_tool_types() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    bind(&mut app, r#"text.setStyle {"size":36}"#, "Alt+K");
+    bind(&mut app, r#"type.insert {"char":"section"}"#, "Alt+J");
+    edit(&mut app, 4, 7);
+    let ctx = typing_ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "size"), json!(36.0), "{}", app.ui.status);
+    app.session.set_tool_option("select", &json!({"start": 7, "end": 7}));
+    key_frame(&mut app, &ctx, tap(Key::J, Modifiers::ALT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One Two\u{a7}", "{}", app.ui.status);
+}
+
 /// A saved plain paint override is restored by the stored form of the user's shortcuts.
 #[test]
 fn saved_plain_paint_override_runs_its_new_command() {
@@ -1599,6 +1650,176 @@ fn a_type_command_moved_to_another_chord_runs_on_it_while_typing() {
     assert!(right(&app), "the new chord: {}", app.ui.status);
 }
 
+/// A chord the user gives to one of the Type tool's own commands runs it while the tool types, not the app command that
+/// has the chord too, here Cmd+Alt+K for the Kerning field.
+#[test]
+fn a_type_tool_command_given_an_app_commands_chord_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    app.run("shortcuts.set", json!({"id": "typeEditor.step_right", "shortcut": "Cmd+Alt+K"})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, cmd() | Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "tracking"), json!(100.0), "five steps: {}", app.ui.status);
+    assert_eq!(app.character_focus, None, "the Kerning field is not highlighted");
+}
+
+/// One Two with Two selected in the Type tool, with the shortcuts `set`.
+fn typing_with(set: &[(&str, &str)]) -> (VectorcraftApp, egui::Context, u64) {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut overrides = craft::keymap::Overrides::new();
+    for (key, shortcut) in set {
+        assert!(overrides.insert(*key, vec![shortcut.to_string()]));
+    }
+    app.shortcut_overrides = std::sync::Arc::new(overrides);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    (app, ctx, id)
+}
+
+/// A shortcut that a set gives to one of the Type tool's own commands in the application's scope never runs that command:
+/// outside typing the command is off, and while the tool types no shortcut of that scope runs. So the same chord, saved
+/// for the tool's copy of Underline, goes to Underline and runs it in both places.
+#[test]
+fn an_application_shortcut_of_a_type_tool_command_leaves_the_chord_to_the_type_command() {
+    let chord = "Cmd+Shift+F13";
+    let app_wide = format!("Application: {chord}");
+    for typing in [false, true] {
+        let (mut app, ctx, id) = typing_with(&[("typeEditor.step_right", &app_wide), ("typeEditor.underline", chord)]);
+        if !typing {
+            app.select_tool("selection");
+            app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            focus_canvas(&mut app, &ctx);
+        }
+        assert_eq!(app.session.tool_wants_text(), typing);
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
+        assert_eq!(last_style(&mut app, id, "underline"), json!(true), "typing {typing}: {}", app.ui.status);
+        assert_eq!(last_style(&mut app, id, "tracking"), json!(0.0), "typing {typing}");
+    }
+}
+
+/// A double press given to one of the Type tool's own commands runs beside the single press of an app command on the same
+/// chord: the first press underlines and the second raises the characters, as the step does with Shift.
+#[test]
+fn a_double_press_of_a_type_tool_command_runs_while_typing() {
+    let (mut app, ctx, id) = typing_with(&[("typeEditor.step_up", "Cmd+Shift+U Cmd+Shift+U")]);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "one press: {}", app.ui.status);
+    assert_eq!(last_style(&mut app, id, "baseline_shift"), json!(0.0));
+    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "two presses: {}", app.ui.status);
+    assert_eq!(last_style(&mut app, id, "baseline_shift"), json!(10.0), "five steps");
+}
+
+/// A set can give an app command a chord that one of the Type tool's own commands has by default, here Alt+Up for the
+/// leading step, also when the step's entry lists the defaults it kept: the user's choice runs while the tool types.
+#[test]
+fn an_app_command_given_a_type_tool_commands_default_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("type.underline", vec!["Alt+Up".to_string()]));
+    assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), "Cmd+Alt+Up".to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+}
+
+/// `shortcuts.set` can give a Type tool command its default back after an app command took it: it runs again while the
+/// tool types.
+#[test]
+fn a_type_tool_command_given_its_default_back_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    app.run("shortcuts.set", json!({"id": "type.underline", "shortcut": "Alt+Up"})).unwrap();
+    app.run("shortcuts.set", json!({"id": "typeEditor.step_up", "shortcut": "Alt+Up"})).unwrap();
+    let leading = last_style(&mut app, id, "leading");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(false), "{}", app.ui.status);
+    assert_ne!(last_style(&mut app, id, "leading"), leading);
+}
+
+/// The shortcuts a set gives to the Type tool's own commands are read whichever way the set spells a command. A default
+/// with only a hold shortcut beside it, or listed twice (Alt+Left), is the user's choice; one beside another shortcut
+/// (Alt+Down) is left from before.
+#[test]
+fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.step_right {}", vec!["Cmd+Shift+O".to_string()]));
+    assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), "Hold P".to_string()]));
+    assert!(set.insert("typeEditor.step_down", vec!["Alt+Down".to_string(), "F9".to_string()]));
+    assert!(set.insert("typeEditor.step_left", vec!["Alt+Left".to_string(), "Alt+Left".to_string()]));
+    let platform = crate::keymap::platform();
+    let keys = |texts: &[&str]| texts.iter().map(|text| craft::keymap::Binding::parse(text).unwrap().trigger.effective(platform)).collect();
+    assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9", "Alt+Left"]));
+}
+
+/// A default of a Type tool command beside a shortcut that the keymap drops, on a chord the system reserves or in a scope
+/// the app does not have, is the only one that acts, so it is the command's while the tool types. The dropped one is not.
+#[test]
+fn a_shortcut_the_keymap_drops_does_not_count_beside_a_type_tool_commands_default() {
+    let platform = crate::keymap::platform();
+    let reserved = craft::keymap::reserved::system(platform)[0].to_string();
+    let up = craft::keymap::Binding::parse("Alt+Up").unwrap().trigger.effective(platform);
+    for dropped in [reserved.as_str(), "No Such Panel: F9"] {
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), dropped.to_string()]));
+        assert_eq!(crate::type_editing::own_keys(&set).into_iter().collect::<Vec<_>>(), [up], "{dropped}");
+    }
+}
+
+/// A set can give Underline a shortcut that the keymap drops, in a scope the app does not have, on a chord the system
+/// reserves or a hold of a key that cannot be held: Underline keeps its own chord, also while the tool types, and the
+/// window's keymap does not take the scope from it.
+#[test]
+fn a_shortcut_the_keymap_drops_leaves_a_type_command_its_own_while_typing() {
+    let reserved = craft::keymap::reserved::system(crate::keymap::platform())[0].to_string();
+    for dropped in ["No Such Panel: Cmd+Alt+Shift+F10", reserved.as_str(), "Hold Cmd+P"] {
+        let (mut app, ctx, id) = typing_with(&[("type.underline", dropped)]);
+        key_frame(&mut app, &ctx, vec![]);
+        let keymap = craft::ui::runtime::commands::keymap(&ctx).expect("a frame ran");
+        assert!(!keymap.knows_scope(&craft::keymap::Scope::new("No Such Panel").unwrap()));
+        key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+        assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{dropped}: {}", app.ui.status);
+    }
+}
+
+/// A second spelling of a Type tool command in a set, which the keymap does not read, takes no shortcut from an app
+/// command: Underline keeps its Alt+K while the tool types.
+#[test]
+fn an_unread_spelling_of_a_type_tool_command_takes_no_key_while_typing() {
+    let (mut app, ctx, id) = typing_with(&[("type.underline", "Alt+K"), ("typeEditor.step_right", "F9"), ("typeEditor.step_right {}", "Alt+K")]);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+}
+
+/// A set can hold a shortcut saved for the Type tool's copy of Underline: Underline's own chord still underlines while
+/// the tool types.
+#[test]
+fn a_saved_shortcut_of_a_type_tool_copy_does_not_replace_the_app_commands() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.underline", vec![]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+}
+
 /// A shortcut given to an item of Type › Change Case changes the characters the Type tool selects, and the item shows
 /// it; the other items have none of it (#14628).
 #[test]
@@ -2135,6 +2356,37 @@ fn brackets_size_the_blob_brush_and_the_eraser() {
     app.select_tool("rectangle");
     key_frame(&mut app, &ctx, vec![text("[")]);
     assert_eq!(app.session.paint.stroke_width, 3.0);
+}
+
+/// Typed `[` and `]` step the stroke weight with the Paintbrush (#1661), and Cmd+] still brings the selection forward.
+#[test]
+fn brackets_step_the_stroke_weight_with_the_paintbrush() {
+    let mut app = new_app();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.session.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let text = |t: &str| egui::Event::Text(t.into());
+    let ctx = ready(&mut app);
+    app.select_tool("paintbrush");
+    // The tool takes its keys from the first frame that shows it.
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, vec![text("]")]);
+    key_frame(&mut app, &ctx, vec![text("]")]);
+    assert_eq!(app.session.paint.stroke_width, 5.0);
+    key_frame(&mut app, &ctx, vec![text("[")]);
+    assert_eq!(app.session.paint.stroke_width, 4.0);
+
+    let mut square = |x: i32| {
+        let r = app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (back, front) = (square(10), square(20));
+    app.session.execute("select.set", &json!({"ids": [back.0]})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::CloseBracket, cmd()));
+    let doc = &app.session.active().unwrap().doc;
+    let order: Vec<NodeId> = doc.layers[0].children().unwrap().iter().map(|n| n.id).filter(|id| [back, front].contains(id)).collect();
+    assert_eq!(order, [front, back], "Bring Forward");
+    assert_eq!(doc.node(back).unwrap().appearance.stroke_width(), 4.0, "the weight stays");
 }
 
 /// A typed `[` reaches the Quick Pen while a press drags a sharp-corner arc.

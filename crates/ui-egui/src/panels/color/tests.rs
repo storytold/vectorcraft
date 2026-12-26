@@ -1173,7 +1173,8 @@ fn a_shift_click_on_the_spectrum_picks_the_mode_after_the_shown_one() {
         assert_eq!(shown_mode(&panel.app()), Some(next));
         assert_eq!(panel.app().ui.color_panel.mode, next);
     }
-    assert_eq!((crate::panels::current_paints(&panel.app()), undo_len(&panel.app())), (paints, undo), "and edits nothing");
+    let app = panel.app();
+    assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "and edits nothing");
 }
 
 /// The picked mode lasts while the selection stays, also when what is selected is selected again, and ends once a
@@ -1689,7 +1690,7 @@ fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
             assert_eq!(it.label, "Color", "marked: {marked}");
             assert!(!it.dialog, "commands from outside run inside the drag, marked: {marked}");
         }
-        preview.clone().cancel(&mut panel.app());
+        preview.clone().cancel(&mut *panel.app());
         assert!(panel.app().session.in_interaction(), "the dialog's Cancel leaves the drag running, marked: {marked}");
         panel.release();
         let dragged = paints_hex(&panel.app()).0;
@@ -1702,8 +1703,8 @@ fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
         }
 
         let mut app = panel.app();
-        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
-        preview.cancel(&mut app);
+        assert!(matches!(preview.run(&mut *app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
+        preview.cancel(&mut *app);
         assert!(!app.session.in_interaction(), "marked: {marked}");
         assert_eq!(paints_hex(&app).0, dragged, "Cancel keeps the drag's color, marked: {marked}");
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "marked: {marked}");

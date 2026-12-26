@@ -36,12 +36,19 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod ai_enlarge;
+/// Apple events from other programs, for the macOS app (AppleScript).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod apple_events;
+pub mod application_frame;
+pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
 mod caught;
 pub mod chrome;
+mod closed_docs;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -107,6 +114,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
+mod tab_picks;
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -149,7 +157,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
@@ -175,7 +183,8 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
-    pub canvas: CanvasCache,
+    /// What the canvas keeps between frames. Boxed: it is large, and this struct can lie on the stack.
+    pub canvas: Box<CanvasCache>,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
@@ -255,6 +264,9 @@ pub struct VectorcraftApp {
     /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
     /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
+    /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
+    /// ([`Self::set_frame_phase`]).
+    pub(crate) frame: application_frame::FrameState,
     /// The graphics adapter the window renders with ("name (backend)"), as the host reports it:
     /// shown in Help › About and `ui.inspect` for GPU bug reports. `None` when unknown.
     pub graphics_adapter: Option<String>,
@@ -281,6 +293,9 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When to scan the installed fonts again after a first scan that failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scan_retry: app::fonts::ScanRetry,
     /// The font menu whose live preview the canvas shows, while one does.
     pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
@@ -293,15 +308,22 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
+    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
+    pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_account: artcraft_account::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
@@ -321,6 +343,8 @@ pub struct VectorcraftApp {
     pub(crate) closing: Option<unsaved::Closing>,
     /// The closes put off until files being written in the background are done.
     pub(crate) close_waits: unsaved::Waiting,
+    /// What File › Reopen Closed Document needs beside the documents the session keeps.
+    pub(crate) closed_docs: closed_docs::ClosedDocs,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
@@ -432,15 +456,23 @@ pub struct VectorcraftApp {
     /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
+    /// The Apple events other programs sent and those not answered yet ([`Self::with_apple_events`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) apple_events: apple_events::AppleEvents,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
+    /// The files File › Open asks import options for: the one asked about and those that wait for
+    /// its dialog to close. Kept out of [`UiState`], which the preferences saver copies: it holds
+    /// whole files.
+    pub(crate) import_opens: dialogs::import_opens::ImportOpens,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,
@@ -485,7 +517,8 @@ impl VectorcraftApp {
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
-    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// Options, the import options of a file that waits for another one's) wait their turn while this is true, so they
+    /// open while a panel shows in a flyout (#11411). The startup
     /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
     /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
     /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts

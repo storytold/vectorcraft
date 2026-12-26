@@ -209,9 +209,9 @@ fn repeated_names_find_what_the_document_finds() {
 }
 
 /// The panel lights the swatches of a selected group and deletes what it deleted before; after a rename at a new
-/// revision, the selection drops the old name and the index finds the new one.
+/// revision, the selection holds the new name in place of the old one and the index finds it.
 #[test]
-fn renamed_names_leave_the_selection_and_the_index() {
+fn the_selection_and_the_index_follow_a_rename() {
     let mut app = app();
     {
         let d = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
@@ -230,7 +230,7 @@ fn renamed_names_leave_the_selection_and_the_index() {
     assert_eq!(kinds, ["Pair", "Deep Sea"]);
     panel.app().run("swatch.edit", json!({"name": "Solo", "newName": "Renamed"})).unwrap();
     hovered(&mut panel);
-    assert_eq!(selected(&panel.app()), ["Pair"], "the old name leaves the selection");
+    assert_eq!(selected(&panel.app()), ["Pair", "Renamed"], "the renamed swatch stays selected");
     check_index(&panel.app());
     let app = panel.app();
     let index = index_of(&app);
