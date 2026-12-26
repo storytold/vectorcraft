@@ -32,7 +32,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
-use crate::drawn::{shown_selection, transform_on_canvas};
+use crate::drawn::transform_on_canvas;
 use crate::guides::level::{LevelSettings, LevelSnap, LevelTurn};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
@@ -334,7 +334,7 @@ impl TransformTool {
             return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
-        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown_selection(cx.doc, cx.selection), cx.bounds_measure())
+        vectorcraft_effects::preview::drawn_anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
             .map(|b| b.center())
             .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
     }

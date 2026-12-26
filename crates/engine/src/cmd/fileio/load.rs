@@ -9,13 +9,14 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile};
 use super::pdfimport::LoadOptions;
 use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
 
@@ -1002,6 +1003,17 @@ pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> 
     FontDb::global().lend_document_composite_fonts(&[])
 }
 
+/// Wait for the installed fonts when opening native document `d` settles something by them that
+/// laying its type out again would not: the text each frame of a thread holds, which fonts the file
+/// carries draw, and the note about composite fonts named like installed ones.
+pub(crate) fn wait_for_native_type_fonts(d: &Document) {
+    let mut carried = false;
+    vectorcraft_text::for_each_text(d, |t| carried |= t.file_fonts.is_some());
+    if carried || !d.text_threads.is_empty() || !d.composite_fonts.is_empty() {
+        FontDb::global().wait_for_installed();
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// How many times this thread decoded the image or the layers of a file, or a drawing or a text file
@@ -1059,6 +1071,9 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
+    // What the other readers make of a file's type depends on the installed fonts (names, spacing,
+    // notes), so their lookups wait for the first scan. A file without type makes none.
+    let _wait = (!matches!(format.id, "vectorcraft" | "template" | "freehand")).then(|| FontWait::current().waiting().enter());
     let title = file_name(name);
     if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
@@ -1097,6 +1112,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
         }
         "vectorcraft" | "template" => {
             let (mut d, info, mut warnings) = decode_native_file(bytes)?;
+            wait_for_native_type_fonts(&d);
             warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d));
             native_pdf_compatible = Some(info.pdf_compatible);
             native_has_preview = info.has_preview;
@@ -1397,7 +1413,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                     if bytes.len() <= super::freehand_input_limit()
                         && vectorcraft_metafile::is_pict(bytes)
                         && let Some(pict) = super::format("pict")
-                        && let Ok(picture) = super::metafile::import_pict(bytes)
+                        && let Ok(picture) = FontWait::current().waiting().run(|| super::metafile::import_pict(bytes))
                     {
                         format = pict;
                         // Any settings noted were for the drawing that couldn't be read.
@@ -1617,6 +1633,9 @@ pub struct ReadFile {
     /// The file as it was before it was decoded again, while images it had are missing until the linked
     /// files are read ([`ReadFile::keep_first_read`]).
     first: Option<Box<FirstRead>>,
+    /// The document before its dimensions were redrawn in its color mode, when some were. Boxed, as
+    /// `taken` is.
+    redrawn: Option<Box<RedrawnDimensions>>,
 }
 
 /// A file whose inks became RGB as it was before [`ReadFile::decode_again`] decoded it again: the fields of
@@ -1634,6 +1653,33 @@ struct FirstRead {
     taken: Option<Box<TakenImages>>,
     tagged: Option<Box<TaggedDocument>>,
     decoded: Option<Box<DecodedImages>>,
+}
+
+/// A document whose dimensions were redrawn in its color mode as it was read, to redraw them again when
+/// the color settings the document opens with changed before it opens
+/// ([`ReadFile::redraw_dimensions_again`]).
+struct RedrawnDimensions {
+    /// The color settings their colors were converted through.
+    through: std::sync::Arc<Cms>,
+    /// The document before they were redrawn and its type was laid out.
+    doc: Document,
+}
+
+impl RedrawnDimensions {
+    /// The current color settings if they would change the redrawn dimensions.
+    fn changed_context(&self) -> Option<std::sync::Arc<Cms>> {
+        let now = crate::cmd::colormgmt::doc_cms(&self.doc);
+        (!converts_as(&now, &self.through)).then_some(now)
+    }
+}
+
+/// Whether `now` converts colors between the color modes as `then` does: through the same profiles,
+/// loaded from the same files, with the same intent and black point compensation.
+fn converts_as(now: &Cms, then: &Cms) -> bool {
+    use vectorcraft_color::cms::ProfileKind;
+    let (new, old) = (now.settings(), then.settings());
+    (&new.rgb, &new.cmyk, new.intent, new.bpc) == (&old.rgb, &old.cmyk, old.intent, old.bpc)
+        && [ProfileKind::Rgb, ProfileKind::Cmyk].into_iter().all(|kind| now.same_source_profile(then, kind))
 }
 
 /// A document of a file, other than a raster image file, that shows linked files whose inks became RGB
@@ -1780,16 +1826,12 @@ impl TaggedDocument {
 
     /// Can the policies in force now do otherwise with the document's profiles?
     fn changed(&self) -> bool {
-        use vectorcraft_color::cms::ProfileKind;
         let working = vectorcraft_color::cms::working();
         let now = ImagePolicies::of_settings(&self.doc, working.settings());
         if now.keep_all() && self.policies.keep_all() {
             return false;
         }
-        let (new, old) = (working.settings(), self.working.settings());
-        now.differ_from(&self.policies)
-            || (&new.rgb, &new.cmyk, new.intent, new.bpc) != (&old.rgb, &old.cmyk, old.intent, old.bpc)
-            || [ProfileKind::Rgb, ProfileKind::Cmyk].into_iter().any(|kind| !working.same_source_profile(&self.working, kind))
+        now.differ_from(&self.policies) || !converts_as(&working, &self.working)
     }
 }
 
@@ -1829,6 +1871,8 @@ impl TakenImages {
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
     #[cfg(test)]
     LINK_READS.with(|n| n.set(n.get() + 1));
+    // A linked file's type is measured where it is placed, once: in the installed fonts.
+    let _wait = FontWait::current().waiting().enter();
     watch_inks(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
 }
 
@@ -1948,7 +1992,8 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
     use crate::cmd::place::{opens_as_text, text_document};
     let mut inks = None;
-    let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, || text_document(name, bytes, p))? } else { None };
+    let read = || FontWait::current().waiting().run(|| text_document(name, bytes, p));
+    let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, read)? } else { None };
     let Some((doc, format, warnings)) = text else { return load_through(name, bytes, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
@@ -1993,12 +2038,13 @@ pub fn read_for_open_asking(
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
     }
+    let waiting = || FontWait::current().waiting();
     let (loaded, color_mode) = if opts.link_pages {
-        (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
+        (waiting().run(|| linked_pages(name, bytes, path.as_deref(), &opts))?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => (super::importer::load(name, bytes, path.as_deref(), &plugin, p)?, opts.color_mode),
+            Some(plugin) => (waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => {
@@ -2040,6 +2086,7 @@ pub fn read_for_open_asking(
         source,
         linked: None,
         first: None,
+        redrawn: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
@@ -2110,6 +2157,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         source,
         linked: None,
         first: None,
+        redrawn: None,
     };
     file.finish_read()?;
     Ok(file)
@@ -2219,13 +2267,15 @@ impl ReadFile {
     /// raster image file, or treat the profiles a document is tagged with, otherwise than they did,
     /// that is left to do again. A document whose profile question was answered stays as chosen. A
     /// file whose inks became RGB as it was decoded ([`InkFile`]) is left to decode again
-    /// once the color settings they go through changed, and so are linked files whose inks did.
+    /// once the color settings they go through changed, and so are linked files whose inks did and
+    /// dimensions redrawn in the document's color mode.
     pub fn read_left(&self) -> bool {
         self.rest.is_some()
             || self.left.is_some()
             || self.type_left
             || self.inks_changed().is_some()
             || self.linked.as_deref().is_some_and(|linked| linked.changed(&self.loaded.doc))
+            || self.redrawn.as_ref().is_some_and(|before| before.changed_context().is_some())
             || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
             || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
@@ -2236,7 +2286,8 @@ impl ReadFile {
     /// Settings changed since is done again: the images of a raster image file from its pixels, or
     /// from the file when the color settings its inks went through changed, as for a drawing's, or
     /// all of it for a document tagged with a profile, from the document as it was decoded, or the
-    /// linked files when the color settings their inks went through changed. The app runs it off the
+    /// linked files when the color settings their inks went through changed, or the dimensions redrawn
+    /// in the document's color mode when those their colors went through did. The app runs it off the
     /// UI thread while [`Self::read_left`] says so.
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_policies_again();
@@ -2253,7 +2304,11 @@ impl ReadFile {
             self.finish_left()?;
         }
         self.take_images_again()?;
-        self.finish_type()?;
+        if self.type_left {
+            self.finish_type()?;
+        } else {
+            self.redraw_dimensions_again()?;
+        }
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
@@ -2389,13 +2444,44 @@ impl ReadFile {
         )
     }
 
-    /// Lay out the type, once, after the linked files are read. A cancellation during the search for
-    /// the document's fonts leaves it to do.
-    fn finish_type(&mut self) -> Result<()> {
-        if self.type_left {
-            self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts)?;
-            self.type_left = false;
+    /// Redraw dimensions through changed color settings, using the fonts already loaded.
+    fn redraw_dimensions_again(&mut self) -> Result<()> {
+        let Some(before) = &self.redrawn else { return Ok(()) };
+        let Some(through) = before.changed_context() else { return Ok(()) };
+        vectorcraft_doc::cancel::check()?;
+        let mut doc = before.doc.clone();
+        crate::cmd::compositefonts::filter_loaded(&mut doc);
+        let _composites = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+        let stale = dimension::off_mode(&doc);
+        let redrawn = (!stale.is_empty()).then(|| Box::new(RedrawnDimensions { through: through.clone(), doc: doc.clone() }));
+        let fonts_loaded = self.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
+        if !dimension::conform_through(&mut doc, stale, through) {
+            vectorcraft_doc::cancel::check()?;
+            self.redrawn = None;
+            return Ok(());
         }
+        let notes = Session::refresh_text_bounds_after_font_load(&mut doc, fonts_loaded);
+        vectorcraft_doc::cancel::check()?;
+        self.loaded.doc = doc;
+        self.redrawn = redrawn;
+        add_type_notes(&mut self.loaded.warnings, notes);
+        Ok(())
+    }
+
+    /// Find the document's fonts, redraw legacy dimensions, and measure type after reading links.
+    fn finish_type(&mut self) -> Result<()> {
+        let doc = &self.loaded.doc;
+        let stale = dimension::off_mode(doc);
+        // The settings noted are the ones used, also when they change while fonts load.
+        let redrawn = (!stale.is_empty()).then(|| Box::new(RedrawnDimensions { through: crate::cmd::colormgmt::doc_cms(doc), doc: doc.clone() }));
+        let mut changed = false;
+        self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts, |doc| {
+            if let Some(before) = &redrawn {
+                changed = dimension::conform_through(doc, stale, before.through.clone());
+            }
+        })?;
+        self.redrawn = redrawn.filter(|_| changed);
+        self.type_left = false;
         Ok(())
     }
 
@@ -2629,9 +2715,16 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
 }
 
 /// Load fonts next to the file when enabled and measure its type in the available fonts, leaving out
-/// the composite fonts it can't use. A cancellation during the font search leaves the type and the
-/// warnings of `loaded` unchanged.
-fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
+/// the composite fonts it can't use. `redraw_dimensions` redraws those that aren't in the document's
+/// color mode first, so that a read on a thread of its own waits there for the installed fonts and
+/// adding the document finds none left. A cancellation during the font search leaves the dimensions,
+/// the type and the warnings of `loaded` unchanged.
+fn finish_type(
+    loaded: &mut Loaded,
+    path: Option<&str>,
+    use_fonts: bool,
+    redraw_dimensions: impl FnOnce(&mut Document),
+) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
     let db = FontDb::global();
     // The composite fonts the document opens with, not those of the document still in front, which can
     // be named like this one's fonts.
@@ -2643,12 +2736,19 @@ fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Resu
     if fonts_loaded {
         db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
     }
-    for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
-        if !loaded.warnings.contains(&note) {
-            loaded.warnings.push(note);
+    redraw_dimensions(&mut loaded.doc);
+    let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    add_type_notes(&mut loaded.warnings, notes);
+    Ok(fonts)
+}
+
+/// Add new notes from measuring type.
+fn add_type_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
+    for note in notes {
+        if !warnings.contains(&note) {
+            warnings.push(note);
         }
     }
-    Ok(fonts)
 }
 
 /// Keep the fonts with the opened document and report the search in the reply.
@@ -2691,7 +2791,7 @@ pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<
     let (links, _) = resolve_links(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     loaded.clear_resolved_link_warnings();
-    finish_type(&mut loaded, None, false)?;
+    finish_type(&mut loaded, None, false, dimension::conform)?;
     open_loaded(s, loaded, links, None, &opts, false, false)
 }
 
@@ -3672,6 +3772,124 @@ mod document_font_tests {
         file.finish_read().unwrap();
         assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the font next to the file loaded");
         assert_eq!(file.loaded.warnings, [format!("{MISSING_FONTS_NOTE}: {composite}")]);
+    }
+
+    /// The settings a read notes for its redrawn dimensions are the ones their colors go through, also
+    /// when Color Settings hold others by the time they are redrawn.
+    #[test]
+    fn dimensions_are_redrawn_through_the_color_settings_noted_for_them() {
+        use vectorcraft_color::cms;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 500, "colorMode": "rgb"})).unwrap();
+        let red = json!({"lineColor": [255, 0, 0]});
+        let made = s.execute("dimension.create", &json!({"a": [100, 100], "b": [172, 100], "options": red})).unwrap();
+        let dim = NodeId(made["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let mut loaded = load_to_open("dimension.vectorcraft", &vectorcraft_format::save(&doc, false), &LoadOptions::default()).unwrap();
+
+        let inks = |cms: &Cms| cms.convert(&vectorcraft_color::Color::rgb8(255, 0, 0), cms::Model::Cmyk, cms.settings().intent);
+        let noted = std::sync::Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+        let now = crate::cmd::colormgmt::doc_cms(&loaded.doc);
+        assert_ne!(inks(&noted), inks(&now));
+        let stale = dimension::off_mode(&loaded.doc);
+        finish_type(&mut loaded, None, false, |doc| {
+            assert!(dimension::conform_through(doc, stale, noted.clone()));
+        })
+        .unwrap();
+        let mut drawn = vec![];
+        loaded.doc.node(dim).unwrap().walk(&mut |n| drawn.extend(n.appearance.stroke_paint().color()));
+        assert!(drawn.contains(&inks(&noted)) && !drawn.contains(&inks(&now)), "{drawn:?}");
+    }
+
+    #[test]
+    fn an_undrawable_dimension_keeps_its_art_and_does_not_retry() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+        let made = s.execute("dimension.create", &json!({"a": [100, 100], "b": [172, 100], "options": {"lineColor": [255, 0, 0]}})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+        let mut file = read_for_open("dimension.vectorcraft", &bytes, None, &json!({"loadDocumentFonts": false}), false, false).unwrap();
+        let doc = &mut file.loaded.doc;
+        doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let node = doc.node_mut(id).unwrap();
+        {
+            let mut extras = node.extras_mut();
+            let recipe = extras.dimension.as_deref_mut().unwrap();
+            recipe.b = recipe.a;
+        }
+        let art = serde_json::to_value(node.children().unwrap()).unwrap();
+        assert!(dimension::off_mode(doc).iter().any(|(stale, _)| *stale == id));
+
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert_eq!(serde_json::to_value(file.document().node(id).unwrap().children().unwrap()).unwrap(), art);
+        // Simulate a settings change without changing the working settings of other tests.
+        if let Some(before) = &mut file.redrawn {
+            let mut settings = before.through.settings().clone();
+            settings.bpc = !settings.bpc;
+            before.through = std::sync::Arc::new(Cms::new(&settings).unwrap());
+        }
+        assert!(!file.read_left());
+        assert!(file.redrawn.is_none());
+    }
+
+    #[test]
+    fn redrawing_dimensions_keeps_the_loaded_fonts_on_retry() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-dimension-redraw");
+        let folder = dir.join("Fonts");
+        std::fs::create_dir(&folder).unwrap();
+        let family = "Beside Redrawn Dimension";
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideRedrawnDimension-Regular")).unwrap();
+        std::fs::write(folder.join("Redrawn.ttf"), font).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+        s.execute("dimension.create", &json!({"a": [100, 100], "b": [172, 100], "options": {"lineColor": [255, 0, 0]}})).unwrap();
+        let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "mmmmmmm"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not type") };
+        t.runs[0].style.font_family = family.into();
+        let bytes = vectorcraft_format::save(&doc, false);
+        let path = dir.join("art.vectorcraft").to_string_lossy().into_owned();
+        let read =
+            |use_fonts| read_for_open("art.vectorcraft", &bytes, Some(path.clone()), &json!({"loadDocumentFonts": use_fonts}), false, false).unwrap();
+        let bounds = |doc: &Document| {
+            let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("not type") };
+            t.cached_bounds
+        };
+        let fallback = bounds(read(false).document());
+        let mut file = read(true);
+        let measured = bounds(file.document());
+        assert!(measured.is_some());
+        assert_ne!(fallback, measured);
+        let held = std::sync::Arc::downgrade(file.document_fonts.as_ref().unwrap().0.as_ref().unwrap());
+        std::fs::remove_file(folder.join("Redrawn.ttf")).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+
+        let redrawn = file.redrawn.as_mut().unwrap();
+        assert_ne!(bounds(&redrawn.doc), measured);
+        // Give the saved snapshot different settings without changing the process-wide settings.
+        let mut settings = redrawn.through.settings().clone();
+        settings.bpc = !settings.bpc;
+        redrawn.through = std::sync::Arc::new(Cms::new(&settings).unwrap());
+        assert!(file.read_left());
+
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+        assert!(file.read_left());
+        assert_eq!(bounds(file.document()), measured);
+        file.finish_read().unwrap();
+
+        assert!(!file.read_left());
+        assert!(crate::cmd::dimension::off_mode(file.document()).is_empty());
+        assert_eq!(bounds(file.document()), measured);
+        let current = file.document_fonts.as_ref().unwrap().0.as_ref().unwrap();
+        assert!(std::sync::Weak::ptr_eq(&held, &std::sync::Arc::downgrade(current)));
     }
 
     #[test]

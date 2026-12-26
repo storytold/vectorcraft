@@ -2,6 +2,8 @@
 //! of its own with them or without any formatting, or put into the text of a type object.
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html>
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::text::INLINE_CHAR;
@@ -53,7 +55,14 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
     let editing = if given.is_none() { editing_range(s)? } else { None };
     let story = if editing.is_some() { editing_story(s) } else { vec![] };
     let st = s.doc()?;
-    let doc = &st.doc;
+    // The item is measured in its fonts: names still as the document's file gave them are looked up in
+    // a copy.
+    let mut found = Cow::Borrowed(&*st.doc);
+    if !found.unresolved_fonts.is_empty() {
+        let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+        Session::resolve_fonts_if_read(found.to_mut());
+    }
+    let doc = &*found;
     let mut ids = match (given, editing) {
         (Some(ids), _) => ids,
         (None, Some(_)) if !story.is_empty() => story.clone(),
