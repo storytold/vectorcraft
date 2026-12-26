@@ -3936,25 +3936,38 @@ fn a_tab_definition_has_at_most_the_stops_the_reader_reads() {
     }
 }
 
-/// Paragraphs that differ and have more tab stops together than the reader keeps in one text object
-/// are saved with the warning: the last one opens with the default stops. Paragraphs that are the same
-/// share theirs and lose none.
+/// Paragraphs that differ in the file and have more tab stops together than the reader keeps in one text
+/// object are saved with a warning: the last one opens with the default stops in place of all of its own.
+/// Paragraphs that are the same in the file share theirs and lose none, also when they differ in the
+/// document. The last stored attributes are those of the paragraphs after them, and count for each.
 #[test]
 fn more_tab_stops_than_the_reader_keeps_in_a_text_object_are_saved_with_the_warning() {
     use vectorcraft_doc::Justify;
     let tabs: Vec<_> = (1..=1024).map(|i| tab(i as f64, vectorcraft_doc::TabAlign::Left)).collect();
-    let save = |count: usize, differ: bool| {
+    // Every other paragraph has the alignment and left indent `others`.
+    let save = |count: usize, stored: usize, others: (Justify, f64)| {
         let para = |i: usize| {
-            let justify = if differ && i % 2 == 1 { Justify::Center } else { Justify::Left };
-            ParaStyle { tabs: tabs.clone(), justify, ..ParaStyle::default() }
+            let (justify, left_indent) = if i % 2 == 1 { others } else { (Justify::Left, 10_000.0) };
+            ParaStyle { tabs: tabs.clone(), justify, left_indent, ..ParaStyle::default() }
         };
-        write(&typed_in("Missingmincho", &vec!["a"; count].join("\n"), |t| t.set_paragraph_styles((0..count).map(para).collect())))
+        write(&typed_in("Missingmincho", &vec!["a"; count].join("\n"), |t| t.paras = (0..stored).map(para).collect()))
     };
-    for (count, differ, last) in [(1024, true, 1024), (1025, true, 0), (1025, false, 1024)] {
-        let out = save(count, differ);
-        assert_eq!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), last == 0, "{count}, {differ}");
+    for (count, stored, others, last) in [
+        (1024, 1024, (Justify::Center, 10_000.0), 1024),
+        (1025, 1025, (Justify::Center, 10_000.0), 0),
+        (1025, 1025, (Justify::Left, 9_999.0), 0),
+        (1025, 2, (Justify::Center, 10_000.0), 0),
+        (1025, 1025, (Justify::Left, 10_000.0), 1024),
+        (1025, 1025, (Justify::Auto, 10_000.0), 1024),
+        // The reader keeps indents to 10,000 pt.
+        (1025, 1025, (Justify::Left, 10_001.0), 1024),
+    ] {
+        let what = format!("{count} paragraphs, {stored} stored, {others:?}");
+        let out = save(count, stored, others);
+        assert_eq!(out.warnings.iter().any(|w| w == STORY_TABS), last == 0, "{what}");
+        assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{what}");
         let read = texts(&crate::import(&out.bytes).unwrap().document);
-        assert_eq!(read[0].1.para_at(count - 1).tabs.len(), last, "{count}, {differ}");
+        assert_eq!(read[0].1.para_at(count - 1).tabs.len(), last, "{what}");
     }
 }
 

@@ -1,14 +1,14 @@
 use super::encoding::{
-    Ink, ParaSettings, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese,
-    invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text, unit,
-    writable,
+    Ink, ParaSettings, SpotColor, alignment, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text,
+    in_japanese, invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text,
+    tabs_past_story_limit, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
     FillRule, Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE,
-    Justify, LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection,
-    ParaStyle, PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE,
-    TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
+    LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaStyle, PathData,
+    ROTATED_TYPE, Rect, STORY_TABS, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
+    TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
@@ -1187,6 +1187,9 @@ impl<'a> Writer<'a> {
         if lost_attributes(t) {
             self.warn(TYPE_ATTRIBUTES);
         }
+        if tabs_past_story_limit(t) {
+            self.warn(STORY_TABS);
+        }
         let fitted = vectorcraft_text::drawn(t);
         let resolved = vectorcraft_text::FontDb::global().font_heights_resolved(&fitted);
         let t = &*resolved;
@@ -1334,20 +1337,12 @@ impl<'a> Writer<'a> {
         self.line(" Tk");
     }
 
-    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right); then
-    /// `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes, and the
+    /// A paragraph's attributes: alignment `Ta` ([`alignment`]) and indents `Ti` (first line's, left,
+    /// right); then `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes, and the
     /// operators of the other settings that change ([`Self::lasting_settings`]). `last`: the attributes
     /// of the paragraph before it in its text object, the same reference when the two share them.
     fn paragraph(&mut self, p: &ParaStyle, last: Option<&ParaStyle>) {
-        let align = match p.justify {
-            Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
-            Justify::Auto | Justify::Left => 0,
-            Justify::Center => 1,
-            Justify::Right => 2,
-            Justify::JustifyLeft | Justify::JustifyCenter | Justify::JustifyRight => 3,
-            Justify::JustifyAll => 4,
-        };
-        let _ = writeln!(self.body, "{align} Ta");
+        let _ = writeln!(self.body, "{} Ta", alignment(p));
         ps::push_nums(&mut self.body, &[p.first_line_indent, p.left_indent, p.right_indent]);
         self.line("Ti");
         let bound = bind_repeat(p);

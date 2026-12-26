@@ -40,7 +40,7 @@ use crate::latin;
 /// Most characters of type read in one file.
 const MAX_CHARS: usize = 1 << 22;
 /// Largest type size and indent read (points).
-const MAX_SIZE: f64 = 1e4;
+pub(crate) const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A

@@ -112,7 +112,7 @@ pub(crate) use ai::{
     parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, texts_in,
     transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
 };
-pub(crate) use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+pub(crate) use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,

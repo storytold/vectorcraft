@@ -1,10 +1,10 @@
 use super::writer::Writer;
 use super::{
     Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
-    JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
-    latin, ps, stroke, with_selectors,
+    JAPANESE, LeadingModel, Paint, ParaDirection, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write,
+    japanese_code, latin, ps, stroke, with_selectors,
 };
-use crate::import::{HYPHENATION_LANGUAGES, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+use crate::import::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
 use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Justify, LineCap, SingleWordJustify, StrokeAlign, TabAlign, TabStop};
 
@@ -209,14 +209,42 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
 
 /// Has a paragraph of type `t` attributes a text object can't hold: space after it, a list, a leading
 /// model, a setting [`para_settings`] leaves out, or, where it has a tab character, a distance between
-/// its default tab stops other than a half inch? Or have the paragraphs more tab stops together than
-/// the reader keeps in a text object whose paragraphs differ ([`MAX_LEGACY_STORY_TABS`])?
+/// its default tab stops other than a half inch?
 fn lost_paragraph_attributes(t: &TextObject) -> bool {
     // Each stored style once: every paragraph has `para` where there are none of their own.
     let styles = if t.paras.is_empty() { std::slice::from_ref(&t.para) } else { t.paras.as_slice() };
     styles.iter().any(|p| p.space_after != 0.0 || p.list.is_some() || p.leading_model != LeadingModel::default() || para_settings(p).1)
-        || styles.iter().map(|p| p.tabs.len()).sum::<usize>() > MAX_LEGACY_STORY_TABS
         || lost_tab_interval(t)
+}
+
+/// Does the reader open a paragraph of type `t` with the default tab stops in place of its own? It
+/// does when the paragraphs differ in what the file holds and have more than
+/// [`MAX_LEGACY_STORY_TABS`] stops together. Paragraphs that are all the same there share theirs.
+pub(super) fn tabs_past_story_limit(t: &TextObject) -> bool {
+    // The last stored attributes are those of every paragraph after them too.
+    let paras = || (0..t.paragraph_count()).map(|i| t.para_at(i));
+    if paras().fold(0_usize, |stops, p| stops.saturating_add(p.tabs.len())) <= MAX_LEGACY_STORY_TABS {
+        return false;
+    }
+    let as_read = |p: &ParaStyle| {
+        let distances = [p.first_line_indent, p.left_indent, p.right_indent, finite(p.space_before, 0.0)];
+        let distances = distances.map(|v| ps::written(v).clamp(-MAX_LEGACY_SIZE, MAX_LEGACY_SIZE));
+        (alignment(p), bind_repeat(p), distances, para_settings(p).0)
+    };
+    let (mut stops, mut differ) = (0_usize, false);
+    let mut last: Option<(&ParaStyle, _)> = None;
+    for p in paras() {
+        if last.as_ref().is_none_or(|(before, _)| !std::ptr::eq(*before, p)) {
+            let read = as_read(p);
+            differ |= last.as_ref().is_some_and(|(_, before)| *before != read);
+            last = Some((p, read));
+        }
+        stops = stops.saturating_add(last.as_ref().map_or(0, |(_, (.., settings))| settings.tabs.len()));
+        if differ && stops > MAX_LEGACY_STORY_TABS {
+            return true;
+        }
+    }
+    false
 }
 
 /// Has a paragraph of type `t` with a tab character a distance between its default tab stops other
@@ -354,6 +382,19 @@ fn repeats_frame_before(t: &TextObject) -> bool {
         && t.first_para_lead.is_some()
         && t.para_at(0).kurikaeshi_moji_shori
         && t.runs.iter().find_map(|r| r.text.chars().next()).is_some_and(|c| matches!(c, '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'))
+}
+
+/// The operand of paragraph `p`'s `Ta`: 0 left, 1 center, 2 right, 3 justified with the last line on the
+/// left, in the center or on the right, 4 justified with all lines.
+pub(super) fn alignment(p: &ParaStyle) -> u8 {
+    match p.justify {
+        Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
+        Justify::Auto | Justify::Left => 0,
+        Justify::Center => 1,
+        Justify::Right => 2,
+        Justify::JustifyLeft | Justify::JustifyCenter | Justify::JustifyRight => 3,
+        Justify::JustifyAll => 4,
+    }
 }
 
 /// The operand of paragraph `p`'s `Tg` (§15.3.4), the inverse of the reader's mapping: 1 for binding

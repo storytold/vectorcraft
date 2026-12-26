@@ -225,7 +225,8 @@ mod legacy_text;
 
 // The version 7 `.ai` writer writes the tab stops and hyphenation languages this reader reads.
 pub(crate) use legacy_text::{
-    HYPHENATION_LANGUAGES, MAX_STORY_TABS as MAX_LEGACY_STORY_TABS, MAX_TAB_POSITION as MAX_LEGACY_TAB_POSITION, MAX_TABS as MAX_LEGACY_TABS,
+    HYPHENATION_LANGUAGES, MAX_SIZE as MAX_LEGACY_SIZE, MAX_STORY_TABS as MAX_LEGACY_STORY_TABS, MAX_TAB_POSITION as MAX_LEGACY_TAB_POSITION,
+    MAX_TABS as MAX_LEGACY_TABS,
 };
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
