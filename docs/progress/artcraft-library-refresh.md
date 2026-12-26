@@ -1,0 +1,1 @@
+Refresh in the ArtCraft Library panel reads the saved sign-in first and then lists the pictures and folders. After a sign-in in another Craft app it shows the pictures of that account at once, and after a sign-out there it asks the person to sign in. When this computer's list of signed-in accounts cannot be read, the panel goes on with the session it has.

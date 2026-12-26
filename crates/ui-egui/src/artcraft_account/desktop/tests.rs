@@ -26,13 +26,15 @@ impl Runtime {
     /// Shows the listed account before its sign-in is read.
     pub(crate) fn show_listed(app: &mut VectorcraftApp, ctx: &Context, id: &str, name: &str) {
         let job = app.artcraft_account.last_job;
-        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false });
+        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false, opened: false });
         take(app, None, ctx, Update { job, news: News::Listed(Who::new(id.to_owned(), name).unwrap()) });
         app.artcraft_account.read = None;
     }
 }
 
 const SESSION: &str = "needle-session.signed_value";
+/// A session of the account noor.
+const NOOR_SESSION: &str = "needle-session.of_noor";
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
 const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
 const CREATE: &str = "/v1/login_challenges/create";
@@ -146,6 +148,7 @@ impl Service {
             })),
             POLL => approved(),
             CHECK if session == SESSION => ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})),
+            CHECK if session == NOOR_SESSION => ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})),
             LOGOUT => ok(json!({"success": true})),
             CREDITS if session == SESSION => {
                 ok(json!({"success": true, "free_credits": 0, "monthly_credits": 312, "banked_credits": 200, "sum_total_credits": 512}))
@@ -222,6 +225,13 @@ fn saved(id: &str, name: &str, session: &str) -> SavedSignIn {
 impl Kept {
     fn refuse(&self, how: &AtomicBool) -> Result<(), Error> {
         if how.load(Ordering::SeqCst) { Err(Error::new(ErrorKind::Storage, "refused")) } else { Ok(()) }
+    }
+
+    /// Keeps the next reading of the session waiting until the test lets go of what this gives.
+    fn hold(&self) -> Sender<()> {
+        let (let_go, slow) = channel();
+        *self.slow.lock().unwrap() = Some(slow);
+        let_go
     }
 
     fn holds_session(&self) -> bool {

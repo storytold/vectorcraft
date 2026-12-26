@@ -325,6 +325,8 @@ struct Reading {
     cancel: CancelToken,
     /// The person asked for it.
     asked: bool,
+    /// It came with [`News::Opened`]: the library uses the session it read.
+    opened: bool,
 }
 
 impl Drop for Reading {
@@ -780,7 +782,7 @@ pub(crate) fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool
         let found = read(&host, failed_before, &stop, report);
         report.send(News::Read(found));
     });
-    runtime.read = Some(Reading { job, cancel, asked });
+    runtime.read = Some(Reading { job, cancel, asked, opened: false });
     runtime.unread = false;
     runtime.read_at = Some(ctx.input(|input| input.time));
     if let Some(Account::SignedIn(signed_in)) = &mut runtime.account {
@@ -978,10 +980,13 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             }
         }
         News::Opened(opened) => {
-            if reading.is_some() && !app.artcraft_account.library.open(opened) {
-                // The store still holds the session that the service refused.
-                app.artcraft_account.read = None;
-                show_found(app, Found::Nobody(SignedOut::Ended), false);
+            if let Some(read) = app.artcraft_account.read.as_mut().filter(|read| read.job == job) {
+                read.opened = true;
+                if !app.artcraft_account.library.open(opened) {
+                    // The store still holds the session that the service refused.
+                    app.artcraft_account.read = None;
+                    show_found(app, Found::Nobody(SignedOut::Ended), false);
+                }
             }
         }
         News::Ready(login) => {
@@ -1252,6 +1257,7 @@ fn clear_copied_link(app: &mut VectorcraftApp) {
 
 /// Once a frame: takes the jobs' news and shows it.
 pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
+    library::note_input(app);
     if app.services.artcraft.is_none() {
         return;
     }

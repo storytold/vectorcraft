@@ -118,6 +118,11 @@ impl Rig {
         st.doc.node(st.selection.objects[0]).unwrap()
     }
 
+    /// The sessions that the requests for `path` carried, in their order.
+    fn asked_with(&self, path: &str) -> Vec<String> {
+        self.service.asked.lock().unwrap().iter().filter(|(asked, _)| asked == path).map(|(_, session)| session.clone()).collect()
+    }
+
     /// What the control request `method` of an AI agent is answered at once.
     #[track_caller]
     fn agent_asks_now(&mut self, method: &str, params: Value) -> Value {
@@ -559,12 +564,151 @@ fn a_sign_in_that_another_app_renewed_is_used_after_the_old_session_ended() {
     rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})));
     rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
     // For the old session.
-    rig.service.then(CHECK, ok(json!({"success": true, "logged_in": false})));
-    rig.click("Refresh");
+    rig.service.then(LOOSE, status(401, json!({"success": false})));
+    rig.list("Not in a Folder");
     rig.see("Lake 2");
     assert!(rig.says("@mira's pictures"));
-    let asked = rig.service.asked.lock().unwrap();
-    assert_eq!(asked.iter().rfind(|(path, _)| path == ALL).unwrap().1, "renewed");
+    assert_eq!(rig.asked_with(ALL).last().unwrap(), "renewed");
+}
+
+#[test]
+fn refresh_shows_the_account_that_another_app_just_signed_in() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_2", "noor", NOOR_SESSION));
+    rig.service.always(CREDITS, ok(json!({"success": true, "free_credits": 0, "monthly_credits": 7, "banked_credits": 0, "sum_total_credits": 7})));
+    rig.service.always(NOORS, numbered(&[entry(&rig.service, "Field")], 0, 1));
+    rig.click("Refresh");
+    rig.see("Field");
+    assert!(rig.says("@noor's pictures") && !rig.says("Lake 1"));
+    assert_eq!(rig.asked_with(NOORS), [NOOR_SESSION]);
+    // The session from before still works, and nothing more was asked with it.
+    assert_eq!(rig.asked_with(ALL), [SESSION]);
+}
+
+#[test]
+fn refresh_after_another_app_signed_out_shows_no_pictures() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    *rig.kept.saved.lock().unwrap() = None;
+    rig.click("Refresh");
+    rig.see("Sign in to see the pictures in your ArtCraft account.");
+    assert!(!rig.says("Lake 1"));
+    assert_eq!(rig.service.count(ALL), 1);
+}
+
+#[test]
+fn refresh_goes_on_with_the_open_session_when_the_sign_in_cannot_be_read() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    rig.kept.unlisted.store(true, Ordering::SeqCst);
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
+    rig.click("Refresh");
+    rig.see("Lake 2");
+    assert!(rig.says("@mira's pictures") && !rig.says("Lake 1"));
+}
+
+#[test]
+fn refresh_reads_the_folders_anew_while_their_first_reading_runs() {
+    let mut rig = Rig::with_lakes(1);
+    let first = rig.service.hold_at(FOLDERS);
+    rig.open_library();
+    rig.see("Lake 1");
+    // The service has the first request.
+    while rig.service.held.lock().unwrap().is_some() {
+        rig.settle();
+    }
+    rig.service.always(FOLDERS, folders(&["Wolves"]));
+    rig.click("Refresh");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    assert!(rig.says("Wolves"));
+    drop(first);
+}
+
+#[test]
+fn failed_folders_are_not_tried_again_while_refresh_reads_the_sign_in() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(FOLDERS, broken());
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_failed() && rig.app.artcraft_account.read.is_none());
+    let sign_in = rig.kept.hold();
+    rig.click("Refresh");
+    rig.open_show_menu();
+    assert!(!rig.says("Folders could not be loaded."));
+    rig.service.always(FOLDERS, folders(&["Foxes"]));
+    drop(sign_in);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+}
+
+#[test]
+fn a_page_of_another_account_does_not_stop_the_reading_of_a_newer_sign_in() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    rig.service.always(CREDITS, ok(json!({"success": true, "free_credits": 0, "monthly_credits": 7, "banked_credits": 0, "sum_total_credits": 7})));
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "renewed"));
+    let sign_in = rig.kept.hold();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    start_reading(&mut rig.app, &ctx, false);
+    // The service names another account for the old session.
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})));
+    rig.service.always(LOOSE, marked(&[]));
+    rig.service.always(NOORS, numbered(&[entry(&rig.service, "Field")], 0, 1));
+    rig.list("Not in a Folder");
+    rig.see("Field");
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})));
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
+    drop(sign_in);
+    rig.see("Lake 2");
+    assert!(rig.says("@mira's pictures"));
+    assert_eq!(rig.asked_with(ALL).last().unwrap(), "renewed");
+}
+
+#[test]
+fn a_page_of_another_account_ends_the_reading_that_gave_its_session() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})));
+    rig.service.always(NOORS, numbered(&[entry(&rig.service, "Field")], 0, 1));
+    let credits = rig.service.hold_at(CREDITS);
+    rig.click("Refresh");
+    rig.see("Field");
+    assert!(rig.app.artcraft_account.read.is_none(), "it would show the account that is saved for this session");
+    drop(credits);
+}
+
+#[test]
+fn a_list_picked_while_refresh_reads_the_sign_in_waits_for_it() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named() && rig.app.artcraft_account.read.is_none());
+    rig.service.always(FOXES, marked(&[entry(&rig.service, "Vixen")]));
+    let sign_in = rig.kept.hold();
+    rig.click("Refresh");
+    assert!(rig.says("Lake 1"), "the pictures stay until the new ones came");
+    rig.list("Foxes");
+    assert!(!rig.says("Lake 1"));
+    assert_eq!((rig.service.count(FOXES), rig.service.count(FOLDERS)), (0, 1));
+    drop(sign_in);
+    rig.see("Vixen");
+    rig.until(|rig| rig.service.count(FOLDERS) == 2 && rig.app.artcraft_account.library.folders_are_named());
+    assert_eq!((rig.service.count(FOXES), rig.service.count(ALL)), (1, 1));
+}
+
+#[test]
+fn a_panel_that_closes_while_refresh_reads_the_sign_in_forgets_its_pictures() {
+    let mut rig = Rig::library(1);
+    rig.jobs_end();
+    let sign_in = rig.kept.hold();
+    rig.click("Refresh");
+    rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.settle();
+    let list = rig.service.hold_at(ALL);
+    rig.open_library();
+    assert!(!rig.says("Lake 1"));
+    list.send(numbered(&[entry(&rig.service, "Lake 2")], 0, 1)).unwrap();
+    drop(sign_in);
+    rig.see("Lake 2");
 }
 
 #[test]
@@ -680,11 +824,39 @@ fn automation_does_not_find_the_pictures_in_the_panel() {
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
     rig.open_show_menu();
     rig.settle();
-    assert!(rig.says("Foxes"));
-    let answered = rig.agent_asks_now("ui.find", json!({"name": "Foxes"}));
-    let missing = rig.agent_asks_now("ui.find", json!({"name": "Wolves"}));
-    assert_eq!(answered["ok"], false, "{answered}");
-    assert_eq!(answered.to_string(), missing.to_string().replace("Wolves", "Foxes"));
+    for row in ["Foxes", "Not in a Folder"] {
+        assert!(rig.says(row));
+        let answered = rig.agent_asks_now("ui.find", json!({"name": row}));
+        let missing = rig.agent_asks_now("ui.find", json!({"name": "Wolves"}));
+        assert_eq!(answered["ok"], false, "{answered}");
+        assert_eq!(answered.to_string(), missing.to_string().replace("Wolves", row));
+    }
+}
+
+#[test]
+fn automation_finds_an_option_outside_the_panel_with_the_name_of_a_folder_while_the_show_menu_is_open() {
+    let mut rig = Rig::with_lakes(1);
+    let drawn = rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    rig.app.run("paint.setFill", json!({"ids": [drawn["id"]], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
+    rig.app.run("window.panel.dock", json!({"panel": "swatches", "side": "Start"})).unwrap();
+    // The chip of the recent color.
+    let chips = |tree: &TreeUpdate| -> Vec<String> {
+        let options = tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::ListBoxOption);
+        options.filter_map(|(_, node)| node.label()).filter(|name| name.starts_with("C 10%")).map(str::to_owned).collect()
+    };
+    let found = chips(&rig.settle());
+    let chip = found.first().expect("the chip").as_str();
+    rig.service.always(FOLDERS, folders(&[chip]));
+    rig.app.run("window.panel.dock", json!({"panel": ARTCRAFT_LIBRARY_ID, "side": "End"})).unwrap();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    let outside = chips(&rig.settle()).len();
+    rig.open_show_menu();
+    assert_eq!(chips(&rig.settle()).len(), outside + 1, "the folder has a row");
+    let mut find = |index: usize| rig.agent_asks_now("ui.find", json!({"name": chip, "role": "ListBoxOption", "index": index}));
+    let (chip_found, row_found) = (find(outside - 1), find(outside));
+    assert_eq!(chip_found["ok"], true, "{chip_found}");
+    assert_eq!(row_found["ok"], false, "{row_found}");
 }
 
 #[test]
@@ -814,11 +986,19 @@ fn a_command_of_automation_that_shows_no_panels_leaves_the_library_open() {
 
 #[test]
 fn a_menu_item_that_injected_input_picks_does_not_open_the_library() {
-    for injected in [true, false] {
+    // Also in a window that keeps no ArtCraft sign-in.
+    for (injected, with_host) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut rig = Rig::with_lakes(1);
+        if !with_host {
+            rig.app.services.artcraft = None;
+        }
         rig.settle();
         if injected {
-            rig.app.artcraft_account.library.note_injected_input();
+            let ctx = rig.app.ui_ctx.clone().unwrap();
+            let (request, _reply) = ControlRequest::new("ui.move", json!({"x": 600, "y": 400}));
+            let answered = rig.app.with_control_origin(|app| crate::control::handle(app, &ctx, &request));
+            assert!(matches!(answered, Ok(Answered::AfterInput)));
+            rig.frame(0.05, true, vec![]);
         }
         // A menu's command runs before the next frame.
         let command = CommandRef::with_params("window.panel", json!({"panel": ARTCRAFT_LIBRARY_ID}));
