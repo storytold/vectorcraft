@@ -25027,7 +25027,8 @@ already included, as the first 96 fonts are. A plain
 shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
 matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
-faces the limits leave out or leave incompletely compared. These limits are VectorCraft's own.
+faces the limits leave out or leave incompletely compared. When no shape matches a glyph, the error gives that count
+when it is nonzero. These limits are VectorCraft's own.
 
 The letters traced from a selected image that no loaded font matches start the search too, at the image tolerance.
 To choose fonts to load, the search samples up to 8 letters that are not plain shapes, with preference for fewer contours.

@@ -2127,6 +2127,23 @@ fn conversion_searches_installed_fonts_again_at_a_different_image_tolerance() {
 }
 
 #[test]
+fn conversion_error_reports_skipped_installed_fonts() {
+    for skipped in [0, 3] {
+        let mut s = slanted_image("e");
+        let params = json!({"installed": false});
+        let run = super::RetypeRun::prepare(&s, "type.retype", &params).unwrap().unwrap();
+        let mut found = run.run_in(FontDb::global()).unwrap();
+        found.installed.skipped = skipped;
+        found.installed.letter_tolerance = super::super::image::DEFAULT_TOLERANCE;
+        found.hand_in(&mut s);
+
+        let error = s.execute("type.retype", &params).unwrap_err().to_string();
+        assert!(error.contains("no selected shape matches"), "{error}");
+        assert_eq!(error.contains("installed fonts not fully compared: 3"), skipped == 3, "{error}");
+    }
+}
+
+#[test]
 fn an_outline_discovery_uses_the_normal_letter_shortlist() {
     use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
 
