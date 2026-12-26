@@ -10,8 +10,8 @@ use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, EnvelopeKind, FillLayer, ImageBlob, ImageObject, Node, NodeKind, RepeatSpec,
-    Symbol,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, EnvelopeKind, FillLayer, ImageBlob, ImageObject, Node, NodeKind,
+    RepeatSpec, Symbol,
 };
 use vectorcraft_svg::{ExportOptions, export};
 
