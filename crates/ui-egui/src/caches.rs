@@ -170,8 +170,12 @@ pub struct CanvasCache {
     /// The selected Rotate View tool keeps its press angle and view between canvas passes.
     pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
-    /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds.
-    pub selection_box: Option<(SelectionBoxKey, Option<vectorcraft_doc::OrientedBox>)>,
+    /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
+    /// Keep Bounding Box Square to the Page.
+    pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
+    /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
+    /// Square to the Page is on.
+    pub(crate) selection_angle: Option<((u64, u64), f64)>,
     /// The page-aligned panel readout, keyed as `selection_box` is.
     pub selection_page_bounds: Option<(SelectionBoxKey, Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).

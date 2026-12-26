@@ -113,6 +113,39 @@ fn rotation_field_shows_the_angle_the_box_keeps() {
     assert_eq!(degrees(&p, "Rotate"), Some(0.0));
 }
 
+/// With Keep Bounding Box Square to the Page on, the box is the bounds on the page as soon as the preference
+/// changes, and the Rotate field still shows the angle the object keeps: 0 turns the object upright about the
+/// panel's reference point on that box.
+#[test]
+fn the_rotate_field_shows_the_kept_angle_of_a_box_kept_square() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    let revision = app.session.active().unwrap().revision;
+    let turned = app.selection_box().unwrap();
+    assert!((turned.angle - 30.0).abs() < 1e-9, "{turned:?}");
+    set_pref(&mut app, "boundingBoxStaysSquare", true);
+    let (square, page) = (app.selection_box().unwrap(), app.selection_page_box().unwrap());
+    assert!(square.angle == 0.0 && (square.rect.width() - page.rect.width()).abs() < 1e-6, "{square:?}");
+    set_pref(&mut app, "boundingBoxStaysSquare", false);
+    assert_eq!(app.selection_box(), Some(turned));
+    set_pref(&mut app, "boundingBoxStaysSquare", true);
+    assert_eq!(app.session.active().unwrap().revision, revision);
+
+    app.ui.transform_panel.reference_point = 0;
+    let mut p = panel(app);
+    assert_eq!(degrees(&p, "Rotate"), Some(30.0));
+    p.type_into("Rotate", "0");
+    p.frame();
+    assert_eq!(degrees(&p, "Rotate"), Some(0.0));
+    // The rectangle is 100 × 50 again, turned about the top-left corner of the box it had on the page.
+    let about = square.rect.origin();
+    let center = about + (craft_geom::Affine::rotate(30f64.to_radians()) * (Point::new(150.0, 125.0) - about).to_point()).to_vec2();
+    let now = p.app().selection_page_box().unwrap().rect;
+    assert!((now.width() - 100.0).abs() < 1e-6 && (now.height() - 50.0).abs() < 1e-6, "{now:?}");
+    assert!(now.center().distance(center) < 1e-6, "{now:?}, not about {center:?}");
+}
+
 /// Object › Transform › Rotate Bounding Box… asks for an angle and turns the box, not the art, in
 /// one undo step: the panel then shows the box's angle.
 #[test]
@@ -1473,6 +1506,12 @@ fn the_flip_commands_take_a_basis() {
         // The box's top-left corner is now its top-right one (left-right) or its bottom-left one.
         let corner = if flip == FLIP_HORIZONTAL { 2 } else { 6 };
         assert!(after.reference_point(corner).distance(before.reference_point(0)) < 1e-6, "{flip}: {before:?} became {after:?}");
+        // The same while the canvas shows the box square to the page.
+        let mut app = turned();
+        set_pref(&mut app, "boundingBoxStaysSquare", true);
+        app.run(flip, json!({"basis": "box"})).unwrap();
+        set_pref(&mut app, "boundingBoxStaysSquare", false);
+        assert_eq!(app.selection_box(), Some(after), "{flip} with the box kept square");
 
         let mut app = turned();
         let (before, depth) = (app.session.active().unwrap().revision, undo_depth(&app));

@@ -215,7 +215,8 @@ impl PanelReference {
 /// nearest it: after a flip the art's top-left corner is the box's top-right one. X, Y, W and H go by
 /// the box square to the page ([`VectorcraftApp::selection_page_box`]), and so do Scale by Percentage and
 /// the flips; the rotations and the shears go by the bounding box, which turns with the art, so a
-/// selection turned and turned back is where it was.
+/// selection turned and turned back is where it was. With Keep Bounding Box Square to the Page on, that box is
+/// square to the page as well.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
     let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
@@ -228,10 +229,20 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
     PanelReference { index, point: q, shift: q - bx.reference_point(index), projected }
 }
 
-/// The page point the reference of the selection's bounding box is at, as the `origin` param of rotations,
-/// shears and flips along that box; `Null` with nothing selected.
+/// The page point the reference of the selection's bounding box is at, as the `origin` param of rotations
+/// and shears; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
+}
+
+/// [`reference_origin`] on the bounding box at the angle the objects keep, also with Keep Bounding Box Square to
+/// the Page on: the `origin` param of a flip along that box.
+fn kept_reference_origin(app: &mut VectorcraftApp) -> Value {
+    let kept = app.session.active().filter(|st| st.selection.anchors.is_empty()).and_then(|st| app.session.kept_box(&st.selection.objects));
+    match kept {
+        Some(b) => panel_reference(app, &b).origin(),
+        None => reference_origin(app),
+    }
 }
 
 /// [`reference_origin`] on the box square to the page, which X, Y, W and H go by: the `origin` param of
@@ -680,15 +691,16 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
     }
 }
 
-/// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
-/// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
+/// Rotate: the angle the selected objects keep ([`VectorcraftApp::selection_angle`]), at which their bounding box
+/// stands unless Keep Bounding Box Square to the Page is on. A new value turns the selection to it about the
+/// reference point (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
 /// is plain: no step arrows and no preset list. Returns whether a focus request was accepted.
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64], focus: bool) -> bool {
-    let bx = app.selection_box();
-    let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
+    let measured = app.selection_box().is_some();
+    let angle = previewed_angle(app).unwrap_or_else(|| app.selection_angle());
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let target = app.ui.transform_panel.rotate_edit_target.filter(|target| Some(target.revision) == revision).map(|target| target.key).or(revision);
-    let shown = bx.is_some().then_some(angle);
+    let shown = measured.then_some(angle);
     let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), shown, -360.0..=f64::INFINITY, presets, target) else {
         return false;
     };
@@ -1227,7 +1239,7 @@ fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Re
         FLIP_HORIZONTAL | FLIP_VERTICAL => {
             let axis = if id == FLIP_HORIZONTAL { "vertical" } else { "horizontal" };
             let basis = params.get("basis").filter(|b| !b.is_null()).cloned().unwrap_or_else(|| json!("page"));
-            let origin = if basis == "box" { reference_origin(app) } else { page_reference_origin(app) };
+            let origin = if basis == "box" { kept_reference_origin(app) } else { page_reference_origin(app) };
             try_transform(app, "object.reflect", json!({"axis": axis, "origin": origin, "basis": basis}))
         }
         ALIGN_NEW_OBJECTS => match app.session.active().map(|st| st.doc.setup.align_new_objects_to_pixel_grid) {

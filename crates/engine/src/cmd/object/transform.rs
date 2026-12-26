@@ -26,12 +26,6 @@ pub(crate) fn check_origin(p: &Value, cmd: &str) -> Result<()> {
     }
 }
 
-/// The point a transform of `ids` acts about: the `origin` param, else the center of the direct-selected
-/// anchors that transform alone, else the center of the bounding box.
-fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
-    pivot_origin(s, p, ids, Pivot::Unnamed)
-}
-
 /// The center a transform without `origin` acts about ([`pivot_origin`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pivot {
@@ -61,7 +55,8 @@ fn named_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<Pivo
     Ok(if page { Pivot::Page } else { Pivot::Box })
 }
 
-/// [`origin_of`] with the center that `pivot` names.
+/// The point a transform of `ids` acts about: the `origin` param, else the center of the direct-selected
+/// anchors that transform alone, else the center of the box that `pivot` names.
 fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], pivot: Pivot) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
@@ -88,7 +83,7 @@ fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], pivot: Pivot) -> Result<
     objects_center(s, st, p, ids, &shown, pivot == Pivot::Page)
 }
 
-/// [`origin_of`] for a command that transforms the objects `ids` whole, whatever anchors are
+/// [`pivot_origin`] for a command that transforms the objects `ids` whole, whatever anchors are
 /// direct-selected: the `origin` param, else the center of the box including any ruler guides that scale with them.
 pub(super) fn objects_origin(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
@@ -124,18 +119,19 @@ fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: 
     b.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()))
 }
 
-/// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
+/// [`pivot_origin`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
 /// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
 /// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
-/// anchors or ruler guides turn with it. With no `origin` and that policy, the journal notes
-/// `pivot: "shape"` whatever is selected, so a recorded step played later on a single live shape
-/// turns it about its center. `pivot` "box", and a saved step without `pivot` (recorded before it),
-/// turn about the bounding box's center.
+/// anchors or ruler guides turn with it. `pivot` "page" does the same for a single live shape, and
+/// turns anything else about the center of its bounds square to the page. With no `origin` and either
+/// policy, the journal notes the `pivot` whatever is selected, so a recorded step played later on a
+/// single live shape turns it about its center. `pivot` "box", and a saved step without `pivot`
+/// (recorded before it), turn about the bounding box's center.
 fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
-    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
-    let shape = (pivot == Some("shape") || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
+    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box", "page"])?;
+    let shape = (matches!(pivot, Some("shape" | "page")) || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
     if shape {
-        s.note_journal("pivot", json!("shape"));
+        s.note_journal("pivot", json!(pivot.unwrap_or("shape")));
     }
     if shape && let [id] = ids {
         let st = s.doc()?;
@@ -150,7 +146,7 @@ fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
             return Ok(c);
         }
     }
-    origin_of(s, p, ids)
+    pivot_origin(s, p, ids, if pivot == Some("page") { Pivot::Page } else { Pivot::Unnamed })
 }
 
 /// The selected ruler guides that a transform changes: those that can be edited.
@@ -1335,8 +1331,13 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
     check_origin(p, "object.shear")?;
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
+    let pivot = match choice(p, "object.shear", "pivot", &["box", "page"])? {
+        Some("page") => Pivot::Page,
+        Some(_) => Pivot::Box,
+        None => Pivot::Unnamed,
+    };
     let ids = selected_roots_to_transform(s)?;
-    let o = origin_of(s, p, &ids)?;
+    let o = pivot_origin(s, p, &ids, pivot)?;
     let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
     // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
     let m = match p.get("axis") {

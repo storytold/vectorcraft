@@ -80,6 +80,7 @@ pub(crate) struct HoverKey {
     anchor_size: u32,
     use_preview_bounds: bool,
     type_glyph_bounds: bool,
+    bounding_box_stays_square: bool,
     show_handles_multiple_anchors: bool,
     /// [`Session::behind_armed`].
     behind_armed: bool,
@@ -576,6 +577,7 @@ impl Session {
             anchor_size: p.anchor_size,
             use_preview_bounds: p.use_preview_bounds,
             type_glyph_bounds: p.type_glyph_bounds,
+            bounding_box_stays_square: p.bounding_box_stays_square,
             show_handles_multiple_anchors: p.show_handles_multiple_anchors,
             behind_armed: self.behind_armed(),
         }
@@ -961,6 +963,7 @@ impl Session {
             scale_strokes: self.prefs.scale_strokes,
             scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
+            square_box: self.prefs.bounding_box_stays_square,
             preview_memo: Some(&self.preview_memo),
             unit,
             stroke_unit,
@@ -2358,11 +2361,11 @@ impl Session {
         if !(a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0) {
             return None;
         }
-        let measure = self.bounds_measure();
+        let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
         let start = (*it.move_box.get_or_init(|| {
             let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());
             let shown = vectorcraft_doc::hit::drawn_document(&it.doc, objects.iter().copied());
-            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, &objects, measure)
+            vectorcraft_render::effects::preview::box_bounds_with(&shown, &objects, measure, square)
         }))?;
         let moved = start.to_local(Point::new(e, f)).to_vec2();
         Some(vectorcraft_doc::OrientedBox { rect: start.rect + moved, ..start })

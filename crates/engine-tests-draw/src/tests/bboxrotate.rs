@@ -2821,3 +2821,192 @@ fn a_box_pivot_and_an_old_saved_rotate_turn_a_live_triangle_about_its_box() {
     });
     assert!(replayed.distance(about_box) < 1e-9, "{replayed:?}");
 }
+
+/// General › Keep Bounding Box Square to the Page.
+fn keep_square(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "boundingBoxStaysSquare", "value": on})).unwrap();
+}
+
+/// With Keep Bounding Box Square to the Page on, the shown box of turned objects is their bounds on
+/// the page, and turning it off shows the turned box again: the objects keep the angle, and the
+/// preference makes no undo step.
+#[test]
+fn a_box_kept_square_shows_the_page_bounds_and_the_objects_keep_their_angle() {
+    let pair = |s: &mut Session| [rect(s, 100.0, 100.0, 100.0, 50.0), rect(s, 300.0, 200.0, 60.0, 90.0)];
+    let one = {
+        let mut s = session();
+        turned_rect(&mut s);
+        s
+    };
+    let several = {
+        let mut s = session();
+        let ids = pair(&mut s);
+        sel(&mut s, &ids);
+        s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+        s
+    };
+    let group = {
+        let mut s = session();
+        let ids = pair(&mut s);
+        sel(&mut s, &ids);
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        s
+    };
+    let area_type = {
+        let mut s = session();
+        let area = json!({"width": 80, "height": 200});
+        let id = id_of(&s.execute("text.create", &json!({"x": 100, "y": 100, "size": 12, "area": area, "text": "Turn"})).unwrap());
+        sel(&mut s, &[id]);
+        s.execute("object.rotate", &json!({"angle": 25})).unwrap();
+        s
+    };
+    for (what, mut s) in [
+        ("one object", one),
+        ("several objects", several),
+        ("a group", group),
+        ("area type", area_type),
+        ("a symbol instance", turned_instance(0.0).0),
+    ] {
+        let ids = s.doc().unwrap().selection.objects.clone();
+        let (turned, n) = (s.shown_box(&ids).unwrap(), undo_len(&s));
+        assert!(turned.angle > 15.0, "{what}: {turned:?}");
+        let doc = s.doc().unwrap().doc.clone();
+        keep_square(&mut s, true);
+        let square = s.shown_box(&ids).unwrap();
+        assert!(square.angle == 0.0 && near_rect(square.rect, page_bounds(&s)), "{what}: {square:?}");
+        assert!(s.doc().unwrap().doc == doc && undo_len(&s) == n, "{what}: the document does not change");
+        assert_eq!(s.transform_box(&ids), Some(turned), "{what}: commands along the box find it where it was");
+        keep_square(&mut s, false);
+        assert_eq!(s.shown_box(&ids), Some(turned), "{what}");
+    }
+}
+
+/// With the bounding box kept square to the page, the side handle of the Selection and Free Transform
+/// tools sits on the bounds square to the page and changes their width alone.
+#[test]
+fn the_handles_of_a_box_kept_square_scale_along_the_page() {
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    for (tool, preview_bounds) in [("selection", false), ("selection", true), ("freeTransform", false)] {
+        let mut s = session();
+        turned_rect(&mut s);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview_bounds})).unwrap();
+        keep_square(&mut s, true);
+        let ids = s.doc().unwrap().selection.objects.clone();
+        let (b, n) = (s.shown_box(&ids).unwrap().rect, undo_len(&s));
+        s.select_tool(tool, v).unwrap();
+        let (from, to) = (Point::new(b.x1, b.center().y), Point::new(b.x1 + 50.0, b.center().y));
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+        assert_eq!(undo_len(&s), n + 1, "{tool}, preview bounds {preview_bounds}");
+        let got = s.shown_box(&ids).unwrap();
+        let near_side = |a: f64, b: f64| (a - b).abs() < 0.01;
+        let same =
+            near_side(got.rect.x0, b.x0) && near_side(got.rect.x1, b.x1 + 50.0) && near_side(got.rect.y0, b.y0) && near_side(got.rect.y1, b.y1);
+        assert!(got.angle == 0.0 && same, "{tool}, preview bounds {preview_bounds}: {b:?} became {got:?}");
+    }
+}
+
+/// With the bounding box kept square to the page, the Scale, Shear and Reflect tools act along the
+/// page's axes about the center of the page bounds.
+#[test]
+fn the_transform_tools_follow_a_box_kept_square() {
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    let c = Point::new(200.0, 200.0);
+    let half = 75.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let side = Point::new(200.0 + half, 200.0);
+    let slope = 20.0 / half;
+    // Each drag with Shift up, and where it takes a corner that lies (x, y) from the center.
+    type Moved = fn(f64, f64, f64) -> (f64, f64);
+    let cases: [(&str, Point, Point, Moved); 2] = [
+        ("scale", Point::new(260.0, 260.0), Point::new(290.0, 260.0), |x, y, _| (1.5 * x, y)),
+        ("shear", side, Point::new(side.x, side.y + 20.0), |x, y, slope| (x, y + slope * x)),
+    ];
+    for (tool, from, to, moved) in cases {
+        let mut s = session();
+        let a = turned_rect(&mut s);
+        keep_square(&mut s, true);
+        let before = anchors(&s, a);
+        s.select_tool(tool, v).unwrap();
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+        for (was, now) in before.iter().zip(anchors(&s, a)) {
+            let (x, y) = moved(was.x - c.x, was.y - c.y, slope);
+            let want = Point::new(c.x + x, c.y + y);
+            assert!(now.distance(want) < 1e-6, "{tool}: {was:?} went to {now:?}, not {want:?}");
+        }
+    }
+}
+
+/// `pivot: "page"` turns and shears about the center of the bounds square to the page, which is not
+/// that of the turned box of a triangle, and the journal keeps it for a replay. Another pivot is an
+/// error.
+#[test]
+fn a_page_pivot_turns_and_shears_about_the_center_of_the_page_bounds() {
+    for (cmd, p) in [("object.rotate", json!({"angle": 180})), ("object.shear", json!({"angle": 30}))] {
+        let mut s = session();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M100 100 L200 100 L100 150 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+        let (before, page, boxed) = (anchors(&s, a), page_bounds(&s).center(), selection_box(&s).center());
+        assert!(page.distance(boxed) > 1.0, "the two centers differ");
+        let about = |c: Point| -> Vec<Point> {
+            let turn = if cmd == "object.rotate" {
+                Affine::rotate(std::f64::consts::PI)
+            } else {
+                Affine::new([1.0, 0.0, -30f64.to_radians().tan(), 1.0, 0.0, 0.0])
+            };
+            before.iter().map(|q| c + (turn * (*q - c).to_point()).to_vec2()).collect()
+        };
+        let lands = |s: &Session, want: &[Point]| anchors(s, a).iter().zip(want).all(|(q, w)| q.distance(*w) < 1e-6);
+        for (pivot, center) in [(None, boxed), (Some("box"), boxed), (Some("page"), page)] {
+            let mut p = p.clone();
+            if let Some(pivot) = pivot {
+                p["pivot"] = json!(pivot);
+            }
+            s.execute(cmd, &p).unwrap();
+            assert!(lands(&s, &about(center)), "{cmd} {pivot:?}: {:?}", anchors(&s, a));
+            let (id, recorded) = s.journal.last().cloned().unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.replay(&id, &recorded).unwrap();
+            assert!(lands(&s, &about(center)), "{cmd} {pivot:?} replayed: {recorded}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let n = undo_len(&s);
+        let mut bad = p.clone();
+        bad["pivot"] = json!("turned");
+        assert!(s.execute(cmd, &bad).is_err() && undo_len(&s) == n, "{cmd}");
+    }
+}
+
+/// `pivot: "page"` leaves a live triangle turning about the center it was drawn about, where its
+/// center point is drawn.
+#[test]
+fn a_page_pivot_turns_a_live_triangle_about_its_center() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    s.execute("object.rotate", &json!({"angle": 90, "pivot": "page"})).unwrap();
+    let center = s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(center.distance(Point::new(300.0, 200.0)) < 1e-9, "{center:?}");
+    assert_eq!(s.journal.last().unwrap().1["pivot"], json!("page"));
+}
+
+/// Commands that act along the box keep to the turned box while the canvas shows it square to the
+/// page, so a recorded step does the same with the preference on and off.
+#[test]
+fn recorded_steps_along_the_box_do_not_depend_on_keeping_it_square() {
+    let sized = |square: bool| {
+        let mut s = session();
+        let a = turned_rect(&mut s);
+        keep_square(&mut s, square);
+        s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "box"})).unwrap();
+        s.execute("object.setBounds", &json!({"width": 300, "reference": 0})).unwrap();
+        (anchors(&s, a), angle(&s, a))
+    };
+    let (off, on) = (sized(false), sized(true));
+    assert_eq!(off, on);
+    assert!(near(on.1, 45.0), "{}", on.1);
+}

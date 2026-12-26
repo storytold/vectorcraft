@@ -440,6 +440,12 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     };
     params["copy"] = json!(f.bool("copy").unwrap_or(false));
     add_object_options(app, f, &mut params);
+    // Scale and Reflect act about the center of the bounds square to the page already, and the box of
+    // direct-selected anchors is always square to the page.
+    let whole = app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
+    if origin.is_none() && whole && matches!(kind, Kind::Rotate | Kind::Shear) && app.session.prefs.bounding_box_stays_square {
+        params["pivot"] = json!("page");
+    }
     // Move has no reference point.
     let params = if kind == Kind::Move { params } else { origin_params(origin, params) };
     (kind.command(), on_canvas(app, params))
@@ -859,6 +865,36 @@ mod tests {
         rig.confirm();
         let angle = rig.app.selection_box().unwrap().angle;
         assert!((angle + 30.0).abs() < 1e-6, "{angle}");
+    }
+
+    /// With Keep Bounding Box Square to the Page on, Rotate and Shear act about the center of the box the
+    /// canvas shows, that of the bounds on the page: half a turn leaves those bounds where they are.
+    #[test]
+    fn rotate_and_shear_act_about_the_center_of_a_box_kept_square() {
+        for square in [false, true] {
+            let mut rig = Rig::new();
+            rig.app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+            rig.app.run("object.rotate", json!({"angle": 30})).unwrap();
+            rig.app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": square})).unwrap();
+            let before = rig.app.selection_page_box().unwrap().rect;
+            rig.open("object.rotate");
+            rig.set("angle", json!(180));
+            rig.confirm();
+            let after = rig.app.selection_page_box().unwrap().rect;
+            assert_eq!(before.center().distance(after.center()) < 1e-6, square, "{before:?} became {after:?}");
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.confirm();
+            let (cmd, p) = rig.last_command();
+            assert_eq!((cmd.as_str(), p.get("pivot").cloned()), ("object.shear", square.then(|| json!("page"))));
+            // Direct-selected anchors shear about the center of their own box, which no `pivot` names.
+            let id = rig.app.session.active().unwrap().selection.objects[0];
+            rig.app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.confirm();
+            assert_eq!(rig.last_command().1.get("pivot"), None);
+        }
     }
 
     /// #1915: Move's Distance and Angle follow Horizontal and Vertical, and they follow them back.

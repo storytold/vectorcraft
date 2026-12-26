@@ -125,6 +125,10 @@ fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Val
         && let Some(reference) = resize_reference(app, gesture)
     {
         p["reference"] = json!(reference);
+        // The locator's point is on the box the canvas shows.
+        if app.session.prefs.bounding_box_stays_square {
+            p["basis"] = json!("page");
+        }
     }
     run(app, "addon.pathtools.shape.set", p);
 }
@@ -482,6 +486,23 @@ mod tests {
             assert!(moved < 1e-6, "{label}: the next edit moved the reference point {moved} pt");
             assert!(next.center.distance(before.center) > 1.0, "{label}: the next edit moves the center: {next:?}");
         }
+    }
+
+    /// With Keep Bounding Box Square to the Page on, W keeps the reference point of the box that the canvas
+    /// shows, square to the page, for a shape turned after it was drawn.
+    #[test]
+    fn a_size_edit_keeps_the_reference_point_of_a_box_kept_square() {
+        let (mut app, _) = app_with_shape("gear");
+        app.run("object.rotate", json!({"angle": 30})).unwrap();
+        app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": true})).unwrap();
+        app.ui.transform_panel.reference_point = 0;
+        let was = app.selection_box().unwrap();
+        assert_eq!(was.angle, 0.0);
+        let mut panel = Panel::new(app, show);
+        panel.type_into("W", "160");
+        let now = panel.app().selection_box().unwrap();
+        assert!(now.rect.width() > was.rect.width() + 1.0, "{was:?} became {now:?}");
+        assert!(now.reference_point(0).distance(was.reference_point(0)) < 1e-6, "{was:?} became {now:?}");
     }
 
     #[test]

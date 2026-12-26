@@ -1068,6 +1068,7 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,

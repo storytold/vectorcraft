@@ -196,17 +196,25 @@ fn measure_selection(symbols: &SymbolBoxes, ids: &[NodeId], m: Measure, frame: A
 /// [`oriented_bounds`] measured by `m` for selection controls, leaving out hidden members of
 /// groups, with cached art boxes as a fallback at the symbol work limit.
 pub fn oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<OrientedBox> {
-    measure_oriented_bounds(doc, ids, m, false).ok().flatten()
+    box_bounds_with(doc, ids, m, false)
+}
+
+/// The bounding box of `ids` that the canvas shows: [`oriented_bounds_with`], or with `square`
+/// (General › Keep Bounding Box Square to the Page) the box square to the page whatever angle the
+/// objects keep, measured in the same way.
+pub fn box_bounds_with(doc: &Document, ids: &[NodeId], m: Measure, square: bool) -> Option<OrientedBox> {
+    let angle = if square { 0.0 } else { doc.bbox_angle(ids) };
+    measure_bounds_at(doc, ids, m, angle, false).ok().flatten()
 }
 
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
 /// or effect expansion had to fall back to an estimate.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
-    measure_oriented_bounds(doc, ids, m, true)
+    measure_bounds_at(doc, ids, m, doc.bbox_angle(ids), true)
 }
 
-fn measure_oriented_bounds(doc: &Document, ids: &[NodeId], m: Measure, exact: bool) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
-    let angle = doc.bbox_angle(ids);
+/// The box of `ids` in the frame turned by `angle`, measured by `m`.
+fn measure_bounds_at(doc: &Document, ids: &[NodeId], m: Measure, angle: f64, exact: bool) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     measure_selection(&doc.symbol_boxes().with_exact_geometry(), ids, m, to_local, exact).map(|bounds| bounds.map(|rect| OrientedBox { angle, rect }))
 }

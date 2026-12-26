@@ -248,6 +248,11 @@ pub struct Prefs {
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
+    /// General › Keep Bounding Box Square to the Page (VectorCraft's own, off by default): the
+    /// bounding box, its handles, the reference point and the tools that act along the box are
+    /// square to the page, also after a rotation. Objects keep the angle of their box, so turning
+    /// it off shows the turned boxes again.
+    pub bounding_box_stays_square: bool,
     /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
     /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
     /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
@@ -1078,6 +1083,7 @@ impl Default for Prefs {
             key_hold_delay: KEY_HOLD_DELAY,
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
+            bounding_box_stays_square: false,
             radial_repeat_center_handle: false,
             repeater_release_selects_shapes: false,
             paste_offset: 10.0,
