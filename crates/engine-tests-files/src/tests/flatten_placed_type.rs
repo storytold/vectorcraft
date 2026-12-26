@@ -7,7 +7,9 @@ use std::sync::{Arc, MutexGuard};
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageObject, Node, NodeKind, Symbol, SymbolOverride, TextObject};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Effect, ImageObject, InlineArt, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextObject, TextRun,
+};
 
 use crate::tests_links::{BLUE, Folder, RED, open, png, save, session, write};
 use crate::*;
@@ -684,6 +686,201 @@ fn exports_that_flatten_outline_the_type_of_linked_files_and_keep_the_link() {
     let flat = exported(&mut s, json!({"textToOutlines": true}));
     assert_eq!((flat.text, flat.images), (0, 0), "{flat:?}");
     assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "the open document keeps its link");
+}
+
+/// An instance of a new symbol `name` that holds `art`, with an effect on its fill.
+fn instance_with_a_fill_effect(d: &mut Document, name: &str, art: Node) -> Node {
+    let mut n = instance(d, name, art);
+    *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+    n
+}
+
+/// Write a file at `src` with a symbol instance that has an effect on its fill and whose symbol
+/// holds the linked file `card`; with `beside`, large type too.
+fn poster_with_a_live_symbol(src: &str, card: &str, beside: bool) {
+    let mut file = session();
+    let link = place(&mut file, card);
+    file.edit("Make a symbol of the link", |d, _| {
+        let layer = d.layers[0].id;
+        let link = d.remove(link)?;
+        let art = Node::group(d.alloc_id(), vec![link]);
+        let n = instance_with_a_fill_effect(d, "Card", art);
+        d.insert(Some(layer), usize::MAX, n)?;
+        if beside {
+            let n = letters(d);
+            d.insert(Some(layer), usize::MAX, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    save(&mut file, src);
+}
+
+/// The warnings of the output `command` with `params` on symbol instances that stay live.
+fn live_warnings(s: &mut Session, command: &str, params: &Value) -> Vec<String> {
+    let r = s.execute(command, params).unwrap();
+    let warnings = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+    warnings.filter(|w| w.contains("symbol instance that is in perspective")).map(str::to_owned).collect()
+}
+
+/// The warnings that [`live_warnings`] finds when type (`text`) or strokes stay.
+fn warnings_for(text: bool, strokes: bool) -> Vec<String> {
+    let what = match (text, strokes) {
+        (false, false) => return vec![],
+        (true, false) => "type",
+        (false, true) => "strokes",
+        (true, true) => "type and strokes",
+    };
+    vec![format!(
+        "{what} may not be converted to outlines in a placed document's symbol instance that is in perspective or has effects on its fills or strokes: its symbol or opacity mask holds another placed document"
+    )]
+}
+
+/// PDF, EPS and print output warn about the type and strokes that the outline options leave in a
+/// symbol of a placed file that holds another linked file, also when the options change nothing
+/// else. Type that the file writes as outlines anyway gives no warning.
+#[test]
+fn outputs_warn_about_type_and_strokes_left_in_a_symbol_of_a_linked_file() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-live-output");
+    let card = dir.file("card.vectorcraft");
+    source(&card, "flatten-live-output", |d| vec![letters(d), frame(d)]);
+    for beside in [false, true] {
+        let src = dir.file(&format!("poster-{beside}.vectorcraft"));
+        poster_with_a_live_symbol(&src, &card, beside);
+        let mut s = session();
+        place(&mut s, &src);
+        for (text, strokes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let flattener = json!({"textToOutlines": text, "strokesToOutlines": strokes});
+            let name = format!("Outlines {text} {strokes}");
+            s.execute("flattener.presets.save", &json!({"name": name, "options": flattener})).unwrap();
+            let pdf = |outline: bool| json!({"compatibility": "1.3", "preserveEditing": false, "advanced": {"outlineText": outline}, "flattener": flattener});
+            let eps = json!({"previewFormat": "none", "thumbnails": false, "flattener": flattener});
+            let print = |format: &str, artboards: &str| json!({"format": format, "settings": {"artboards": artboards, "advanced": {"flattenerPreset": name}}});
+            for (command, params, text) in [
+                ("document.exportPdf", pdf(false), text),
+                ("document.exportPdf", pdf(true), false),
+                ("document.exportEps", eps, false),
+                ("file.print", print("pdf", "all"), text),
+                ("file.print", print("pdf", "ignore"), text),
+                ("file.print", print("postscript", "all"), text),
+            ] {
+                assert_eq!(live_warnings(&mut s, command, &params), warnings_for(text, strokes), "beside: {beside}, {command} {params}");
+            }
+        }
+    }
+}
+
+/// The two outline options together also turn the strokes of type, of its inline graphics and of a
+/// Repeat with type into fills: an EPS file, which writes type as outlines, warns when they leave
+/// such strokes in a symbol of a linked file.
+#[test]
+fn an_eps_warns_about_strokes_left_with_type_in_a_symbol_of_a_linked_file() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-live-stroked-type");
+    for art in ["plain type", "stroked type", "inline graphic", "repeat"] {
+        let (card, src) = (dir.file(&format!("card {art}.vectorcraft")), dir.file(&format!("poster {art}.vectorcraft")));
+        source(&card, &format!("flatten-live-stroked-type {art}"), |d| {
+            let mut n = letters(d);
+            if let NodeKind::Text(t) = &mut n.kind {
+                match art {
+                    "stroked type" => (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (solid(RED), 4.0),
+                    "inline graphic" => {
+                        let graphic = frame(d);
+                        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(graphic) });
+                        let style = t.runs[0].style.clone();
+                        t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+                    }
+                    _ => {}
+                }
+            }
+            if art == "repeat" {
+                let members = vec![Arc::new(n), Arc::new(frame(d))];
+                n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(members, 10.0, 10.0)));
+            }
+            vec![n]
+        });
+        poster_with_a_live_symbol(&src, &card, false);
+        let mut s = session();
+        place(&mut s, &src);
+        for text in [false, true] {
+            let flattener = json!({"textToOutlines": text, "strokesToOutlines": true});
+            let params = json!({"previewFormat": "none", "thumbnails": false, "flattener": flattener});
+            let warns = !live_warnings(&mut s, "document.exportEps", &params).is_empty();
+            assert_eq!(warns, art != "plain type" && text, "{art}, text to outlines: {text}");
+        }
+    }
+}
+
+/// The strokes of type count too when that type is in an inline graphic, in a symbol instance that
+/// has an effect on its fill and holds a linked file of its own.
+#[test]
+fn an_eps_warns_about_stroked_type_in_a_live_symbol_of_an_inline_graphic() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-live-inline-instance");
+    let [plain, card, src] = ["plain", "card", "poster"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    source(&plain, "flatten-live-inline-instance", |d| vec![filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE))]);
+    let mut file = session();
+    let link = place(&mut file, &plain);
+    file.edit("Put the link in an inline graphic", |d, _| {
+        let layer = d.layers[0].id;
+        let link = d.remove(link)?;
+        let mut stroked = letters(d);
+        if let NodeKind::Text(t) = &mut stroked.kind {
+            (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (solid(RED), 4.0);
+        }
+        let art = Node::group(d.alloc_id(), vec![link, Arc::new(stroked)]);
+        let live = instance_with_a_fill_effect(d, "Pin", art);
+        let mark = Node::group(d.alloc_id(), vec![Arc::new(live)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let mut n = letters(d);
+        if let NodeKind::Text(t) = &mut n.kind {
+            let style = t.runs[0].style.clone();
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+        }
+        d.insert(Some(layer), usize::MAX, n)?;
+        Ok(())
+    })
+    .unwrap();
+    save(&mut file, &card);
+    poster_with_a_live_symbol(&src, &card, false);
+    let mut s = session();
+    place(&mut s, &src);
+    for text in [false, true] {
+        let flattener = json!({"textToOutlines": text, "strokesToOutlines": true});
+        let params = json!({"previewFormat": "none", "thumbnails": false, "flattener": flattener});
+        assert_eq!(live_warnings(&mut s, "document.exportEps", &params), warnings_for(false, text), "text to outlines: {text}");
+    }
+}
+
+/// An export warns about a symbol instance that stays live only when it shows on a page of the
+/// file. A Repeat shows the instance on the pages of its copies too.
+#[test]
+fn exports_warn_about_a_live_symbol_only_on_the_pages_that_show_it() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-live-pages");
+    let (card, src) = (dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    source(&card, "flatten-live-pages", |d| vec![letters(d)]);
+    poster_with_a_live_symbol(&src, &card, false);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
+    let count = |s: &mut Session, board: usize| {
+        let p = json!({
+            "artboards": [board], "compatibility": "1.3", "preserveEditing": false,
+            "advanced": {"outlineText": false}, "flattener": {"textToOutlines": true}
+        });
+        live_warnings(s, "document.exportPdf", &p).len()
+    };
+    assert_eq!((count(&mut s, 0), count(&mut s, 1)), (1, 0));
+    s.execute("object.hide", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(count(&mut s, 0), 0, "hidden art is not in the file");
+    s.execute("object.showAll", &json!({})).unwrap();
+    // The second copy goes onto the second artboard, 1000 pt to the right.
+    let width = doc(&s).node(id).unwrap().geometric_bounds().unwrap().width();
+    s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 2, "hSpacing": 1000.0 - width})).unwrap();
+    assert_eq!((count(&mut s, 0), count(&mut s, 1)), (1, 1), "in a Repeat");
 }
 
 /// An export finds a nested file beside the copy of the placed file it reads, and outlines its

@@ -29,6 +29,7 @@ use super::place::{Placing, Step};
 use super::{ID, convert, place};
 use crate::VectorcraftApp;
 use crate::artcraft_account::{self, by_person, host};
+use crate::closed_docs::By;
 
 mod panel;
 
@@ -293,7 +294,8 @@ enum Question {
     },
     StopWaiting(JobId),
     NewTry(JobId),
-    Quit,
+    /// Whether to quit now, and who asked to.
+    Quit(By),
 }
 
 /// The state of the Generate Image panel.
@@ -1385,7 +1387,7 @@ fn ask<D: craft::ui::dialog::StackDialog>(app: &mut VectorcraftApp, dialog: D, q
 
 /// Closes the open question without an answer. The question of Quit stays.
 fn close_question(app: &mut VectorcraftApp, ctx: &Context) {
-    let about_the_account = |(_, question): &mut (DialogId, Question)| !matches!(question, Question::Quit);
+    let about_the_account = |(_, question): &mut (DialogId, Question)| !matches!(question, Question::Quit(_));
     if let Some((id, _)) = app.artcraft_generate.question.take_if(about_the_account)
         && let Some(dialogs) = app.dialogs()
     {
@@ -1624,9 +1626,9 @@ pub(crate) fn unfinished(app: &VectorcraftApp) -> (bool, u32) {
     (making || runtime.sending > 0, u32::try_from(not_private).unwrap_or(u32::MAX))
 }
 
-/// Whether quitting waits for the person's answer about a picture that is not done. The answer Quit goes on with
-/// [`crate::unsaved::quit_with_picture`], and a Quit under way is not asked about again.
-pub(crate) fn asks_to_quit(app: &mut VectorcraftApp) -> bool {
+/// Whether the Quit that `by` asks for waits for the person's answer about a picture that is not done. The answer Quit
+/// goes on with [`crate::unsaved::quit_with_picture`], and a Quit under way is not asked about again.
+pub(crate) fn asks_to_quit(app: &mut VectorcraftApp, by: By) -> bool {
     if crate::unsaved::quitting(app) {
         return false;
     }
@@ -1634,13 +1636,17 @@ pub(crate) fn asks_to_quit(app: &mut VectorcraftApp) -> bool {
     if !making && not_private == 0 {
         return false;
     }
-    if matches!(app.artcraft_generate.question, Some((_, Question::Quit))) {
+    if let Some((_, Question::Quit(asked))) = &mut app.artcraft_generate.question {
+        // A person's Quit counts, whoever asked first.
+        if matches!(by, By::Person(_)) {
+            *asked = by;
+        }
         return true;
     }
     if let Some(ctx) = app.ui_ctx.clone() {
         close_question(app, &ctx);
     }
-    ask(app, QuitDialog::new(crate::os_window::name(), making, not_private), Question::Quit)
+    ask(app, QuitDialog::new(crate::os_window::name(), making, not_private), Question::Quit(by))
 }
 
 /// The permission to send descriptions, for the account page. `None` while it is not known.

@@ -553,10 +553,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
             }
             Some(_) => {}
         },
-        Question::Quit => match answer::<QuitDialog>(app, id) {
+        Question::Quit(by) => match answer::<QuitDialog>(app, id) {
             None => app.artcraft_generate.question = Some((id, question)),
             Some(Some(QuitRequest::Quit)) => {
-                if let Err(error) = crate::unsaved::quit_with_picture(app) {
+                if let Err(error) = crate::unsaved::quit_with_picture(app, by.clone()) {
                     app.status(error);
                 }
             }

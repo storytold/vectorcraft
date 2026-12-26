@@ -511,6 +511,121 @@ fn an_eps_save_with_use_artboards_asks_before_replacing_an_artboard_file_that_is
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Another program creates a file beside the picked one while the save writes the ones before it: the
+/// save stops there and asks. Cancel leaves that file and the document as they were, and OK writes
+/// every file. A finished file that changes while the question is open is asked about before that.
+#[test]
+fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
+    let d = dir("eps-artboards-meanwhile");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    // The names of the artboard files, from another document's save.
+    let mut other = app();
+    other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut other);
+    let there = artboard_files(&d);
+    assert_eq!(there.len(), 2, "{there:?}");
+    for f in there.iter().chain([&path]) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let mut app = app();
+    checks_files_there(&mut app);
+    let (first, late) = (path.clone(), there[1].clone());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        if p == first && !std::path::Path::new(&late).exists() {
+            std::fs::write(&late, b"other").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    for (proceed, changed) in [(false, false), (true, true), (true, false)] {
+        for f in there.iter().chain([&path]) {
+            let _ = std::fs::remove_file(f);
+        }
+        let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "{r}");
+        assert_eq!(std::fs::read(&there[1]).unwrap(), b"other", "it is not replaced while it asks");
+        if changed {
+            // One finished file changes while this question is open, and the other while the next one is.
+            for finished in [&path, &there[0]] {
+                std::fs::write(finished, b"changed").unwrap();
+                answer_replace(&mut app, true);
+                crate::background::wait_all(&mut app);
+                assert_eq!(confirm::open_replace_files(&app), Some(vec![finished.clone()]));
+                assert_eq!(std::fs::read(finished).unwrap(), b"changed", "it is not replaced while it asks");
+            }
+            answer_replace(&mut app, false);
+            assert!(app.session.active().unwrap().is_dirty());
+            continue;
+        }
+        answer_replace(&mut app, proceed);
+        crate::background::wait_all(&mut app);
+        assert!(!app.any_dialog_open(), "OK asks nothing more");
+        assert_eq!(std::fs::read(&there[1]).unwrap() == b"other", !proceed);
+        assert_eq!(app.session.active().unwrap().is_dirty(), !proceed);
+    }
+    assert!(there.iter().chain([&path]).all(|f| std::fs::read(f).unwrap().starts_with(b"%!PS")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A finished file that changes after the OK, while the save writes the files before it again, is asked
+/// about once and kept until then.
+#[test]
+fn a_save_asks_about_a_finished_file_that_changes_while_it_writes_again() {
+    let d = dir("eps-artboards-rewritten");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    // The names of the artboard files, from another document's save.
+    let mut other = app();
+    other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut other);
+    let there = artboard_files(&d);
+    assert_eq!(there.len(), 2, "{there:?}");
+    for f in there.iter().chain([&path]) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let mut app = app();
+    checks_files_there(&mut app);
+    // The writes so far, and the finished file that changed while the other one was written again.
+    let writes = std::sync::Arc::new(std::sync::Mutex::new((Vec::<String>::new(), None::<String>)));
+    let (log, late) = (writes.clone(), there[1].clone());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        std::fs::write(p, b).map_err(|e| e.to_string())?;
+        let mut log = log.lock().unwrap();
+        log.0.push(p.to_string());
+        match log.0.len() {
+            2 => std::fs::write(&late, b"other").map_err(|e| e.to_string())?,
+            3 => {
+                let next = log.0[1].clone();
+                std::fs::write(&next, b"changed").map_err(|e| e.to_string())?;
+                log.1 = Some(next);
+            }
+            _ => {}
+        }
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "{r}");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    let changed = writes.lock().unwrap().1.clone().expect("the first file is written again");
+    assert_eq!(confirm::open_replace_files(&app), Some(vec![changed.clone()]));
+    assert_eq!(std::fs::read(&changed).unwrap(), b"changed", "it is not replaced while it asks");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(!app.any_dialog_open(), "OK asks nothing more");
+    assert!(!app.session.active().unwrap().is_dirty());
+    assert!(there.iter().chain([&path]).all(|f| std::fs::read(f).unwrap().starts_with(b"%!PS")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A background save that automation confined to a folder started asks about the files it would
 /// replace once its result arrives, outside the request; OK still runs the save again under that
 /// folder and as automation.
