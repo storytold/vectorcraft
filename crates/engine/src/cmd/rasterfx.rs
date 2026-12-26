@@ -990,7 +990,8 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     effects::expand_leaf(out, n, &mut |d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer| Some(stroke_piece(d, path, rule, st)))
 }
 
-fn splits_items(n: &Node) -> bool {
+/// Whether [`split_items`] makes a path of each fill and stroke of `n`.
+pub(super) fn splits_items(n: &Node) -> bool {
     let items = &n.appearance.items;
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && items.iter().filter(|i| effects::paints(i)).count() >= 2

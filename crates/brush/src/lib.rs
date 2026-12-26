@@ -1187,6 +1187,13 @@ impl BrushLookup {
         brush.art_along(doc, path, &stroke, left)
     }
 
+    /// What [`node_pieces_within`] makes for `stroke` alone, along `path`. `None` when its brush is
+    /// unknown or has no art of its own.
+    pub fn pieces_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke))
+    }
+
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
     fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
@@ -1345,7 +1352,18 @@ fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
     None
 }
 
+thread_local! {
+    static LIBRARY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read the whole brush library of a document. For tests.
+#[doc(hidden)]
+pub fn library_reads() -> usize {
+    LIBRARY_READS.get()
+}
+
 fn stored_library(doc: &Document) -> Vec<Brush> {
+    LIBRARY_READS.set(LIBRARY_READS.get() + 1);
     let library = match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
@@ -2115,17 +2133,22 @@ fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: O
             Some(left) if b.has_art() => stroke_pieces_within(doc, &b, &bp, &st, left),
             _ => stroke_pieces(doc, &b, &bp, &st),
         };
-        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
-            let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
-            row.opacity = st.opacity;
-            row.blend = st.blend;
-            row.isolate = true;
-            out.push(row);
-        } else {
-            out.extend(pieces);
-        }
+        out.extend(composited(pieces, &st));
     }
     any.then_some(out)
+}
+
+/// `pieces`, what the brush of `st` draws, in one isolated group when the opacity of `st` is below 1
+/// or its blend is not Normal.
+fn composited(pieces: Vec<Node>, st: &StrokeLayer) -> Vec<Node> {
+    if st.opacity >= 1.0 && st.blend == BlendMode::Normal {
+        return pieces;
+    }
+    let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+    row.opacity = st.opacity;
+    row.blend = st.blend;
+    row.isolate = true;
+    vec![row]
 }
 
 /// The outline of a path or compound path as one BezPath.
