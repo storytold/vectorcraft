@@ -1207,7 +1207,12 @@ struct MaskBrushes {
     mounted: BTreeMap<String, BTreeMap<String, vectorcraft_brush::Brush>>,
 }
 
+/// The art of the files placed in `doc`, as printing prepares it, that the layers show, in the art of
+/// the brushes that strokes draw with too ([`MaskBrushes::used_placed_art`]).
 pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<Node>)> {
+    if doc.placed_resource_documents().next().is_none() {
+        return vec![];
+    }
     MaskBrushes::new(doc).used_placed_art(doc)
 }
 
@@ -2479,6 +2484,31 @@ mod mask_tests {
             assert_eq!(fill.overprint, enabled);
             assert_eq!(printed.replaced_placed_art().iter().any(|(name, _)| name == key), enabled);
         }
+    }
+
+    #[test]
+    fn overprint_black_reaches_a_repainted_symbol_in_a_file_drawn_by_a_brush() {
+        let key = "overprint-black-symbol-in-brush-file";
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let mut file = Document::new(100.0, 100.0);
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), false);
+        file.symbols.push(Symbol { name: "Chip".into(), art: yellow, dynamic: true });
+        let kind = NodeKind::SymbolInstance { symbol: "Chip".into(), xf: craft_geom::Affine::IDENTITY };
+        let mut chip = Node::new(file.alloc_id(), kind);
+        chip.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::solid(black)), ..Default::default() });
+        let doc = file_in_drawn_brush(key, file, Arc::new(chip));
+        let mut settings = process_plate("Black");
+        settings.output.overprint_black = true;
+
+        let printed = super::super::printed_document(&doc, &settings);
+        assert!(printed.used_placed_art().is_empty());
+        let art = printed.placed_art_of(key).unwrap();
+        let mut overprints = false;
+        art.walk(&mut |node| {
+            overprints |= matches!(node.kind, NodeKind::Path { .. })
+                && node.appearance.fill().is_some_and(|fill| fill.overprint && fill.paint.color() == Some(black));
+        });
+        assert!(overprints, "the repainted black path overprints");
     }
 
     #[test]

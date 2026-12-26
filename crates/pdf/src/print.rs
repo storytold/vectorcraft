@@ -312,9 +312,9 @@ fn overprint_black_spots(doc: &Document) -> Vec<String> {
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
 /// Returns whether a limit prevented placement and whether placement lost a Repeater's distortion.
-/// The art of the placed files that the layers show counts as more layers.
+/// Art from placed files the layers show, including through brushes, counts as more layers.
 fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> SeparationLosses {
-    let placed = doc.used_placed_art();
+    let placed = plates::used_placed_art_with_brushes(doc);
     let layers = doc.layers.len();
     doc.layers.extend(placed.iter().map(|(_, art)| art.clone()));
     let losses = place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize);

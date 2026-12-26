@@ -2936,6 +2936,14 @@ mod tests {
         let hooks = crate::live::Hooks { reserve: Some(&charge), ..hooks };
         assert_eq!(crate::live::expand_live_hooks(&node, hooks), placement.art_in(&node, Some(&doc)));
         assert_eq!(left.get(), 0);
+
+        let replacement = Arc::new(Node::group(doc.alloc_id(), vec![art]));
+        let replacement_count = replacement.count_with_masks();
+        doc.set_placed_art(&placement.key, replacement);
+        let charge = |nodes| nodes <= count;
+        assert!(placement.art_in_budget(&node, Some(&doc), Some(&charge), None).is_none());
+        let charge = |nodes| nodes <= replacement_count;
+        assert!(placement.art_in_budget(&node, Some(&doc), Some(&charge), None).is_some());
     }
 
     /// Art that has moved into a mounted file's space with its masks keeps them; the unlinked mask
