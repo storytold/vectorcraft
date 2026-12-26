@@ -4627,8 +4627,8 @@ mod candidate_tests {
         let cases = [([1.0, 1.0], false, Some(both)), ([1.0, 0.0], false, Some(near)), ([1.0, 0.0], true, Some(both)), ([0.0, 0.0], false, None)];
         for (opacity, moved, want) in cases {
             let mut doc = Document::new(100.0, 100.0);
-            let members = [near, far].iter().zip(opacity).map(|(square, opacity)| {
-                let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(*square), Default::default());
+            let members = [near, far].into_iter().zip(opacity).map(|(square, opacity)| {
+                let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(square), Default::default());
                 n.opacity = opacity;
                 // In a group of its own.
                 Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(n)]))
