@@ -640,6 +640,9 @@ mod tests {
         use craft_geom::{Affine, Rect, shapes};
         use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
 
+        let params = crate::cmd::find_command("layer.move").unwrap().params;
+        assert!(params.contains("a text wrap that the member cannot take because it is hidden"), "{params}");
+
         for (anchors, visible, takes) in [(100, true, true), (MAX_TAKEN_WRAP, true, false), (100, false, false)] {
             for command in ["layer.move", "layer.merge", "layer.collectInNew", "node.move"] {
                 let name = format!("{command}, {anchors} anchors, shown {visible}");
