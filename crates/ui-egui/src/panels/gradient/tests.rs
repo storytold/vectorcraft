@@ -2661,6 +2661,108 @@ fn a_removed_ramp_gesture_resolves_its_stop_after_a_direct_command() {
     assert_eq!(fill(&replay).gradient.stops, reordered, "journal replay keeps the committed stop order");
 }
 
+/// A ramp drag whose preview another edit kept ends on the stop that preview shows, wherever the pointer went after it.
+#[test]
+fn a_ramp_drag_ended_after_its_preview_was_kept_selects_the_stop_the_preview_shows() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    // The pointer passes the neighbor at a distance of 1.
+    for (kept_at, later, selected) in [(0.5, 1.5, 1), (1.5, 0.5, 2)] {
+        for ending in ["release", "escape", "removal"] {
+            let case = format!("{ending} at {later} after {kept_at}");
+            let mut rig = rig_with_stop(&four_stops(), 1);
+            let undo = rig.app().session.doc().unwrap().history.undo.len();
+            let from = rig.at("Color stop 2 of 4");
+            let span = rig.at("Color stop 3 of 4").x - from.x;
+            rig.fixture.drag_hold_at(from, vec2(span * kept_at, 0.0));
+            let (id, kept) = {
+                let mut app = rig.app();
+                assert!(app.session.in_interaction(), "the drag opens a preview: {case}");
+                crate::edits::settle_other_preview(&mut app, None);
+                assert!(!app.session.in_interaction(), "the other edit keeps the preview: {case}");
+                let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is still held").id;
+                (id, fill(&app).gradient.stops)
+            };
+            assert_eq!(kept[selected].color.to_hex(), "#808080", "the preview shows the dragged stop at its index: {case}");
+            let last = from + vec2(span * later, 0.0);
+            rig.fixture.frame(vec![egui::Event::PointerMoved(last)]);
+            match ending {
+                "release" => {
+                    rig.fixture.frame(vec![button(last, false)]);
+                }
+                "escape" => {
+                    rig.fixture.key(Key::Escape, Modifiers::NONE);
+                }
+                _ => crate::edits::end_removed(&mut rig.app(), &[id]),
+            }
+            let app = rig.app();
+            assert!(app.ui.gradient_panel.ramp.is_none(), "the drag has ended: {case}");
+            assert_eq!(fill(&app).gradient.stops, kept, "the later pointer positions move no stop: {case}");
+            assert_eq!(app.session.selected_stop(), Some(selected), "the dragged stop is the selected one: {case}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the kept preview is the only undo step: {case}");
+        }
+    }
+}
+
+/// A color that keeps a held ramp drag's preview and recolors the dragged stop leaves the drag to select that stop,
+/// whether a field's edit settles the drag first or a direct pick commits the preview with the color.
+#[test]
+fn a_ramp_drag_whose_kept_stop_is_recolored_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, apply as apply_color};
+    for settled_first in [true, false] {
+        let mut rig = rig_with_stop(&four_stops(), 1);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+        let mut app = rig.app();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is held").id;
+        let tgt = ColorTarget::stop(&app, active_paint(&app), 2);
+        if settled_first {
+            crate::edits::settle_other_preview(&mut app, None);
+        }
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        apply_color(&mut app, &tgt, Color::from_hex("#ff0000").unwrap(), Live::Released, false);
+        assert!(!app.session.in_interaction(), "the color keeps the preview: settled first {settled_first}");
+        crate::edits::end_removed(&mut app, &[id]);
+        assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the dragged stop takes the color: settled first {settled_first}");
+        assert_eq!(app.session.selected_stop(), Some(2), "the drag's end selects the recolored stop: settled first {settled_first}");
+    }
+}
+
+/// A command that moves another stop during a ramp drag ends the drag on the panel's next pass, which keeps the preview
+/// and selects the dragged stop at its new index.
+#[test]
+fn a_ramp_drag_canceled_by_a_stop_reorder_selects_the_dragged_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let from = rig.at("Color stop 2 of 4");
+    let span = rig.at("Color stop 3 of 4").x - from.x;
+    rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+
+    let reordered = {
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color.to_hex(), "#808080", "the drag moves the 40% stop past its neighbor");
+        let mut changed = stops_json(&shown);
+        changed[3]["offset"] = json!(0.65);
+        app.run("paint.editGradient", json!({"stroke": false, "stops": changed})).unwrap();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp is still held").id;
+        assert!(crate::edits::removed_preview_may_commit(&app, id), "the ramp still owns the open preview");
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        let reordered = fill(&app).gradient.stops;
+        assert_eq!(reordered[3], shown[2], "the dragged stop is unchanged at index 3");
+        reordered
+    };
+
+    // The panel-only rig does not call the app's removal handler.
+    rig.fixture.frame(vec![]);
+
+    let app = rig.app();
+    assert!(app.ui.gradient_panel.ramp.is_none(), "the panel pass ends the held drag");
+    assert!(!app.session.in_interaction(), "the panel pass closes the preview");
+    assert_eq!(fill(&app).gradient.stops, reordered, "cancel keeps the reordered stops");
+    assert_eq!(app.session.selected_stop(), Some(3), "the dragged stop stays selected at its new index");
+}
+
 /// Removing a Location gesture whose preview it opened commits that preview with the moved stop.
 #[test]
 fn a_removed_location_gesture_commits_the_preview_it_opened() {

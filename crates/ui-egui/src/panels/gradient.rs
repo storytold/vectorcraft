@@ -153,8 +153,25 @@ pub(crate) struct RampGesture {
     selections: u64,
     /// The gradient's stops after the ramp's last preview.
     stops: Vec<GradientStop>,
-    /// Whether [`crate::edits::end_removed`] committed the gesture's preview.
+    /// Whether the gesture was removed after its preview was committed, by [`crate::edits::end_removed`] or by another
+    /// edit before it.
     pub(crate) committed_on_removal: bool,
+}
+
+/// Finds the ramp's last preview marker in the current stops. A midpoint is found only while the lists are the same.
+/// When the lists differ, a color stop must be the only one equal to it in both lists.
+fn kept_ramp_selection(app: &VectorcraftApp, ramp: &RampGesture) -> Option<StopRef> {
+    let stops = current(app)?.gradient.stops;
+    match ramp.selected {
+        Some(_) if stops == ramp.stops => ramp.selected,
+        Some(StopRef::Color(i)) => ramp
+            .stops
+            .get(i)
+            .filter(|stop| unique_stop_at(stop, &ramp.stops).is_some())
+            .and_then(|stop| unique_stop_at(stop, &stops))
+            .map(StopRef::Color),
+        _ => None,
+    }
 }
 
 /// Clears a removed ramp gesture and settles its selection when its preview was committed and its owner is active.
@@ -164,19 +181,8 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
     {
         app.ui.gradient_panel.begun = None;
         app.ui.gradient_panel.previewed = None;
-        if ramp.committed_on_removal
-            && let Some(g) = current(app)
-        {
-            let selected = match ramp.selected {
-                Some(_) if g.gradient.stops == ramp.stops => ramp.selected,
-                Some(StopRef::Color(i)) => ramp
-                    .stops
-                    .get(i)
-                    .filter(|stop| unique_stop_at(stop, &ramp.stops).is_some())
-                    .and_then(|stop| unique_stop_at(stop, &g.gradient.stops))
-                    .map(StopRef::Color),
-                _ => None,
-            };
+        if ramp.committed_on_removal {
+            let selected = kept_ramp_selection(app, &ramp);
             if ramp_selection_unchanged(app, &ramp, selected) {
                 select_ramp_stop(app, selected);
             }
@@ -850,6 +856,33 @@ pub(crate) fn follow_recolored_location_stop(app: &mut VectorcraftApp, index: us
         s.at = index;
         s.stop = stop;
         s.stops = stops;
+    }
+}
+
+/// Whether the held ramp drag's marker is stop `index` of the gradient behind the active proxy.
+pub(crate) fn ramp_marks(app: &VectorcraftApp, index: usize) -> bool {
+    app.ui
+        .gradient_panel
+        .ramp
+        .as_ref()
+        .is_some_and(|ramp| app.session.gradient_owner() == ramp.owner && kept_ramp_selection(app, ramp) == Some(StopRef::Color(index)))
+}
+
+/// Whether the held ramp drag owns the active document's open interaction.
+pub(crate) fn ramp_owns_open_preview(app: &VectorcraftApp) -> bool {
+    app.ui.gradient_panel.ramp.as_ref().and_then(|ramp| app.edit_previews.get(&ramp.id)).is_some_and(|open| crate::edits::is_open(open, app))
+}
+
+/// After stop `index`, which the held ramp drag marks ([`ramp_marks`]), is recolored, the drag tracks the recolored
+/// stop, so its end can still select it. A recolor that committed the drag's preview with the color settles the drag.
+pub(crate) fn follow_recolored_ramp_stop(app: &mut VectorcraftApp, index: usize) {
+    let Some(stops) = current(app).map(|g| g.gradient.stops) else { return };
+    let Some(ramp) = app.ui.gradient_panel.ramp.as_mut() else { return };
+    ramp.selected = Some(StopRef::Color(index));
+    ramp.stops = stops;
+    let id = ramp.id;
+    if app.edit_previews.get(&id).is_some_and(|open| !crate::edits::is_open(open, app)) {
+        crate::edits::settle_open_preview(app, id);
     }
 }
 
@@ -2210,12 +2243,27 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
             });
         }
     }
+    // Another edit can keep a held drag's preview and end it. The drag then moves no stop, though the editor still
+    // reports a marker for the pointer, so its end selects the marker the kept preview showed.
+    let settled = app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| app.settled_previews.contains(&ramp.id));
+    // A cancel for a document that changed commits the preview below, so it ends the drag the same way.
+    let keeps_owned_preview = app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| {
+        matches!(events.last(), Some(EditEvent::Cancel { id, reason, .. })
+            if *id == ramp.id && (reason.document_moved() || *reason == CancelReason::Removed))
+            && crate::edits::removed_preview_may_commit(app, ramp.id)
+    });
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
         set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s, spots.as_ref()), None, phase);
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
-    let selection_allowed = app.ui.gradient_panel.ramp.as_ref().is_none_or(|ramp| ramp_selection_unchanged(app, ramp, out.selected));
+    let settled = settled || (keeps_owned_preview && !app.session.in_interaction());
+    let marked = match app.ui.gradient_panel.ramp.as_ref() {
+        Some(ramp) if settled => kept_ramp_selection(app, ramp),
+        _ => out.selected,
+    };
+    let ended = events.committed().is_some() || (settled && matches!(events.last(), Some(EditEvent::Cancel { .. })));
+    let selection_allowed = app.ui.gradient_panel.ramp.as_ref().is_none_or(|ramp| ramp_selection_unchanged(app, ramp, marked));
     if matches!(events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. })) {
         app.ui.gradient_panel.begun = None;
         app.ui.gradient_panel.previewed = None;
@@ -2223,21 +2271,18 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     }
     // A selection made mid-gesture lands with the gesture's commit, as the stops do. A pass
     // without an edit event can still report the held marker; defer it while the ramp is open.
-    // Reconcile a temporary marker with stored selection only on commit: an idle ramp can be
+    // Reconcile a temporary marker with stored selection only when a drag ends with its preview kept: an idle ramp can be
     // showing a Location scrub's temporary stop, whose starting selection must stay unchanged.
     if selection_allowed
-        && (out.selected != selected
-            || (events.committed().is_some() && matches!(out.selected, Some(StopRef::Color(i)) if app.session.selected_stop() != Some(i))))
-        && ((events.is_empty() && app.ui.gradient_panel.ramp.is_none()) || events.committed().is_some())
+        && (marked != selected || (ended && matches!(marked, Some(StopRef::Color(i)) if app.session.selected_stop() != Some(i))))
+        && ((events.is_empty() && app.ui.gradient_panel.ramp.is_none()) || ended)
     {
-        select_ramp_stop(app, out.selected);
+        select_ramp_stop(app, marked);
     }
-    if app
-        .ui
-        .gradient_panel
-        .ramp
-        .as_ref()
-        .is_some_and(|ramp| events.iter().any(|event| matches!(event, EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } if *id == ramp.id)))
+    if !settled
+        && app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| {
+            events.iter().any(|event| matches!(event, EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } if *id == ramp.id))
+        })
         && let Some(g) = current(app)
         && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut()
     {
