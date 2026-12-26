@@ -9162,11 +9162,8 @@ fn legacy_area_type_in_nested_wraparound_text_flows_around_its_own_objects() {
     // The wrap objects above each, and the gaps between them that its lines keep to: the bars of its
     // own group and of the groups around it, and the box of the inner group's art for the outer type.
     type Case<'a> = (char, usize, &'a [(f64, f64)]);
-    let cases: [Case; 3] = [
-        ('a', 2, &[(5.0, 40.0)]),
-        ('b', 3, &[(40.0, 60.0), (64.0, 86.0), (88.0, 96.0)]),
-        ('c', 2, &[(66.0, 76.0), (78.0, 86.0), (88.0, 96.0)]),
-    ];
+    let cases: [Case; 3] =
+        [('a', 2, &[(5.0, 40.0)]), ('b', 3, &[(40.0, 60.0), (64.0, 86.0), (88.0, 96.0)]), ('c', 2, &[(66.0, 76.0), (78.0, 86.0), (88.0, 96.0)])];
     for (word, wraps, gaps) in cases {
         let (found, lines) = &spans[&Some(word)];
         assert_eq!(*found, wraps, "{word}");
