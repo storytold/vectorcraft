@@ -55,28 +55,21 @@ impl SymbolOverride {
         // Only its paint matters, so its outline is not copied.
         let mut alone = Node::new(n.id, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
         alone.appearance = n.appearance.clone();
-        self.apply(&mut alone, None);
+        self.apply(&mut alone, None, None);
         alone.blends_through()
     }
 
     /// Put this override's changes on object `n`.
-    fn apply(&self, n: &mut Node, plate_stroke: Option<&Paint>) {
+    fn apply(&self, n: &mut Node, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
         if let NodeKind::Text(t) = &mut n.kind {
-            for r in &mut t.runs {
-                if let Some(p) = &self.fill {
-                    r.style.fill = p.clone();
-                }
-                if let Some(p) = &self.stroke {
-                    // A painted stroke on characters without a weight gets 1 pt, as a path's does.
-                    if !p.is_none() && r.style.stroke_width == 0.0 {
-                        r.style.stroke_width = 1.0;
-                    }
-                    r.style.stroke = p.clone();
-                }
-            }
+            self.apply_text(t, plate_fill, plate_stroke);
         } else {
             if let Some(p) = &self.fill {
-                crate::open_fills::set_instance_fill(n, p);
+                crate::open_fills::set_instance_fill(n, p, plate_fill.unwrap_or(p));
+                if n.extras().plate_stain.is_some() || (plate_fill.is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
+                    let source = plate_fill.unwrap_or(p);
+                    n.extras_mut().plate_stain = source.color().map(|_| Box::new(source.clone()));
+                }
             }
             if let Some(p) = &self.stroke {
                 // A stroke without paint has no weight; painting it gives it 1 pt.
@@ -89,8 +82,12 @@ impl SymbolOverride {
                 }
                 n.appearance.set_stroke(p.clone());
                 crate::open_fills::settle_stroke(&mut n.appearance);
-                if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
-                    stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                if let Some(stroke) = n.appearance.stroke_mut() {
+                    if stroke.brush.is_some() {
+                        stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                    } else if let Some(source) = stroke.plate_source.as_deref_mut() {
+                        source.clone_from(plate_stroke.unwrap_or(p));
+                    }
                 }
             }
         }
@@ -99,6 +96,27 @@ impl SymbolOverride {
         }
         if let Some(b) = self.blend {
             n.blend = b;
+        }
+    }
+
+    fn apply_text(&self, t: &mut crate::TextObject, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
+        for r in &mut t.runs {
+            if let Some(p) = &self.fill {
+                r.style.fill.clone_from(p);
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    source.clone_from(plate_fill.unwrap_or(p));
+                }
+            }
+            if let Some(p) = &self.stroke {
+                // A painted stroke on characters without a weight gets 1 pt, as a path's does.
+                if !p.is_none() && r.style.stroke_width == 0.0 {
+                    r.style.stroke_width = 1.0;
+                }
+                r.style.stroke.clone_from(p);
+                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
+                    source.clone_from(plate_stroke.unwrap_or(p));
+                }
+            }
         }
     }
 }
@@ -164,7 +182,7 @@ pub(crate) fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut No
 
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
-    apply_with_plate_strokes(art, overrides, &[]);
+    apply_with_plate_paints(art, overrides, &[], &[]);
 }
 
 /// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
@@ -208,7 +226,7 @@ pub fn reach_past_scaled_art(art: &Node, overrides: &[SymbolOverride], strokes: 
 pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
     overrides.iter().filter_map(|o| {
         let mut n = part(art, &o.path)?.clone();
-        o.apply(&mut n, None);
+        o.apply(&mut n, None, None);
         Some(n)
     })
 }
@@ -263,7 +281,7 @@ pub(crate) fn groups_shown_by_paint(
         let mut n = source.clone();
         for o in overrides {
             if let Some(changed) = part_mut(&mut n, &o.path[at.len()..]) {
-                o.apply(changed, None);
+                o.apply(changed, None, None);
             }
         }
         let paints = if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
@@ -297,7 +315,7 @@ impl TypeReach {
                 return;
             }
             let mut n = n.clone();
-            stroked.apply(&mut n, None);
+            stroked.apply(&mut n, None, None);
             if let NodeKind::Text(t) = &n.kind {
                 most.outset = most.outset.max(t.char_paint_outset());
                 most.radius = most.radius.max(t.char_paint_radius(n.projection().as_ref()));
@@ -327,7 +345,7 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
         // Only its paint matters, so its members are not copied.
         let mut alone = Node::group(source.id, vec![]);
         alone.appearance = source.appearance.clone();
-        o.apply(&mut alone, None);
+        o.apply(&mut alone, None, None);
         let own = alone.appearance.outset();
         if groups_children(source).is_some() {
             groups += own;
@@ -388,10 +406,10 @@ impl ReachPaints {
     }
 }
 
-fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
+fn apply_with_plate_paints(art: &mut Node, overrides: &[SymbolOverride], plate_fills: &[Option<Paint>], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
-            o.apply(n, plate_strokes.get(i).and_then(Option::as_ref));
+            o.apply(n, plate_fills.get(i).and_then(Option::as_ref), plate_strokes.get(i).and_then(Option::as_ref));
         }
     }
 }
@@ -415,7 +433,12 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
     a.visible = true;
     let extras = inst.extras();
-    apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
+    apply_with_plate_paints(
+        &mut a,
+        &extras.symbol_overrides,
+        extras.plate_override_fills.as_deref().unwrap_or_default(),
+        extras.plate_override_strokes.as_deref().unwrap_or_default(),
+    );
     let k = inst.art_stroke_scale();
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
@@ -527,29 +550,36 @@ fn mixed_sources(
 
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
-    tint_node_paint(n, &Paint::solid(*color), &None, amount, None);
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false);
 }
 
-fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<Color>) {
+/// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
+/// kept source paints mix towards: they become that paint itself, with its
+/// swatch, under a full stain. With `own_ink`, a full stain also keeps the swatch on visible
+/// solid paints so they can be separated afterward.
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, own_ink: bool) {
     let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
         if let Paint::Solid { color: c, .. } = p {
-            let mixed = Paint::solid(c.lerp(&color, amount));
+            let mixed = if own_ink && amount >= 1.0 { stain.clone() } else { Paint::solid(c.lerp(&color, amount)) };
             *sources = mixed_sources(p, sources, stain, stain_sources, amount);
             *p = mixed;
         }
     };
     let mix_plate = |p: &mut Paint| {
         if let Some(stain) = plate_stain
-            && let Some(color) = p.color()
+            && let (Some(to), Some(color)) = (stain.color(), p.color())
         {
-            *p = Paint::solid(color.lerp(&stain, amount));
+            *p = if amount >= 1.0 { stain.clone() } else { Paint::solid(color.lerp(&to, amount)) };
         }
     };
     for it in &mut n.appearance.items {
         match it {
-            AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
+            AppearanceItem::Fill(f) => {
+                f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
+                mix(&mut f.paint, &mut f.source_inks);
+            }
             AppearanceItem::Stroke(s) => {
                 s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut s.paint, &mut s.source_inks);
@@ -565,7 +595,7 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain);
+            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, own_ink);
         }
     }
 }
@@ -584,16 +614,86 @@ pub fn repaints(inst: &Node) -> bool {
         && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
 }
 
+/// Keep the paints that symbol instance `n` gives its symbol's art before a separation plate
+/// replaces them, for the brushed strokes and color glyphs in that art. In a blend (`blend_key`),
+/// other objects keep their fill, which a step between one and an instance mixes into the
+/// instance's stain.
+pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    // A fill that is too faint to stain mixes too.
+    if (instance || blend_key)
+        && let Some(fill) = n.appearance.fill().filter(|f| f.paint.color().is_some())
+    {
+        n.extras_mut().plate_stain = Some(Box::new(fill.paint.clone()));
+    }
+    if !instance {
+        return;
+    }
+    let mut extras = n.extras_mut();
+    if extras.symbol_overrides.iter().any(|o| o.fill.is_some()) {
+        let fills = extras.symbol_overrides.iter().map(|o| o.fill.clone()).collect();
+        extras.plate_override_fills = Some(fills);
+    }
+    if extras.symbol_overrides.iter().any(|o| o.stroke.is_some()) {
+        let strokes = extras.symbol_overrides.iter().map(|o| o.stroke.clone()).collect();
+        extras.plate_override_strokes = Some(strokes);
+    }
+    // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
+    if let Some(color) = extras.repeater_color.clone() {
+        extras.plate_repeater_color = Some(color);
+    }
+}
+
+/// Whether this instance kept source paints for separation.
+pub fn keeps_plate_paints(n: &Node) -> bool {
+    let extras = n.extras();
+    extras.plate_stain.is_some()
+        || extras.plate_override_fills.is_some()
+        || extras.plate_override_strokes.is_some()
+        || extras.plate_repeater_color.is_some()
+}
+
+/// Instance `n` with the fill and stroke overrides and Repeater color restored from
+/// [`keep_plate_paints`]. Restore the source stain only if the visible fill has its own color.
+/// A blend step can carry a kept stain alongside a gradient fill, which does not stain the art.
+pub fn with_kept_paints(n: &Node) -> Node {
+    let mut own = n.clone();
+    let extras = n.extras();
+    if let (Some(stain), Some(fill)) = (extras.plate_stain.as_deref(), own.appearance.fill_mut())
+        && fill.visible
+        && fill.paint.color().is_some()
+    {
+        fill.paint = stain.clone();
+    }
+    if extras.plate_override_fills.is_some() || extras.plate_override_strokes.is_some() || extras.plate_repeater_color.is_some() {
+        let mut into = own.extras_mut();
+        for (change, fill) in into.symbol_overrides.iter_mut().zip(extras.plate_override_fills.iter().flat_map(|s| s.iter())) {
+            change.fill.clone_from(fill);
+        }
+        for (change, stroke) in into.symbol_overrides.iter_mut().zip(extras.plate_override_strokes.iter().flat_map(|s| s.iter())) {
+            change.stroke.clone_from(stroke);
+        }
+        if let Some(color) = &extras.plate_repeater_color {
+            into.repeater_color = Some(color.clone());
+        }
+    }
+    own
+}
+
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
-/// Repeater colors then replace visible paints, including gradients, as direct copies do.
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). A full stain
+/// keeps its swatch on visible solid paints when the instance still has its source stain for
+/// separation. Generated Repeater colors then replace visible paints, including gradients, as
+/// direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
-    if let Some((stain, amount)) = stain(inst)
+    if let Some((_, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
-        let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
-        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
+        let plate_stain = inst.extras().plate_stain.as_deref();
+        let own_ink = plate_stain == Some(&fill.paint);
+        let source_stain = plate_stain.filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), own_ink);
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {
         // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
@@ -650,6 +750,7 @@ mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
     use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Gradient, GradientPaint};
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
     /// the art of any other object takes all of them.
@@ -666,6 +767,43 @@ mod tests {
     }
 
     #[test]
+    fn kept_plate_stain_replaces_a_solid_fill_but_preserves_a_gradient() {
+        let mut inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let kept_stain = Paint::solid(Color::BLACK);
+        inst.extras_mut().plate_stain = Some(Box::new(kept_stain.clone()));
+
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        inst.appearance.set_fill(gradient.clone());
+        assert_eq!(with_kept_paints(&inst).appearance.fill_paint(), gradient);
+
+        inst.appearance.set_fill(Paint::solid(Color::WHITE));
+        assert_eq!(with_kept_paints(&inst).appearance.fill_paint(), kept_stain);
+    }
+
+    #[test]
+    fn nested_fill_override_updates_the_plate_stain() {
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let gray = Paint::solid(Color::gray(0.5));
+        let mut inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        inst.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill: Some(gray.clone()), ..Default::default() });
+        inst.extras_mut().plate_override_fills = Some(Box::new([Some(cyan.clone())]));
+
+        for stain in [Some(magenta), None] {
+            let mut nested = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+            if let Some(stain) = stain {
+                nested.appearance.set_fill(stain.clone());
+                nested.extras_mut().plate_stain = Some(Box::new(stain));
+            }
+            let art = Node::group(NodeId(2), vec![Arc::new(nested)]);
+            let shown = dynamic_art(&art, &inst);
+            let nested = part(&shown, &[0]).unwrap();
+            assert_eq!(nested.appearance.fill_paint(), gray);
+            assert_eq!(nested.extras().plate_stain.as_deref(), Some(&cyan));
+        }
+    }
+
+    #[test]
     fn enclosing_stain_updates_nested_brush_plate_stain() {
         let stain = |id, paint, retained, opacity| {
             let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Brush".into(), xf: craft_geom::Affine::IDENTITY });
@@ -679,13 +817,16 @@ mod tests {
         stroke.brush = Some("Pen".into());
         stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
         let mut path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
-        path.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let mut fill = crate::FillLayer::new(Paint::solid(Color::WHITE));
+        fill.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        path.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
 
         for (opacity, expected) in [(1.0, Color::WHITE), (0.0, Color::BLACK)] {
             let outer = stain(1, Color::WHITE, Color::WHITE, opacity);
             let nested = instance_art(&inner, &outer);
             let art = instance_art(&path, &nested);
             assert_eq!(art.appearance.stroke().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
+            assert_eq!(art.appearance.fill().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
         }
         assert_eq!(inner.extras().plate_stain.as_deref(), Some(&Paint::solid(Color::BLACK)));
     }
@@ -773,23 +914,39 @@ mod tests {
     #[test]
     fn a_stroke_on_type_without_a_weight_gets_one_point() {
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
-        let style = crate::CharStyle { stroke: Paint::None, stroke_width: 0.0, ..crate::CharStyle::default() };
+        let black = Paint::solid(Color::BLACK);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let style = crate::CharStyle {
+            fill_plate_source: Some(Box::new(black.clone())),
+            stroke_plate_source: Some(Box::new(black.clone())),
+            stroke: Paint::None,
+            stroke_width: 0.0,
+            ..crate::CharStyle::default()
+        };
         let text = Node::new(NodeId(2), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::ZERO, "Hi", style))));
         let mut a = Node::group(NodeId(1), vec![Arc::new(text)]);
-        apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
+        let changes = [SymbolOverride { path: vec![0], fill: Some(red.clone()), stroke: Some(red.clone()), ..Default::default() }];
+        apply_with_plate_paints(&mut a, &changes, &[Some(cyan.clone())], &[Some(cyan.clone())]);
         let Some(NodeKind::Text(t)) = part(&a, &[0]).map(|n| &n.kind) else { panic!("type") };
         assert_eq!(t.runs.len(), 1);
         assert!(t.runs.iter().all(|r| r.style.stroke == red && r.style.stroke_width == 1.0), "the stroke draws at 1 pt");
+        assert_eq!(t.runs[0].style.fill_plate_source.as_deref(), Some(&cyan));
+        assert_eq!(t.runs[0].style.stroke_plate_source.as_deref(), Some(&cyan));
 
         // A path whose stroke has neither paint nor weight gets 1 pt too.
         let mut ap = Appearance::default_art();
         if let Some(s) = ap.stroke_mut() {
             (s.paint, s.width) = (Paint::None, 0.0);
+            s.plate_source = Some(Box::new(black.clone()));
         }
+        ap.fill_mut().unwrap().plate_source = Some(Box::new(black));
         let path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
         let mut a = Node::group(NodeId(1), vec![Arc::new(path)]);
-        apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
-        assert_eq!(part(&a, &[0]).unwrap().appearance.stroke_width(), 1.0);
+        apply(&mut a, &changes);
+        let ap = &part(&a, &[0]).unwrap().appearance;
+        assert_eq!(ap.stroke_width(), 1.0);
+        assert_eq!(ap.stroke().unwrap().plate_source.as_deref(), Some(&red));
+        assert_eq!(ap.fill().unwrap().plate_source.as_deref(), Some(&red));
     }
 
     /// A symbol whose art is a group holding a square from 0 to 10 with a 2 pt stroke and type

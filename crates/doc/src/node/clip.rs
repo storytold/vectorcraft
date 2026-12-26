@@ -502,6 +502,7 @@ impl Node {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
             if keep {
                 s.visible = false;
+                s.plate_source = None;
                 s.effects.clear();
             } else {
                 n.appearance.remove_item(i);
@@ -518,6 +519,7 @@ impl Node {
                     r.style.stroke_width = 0.0;
                 }
                 r.style.stroke = vectorcraft_color::Paint::None;
+                r.style.stroke_plate_source = None;
             }
         }
         if weights {
@@ -539,6 +541,7 @@ impl Node {
             t.type_path_paint = None;
             for r in &mut t.runs {
                 r.style.fill = vectorcraft_color::Paint::None;
+                r.style.fill_plate_source = None;
             }
         }
         n

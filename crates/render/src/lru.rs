@@ -111,6 +111,15 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         Some(&s.value)
     }
 
+    /// Mutate an entry without changing when it was last used.
+    pub(crate) fn peek_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get_mut(k).map(|s| &mut s.value)
+    }
+
     /// Read an entry only when it matches `accept`; rejected entries keep their previous age so
     /// another document's object with the same id cannot prevent their eviction.
     pub(crate) fn get_if<Q>(&mut self, k: &Q, stamp: u64, accept: impl FnOnce(&V) -> bool) -> Option<&V>

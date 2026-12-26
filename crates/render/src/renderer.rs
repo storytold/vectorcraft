@@ -179,7 +179,7 @@ impl Renderer {
             ink_retry: false,
             bitmap_ink_pass: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
-            doc_inputs: None,
+            doc_inputs: Default::default(),
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,

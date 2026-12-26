@@ -1383,11 +1383,11 @@ impl Renderer {
             mask_source: mask_source.as_ref().or(f.mask_source),
             ..*f
         };
-        let inputs = self.doc_inputs.take();
+        let (inputs, images) = (std::mem::take(&mut self.doc_inputs), self.live.images.take());
         draw(self, &frame);
         // What was found for these documents is found by their addresses, which other documents can
         // take once these are dropped.
-        self.doc_inputs = inputs;
+        (self.doc_inputs, self.live.images) = (inputs, images);
         self.brushes.forget_document();
     }
 
@@ -1420,6 +1420,17 @@ impl Renderer {
             let Some(blob) = f.doc.images.get(&p.key).cloned() else { continue };
             let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
             schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+        }
+    }
+
+    /// Clear addresses added during a prepared placement's draw and keep the cached input values.
+    fn clear_placed_input_addresses(&mut self, input_keys: Option<[Option<(u64, usize)>; 2]>) {
+        if let Some(input_keys) = input_keys {
+            for (key, _) in self.doc_inputs.iter_mut().flatten() {
+                if !input_keys.contains(&Some(*key)) {
+                    key.1 = 0;
+                }
+            }
         }
     }
 
@@ -1528,18 +1539,27 @@ impl Renderer {
             unseparated_art: None,
             ..*f
         };
+        if mounted.is_none() {
+            let _inside = Inside::enter();
+            read_reshaped_files(&symbols, art);
+        }
+        // The host keeps the read document alive while it is placed. The prepared proof document
+        // can be replaced between draws in a frame, so clear new input addresses after its draw
+        // while keeping the inputs for comparison in later frames.
+        let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
         self.draw_art_inside(ctx, f, &inner, art);
+        self.clear_placed_input_addresses(input_keys);
     }
 
     /// Draw `art`, that of a placed document of frame `f`, in frame `inner`.
     fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, art: &Arc<Node>) {
         let _inside = Inside::enter();
-        if mounted.is_none() {
-            read_reshaped_files(&symbols, art);
-        }
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
+        // Save the host's image hash while drawing the placed document.
+        let images = self.live.images.take();
         self.draw_arc(ctx, inner, art);
+        self.live.images = images;
         self.host_outline_images = host;
     }
 
