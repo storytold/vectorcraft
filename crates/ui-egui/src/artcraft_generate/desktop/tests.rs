@@ -751,6 +751,70 @@ fn a_picture_follows_color_settings_changed_after_it_was_decoded() {
 }
 
 #[test]
+fn a_picture_waits_until_a_running_script_ends() {
+    let mut rig = Rig::ready();
+    let file = rig.service.folder.path().join("small.png");
+    std::fs::write(&file, picture()).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    let id = JobId::parse(&"0".repeat(32)).unwrap();
+    let step = Step::Decoded(decoded(&mut rig.app, &file, drawing));
+    rig.app.run("script.run", json!({"source": "while (true) {}", "name": "long.js"})).unwrap();
+    rig.app.artcraft_generate.placing = Some(Placing { id, trace: false, drawing, step });
+    rig.settle();
+    assert!(rig.app.session.script_running() && !rig.app.asking_dialog_open(), "only the script keeps it waiting");
+    assert!(rig.images().is_empty());
+    assert!(rig.app.artcraft_generate.placing.as_ref().is_some_and(|placing| matches!(placing.step, Step::Decoded(Ok(_)))));
+
+    rig.app.run("script.stop", json!({})).unwrap();
+    rig.until("the picture", |rig| !rig.images().is_empty());
+    assert!(!rig.app.session.script_running());
+    assert_eq!((rig.images().len(), rig.app.ui.status.as_str()), (1, "Picture placed."));
+}
+
+/// The status bar names a color profile that can't be used, for a traced picture once its trace ends.
+#[test]
+fn a_warning_about_a_placed_picture_is_shown() {
+    use image::ImageEncoder as _;
+
+    if !crate::testing::in_own_process("artcraft_generate::desktop::tests::a_warning_about_a_placed_picture_is_shown") {
+        return;
+    }
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(vec![7; 200]).unwrap();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 40, 40])).write_with_encoder(encoder).unwrap();
+    let file = rig.service.folder.path().join("damaged.png");
+    std::fs::write(&file, png).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    let id = JobId::parse(&"0".repeat(32)).unwrap();
+    rig.app.trace_runs.off_the_ui_thread = true;
+    for trace in [false, true] {
+        rig.app.status("");
+        let step = Step::Decoded(decoded(&mut rig.app, &file, drawing));
+        rig.app.artcraft_generate.placing = Some(Placing { id: id.clone(), trace, drawing, step });
+        place_when_free(&mut rig.app, &ctx);
+        assert!(!rig.images().is_empty(), "trace {trace}");
+        assert_eq!(rig.app.trace_runs.running.len(), usize::from(trace));
+        crate::trace_runs::finish_all(&mut rig.app);
+        let status = &rig.app.ui.status;
+        assert!(status.starts_with("Placed with 1 note: ") && status.contains("RGB profile"), "trace {trace}: {status}");
+    }
+}
+
+#[test]
+fn a_trace_that_does_not_start_hides_no_warning() {
+    let mut rig = Rig::ready();
+    place::tell_not_traced(&mut rig.app, "no image", vec!["the first".to_owned(), "the second".to_owned()]);
+    let status = rig.app.ui.status.clone();
+    assert!(status.contains("could not be traced: no image"), "{status}");
+    let notes = vec![status.clone(), "the first".to_owned(), "the second".to_owned()];
+    assert_eq!(rig.app.ui.status_notes, Some((status, notes)));
+}
+
+#[test]
 fn a_list_read_before_the_picture_was_ready_does_not_undo_that() {
     let (mut rig, state) = Rig::making();
     let ctx = rig.app.ui_ctx.clone().unwrap();

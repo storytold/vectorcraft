@@ -1519,10 +1519,10 @@ fn go_on_placing(app: &mut VectorcraftApp, id: &JobId, step: Step) {
     }
 }
 
-/// Starts to decode the picture that was read, or places the decoded one, once no edit is under way and no dialog is open
-/// over the drawing.
+/// Starts to decode the picture that was read, or places the decoded one, once no script runs, no edit is under way and no
+/// dialog is open over the drawing.
 fn place_when_free(app: &mut VectorcraftApp, ctx: &Context) {
-    if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+    if app.session.script_running() || app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
     let arrived = |placing: &mut Placing| !matches!(placing.step, Step::Running);

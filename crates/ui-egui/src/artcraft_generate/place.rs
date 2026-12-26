@@ -117,17 +117,27 @@ fn place(app: &mut VectorcraftApp, picture: PlaceRead, trace: bool) -> Result<()
     let picture = if let Some(board) = board { picture.shrunk_into(board) } else { picture };
     let placed = app.session.place_read(picture);
     app.sync_views();
-    placed.map_err(|error| error.to_string())?;
-    if !trace {
+    let reply = placed.map_err(|error| error.to_string())?;
+    let warnings = crate::placing::warnings(&reply);
+    if trace {
+        if let Err(error) = crate::trace_runs::start_placed(app, "imageTrace.make", json!({"preset": "Default"}), warnings.clone()) {
+            tell_not_traced(app, &error, warnings);
+        }
+    } else if warnings.is_empty() {
         app.status(tl!("Picture placed."));
-        return Ok(());
-    }
-    let traced: Result<Value, String> = crate::trace_runs::start(app, "imageTrace.make", json!({"preset": "Default"}), false);
-    if let Err(error) = traced {
-        let error = crate::i18n::msg(&error);
-        app.status(crate::i18n::fmt(tl!("The picture was placed, and it could not be traced: {error}"), &[("error", &error)]));
+    } else {
+        crate::placing::Placed::of(app, &reply).report(app);
     }
     Ok(())
+}
+
+/// Tells that the picture was placed and `error` kept it from being traced. The hover also lists the `warnings` of the
+/// place.
+pub(super) fn tell_not_traced(app: &mut VectorcraftApp, error: &str, warnings: Vec<String>) {
+    let error = crate::i18n::msg(error);
+    let status = crate::i18n::fmt(tl!("The picture was placed, and it could not be traced: {error}"), &[("error", &error)]);
+    let notes = [vec![status.clone()], warnings].concat();
+    crate::io::show_with_notes(app, status, notes);
 }
 
 /// The folder of the pictures: the one of the newest saved picture, else `pictures`.
