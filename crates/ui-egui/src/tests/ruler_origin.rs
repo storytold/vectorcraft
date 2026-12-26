@@ -20,16 +20,21 @@ fn context() -> egui::Context {
     crate::testing::ui_context()
 }
 
-/// One frame of `draw` with `events`: the texts it painted and where. The window is wide enough for the Control bar to
-/// keep its inline X/Y/W/H fields beside the align strip.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
+/// One frame of `draw` with `events`. The window is wide enough for the Control bar to keep its inline X/Y/W/H fields
+/// beside the align strip.
+fn output(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> egui::FullOutput {
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2200.0, 900.0))),
         time: Some(ctx.input(|i| i.time) + 0.05),
         events,
         ..Default::default()
     };
-    let out = crate::testing::part_frame(app, ctx, raw, draw);
+    crate::testing::part_frame(app, ctx, raw, draw)
+}
+
+/// The texts one frame of `draw` with `events` painted ([`output`]), and where.
+fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Vec<(String, Rect)> {
+    let out = output(app, ctx, events, draw);
     crate::tests_labels::text_shapes(&out)
         .into_iter()
         .map(|(t, transform)| (t.galley.text().to_string(), transform * Rect::from_min_size(t.pos, t.galley.size())))
@@ -121,6 +126,89 @@ fn ruler_origin_drag_snaps_onto_the_art() {
     frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
     assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
     assert!(app.session.overlays(app.view_info()).is_empty());
+}
+
+/// The straight lines a canvas frame with `events` painted, more than half the view long: the x of the upright ones and
+/// the y of the level ones.
+fn long_lines(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) -> (Vec<f32>, Vec<f32>) {
+    let out = output(app, ctx, events, canvas::show);
+    let view = app.view().unwrap().rect;
+    let (mut upright, mut level) = (vec![], vec![]);
+    for (shape, transform, _) in crate::tests_labels::painted_shapes(&out.shapes) {
+        let ends = match shape {
+            egui::Shape::LineSegment { points, .. } => *points,
+            egui::Shape::Path(path) if path.points.len() == 2 => [path.points[0], path.points[1]],
+            _ => continue,
+        };
+        let [a, b] = ends.map(|p| transform * p);
+        if (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() > view.height() / 2.0 {
+            upright.push(a.x);
+        } else if (a.y - b.y).abs() < 0.5 && (a.x - b.x).abs() > view.width() / 2.0 {
+            level.push(a.y);
+        }
+    }
+    (upright, level)
+}
+
+/// #15516: while the origin is dragged next to a rectangle's corner, its two lines cross on the corner it snaps to,
+/// where the release puts it, and none is drawn through the pointer.
+#[test]
+fn ruler_origin_drag_draws_its_lines_at_the_snapped_point() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let snapped = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let to = snapped + vec2(2.0, -2.0);
+    let at = corner(&app);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(at)], canvas::show);
+    frame(&mut app, &ctx, vec![press(at, true)], canvas::show);
+    let (upright, level) = long_lines(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+    let near = |lines: &[f32], at: f32| lines.iter().any(|v| (v - at).abs() < 1.0);
+    assert!(near(&upright, snapped.x) && near(&level, snapped.y), "at the corner: {snapped:?} {upright:?} {level:?}");
+    assert!(!near(&upright, to.x) && !near(&level, to.y), "at the pointer: {to:?} {upright:?} {level:?}");
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
+}
+
+/// Dragged onto a snap and back over the rulers' corner, the origin is at its start again: no guide stays, and the
+/// release records no undo step.
+#[test]
+fn ruler_origin_dragged_back_over_the_corner_shows_no_snapping_guide() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let to = app.canvas_view().unwrap().to_screen(Point::new(100.4, 99.6));
+    start_drag(&mut app, &ctx, to);
+    assert!(!app.session.overlays(app.view_info()).is_empty(), "the guide shows");
+    let back = corner(&app);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(back)], canvas::show);
+    assert!(app.session.overlays(app.view_info()).is_empty(), "the guide is gone");
+    frame(&mut app, &ctx, vec![press(back, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::ZERO);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Video rulers count from the artboard's corner whatever the document's origin, so an origin dropped so that it snaps
+/// onto that corner lands where the shown one was: the document's still moves there.
+#[test]
+fn ruler_origin_snapped_onto_the_video_rulers_zero_sets_the_documents_origin() {
+    let mut app = app();
+    app.run("document.setRulerOrigin", json!({"x": 50, "y": 50})).unwrap();
+    app.ui.view.video_rulers = true;
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let to = app.canvas_view().unwrap().to_screen(Point::new(0.4, 0.4));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.session.doc().unwrap().doc.ruler_origin_for(0), Point::ZERO);
 }
 
 #[test]

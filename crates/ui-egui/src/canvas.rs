@@ -2,6 +2,8 @@
 //! Everything drawn on or over the document is a seam of its own module; this file builds the
 //! canvas, runs the seams in order and copies the view back to the document's `View`.
 
+use std::cell::{Cell, RefCell};
+
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
@@ -289,7 +291,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let strips = if app.ui.view.rulers && !presenting {
         Some(rulers::strips(zero, kind))
     } else {
-        rulers::hidden(app);
+        rulers::hidden(app, ui.ctx());
         None
     };
     let outline = doc_windows::view(app, win).is_some_and(|view| view.outline);
@@ -305,7 +307,6 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
-    let prefs = &app.session.prefs;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
     let mut canvas_target = target;
@@ -316,16 +317,23 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         canvas_target.origin = bounds.origin();
         canvas_target.document = bounds.size();
     }
+    let navigation = crate::app::view::navigation(&app.session.prefs);
+    // The rulers ask where a dragged zero point snaps before the body runs, in the same pass: both use the app.
+    let (shared, zero_snapped, pass_ctx) = (RefCell::new(&mut *app), Cell::new(false), ui.ctx().clone());
+    let origin_snap = |at: craft_geom::Point| {
+        zero_snapped.set(true);
+        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at)
+    };
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
         .document(canvas_target)
         .layer_bounds(&layers)
         .queued(&queued)
-        .navigation(crate::app::view::navigation(prefs))
+        .navigation(navigation)
         .body_nudges(ARROWS)
         .rulers(x, y)
-        .with_rulers(strips)
+        .with_rulers(strips.map(|strips| strips.origin_snap(&origin_snap)))
         .precise_cursors(precise);
     if let Some(pasteboard) = pasteboard {
         canvas = canvas.pasteboard(pasteboard);
@@ -337,6 +345,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     };
     let mut body = Body::default();
     let shown = canvas.show(ui, |ui, env| {
+        let mut held = shared.borrow_mut();
+        let app: &mut VectorcraftApp = &mut held;
         if let Some(mut space) = canvas_space(&env.env) {
             let mut pass = tool_pass(&env.env);
             let bar_paint = PaintSlot::reserve(ui.painter());
@@ -408,7 +418,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     if kind == BodyKind::Live
         && let Some(out) = &output.rulers
     {
-        rulers::apply(app, ui, out);
+        rulers::apply(app, ui, out, zero_snapped.get());
     }
     accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });

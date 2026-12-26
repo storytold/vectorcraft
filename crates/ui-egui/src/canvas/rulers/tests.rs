@@ -12,7 +12,7 @@ use std::rc::Rc;
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
-use super::{BodyKind, apply, guide, scales, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
+use super::{BodyKind, apply, guide, scales, snap_zero, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
@@ -67,7 +67,7 @@ fn the_ruler_menu_distinguishes_feet_and_inches_from_feet() {
         let (x, y, zero) = scales(&app);
         let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
         if let Some(out) = shown.output.rulers {
-            apply(&mut app, ui, &out);
+            apply(&mut app, ui, &out, false);
         }
     });
     fixture.room(egui::vec2(500.0, 400.0)).settle();
@@ -191,7 +191,8 @@ fn ruler_guide_shift_origin_preview_release_and_history() {
     let to = Point::new(125.25, 90.5);
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, to);
+        assert!(snap_zero(app, ui.ctx(), to).distance(to) < 1e-4, "nothing to snap to");
+        zero_update(app, ui);
     });
     assert_eq!(&*app.session.active().unwrap().doc, &*before, "the preview does not edit");
     zero(&mut app, &ctx, |app, ui| zero_commit(app, ui, to));
@@ -207,7 +208,8 @@ fn ruler_guide_shift_origin_cancel_preserves_redo() {
     let before = app.session.active().unwrap().doc.clone();
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, Point::new(50.0, 60.0));
+        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0));
+        zero_update(app, ui);
     });
     zero(&mut app, &ctx, zero_cancel);
     assert_eq!(&*app.session.active().unwrap().doc, &*before);
@@ -260,8 +262,10 @@ fn trim_view_toggled_during_a_ruler_origin_drag_cancels_it() {
     zero(&mut app, &ctx, zero_begin);
     app.ui.view.trim_view = true;
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, Point::new(50.0, 60.0));
+        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0)), Point::new(50.0, 60.0));
     });
+    // Turned off again before the release, the drag stays cancelled.
+    app.ui.view.trim_view = false;
     zero(&mut app, &ctx, |app, ui| zero_commit(app, ui, Point::new(50.0, 60.0)));
     assert_eq!(&*app.session.active().unwrap().doc, &*before);
     assert_eq!(undo_len(&app), undo);
