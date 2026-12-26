@@ -169,24 +169,35 @@ pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, 
         .and_then(|params| transform_move(&params))
 }
 
-/// The offsets at which Transform effects with params `ps`, applied in order, place `path`, the
-/// original's place first, when each of them only moves it ([`transform_move`]): each effect moves
-/// every place it is given, or with copies keeps them and adds each copy's. `None` when one of
-/// them does more than move, or when [`transform`] stops its copies of `path` early.
+/// Returns the offsets of successive translation-only Transform effects, with the original first.
+/// Tracks bounds, anchors, and nonempty subpaths to check copy limits without building outlines.
+/// Returns `None` for an unsupported transform or a copy that exceeds the anchor, placement work, or reach limit.
 pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec2>> {
     let mut offsets = vec![Vec2::ZERO];
-    let mut all = path.clone();
+    let mut anchors = path.anchor_count();
+    let mut subpaths = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+    let mut bounds = path.bounds();
     for p in ps {
         let (v, copies) = transform_move(p)?;
-        // The copied paths are only counted.
-        let next = vectorcraft_doc::live::without_copy_room(|| transform(&all, Rect::ZERO, p, 0));
-        if next.anchor_count() != all.anchor_count().saturating_mul(copies + 1) {
-            return None;
-        }
-        all = next;
         if copies == 0 {
             offsets.iter_mut().for_each(|o| *o += v);
+            bounds = bounds.map(|b| b + v);
             continue;
+        }
+        if anchors > 0 {
+            let mut moved = bounds;
+            for k in 1..=copies {
+                if anchors.saturating_mul(k + 1) > MAX_COPY_ANCHORS || !vectorcraft_doc::live::reserve_copy_work(subpaths) {
+                    return None;
+                }
+                moved = moved.map(|b| b + v);
+                if !moved.is_some_and(within_reach) {
+                    return None;
+                }
+            }
+            bounds = bounds.zip(moved).map(|(b, moved)| b.union(moved));
+            anchors = anchors.saturating_mul(copies + 1);
+            subpaths = subpaths.saturating_mul(copies + 1);
         }
         let from = offsets.clone();
         offsets.extend((1..=copies).flat_map(|k| from.iter().map(move |o| *o + v * k as f64)));
@@ -210,6 +221,8 @@ pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 thread_local! {
     /// The copies Transform effects have made on this thread.
     pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The opacity masks moved with images and symbol instances, their copies included, on this thread.
+    pub(crate) static MASKS_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one
@@ -252,9 +265,10 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
     let mut out = path.clone();
     drop_empty_subpaths(&mut out);
     let mut cur = out.clone();
+    let mut taken = vectorcraft_doc::live::EffectCopies::default();
     for _ in 0..copies {
         anchors = anchors.saturating_add(each);
-        if anchors > max {
+        if anchors > max || vectorcraft_doc::live::copies_left_out() {
             break;
         }
         if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
@@ -263,7 +277,7 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         #[cfg(test)]
         COPIES_MADE.with(|n| n.set(n.get() + 1));
         cur = cur.transformed(m);
-        if !cur.bounds().is_some_and(within_reach) || !vectorcraft_doc::live::copies_fit(anchors - each) {
+        if !cur.bounds().is_some_and(within_reach) || !taken.take(each) {
             break;
         }
         out.subpaths.extend(cur.subpaths.iter().cloned());

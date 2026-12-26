@@ -265,6 +265,7 @@ use std::process::{Command, Stdio};
 
 mod bare_refusal;
 mod cache_key;
+pub mod catalog_rows;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -3731,11 +3732,16 @@ const PLAIN_ASSERTS: &[&str] = &["assert", "debug_assert", "prop_assert"];
 /// Calls whose result says how many items a collection has.
 const SIZE_CHECKS: &[&str] = &[".len()", ".is_empty()", ".count()", ".first()", ".any(", ".next()", ".last()"];
 
-/// A size check of a plain local: its name, where its operand ends, where the local is read, and
-/// the count it is compared with ([`compared_count`]).
-type SizeCheck = (String, usize, usize, Option<(String, bool)>);
+/// A size check of a plain local: its name, where its operand ends, where the local is read, the
+/// count it is compared with ([`compared_count`]), and whether it is known to hold for an empty
+/// local too ([`subset::holds_when_empty`], read only in a test with a set relation).
+type SizeCheck = (String, usize, usize, Option<(String, bool)>, bool);
 
 fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
+    // A size check of something other than a plain local (`report.rows.len()`) guards every `.all(…)`
+    // of the test. For a set relation it counts only when it is about the set.
+    let relations = v.asserts.iter().any(|a| PLAIN_ASSERTS.contains(&a.name.as_str()) && !subset::sites(&v.first_arg(a)).is_empty());
+    let mut others: Vec<String> = vec![];
     let mut body = v.body_without_messages();
     strip_all_predicates(&mut body);
     let locals = bindings(&body);
@@ -3745,7 +3751,9 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
     // iterator an item (`.windows(2)` needs two).
     // Each also keeps where the local is read, for a check in the assertion that holds `.all(…)`.
     let mut direct: Vec<SizeCheck> = vec![];
-    let checked = v.asserts.iter().any(|a| {
+    let mut checked = false;
+    let stopped = v.asserts.iter().any(|a| {
+        let passes_empty = |read: &str| relations && subset::holds_when_empty(a, &body, v.t.open, read);
         a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| {
             let (from, to) = (from - v.t.open, to - v.t.open);
             let text = norm(&body[from..to]);
@@ -3789,16 +3797,27 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
                         // The comparison reads the whole grouped expression (`(xs).len() == 2`).
                         let whole = format!("{}{g}", &head[outer..]);
                         let count = compared_count(a, &body, v.t.open, (&text[..outer], &text[i + g.len()..]), &whole, false);
-                        direct.push((receiver.to_owned(), to, read_at, count));
+                        direct.push((receiver.to_owned(), to, read_at, count, passes_empty(&whole)));
                     }
-                    !plain
+                    if !plain && relations {
+                        let start = receiver_start(head.as_bytes(), head.len());
+                        // The scan stops at the turbofish of a call (`rows::<u32>().len()`).
+                        let turbofish = head[start..].starts_with('(') && head[..start].ends_with('>');
+                        let read = if turbofish { head } else { &head[start..] };
+                        if !passes_empty(&format!("{read}{g}")) {
+                            others.push(read.to_owned());
+                        }
+                    }
+                    checked |= !plain;
+                    !plain && !relations
                 })
             });
             // A saved count (`let n = xs.len(); assert_eq!(n, 2);`) guards `xs` like a direct check.
             for (source, name, p, exact) in counted_locals(&body, &locals, from, to) {
                 let around = (norm(&body[from..p]), norm(&body[p + name.len()..to]));
                 let count = compared_count(a, &body, v.t.open, (&around.0, &around.1), &name, exact);
-                direct.push((source, to, p, count));
+                // Whether a saved `bool` stands for an item or for none is not known.
+                direct.push((source, to, p, count, exact && passes_empty(&name)));
             }
             other
         })
@@ -3806,10 +3825,20 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
     let mut gates: Vec<String> = cfgs_at(&v.file.cfgs, v.t.open).into_iter().map(|(pred, ..)| norm(&mask(&pred))).collect();
     gates.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().map(|pred| norm(&mask(pred))));
     let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, gates, cond: RefCell::default() };
-    if checked {
+    if stopped {
         return vec![];
     }
+    others.extend(panicking_first_receivers(&body));
     let members = subset::members(v);
+    // The test before a set relation. A failure message runs only when its assertion has failed, so
+    // what it takes out of the set (`assert!(xs.insert(1), "{:?}", take(&mut xs))`) does not count.
+    // An argument of another macro (`assert_matches!(…)`) can be one that it checks.
+    let mut unmessaged = v.file.m[v.t.open..v.t.close].to_vec();
+    for a in v.asserts.iter().filter(|a| guard_arg_count(&a.name) > 0) {
+        for &(from, to) in a.args.iter().skip(guard_arg_count(&a.name)) {
+            blank(&mut unmessaged, from - v.t.open, to - v.t.open);
+        }
+    }
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
@@ -3844,14 +3873,15 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
             // A size check guards an `.all(…)` over the same local when it gives enough items. A check
             // before the assertion holds while nothing between them shrinks or replaces the local; a
             // check inside it, or after it, while nothing between the read and the `.all(…)` changes
-            // its item count at all (`xs.push(1)` included).
-            let guards = |root: Option<&str>, need: usize, call: usize| {
+            // its item count at all (`xs.push(1)` included). For a set `relation` the check must also
+            // fail for an empty set, and code of the condition before `call` counts as between them.
+            let guards = |root: Option<&str>, need: usize, call: usize, relation: bool| {
                 // An item read by a numeric index or a first-item unwrap shows that its own local has
                 // that many items (`xs[1]` shows two, enough for `.windows(2)`).
                 if root.is_some_and(|r| item_roots.iter().any(|(n, items)| n == r && *items >= need)) {
                     return true;
                 }
-                direct.iter().any(|(name, to, read_at, count)| {
+                direct.iter().filter(|(.., passes_empty)| !(relation && *passes_empty)).any(|(name, to, read_at, count, _)| {
                     // A strict bound past `usize::MAX` (`xs.len() > usize::MAX`) cannot hold, so it
                     // guards nothing.
                     let least = match count.as_ref().map(|(c, strict)| (sizes.count(c), strict)) {
@@ -3862,7 +3892,7 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
                         _ => 1,
                     };
                     let unchanged = if *to < at {
-                        !may_shrink(&body[..at], name.as_bytes(), *to)
+                        !may_shrink(&body[..if relation { call } else { at }], name.as_bytes(), *to)
                     } else if *to <= end {
                         let (from, until) = if *read_at < call { (read_at + name.len(), call) } else { (call, *read_at) };
                         // A check joined to the `.all(…)` by `||` need not hold for the assertion to
@@ -3877,33 +3907,37 @@ fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
             let test_body = &v.file.m[v.t.open..a.at];
-            let all = !any_item
-                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
+            let all = !checked
+                && !any_item
+                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call, false))
                 && unguarded_all(&cond, test_body, &sizes);
             // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
-            // and nothing between the two assertions may remove it.
-            let has_member = |source: &str| {
-                members.iter().any(|(name, from, to)| {
+            // and nothing between it and the relation at `call` may remove it.
+            let has_member = |source: &str, call: usize| {
+                members.iter().any(|(name, from, read)| {
                     name == source
                         && subset::same_local(&body, name, *from, at)
-                        && if *to < at {
-                            subset::always_runs(&body[..at], *from, name) && !may_shrink(&body[..at], name.as_bytes(), *to)
+                        && if *read < call {
+                            (*from == at || subset::always_runs(&body[..at], *from, name)) && !may_shrink(&body[..call], name.as_bytes(), *read)
                         } else {
                             // A `return` before a later assertion can end the test without it.
-                            *from <= at
-                                || (subset::always_runs(&body, *from, name)
-                                    && words(&body, b"return", end, *from).is_empty()
-                                    && !may_change(&body[..*from], name.as_bytes(), end, false))
+                            (*from == at || (subset::always_runs(&body, *from, name) && words(&body, b"return", end, *from).is_empty()))
+                                && !may_change(&body[..*read], name.as_bytes(), call, false)
                         }
                 })
             };
             // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
-            // guards `.all(…)` only.
+            // guards `.all(…)` only, and a check of `others` counts when it is about a source of the set.
             let shown = |set: &str, call: usize| {
-                !may_be_empty(set, 1, test_body, &sizes)
-                    || panicking_first_binding(&body)
-                    || subset::sources(set, test_body).iter().any(|source| {
-                        subset::has_item(source, test_body, &sizes) || has_member(source) || (plain_local(source) && guards(Some(source), 1, call))
+                let test_body = &unmessaged[..at];
+                let sources = subset::sources(set, test_body);
+                // The condition may take the items out of the set before the relation reads it.
+                let kept = !plain_local(set) || !may_shrink(&body[..call], set.as_bytes(), at);
+                (kept && !may_be_empty(set, 1, test_body, &sizes))
+                    || others.iter().any(|other| subset::is_about(other, &sources))
+                    || sources.iter().any(|source| {
+                        (kept && subset::has_item(source, test_body, &sizes))
+                            || ((kept || source == set) && (has_member(source, call) || (plain_local(source) && guards(Some(source), 1, call, true))))
                     })
             };
             let what = if all {
@@ -6776,20 +6810,21 @@ fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> (bool, Vec<(Str
         };
         add(&compact[..at], items);
     }
-    (any || panicking_first_binding(body), roots)
+    (any || !panicking_first_receivers(body).is_empty(), roots)
 }
 
-/// Whether a `let Some(…) = ….first() else { panic!(…) }` binding checks for an item.
-fn panicking_first_binding(body: &[u8]) -> bool {
-    words(body, b"let", 0, body.len()).into_iter().any(|at| {
+/// What each `let Some(…) = ….first() else { panic!(…) }` binding, which checks for an item, reads.
+fn panicking_first_receivers(body: &[u8]) -> Vec<String> {
+    let receiver = |at: usize| {
         let rest = &body[at + 3..];
-        let Some(otherwise) = words(rest, b"else", 0, rest.len()).first().copied() else { return false };
+        let otherwise = words(rest, b"else", 0, rest.len()).first().copied()?;
         let binding = norm(&rest[..otherwise]);
-        let Some(close) = binding.strip_prefix("Some(").and_then(|_| matching(binding.as_bytes(), 4)) else { return false };
-        let Some(value) = binding[close + 1..].strip_prefix('=') else { return false };
-        let first = value.ends_with(".first()") || value.ends_with(".next()");
-        first && !value.contains([';', '{', '}']) && norm(&rest[otherwise + 4..]).starts_with("{panic!(")
-    })
+        let close = binding.strip_prefix("Some(").and_then(|_| matching(binding.as_bytes(), 4))?;
+        let value = binding[close + 1..].strip_prefix('=')?;
+        let first = value.strip_suffix(".first()").or_else(|| value.strip_suffix(".next()"))?;
+        (!first.contains([';', '{', '}']) && norm(&rest[otherwise + 4..]).starts_with("{panic!(")).then(|| first.to_owned())
+    };
+    words(body, b"let", 0, body.len()).into_iter().filter_map(receiver).collect()
 }
 
 /// Whether a (masked, whitespace-free) condition holds an `.all(…)` that an empty collection would
@@ -6803,13 +6838,18 @@ fn unguarded_all(cond: &str, body: &[u8], sizes: &Sizes) -> bool {
 }
 
 /// The operands that `&&` and `||` join in `cond`, which starts at `at` of the whole condition, each
-/// with whether it has to hold (tracking negation and comparisons with `false`) and where it starts.
+/// with whether it has to hold (tracking negation and comparisons with `true` and `false`) and where
+/// it starts.
 fn boolean_operands<'a>(cond: &'a str, positive: bool, at: usize, out: &mut Vec<(bool, usize, &'a str)>) {
     if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
         boolean_operands(&cond[1..cond.len() - 1], positive, at + 1, out);
     } else if let Some(split) = boolean_split(cond) {
         boolean_operands(&cond[..split], positive, at, out);
         boolean_operands(&cond[split + 2..], positive, at + split + 2, out);
+    } else if let Some(expr) = cond.strip_suffix("==true") {
+        boolean_operands(expr, positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("true==") {
+        boolean_operands(expr, positive, at + "true==".len(), out);
     } else if let Some(expr) = cond.strip_suffix("==false") {
         boolean_operands(expr, !positive, at, out);
     } else if let Some(expr) = cond.strip_prefix("false==") {
@@ -8079,13 +8119,17 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         };
         // A local that already holds a `&mut` reborrows it when passed to a function or method
         // (`std::mem::take(xs)`, `std::mem::take((xs))`), which can change it; a macro such as
-        // `assert_eq!` only reads it. The grouped argument's outer bounds find the call.
+        // `assert_eq!` and a set relation only read it. The grouped argument's outer bounds find the
+        // call.
         let outer_before = body[..start].trim_ascii_end();
         let passed = mut_ref
             && (outer_before.ends_with(b"(") || outer_before.ends_with(b","))
             && matches!(body.get(end), Some(b')' | b','))
             && enclosing_open(body, start).is_some_and(|open| {
-                body[open] == b'(' && body[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
+                let callee = body[..open].trim_ascii_end();
+                body[open] == b'('
+                    && callee.last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
+                    && ![&b".is_subset"[..], b".is_superset", b".is_disjoint"].iter().any(|relation| callee.ends_with(relation))
             });
         assigned || borrowed || called || passed
     })
