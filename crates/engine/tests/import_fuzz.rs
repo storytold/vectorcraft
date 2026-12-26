@@ -9210,6 +9210,26 @@ deep_files! {
     eps_dictionaries_never_ended: "dicts.eps", deep_eps(&format!("{} 0 0 5 5 rectfill", "1 dict begin ".repeat(100_000)));
 }
 
+/// A see-through form in a knockout group holds two objects, one of them in clips deeper than a document
+/// can nest. That one counts as see-through, so the import says that the green below the form may show.
+#[test]
+fn pdf_clips_in_clips_of_a_see_through_form_in_a_knockout_group() {
+    on_a_small_stack(|| {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+        let forms = [
+            packed(
+                &format!("{form} /K true >> /Resources << /XObject << /X1 6 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>"),
+                "0 0.5 0 rg 0 0 100 100 re f /H gs /X1 Do",
+            ),
+            packed(&format!("{form} >>"), &format!("0 g 0 0 5 5 re f {clips} 40 40 5 5 re f")),
+        ];
+        let bytes = handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &forms);
+        let (_, warnings) = open_deep("form.pdf", &bytes).expect("opens");
+        assert!(warnings.iter().any(|w| w.contains("the art below the group, which it should hide")), "{warnings:?}");
+    });
+}
+
 #[test]
 fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
     on_a_small_stack(|| {

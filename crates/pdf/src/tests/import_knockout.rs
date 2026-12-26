@@ -22,20 +22,26 @@ const WHITE: [u8; 3] = [255; 3];
 /// left of x = 30, that of /B hides what is right of x = 60, and that of /G goes from 25% at x = 0 to 75%
 /// at x = 100. The pattern /L is a blue gradient along the same line.
 fn page(below: &str, knockout: bool, other: &str, ops: &str, inner: (&str, u32, &str)) -> ImportReport {
+    page_with(below, knockout, &format!("{other} {ops}"), &[inner])
+}
+
+/// [`page`] with several such groups: the group of the page draws `ops`, /X1 is the first of `forms`, /X2
+/// the second and so on.
+fn page_with(below: &str, knockout: bool, ops: &str, forms: &[(&str, u32, &str)]) -> ImportReport {
     let x = first_extra(1);
+    let named: String = (1..=forms.len()).map(|i| format!("/X{i} {} 0 R ", x + i)).collect();
     let gradient = |space: &str, c0: &str, c1: &str| {
         format!(
             "<< /ShadingType 2 /ColorSpace {space} /Coords [0 0 100 0] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [{c0}] /C1 [{c1}] /N 1 >> >>"
         )
     };
     let blue = gradient("/DeviceRGB", "0 0 1", "0 0 1");
-    let mask = |i: usize| format!("/SMask << /S /Luminosity /G {} 0 R >>", x + i);
+    let mask = |i: usize| format!("/SMask << /S /Luminosity /G {} 0 R >>", x + forms.len() + i);
     let resources = format!(
-        "/XObject << /X1 {} 0 R >> /Pattern << /L << /PatternType 2 /Shading {blue} >> >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
-        x + 1,
+        "/XObject << {named} >> /Pattern << /L << /PatternType 2 /Shading {blue} >> >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
+        mask(1),
         mask(2),
-        mask(3),
-        mask(4)
+        mask(3)
     );
     let group = |flags: &str, width: u32, ops: &str| {
         stream(
@@ -52,13 +58,9 @@ fn page(below: &str, knockout: bool, other: &str, ops: &str, inner: (&str, u32, 
             ops,
         )
     };
-    let extra = [
-        group(if knockout { "/K true" } else { "" }, 100, &format!("{other} {ops}")),
-        group(inner.0, inner.1, inner.2),
-        mask_art("0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f"),
-        mask_art("1 g 0 0 60 100 re f"),
-        mask_art("/F sh"),
-    ];
+    let mut extra = vec![group(if knockout { "/K true" } else { "" }, 100, ops)];
+    extra.extend(forms.iter().map(|(flags, width, ops)| group(flags, *width, ops)));
+    extra.extend(["0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f", "1 g 0 0 60 100 re f", "/F sh"].map(mask_art));
     let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
     let page = PdfPage { resources: format!("/XObject << /X0 {x} 0 R >>"), ..PdfPage::new(100.0, 100.0, &format!("{below} /X0 Do")) };
     import_with_report(&pdf_with(&[page], &extra, None), &ImportOptions::default()).unwrap()
@@ -238,6 +240,50 @@ fn the_objects_of_a_see_through_form_hide_the_art_of_a_knockout_group_below_them
     let r = page("", true, UNDER, "/H gs /X1 Do", ("", 55, past_the_box));
     assert!(!shows_below(&r), "{:?}", r.warnings);
     assert_colors(&r.document, &[(5, GREEN), (20, blue), (50, blue), (70, GREEN)]);
+}
+
+/// The objects of a see-through form drawn in another form hide the art of the knockout group below them
+/// too: alone in that form, beside another object of it, in one with no transparency of its own, and
+/// where the objects share a soft mask in place of the inner form. With no art below, the inner form
+/// stays one group.
+#[test]
+fn the_objects_of_a_see_through_form_in_another_form_hide_the_art_of_a_knockout_group_below_them() {
+    let apart = "/H gs 0 0 1 rg 10 40 20 20 re f /Q gs 1 0 0 rg 60 40 20 20 re f";
+    let masked = format!("/S gs {apart}");
+    let (faint_blue, faint_red) = ([223, 223, 255], [255, 239, 239]);
+    // The black square at x = 84 is at 50% in the form that has 50%.
+    let cases = [
+        ("alone", "/H gs /X1 Do", "/H gs /X2 Do", faint_blue, faint_red, None, 3),
+        ("beside another", "/H gs /X1 Do", "/H gs /X2 Do 0 g 84 40 8 20 re f", faint_blue, faint_red, Some([191; 3]), 4),
+        ("in a plain form", "/X1 Do", "/H gs /X2 Do", [191, 191, 255], [255, 223, 223], None, 3),
+        ("under one mask", "/H gs /X1 Do", masked.as_str(), faint_blue, [255, 223, 223], None, 3),
+    ];
+    for (case, ops, outer, blue, red, black, elements) in cases {
+        let r = page_with("", true, &format!("{UNDER} {ops}"), &[("", 100, outer), ("", 100, apart)]);
+        assert!(!shows_below(&r), "{case}: {:?}", r.warnings);
+        assert_eq!(groups(&r.document, Knockout::On), (vec![elements], 0), "{case}");
+        assert_colors(&r.document, &[(5, GREEN), (20, blue), (50, GREEN), (70, red), (88, black.unwrap_or(GREEN))]);
+        let r = page_with("", true, &format!("{BESIDE} {ops}"), &[("", 100, outer), ("", 100, apart)]);
+        assert!(!shows_below(&r), "{case}: {:?}", r.warnings);
+        assert_colors(&r.document, &[(5, WHITE), (20, blue), (50, WHITE), (70, red), (88, black.unwrap_or(WHITE))]);
+    }
+    // Where the objects of the inner form overlap, both forms are one group, and the green shows.
+    let overlapping = "/H gs 0 0 1 rg 10 40 40 20 re f 1 0 0 rg 30 40 40 20 re f";
+    for (other, noted) in [(UNDER, true), (BESIDE, false)] {
+        let r = page_with("", true, &format!("{other} /H gs /X1 Do"), &[("", 100, "/H gs /X2 Do"), ("", 100, overlapping)]);
+        assert_eq!(shows_below(&r), noted, "{other}: {:?}", r.warnings);
+        assert_eq!(groups(&r.document, Knockout::Off), (vec![2], 0), "{other}");
+    }
+}
+
+/// An object with a soft mask beside another one in a see-through form hides the art of the knockout group
+/// below it also where the mask hides the object.
+#[test]
+fn a_masked_object_beside_another_in_a_see_through_form_hides_the_art_of_a_knockout_group_below_it() {
+    let art = "q /B gs 0 0 1 rg 50 40 20 20 re f Q 1 0 0 rg 80 40 10 20 re f";
+    let d = drawn_after(UNDER, "/H gs /X1 Do", ("", 100, art));
+    assert_colors(&d, &[(30, GREEN), (55, [128, 128, 255]), (65, WHITE), (85, [255, 128, 128]), (95, GREEN)]);
+    assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 1));
 }
 
 /// A fill and a stroke drawn one after the other in a form show through each other when the form and the

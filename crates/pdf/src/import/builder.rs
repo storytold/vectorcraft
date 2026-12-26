@@ -786,40 +786,131 @@ impl<'p> Builder<'p> {
     }
 
     /// Is something of `n`, or of an object in it, less than opaque: an opacity, a gradient stop or a soft
-    /// mask? The masks of images count as opaque, as they can bound the shape (ISO 32000-1, 8.9.6).
-    fn is_see_through(&self, n: &Node) -> bool {
+    /// mask? The masks of images count as opaque, as they can bound the shape (ISO 32000-1, 8.9.6). Art
+    /// deeper than a document can nest counts as see-through. `depth`: the objects `n` is in.
+    fn is_see_through(&self, n: &Node, depth: usize) -> bool {
         let faint = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 0.999));
         n.opacity < 0.999
-            || n.extras().mask.as_ref().is_some_and(|m| !self.image_masks.contains(&m.art.id))
+            || self.has_soft_mask(n)
             || n.appearance.items.iter().any(|i| i.opacity() < 0.999 || faint(i.paint()))
-            || n.children().is_some_and(|c| c.iter().any(|c| self.is_see_through(c)))
+            || n.children().is_some_and(|c| depth >= vectorcraft_doc::MAX_DEPTH || c.iter().any(|c| self.is_see_through(c, depth + 1)))
+    }
+
+    /// Does `n` have an opacity mask other than the mask of an image?
+    fn has_soft_mask(&self, n: &Node) -> bool {
+        n.extras().mask.as_ref().is_some_and(|m| !self.image_masks.contains(&m.art.id))
+    }
+
+    /// The art below that may show through the see-through art `children` of a form that ends now straight
+    /// in a knockout group ([`Self::shows_below`]). `None`: none does.
+    fn shown_below(&mut self, children: &[Arc<Node>]) -> Option<Painted> {
+        let within = children.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b))?;
+        let below = self.art_below();
+        let mut corners_left = self.cover_corners_left;
+        let shows = self.shows_below(clip_chain(children).1, within, &below, &mut corners_left);
+        self.cover_corners_left = corners_left;
+        shows.then_some(below)
+    }
+
+    /// Does an object of `art`, painting within `within`, show an earlier one of it, or its own fill
+    /// through its stroke? The import says so ([`GROUP_SHOWS_BELOW`]): the document has no shape of a group
+    /// apart from its opacity, so the art below the group of `art` shows too.
+    fn overlaps_itself(&mut self, art: &[Arc<Node>], within: Option<Rect>) -> bool {
+        let (mut earlier, mut overlap) = (Painted::default(), false);
+        self.painted_objects(art, within, 0, &mut |n, r| {
+            overlap = overlap || paints_show_through(n) || (earlier.meets(r) && !hides_all_below(n));
+            earlier.add(r);
+        });
+        if overlap {
+            self.warn(GROUP_SHOWS_BELOW);
+        }
+        overlap
     }
 
     /// Does the form with the art `children`, which has a transparency of its own and does not knock out,
     /// draw the same as a knockout group? In a knockout group its objects can then replace the art below
     /// them one by one, where the form would let that art show through its see-through objects. It does
-    /// when none of its objects shows another one or its own fill through its stroke. The import says so
-    /// when one does ([`GROUP_SHOWS_BELOW`]): the document has no shape of a group apart from its opacity.
+    /// when its objects do not show through each other ([`Self::overlaps_itself`]).
     fn replaces_one_by_one(&mut self, children: &[Arc<Node>]) -> bool {
         let (_, art) = clip_chain(children);
-        if !self.open_groups.draws_elements() || !several(art, &self.stencil_masks) || !art.iter().any(|n| self.is_see_through(n)) {
+        self.open_groups.draws_elements()
+            && several(art, &self.stencil_masks)
+            && art.iter().any(|n| self.is_see_through(n, 0))
+            && self.shown_below(children).is_some()
+            // The clips round the art cut what its objects show of each other.
+            && !self.overlaps_itself(children, None)
+    }
+
+    /// Makes knockout groups of the groups in the form with the art `children` that hold see-through art
+    /// and do not knock out, where they draw the same as one ([`Self::knock_out_groups`]). The form ends
+    /// now, straight in a knockout group, and art below it in that group may show through it. Is there one?
+    fn knock_out_inner_groups(&mut self, children: &mut [Arc<Node>]) -> bool {
+        if !self.open_groups.draws_elements() || !self.holds_see_through_group(children, 0) {
             return false;
         }
-        let Some(within) = children.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b)) else { return false };
-        let below = self.art_below();
+        self.shown_below(children).is_some_and(|below| self.knock_out_groups(children, &below, None, 0))
+    }
+
+    /// Is there a group among `art`, or in the clip groups and plain neutral groups of it, that does not
+    /// knock out and holds see-through art? `depth`: the groups `art` is in.
+    fn holds_see_through_group(&self, art: &[Arc<Node>], depth: usize) -> bool {
+        depth < vectorcraft_doc::MAX_DEPTH
+            && art.iter().any(|n| {
+                let Some(inner) = n.children() else { return false };
+                if composites_art(n) {
+                    inner.iter().any(|c| self.is_see_through(c, 0))
+                } else {
+                    leaves_art_apart(n) && self.holds_see_through_group(inner, depth + 1)
+                }
+            })
+    }
+
+    /// [`Self::knock_out_inner_groups`] for the groups among `art`, and those in them, innermost first:
+    /// the objects of each are elements of it. One stays as it is where no art of `below` shows through
+    /// it, and where its objects show through each other ([`Self::overlaps_itself`]). `within`: the clips
+    /// round `art`. `depth`: the groups it is in.
+    fn knock_out_groups(&mut self, art: &mut [Arc<Node>], below: &Painted, within: Option<Rect>, depth: usize) -> bool {
+        if depth >= vectorcraft_doc::MAX_DEPTH {
+            return false;
+        }
+        let mut any = false;
+        for n in art {
+            let shows = composites_art(n) && self.group_shows_below(n, below, within);
+            if !shows && !leaves_art_apart(n) {
+                continue;
+            }
+            // The first child of a clip group is its clip.
+            let clip = n.children().and_then(|c| c.first()).filter(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. }));
+            let clip = clip.and_then(|c| c.geometric_bounds());
+            let inside = clip.map(|r| within.map_or(r, |w| w.intersect(r))).or(within);
+            let Some(mut inner) = Arc::make_mut(n).children_mut().map(std::mem::take) else { continue };
+            any |= self.knock_out_groups(&mut inner, below, inside, depth + 1);
+            let knocks_out = shows && !self.overlaps_itself(&inner, inside);
+            if knocks_out {
+                inner = self.knockout_elements(inner, 0);
+                any = true;
+            }
+            let group = Arc::make_mut(n);
+            if let Some(children) = group.children_mut() {
+                *children = inner;
+            }
+            if knocks_out {
+                group.knockout = Knockout::On;
+            }
+        }
+        any
+    }
+
+    /// Does the group `n`, within the clips `within`, hold see-through art through which art of `below`
+    /// may show ([`Self::shows_below`])?
+    fn group_shows_below(&mut self, n: &Node, below: &Painted, within: Option<Rect>) -> bool {
+        let art = n.children().map_or(&[][..], Vec::as_slice);
+        let Some(r) = self.reach(n).filter(|_| art.iter().any(|c| self.is_see_through(c, 0))) else { return false };
+        let r = within.map_or(r, |w| w.intersect(r));
         let mut corners_left = self.cover_corners_left;
-        let shows = self.shows_below(art, within, &below, &mut corners_left);
+        let shows = below.meets(r) && self.shows_below(art, r, below, &mut corners_left);
         self.cover_corners_left = corners_left;
-        if !shows {
-            return false;
-        }
-        // The clips round the art cut what its objects show of each other.
-        let mut overlap = self.shows_through_itself(children);
-        self.painted_objects(children, None, 0, &mut |n, _| overlap = overlap || paints_show_through(n));
-        if overlap {
-            self.warn(GROUP_SHOWS_BELOW);
-        }
-        !overlap
+        shows
     }
 
     pub(super) fn pop_frame(&mut self) {
@@ -891,6 +982,7 @@ impl<'p> Builder<'p> {
                 // group is that group with both: an opacity or a mask left on the group in it would lessen
                 // what the element knocks out.
                 let composited = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                let inner = !knockout && self.knock_out_inner_groups(&mut children);
                 let (depth, art) = clip_chain(&children);
                 let merges = composited
                     && self.open_groups.draws_elements()
@@ -904,7 +996,10 @@ impl<'p> Builder<'p> {
                     && self.open_groups.draws_elements()
                     && matches!(art, [only] if only.blend != BlendMode::Normal && (!only.is_container() || blended_shading(only)));
                 let folds = composited && self.folds_in_clips(&children, art, blend, isolate, mask.is_some());
-                let knockout = knockout || (composited && self.replaces_one_by_one(&children));
+                // Round nothing but a group that knocks out now, the form knocks out too when it can't be
+                // that group: the elements of the group are its own.
+                let lone = inner && composited && !merges && art.len() == 1;
+                let knockout = knockout || lone || (composited && self.replaces_one_by_one(&children));
                 // A clip round all of a knockout group's art (its form's box) goes round the group: the
                 // art in the clip is the group's elements.
                 let clips = if merges || reaches_in || folds {
@@ -914,7 +1009,7 @@ impl<'p> Builder<'p> {
                 } else {
                     vec![]
                 };
-                let knockout = knockout && several(&children, &self.stencil_masks);
+                let knockout = knockout && (lone || several(&children, &self.stencil_masks));
                 if knockout {
                     self.keep_groups(&children);
                     children = self.knockout_elements(children, 0);
@@ -1195,12 +1290,12 @@ impl<'p> Builder<'p> {
     }
 
     /// The elements that the contents of `n`, a knockout group in another one, make of the outer one when
-    /// their opacities differ or one of them has a blend mode. Each takes the opacity, the blend mode and a
-    /// copy of the soft mask of `n`. An object has one blend mode and one mask, so one of its own that `n`
-    /// has too stays on it, in a group that has those of `n`. Nothing below an isolated group reaches its
-    /// contents, which isolate instead. `None`: `n` stays one element if there is no room for the copies
-    /// and those groups, or if one with a mask would be in such a group and one may show an earlier one:
-    /// in the group its mask would show what it knocks out.
+    /// their opacities differ, one of them has a blend mode, or one has a soft mask and `n` has none. Each
+    /// takes the opacity, the blend mode and a copy of the soft mask of `n`. An object has one blend mode
+    /// and one mask, so one of its own that `n` has too stays on it, in a group that has those of `n`.
+    /// Nothing below an isolated group reaches its contents, which isolate instead. `None`: `n` stays one
+    /// element if there is no room for the copies and those groups, or if one with a mask would be in such
+    /// a group and one may show an earlier one: in the group its mask would show what it knocks out.
     fn elements_of(&mut self, n: &Node) -> Option<Vec<Arc<Node>>> {
         let art = n.children().map_or(&[][..], Vec::as_slice);
         let mask = n.extras().mask.as_deref();
@@ -1210,7 +1305,9 @@ impl<'p> Builder<'p> {
         let groups = art.iter().filter(|c| keeps_own(c)).count();
         let differ = art.first().is_some_and(|a| art.iter().any(|c| c.opacity != a.opacity));
         let blends = !n.isolate && mask.is_none() && art.iter().any(|c| c.blend != BlendMode::Normal);
-        if !differ && (!blends || groups > 0) {
+        // In the group, a mask of an object lessens what the group knocks out.
+        let masked = n.knockout == Knockout::On && mask.is_none() && art.iter().any(|c| self.has_soft_mask(c));
+        if !differ && !masked && (!blends || groups > 0) {
             return None;
         }
         if art.iter().any(|c| keeps_own(c) && c.extras().mask.is_some()) && self.shows_through_itself(art) {
@@ -3564,6 +3661,20 @@ fn unblend_cell(art: &mut [Arc<Node>]) {
 /// knockout flag of their own.
 fn blended_shading(n: &Node) -> bool {
     n.blend != BlendMode::Normal && n.knockout == Knockout::Neutral && matches!(n.kind, NodeKind::Group { .. })
+}
+
+/// Is `n` a group that does not knock out and draws its art as one object, with a knockout flag or a
+/// transparency of its own? Not the group of a shading.
+fn composites_art(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.iter().any(|c| matches!(c.kind, NodeKind::Mesh(_))))
+        && n.knockout != Knockout::On
+        && !n.passes_knockout_through()
+        && !blended_shading(n)
+}
+
+/// Is `n` a clip group or a plain neutral group, whose objects are drawn as those of the group round it?
+fn leaves_art_apart(n: &Node) -> bool {
+    n.passes_knockout_through() || (matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.has_default_transparency())
 }
 
 /// Can `n`, all the art of a form in a knockout group, take the transparency of the form: its opacity,
