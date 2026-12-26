@@ -40,17 +40,19 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
 /// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
-/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
-/// draws only blank type.
+/// the layout box of type with room for the longest miters its strokes can have. The brush art of the
+/// objects in a blend, envelope or repeat is measured by what it paints, where [`effect_bounds`] leaves
+/// room for the farthest it could reach. `None` when `n` draws only blank type.
 pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    if !fx::export_measures_letters(symbols, n) {
+    let _brushes = BrushOwners::name();
+    if !fx::export_measures_paint(symbols, n) {
         return effect_bounds(symbols, n);
     }
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
             if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
         {
-            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+            fx::sharing_live_brushes(|| children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c))))
         }
         _ => fx::export_cull_bounds(symbols, n),
     }

@@ -1374,6 +1374,7 @@ fn outline_profile_art(
                 visible: st.visible,
                 effects: vec![],
                 overprint: st.overprint,
+                darkened: st.darkened,
                 open: Default::default(),
             };
             Node::path(NodeId(0), Arc::unwrap_or_clone(region), Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })

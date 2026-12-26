@@ -1151,9 +1151,9 @@ fn keeps_hidden_row(item: &AppearanceItem) -> bool {
 }
 
 /// `evaluated`, the evaluated art of the compound shape `n` whose copies carry its raster effects,
-/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). An error
-/// when the paths of the hidden rows keep effects from being applied in full that are without them,
-/// or leave room for fewer copies.
+/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). Its effects
+/// were applied in full in `evaluated`. An error when the paths of the hidden rows keep them from
+/// being applied in full, or leave room for fewer copies.
 fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     use vectorcraft_render::effects;
 
@@ -1161,12 +1161,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
         return Ok(evaluated.clone());
     }
     let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
-    let all = match effects::try_whole_effects(evaluate) {
-        Ok(all) => all,
-        Err(_) if effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).is_ok() => None,
-        // An effect of the shape is left incomplete on the canvas too, such as a missing plug-in's.
-        Err(_) => evaluate(),
-    };
+    let all = effects::try_whole_effects(evaluate).ok().flatten();
     all.and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
@@ -1209,19 +1204,41 @@ fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
 /// places no art along the path, or only art that paints nothing, does not, and neither does one at an
 /// opacity of 0, which the group of its paths has when the stroke paints several.
 fn brush_draws(d: &Document, n: &Node) -> bool {
-    n.opacity > 0.0
-        && ((brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces)))
-            || n.children().into_iter().flatten().any(|c| brush_draws(d, c)))
+    n.opacity > 0.0 && (own_brush_draws(d, n) || n.children().into_iter().flatten().any(|c| brush_draws(d, c)))
 }
 
+/// [`brush_draws`] for the brushed strokes of `n` itself, whatever the opacity of `n`.
+fn own_brush_draws(d: &Document, n: &Node) -> bool {
+    brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
+}
+
+/// The art `evaluate` makes as the canvas draws it, and whether every geometry effect in it was
+/// applied in full ([`vectorcraft_render::effects::try_whole_effects`]). An attempt that was not takes
+/// nothing from the budgets of the art made after it.
+fn drawn_and_whole<T>(evaluate: impl Fn() -> T) -> (T, bool) {
+    match vectorcraft_doc::live::undoing_failed_work(|| vectorcraft_render::effects::try_whole_effects(&evaluate)) {
+        Ok(art) => (art, true),
+        Err(_) => (evaluate(), false),
+    }
+}
+
+/// Compound shape `n` as a group that holds its brush art, `None` when it has no brushed stroke. An
+/// error when the brush art would be made without a geometry effect that could not be applied in
+/// full, such as one whose live-effect plug-in is missing. A brush that draws nothing makes no such
+/// art.
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
+    let incomplete = || {
+        EngineError::Other(
+            "a geometry effect on the compound shape or its members could not be applied in full; turn it off before expanding the brush art".into(),
+        )
+    };
     let brush_below = compound_brush_below_paint(n)?;
     // Check the area budget before asking the renderer to evaluate the shape.
     let hook = |c: &Node| effects::outline_object(Some(d), c);
-    let mut area = effects::compound_shape_art(Some(d), n, Some(&hook))
-        .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    let (area, area_whole) = drawn_and_whole(|| effects::compound_shape_art(Some(d), n, Some(&hook)));
+    let mut area = area.ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
     let has_effects = !n.appearance.effects.is_empty();
     // With effects, the evaluated paths supply the artwork and this area supplies only the
     // brush names. Without effects, skip zero-width strokes as the compound renderer does.
@@ -1250,12 +1267,17 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         group
     };
     if !has_effects {
+        // The replacement takes the shape's opacity, so the art of a shape at 0% opacity counts too.
+        if !area_whole && own_brush_draws(d, &area) {
+            return Err(incomplete());
+        }
         return Ok(brush::expand_along(d, n, [&area]).map(composite));
     }
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
-    let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let (evaluated, whole) = drawn_and_whole(|| effects::evaluate_container(Some(d), n));
+    let evaluated = evaluated.ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
     let paths = evaluated.children().into_iter().flatten();
     // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
     // those of the shape's own fills and strokes?
@@ -1265,6 +1287,9 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         paths.clone().filter(|path| path.opacity > 0.0).flat_map(|path| path.children().into_iter().flatten()).any(|c| brush_draws(d, c));
     if nested_brush && !carried {
         return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
+    }
+    if !whole && (nested_brush || paths.clone().any(|path| brush_draws(d, path))) {
+        return Err(incomplete());
     }
     // Such copies cannot share one editable base: each stays a group with its effects, holding its
     // paths, the hidden ones included, and their brush art.
