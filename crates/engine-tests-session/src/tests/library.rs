@@ -2275,6 +2275,78 @@ fn a_graphic_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() 
     }
 }
 
+/// A wrap object that reaches a frame of threaded type of its own layer keeps its text wrap options
+/// where the graphic is placed, also when it lies over a part of the frame without lines. A thread
+/// whose frames it does not reach is no reason to keep them.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_reaches_threaded_type_of_its_own_layer() {
+    for (x, reached) in [(0.0, true), (1000.0, false)] {
+        let mut s = session();
+        let below = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &below);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let own = square_of_type(&mut s, x, 1);
+        let next = run(&mut s, "shape.rectangle", json!({"x": x + 300.0, "y": 0, "width": 200, "height": 200}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [own, next]}));
+        run(&mut s, "text.thread.create", json!({}));
+        let alone = line_ends(&s, &own);
+        let art = wrap_square(&mut s);
+        assert_eq!(line_ends(&s, &own), alone, "setup: the art is below the only line of type at {x}");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, own, next, art]}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(s.doc().unwrap().doc.text_threads.len(), 1, "the placed type is threaded");
+        assert_eq!(line_ends(&s, &r["ids"][0]) == plain, !reached, "type at {x}");
+        assert_eq!(has_wrap(&s, &r["ids"][3]), reached, "type at {x}");
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
+    }
+}
+
+/// A wrap object that holds area type keeps its text wrap options where the graphic is placed, and the
+/// reply tells that type of the other layer can flow around it.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_holds_area_type() {
+    let mut s = session();
+    let below = square_of_type(&mut s, 0.0, 100);
+    let plain = line_ends(&s, &below);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    let label = run(&mut s, "text.create", json!({"x": 55, "y": 65, "text": "Label", "size": 12, "area": {"width": 50, "height": 50}}))["id"].clone();
+    let group = run(&mut s, "object.group", json!({"ids": [square, label]}))["id"].clone();
+    run(&mut s, "object.textWrap.make", json!({"ids": [group]}));
+    assert_eq!(line_ends(&s, &below), plain, "setup: the type does not flow around art of another layer");
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, group]}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert!(has_wrap(&s, &r["ids"][1]));
+    assert_ne!(line_ends(&s, &r["ids"][0]), plain);
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), "{r}");
+}
+
+/// Of two wrap objects over the frame of another layer's type, only the one that changes its lines
+/// loses its text wrap options. The other one is below the last line.
+#[test]
+fn a_placed_graphic_releases_only_the_wrap_object_that_changes_the_lines() {
+    let mut s = session();
+    let text = square_of_type(&mut s, 0.0, 10);
+    let plain = line_ends(&s, &text);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    let [over_lines, under_lines] = [10, 170].map(|y| {
+        let art = run(&mut s, "shape.rectangle", json!({"x": 50, "y": y, "width": 60, "height": 20}))["id"].clone();
+        run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+        art
+    });
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [text, over_lines, under_lines]}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert_eq!(line_ends(&s, &r["ids"][0]), plain);
+    assert_eq!([has_wrap(&s, &r["ids"][1]), has_wrap(&s, &r["ids"][2])], [false, true]);
+    assert!(r["warning"].is_null(), "{r}");
+}
+
 /// A save that would leave the graphic without art, and one after the graphic or its library is
 /// gone, change no graphic of a library.
 #[test]
