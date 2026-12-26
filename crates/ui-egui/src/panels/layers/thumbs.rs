@@ -350,7 +350,7 @@ fn weigh(n: &Node, nodes: usize, anchors: usize, masks: bool, doc: Option<&Docum
             NodeKind::Mesh(m) => left.take(m.points.len().saturating_mul(MESH_POINT_ANCHORS)),
             NodeKind::Image(im) => left.take((im.width as usize).saturating_mul(im.height as usize) / IMAGE_PIXELS_PER_ANCHOR),
             NodeKind::PlacedDocument(p) => {
-                left.look_up(&p.key) && vectorcraft_doc::placed_document::read_cached(p).is_some_and(|e| inside(&e.art, &e.doc, left, depth))
+                left.look_up(&p.key) && vectorcraft_doc::placed_document::check_kept(p, |art, doc| inside(art, doc, left, depth))
             }
             _ => true,
         }

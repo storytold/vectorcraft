@@ -188,6 +188,7 @@ impl PlacedDocument {
     /// this placement ([`crate::StrokeLayer::brush_placement`]): in a document prepared with
     /// [`Document::scope_placed_brushes`], and while [`BrushOwners`] is alive on this thread.
     /// Use the document's own blob if present when only a cached preview or another caller's read is kept.
+    /// A watch on this thread ([`watch_inks`]) is told of its inks.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
         let (read, scoped_brushes) = match doc.and_then(|d| d.placed_reads.get(&self.key)) {
             Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
@@ -199,6 +200,9 @@ impl PlacedDocument {
                 (read, false)
             }
         };
+        if let Some(read) = &read {
+            read.inks.note();
+        }
         (read, scoped_brushes || names_brush_owners())
     }
 
@@ -1310,7 +1314,7 @@ type StandIn = (String, Option<Arc<dyn ReadScope>>);
 /// The most [`StandIn`] records kept.
 const MAX_STAND_INS: usize = 4096;
 
-/// Reads by key and preview status.None of the lists is empty. A preview list holds reads of
+/// Reads by key and preview status. None of the lists is empty. A preview list holds reads of
 /// distinct byte buffers. A full read list can hold reads whose inks became RGB in different colors
 /// ([`ReadInks`]) or reads for callers that may read different files ([`Entry::scope`]).
 #[derive(Default)]
@@ -1671,6 +1675,13 @@ impl Drop for BrushOwners {
 /// use this caller's last read ([`read_in_active_colors`]).
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
     read_for_caller(kept_read(&p.key)?, None, Some(p))
+}
+
+/// Whether `check` holds for the art that [`read_cached`] gives for `p` without reading a file: never
+/// when only reads for callers that may read other files are kept. For estimates such as how long the
+/// art takes to draw.
+pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bool) -> bool {
+    kept_read(&p.key).is_some_and(|kept| kept.read_for.is_none() && check(&kept.read.art, &kept.read.doc))
 }
 
 /// [`read_cached`] when only the placement key is known, using the kept read's placement.
@@ -3459,6 +3470,10 @@ mod tests {
         assert!(Arc::ptr_eq(&other, by_settings[4].as_ref().unwrap()), "the read used last");
         assert!(!Arc::ptr_eq(&other, by_settings[1].as_ref().unwrap()), "each settings has its own");
 
+        // Live art made from a kept read tells the watch around it of the inks.
+        let ((), told) = cms::with_active(all[4].clone(), || watch_inks(|| drop(p.art_read(None))));
+        assert!(told.is_some_and(|inks| inks.changed(&all[0])));
+
         // An image the file links to can't be read any more: its read shows the preview of the image.
         let without_image = || {
             let mut blob = ImageBlob::new("image/png", vec![1]);
@@ -3578,7 +3593,9 @@ mod tests {
         let bytes = &files[0].1;
 
         CALLER.set(2);
+        assert!(!check_kept(&outer, |_, _| true), "the reads of the other callers");
         let third = read_cached(&outer).unwrap();
+        assert!(check_kept(&outer, |_, _| true), "its own read");
         assert!(!Arc::ptr_eq(&third, &first[0]));
         assert!(!Arc::ptr_eq(&third, &second));
         assert!(Arc::ptr_eq(&third, &read_cached_file(&outer, bytes).unwrap()));
