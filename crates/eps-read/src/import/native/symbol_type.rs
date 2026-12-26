@@ -373,6 +373,9 @@ impl SymbolUsers {
 /// What the unread kind of a symbol's instance is called, as the reader names it.
 const SYMBOLS: &str = "symbols";
 
+/// The layers without the instances of the symbols left out, and what those instances were.
+type LayersLeft = (Vec<Arc<Node>>, LeftOut);
+
 /// The instances on the layers whose symbols are left out.
 #[derive(Default)]
 pub(super) struct LeftOut {
@@ -545,7 +548,7 @@ impl SymbolText {
     /// `doc`'s layers without the instances of the symbols left out, and what those instances were.
     /// `None` when no symbol is left out. An error when the layers use one of the symbols where only
     /// the whole page can stand in for it ([`Leaving::node`]).
-    fn leave_out(&self, doc: &Document) -> Result<Option<(Vec<Arc<Node>>, LeftOut)>, &'static str> {
+    fn leave_out(&self, doc: &Document) -> Result<Option<LayersLeft>, &'static str> {
         if self.omitted.is_empty() {
             return Ok(None);
         }
