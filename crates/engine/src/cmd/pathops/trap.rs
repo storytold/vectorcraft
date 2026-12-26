@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, top_fill, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -67,15 +67,11 @@ fn stay_outside(n: &Node) -> bool {
         || n.appearance.effects.iter().any(reshapes)
 }
 
-/// The fill of shape `n` as Trap takes it: its top one that paints, in document space (type keeps the
+/// The fill of shape `n` as Trap takes it: its [`top_fill`], in document space (type keeps the
 /// place of its gradients and patterns in its own). A gradient is fixed to its place on the whole
 /// shape, whose outline is `path`, so it stays there where a clipping path cuts the shape.
 fn trap_fill(n: &Node, path: &PathData) -> Paint {
-    let painting = |i: &AppearanceItem| match i {
-        AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => Some(f.paint.clone()),
-        _ => None,
-    };
-    let mut paint = style_of(n).appearance.items.iter().rev().find_map(painting).unwrap_or(Paint::None);
+    let mut paint = top_fill(&style_of(n).appearance);
     match (&n.kind, &mut paint) {
         (NodeKind::Text(t), Paint::Gradient(g)) => {
             g.pin(t.local_bounds());

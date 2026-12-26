@@ -53,7 +53,7 @@ use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg
 use craft_geom::{FillRule, PathData, Point, Rect};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::color::gradient::MAX_REPEATS;
+use vectorcraft_doc::color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_doc::color::swatch::REGISTRATION;
 use vectorcraft_doc::color::{Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId};
@@ -164,6 +164,12 @@ pub struct TrapPiece {
     pub into: usize,
 }
 
+/// The fill that an object with appearance `a` traps with: its top one that draws. A hidden fill, one
+/// of no paint and one at 0% opacity don't.
+pub fn top_fill(a: &Appearance) -> Paint {
+    a.items.iter().rev().find(|i| i.is_fill() && i.opacity() > 0.0 && crate::paints(i)).map_or(Paint::None, |i| i.paint().clone())
+}
+
 /// Can an object filled with `p` trap? Not one without a fill, with Registration (as a gradient
 /// stop too), with a gradient that draws nothing, or with a freeform or contour gradient, whose
 /// colors depend on the size or the outline of what it paints, so a trap could not go on with them.
@@ -246,7 +252,7 @@ fn around(band: &PathData) -> Vec<Point> {
     let mut next = step / 2.0;
     for (s, len) in segments {
         while next < len && points.len() < EDGE_SAMPLES {
-            points.push(s.eval(next / len));
+            points.push(s.eval(s.inv_arclen(next, 1e-3)));
             next += step;
         }
         next -= len;
@@ -257,46 +263,86 @@ fn around(band: &PathData) -> Vec<Point> {
 /// How near the end of a run, in fractions of one, an edge of a repeating gradient still lies on it.
 const SEAM_SLACK: f64 = 0.01;
 
-/// `fill`, on `path`, with a gradient that repeats cut down to the runs its edge along `points`
-/// shows, so that where a run ends at the edge it goes on with its last color past it instead of
-/// starting over.
-fn held(fill: &Paint, path: &PathData, points: &[Point]) -> Paint {
-    held_runs(fill, path, points).unwrap_or_else(|| fill.clone())
+/// The last ring of a repeating gradient that a trap can go on with: the offsets of stops farther out
+/// run together.
+const MAX_HELD_RING: f64 = 10_000.0;
+
+/// How far from an edge, in points, at most [`ends_at_seam`] looks for the object.
+const SEAM_STEP: f64 = 4.0 * po::DEFAULT_PRECISION;
+
+/// Where one run of a gradient ends and the next starts along `points`, does the area `visible` that
+/// it paints lie on the side of the run that ends? Looked for next to the points, since other parts
+/// of the object can lie anywhere.
+fn ends_at_seam(geom: &GradientGeom, kind: GradientKind, visible: &PathData, points: &[Point]) -> bool {
+    let outline = visible.to_bezpath();
+    let middle = geom.focal.filter(|_| kind == GradientKind::Radial).unwrap_or(geom.start);
+    let inside = |by: f64| {
+        let moved = |p: &Point| {
+            let along = if kind == GradientKind::Linear { geom.end - geom.start } else { *p - middle };
+            *p + along * (by / along.hypot())
+        };
+        let holds = |p: &Point| p.x.is_finite() && p.y.is_finite() && craft_geom::hit::fill_contains(&outline, FillRule::NonZero, *p);
+        points.iter().map(moved).filter(holds).count()
+    };
+    // The nearest side counts: a longer step can cross a thin object or reach another part.
+    let mut sides = [0.01, 0.1, 1.0].into_iter().map(|part| (inside(-SEAM_STEP * part), inside(SEAM_STEP * part)));
+    sides.find(|(before, past)| before != past).is_none_or(|(before, past)| before > past)
 }
 
-fn held_runs(fill: &Paint, path: &PathData, points: &[Point]) -> Option<Paint> {
-    let Paint::Gradient(g) = fill else { return None };
+/// `fill`, on the area `visible`, with a gradient that repeats cut down to the runs its edge along
+/// `points` shows, so that where a run ends at the edge it goes on with its last color past it
+/// instead of starting over. One that would need more than [`MAX_SPREAD_STOPS`] stops for that is a
+/// [`TrapFailure`].
+fn held(fill: &Paint, visible: &PathData, points: &[Point]) -> Result<Paint, TrapFailure> {
+    let Paint::Gradient(g) = fill else { return Ok(fill.clone()) };
     let (kind, runs) = (g.gradient.kind, f64::from(g.gradient.repeat_count()));
+    let (Some(geom), Some(start), Some(end)) = (g.geom, g.gradient.stops.first(), g.gradient.stops.last()) else { return Ok(fill.clone()) };
     if g.gradient.spread != GradientSpread::Repeat || kind == GradientKind::Conic {
-        return None;
+        return Ok(fill.clone());
     }
-    let geom = g.geom?;
     let run_at = |p: Point| geom.param_at(kind, p) * runs;
     let (low, high) = points.iter().map(|p| run_at(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), r| (l.min(r), h.max(r)));
-    let (mut first, mut last) = ((low + SEAM_SLACK).floor(), (high - SEAM_SLACK).ceil());
-    if first >= last {
+    // Rounding can put the end of a run a hair past it.
+    let (mut first, mut last) = ((low + 1e-6).floor(), (high - 1e-6).ceil());
+    let seam = low.round();
+    if low >= seam - SEAM_SLACK && high <= seam + SEAM_SLACK {
         // The whole edge lies where one run ends and the next starts: the object shows one of them.
-        let seam = low.round();
-        (first, last) = if run_at(path.bounds()?.center()) < seam { (seam - 1.0, seam) } else { (seam, seam + 1.0) };
+        (first, last) = if ends_at_seam(&geom, kind, visible, points) { (seam - 1.0, seam) } else { (seam, seam + 1.0) };
     }
     if kind != GradientKind::Linear {
-        first = 0.0; // The rings start at the middle.
+        (first, last) = (first.max(0.0), last.max(1.0)); // Nothing lies inside the middle of the rings.
     }
     let count = last - first;
-    let whole = first == 0.0 && last == runs;
-    if !(1.0..=f64::from(MAX_REPEATS)).contains(&count) || (geom.focal.is_some() && !whole) {
-        return None;
+    if !(count.is_finite() && count >= 1.0) {
+        return Ok(fill.clone());
     }
+    let count = count as u32; // Clamped where it is far past the limit below.
+    let at = |offset: f64, s: &GradientStop| GradientStop { offset: offset as f32, ..s.clone() };
+    // Each run has a stop at both of its ends.
+    let (before, after) = ((start.offset > 0.0).then(|| at(0.0, start)), (end.offset < 1.0).then(|| at(1.0, end)));
+    let run: Vec<GradientStop> = before.into_iter().chain(g.gradient.stops.iter().cloned()).chain(after).collect();
+    let far = kind != GradientKind::Linear && last > MAX_HELD_RING;
+    if far || (count as usize).saturating_mul(run.len()) > MAX_SPREAD_STOPS {
+        return Err(TrapFailure::TooManyStops);
+    }
+    // The rings start at the middle, so the runs the edge shows are the outer ones of the rings up to
+    // the last. Inside them the first color goes on.
+    let (skipped, whole, placed) = if kind == GradientKind::Linear {
+        let vector = geom.end - geom.start;
+        let (start, end) = (geom.start + vector * (first / runs), geom.start + vector * (last / runs));
+        (0.0, f64::from(count), GradientGeom { start, end, ..geom })
+    } else {
+        (first, last, geom.levels_scaled(kind, last / runs))
+    };
+    let stops = (0..count)
+        .flat_map(|k| run.iter().map(move |s| (f64::from(k), s)))
+        .map(|(k, s)| at((skipped + k + f64::from(s.offset)) / whole, s))
+        .collect();
     let mut g = g.clone();
-    let vector = geom.end - geom.start;
-    g.geom = Some(GradientGeom { start: geom.start + vector * (first / runs), end: geom.start + vector * (last / runs), ..geom });
-    let (Some(start), Some(end)) = (g.gradient.stops.first(), g.gradient.stops.last()) else { return None };
-    let at = |offset: f32, s: &GradientStop| GradientStop { offset, ..s.clone() };
-    let run: Vec<GradientStop> = [at(0.0, start)].into_iter().chain(g.gradient.stops.iter().cloned()).chain([at(1.0, end)]).collect();
-    let count = count as u32;
-    g.gradient.stops = (0..count).flat_map(|k| run.iter().map(move |s| (k, s))).map(|(k, s)| at((k as f32 + s.offset) / count as f32, s)).collect();
+    g.geom = Some(placed);
+    g.gradient.stops = stops;
     (g.gradient.spread, g.gradient.repeats, g.swatch) = (GradientSpread::Pad, 1, None);
-    Some(Paint::Gradient(g))
+    Ok(Paint::Gradient(g))
 }
 
 /// The colors and opacities `fill` has at `points`: a solid color's one, and a placed gradient's one
@@ -519,6 +565,9 @@ pub enum TrapFailure {
     TooManyPairs,
     /// The visible areas of the shapes can't be found, as when the shapes are too complex.
     NoAreas,
+    /// A gradient that repeats needs more than [`MAX_SPREAD_STOPS`] stops to go on past its edge, or
+    /// more than 10,000 rings.
+    TooManyStops,
 }
 
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
@@ -558,8 +607,11 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
         if reads_edge && pi.is_empty() {
             continue;
         }
-        let (fi, fj) = (held(fi, &sources[i].path, &pi), held(fj, &sources[j].path, &pj));
-        let (ci, cj) = (colors_at(&fi, &pi), colors_at(&fj, &pj));
+        let (held_i, held_j) = (held(fi, &vis[i], &pi), held(fj, &vis[j], &pj));
+        // One too long to go on with can still take a trap. Its edge shows more than one run, so its
+        // own colors tell the two fills apart.
+        let (fi, fj) = (held_i.as_ref().unwrap_or(fi), held_j.as_ref().unwrap_or(fj));
+        let (ci, cj) = (colors_at(fi, &pi), colors_at(fj, &pj));
         // A gradient that has faded out at the edge has no color there to spread or to trap.
         let shows = |opacity: f32| opacity >= 1.0 / 255.0;
         let clear = |c: &Option<Vec<(Color, f32)>>| c.as_ref().is_some_and(|c| !c.iter().any(|(_, opacity)| shows(*opacity)));
@@ -567,7 +619,7 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
             continue;
         }
         let back_spreads = match (&ci, &cj) {
-            (Some(_), Some(_)) if same_color((&fi, &pi), (&fj, &pj)) => continue,
+            (Some(_), Some(_)) if same_color((fi, &pi), (fj, &pj)) => continue,
             (Some(ci), Some(cj)) => lighter(ci, cj),
             // A pattern spreads, the front one of two.
             (None, Some(_)) => true,
@@ -584,7 +636,8 @@ pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl F
         if band.is_empty() || po::area(&band, FillRule::NonZero) <= 1e-9 {
             continue;
         }
-        let (paint, opacity) = trap_paint(if from == i { &fi } else { &fj }, o);
+        let spreads = if from == i { &held_i } else { &held_j };
+        let (paint, opacity) = trap_paint(spreads.as_ref().map_err(|failure| *failure)?, o);
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
     Ok(out)
@@ -915,7 +968,7 @@ mod tests {
         let g = gradient_mut(&mut s[0].fill);
         (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 50);
         g.geom = Some(GradientGeom { start: Point::new(-50.5, 20.0), end: Point::new(49.0, 20.0), aspect: 1.0, focal: None });
-        let held = held(&s[0].fill, &s[0].path, &[Point::new(50.0, 20.0)]);
+        let held = held(&s[0].fill, &s[0].path, &[Point::new(50.0, 20.0)]).unwrap();
         let shown = colors_at(&held, &[Point::new(50.0, 20.0)]).unwrap()[0].0.to_cmyk();
         assert!((shown[2] - 0.5).abs() < 0.01, "{shown:?}");
     }
@@ -933,6 +986,141 @@ mod tests {
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(1, 0)], "the yellow rim spreads");
         let past = gradient(&t[0].paint).colors_at(LEFT, &[Point::new(70.5, 50.0)]).unwrap();
         assert_eq!(past[0].0, yellow(), "and does not start over at the blue");
+    }
+
+    #[test]
+    fn an_off_center_radial_gradient_goes_on_past_the_edge_of_its_first_ring() {
+        // Off center toward the right, the first of two rings runs from (35, 30) to (75, 70).
+        let ring = Rect::new(35.0, 30.0, 75.0, 70.0);
+        let mut disc = ramp_of(GradientKind::Radial, ring, blue(), yellow());
+        disc.path = craft_geom::shapes::ellipse(ring);
+        let g = gradient_mut(&mut disc.fill);
+        (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 2);
+        let geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 1.0, focal: Some(Point::new(60.0, 50.0)) };
+        g.geom = Some(geom);
+        let s = [src(Rect::new(0.0, 0.0, 100.0, 100.0), cyan()), disc];
+        let t = traps(&s, &TrapOptions { thickness: 1.0, tint: 1.0, ..Default::default() });
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(1, 0)], "the yellow rim spreads");
+        let made = gradient(&t[0].paint);
+        assert_eq!(made.colors_at(LEFT, &[Point::new(75.5, 50.0)]).unwrap()[0].0, yellow(), "past the rim");
+        let inner = [Point::new(70.0, 50.0), Point::new(55.0, 60.0)];
+        let (got, want) = (made.colors_at(LEFT, &inner).unwrap(), gradient(&s[1].fill).colors_at(LEFT, &inner).unwrap());
+        assert_eq!(got.len(), 2);
+        for ((got, _), (want, _)) in got.iter().zip(&want) {
+            assert!(got.to_cmyk().iter().zip(want.to_cmyk()).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?} is not {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_seam_is_read_on_the_side_of_the_part_that_touches_the_neighbor() {
+        // A run ends at the edge of the left part. The right one puts the middle of the object past it.
+        let mut s = [ramp(blue(), yellow()), src(Rect::new(50.0, 0.0, 80.0, 40.0), cyan())];
+        gradient_mut(&mut s[0].fill).pin(LEFT);
+        gradient_mut(&mut s[0].fill).gradient.spread = GradientSpread::Repeat;
+        s[0].path.subpaths.extend(rectangle(Rect::new(90.0, 0.0, 200.0, 40.0)).subpaths);
+        let t = traps(&s, &TrapOptions { thickness: 1.0, ..Default::default() });
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 1)], "the yellow end spreads into the cyan");
+    }
+
+    #[test]
+    fn a_long_repeating_gradient_is_not_written_out_past_the_stop_limit() {
+        let along = [Point::new(0.0, 0.0), Point::new(50.0, 0.0)];
+        let stops = |count: u16| {
+            let mut fill = ramp(blue(), yellow()).fill;
+            let g = gradient_mut(&mut fill);
+            g.pin(LEFT);
+            (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 100);
+            g.gradient.stops = (0..count).map(|k| GradientStop::new(f32::from(k) / f32::from(count - 1), blue())).collect();
+            held(&fill, &rectangle(LEFT), &along).map(|held| gradient(&held).gradient.stops.len())
+        };
+        assert_eq!((stops(2), stops(2000)), (Ok(200), Err(TrapFailure::TooManyStops)));
+    }
+
+    #[test]
+    fn a_gradient_past_the_stop_limit_still_takes_the_trap_of_a_pattern() {
+        // It runs along the edge, so the edge shows all of its runs.
+        let mut long = ramp_of(GradientKind::Linear, RIGHT, blue(), blue());
+        let g = gradient_mut(&mut long.fill);
+        g.geom = Some(GradientGeom { start: Point::new(50.0, 0.0), end: Point::new(50.0, 40.0), aspect: 1.0, focal: None });
+        (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 100);
+        g.gradient.stops = (0..2000_u16).map(|k| GradientStop::new(f32::from(k) / 1999.0, blue())).collect();
+        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true);
+        let made = pieces(pattern(LEFT, "Dots")).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
+        assert_eq!(made, Ok(vec![(0, 1)]));
+        let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.4, 1.0));
+        assert_eq!(pieces(dark).err(), Some(TrapFailure::TooManyStops), "it would have to spread itself");
+    }
+
+    #[test]
+    fn an_edge_near_the_middle_of_the_rings_lies_on_the_first() {
+        // The rim of the small disc is less than a hundredth of the first ring from its middle.
+        let disc = craft_geom::shapes::ellipse(Rect::new(49.9, 19.9, 50.1, 20.1));
+        let mut fill = ramp_of(GradientKind::Radial, LEFT, blue(), yellow()).fill;
+        let g = gradient_mut(&mut fill);
+        g.geom = Some(GradientGeom { start: Point::new(50.0, 20.0), end: Point::new(150.0, 20.0), aspect: 1.0, focal: None });
+        g.gradient.spread = GradientSpread::Repeat;
+        let rim = [Point::new(50.1, 20.0), Point::new(49.9, 20.0)];
+        let held = held(&fill, &disc, &rim).unwrap();
+        let shown = colors_at(&held, &rim).unwrap()[0].0.to_cmyk();
+        assert!(shown.iter().zip(blue().to_cmyk()).all(|(s, b)| (s - b).abs() < 0.01), "{shown:?}");
+    }
+
+    #[test]
+    fn a_strip_thinner_than_the_seam_step_shows_the_run_it_lies_on() {
+        let geom = GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None };
+        let edge = [Point::new(50.0, 10.0), Point::new(50.0, 30.0)];
+        let ends = |x0: f64, x1: f64| ends_at_seam(&geom, GradientKind::Linear, &rectangle(Rect::new(x0, 0.0, x1, 40.0)), &edge);
+        assert!(ends(49.97, 50.0), "before the seam");
+        assert!(!ends(50.0, 50.03), "past the seam");
+        let mut parts = rectangle(Rect::new(49.97, 0.0, 50.0, 40.0));
+        parts.subpaths.extend(rectangle(Rect::new(50.035, 0.0, 50.07, 40.0)).subpaths);
+        assert!(ends_at_seam(&geom, GradientKind::Linear, &parts, &edge), "a part near the edge does not touch it");
+    }
+
+    #[test]
+    fn only_the_rings_at_the_edge_of_a_long_radial_gradient_are_written_out() {
+        // The edge is the end of the last of fifty rings, which has 1,000 stops.
+        let mut fill = ramp_of(GradientKind::Radial, LEFT, blue(), yellow()).fill;
+        let g = gradient_mut(&mut fill);
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None });
+        (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 50);
+        let color = |k: u16| if k < 999 { blue() } else { yellow() };
+        g.gradient.stops = (0..1000).map(|k| GradientStop::new(f32::from(k) / 999.0, color(k))).collect();
+        let edge = [Point::new(50.0, 20.0)];
+        let held = held(&fill, &rectangle(LEFT), &edge).unwrap();
+        assert_eq!(gradient(&held).gradient.stops.len(), 1000);
+        assert_eq!(colors_at(&held, &edge).unwrap()[0].0, yellow(), "the last color of the last ring");
+        gradient_mut(&mut fill).geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(0.001, 20.0), aspect: 1.0, focal: None });
+        assert_eq!(super::held(&fill, &rectangle(LEFT), &edge), Err(TrapFailure::TooManyStops), "too far out");
+    }
+
+    #[test]
+    fn an_edge_that_only_reaches_a_seam_keeps_the_runs_on_both_sides() {
+        let mut fill = ramp_of(GradientKind::Radial, LEFT, blue(), yellow()).fill;
+        let g = gradient_mut(&mut fill);
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(20.0, 20.0), aspect: 1.0, focal: None });
+        g.gradient.spread = GradientSpread::Repeat;
+        // From just before the end of the first ring into the second.
+        let edge = [Point::new(19.9, 20.0), Point::new(24.0, 20.0)];
+        let held = held(&fill, &rectangle(LEFT), &edge).unwrap();
+        assert_eq!(gradient(&held).gradient.stops.len(), 4);
+        let near = colors_at(&held, &edge).unwrap()[0].0.to_cmyk();
+        assert!(near.iter().zip(yellow().to_cmyk()).all(|(n, y)| (n - y).abs() < 0.02), "{near:?}");
+    }
+
+    #[test]
+    fn an_edge_is_sampled_evenly_whatever_the_speed_of_its_curves() {
+        // The curve starts slowly: at half its parameter it is a quarter of the way along.
+        let mut band = craft_geom::BezPath::new();
+        band.move_to((0.0, 0.0));
+        band.curve_to((10.0, 0.0), (20.0, 0.0), (100.0, 0.0));
+        band.close_path();
+        let points = around(&PathData::from_bezpath(&band));
+        assert_eq!(points.len(), EDGE_SAMPLES);
+        let step = 200.0 / EDGE_SAMPLES as f64;
+        for (k, p) in points.iter().take(EDGE_SAMPLES / 2).enumerate() {
+            assert!((p.x - step * (k as f64 + 0.5)).abs() < 0.02, "sample {k} at {p:?}");
+        }
     }
 
     #[test]

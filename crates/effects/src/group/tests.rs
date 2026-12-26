@@ -93,7 +93,7 @@ fn trap_effect_spreads_a_gradient_from_its_member() {
     assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
 }
 
-/// Trap takes each member's top fill that paints: a hidden fill on top is skipped, and a member
+/// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
 /// whose only fill is hidden does not take part.
 #[test]
 fn trap_skips_a_hidden_fill() {
@@ -109,6 +109,7 @@ fn trap_skips_a_hidden_fill() {
     };
     let mut covered = (*sq(1, 0.0, yellow)).clone();
     covered.appearance.items.push(AppearanceItem::Fill(hidden.clone()));
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: true, opacity: 0.0, ..hidden.clone() }));
     let out = trap(vec![Arc::new(covered), sq(2, 10.0, blue)]);
     assert_eq!(out.len(), 3, "both squares and one trap");
     assert_eq!(out[2].appearance.fill().unwrap().paint.color(), Some(yellow));

@@ -1907,6 +1907,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
                     vectorcraft_render::effects::trap::MAX_NEAR_PAIRS
                 ),
                 TrapFailure::NoAreas => "Trap: the visible areas of the shapes can't be found; trap fewer or simpler objects at a time".into(),
+                TrapFailure::TooManyStops => "Trap: a repeating gradient has too many color stops along the edge; use fewer stops or repeats".into(),
             })
         })?;
         if made.is_empty() {

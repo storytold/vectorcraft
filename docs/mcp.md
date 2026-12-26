@@ -13395,7 +13395,9 @@ group they are in. These are VectorCraft's own rules.
 `object.pathfinder.trap` and the `pathfinder.trap` effect trap solid colors, gradients and patterns. A gradient counts
 as the average of its colors along the shared edge, so the whole edge between two objects traps one way. A trap that
 spreads a gradient is painted with the same gradient at the place it has in the object, its stops at `tintReduction`
-percent; one that repeats and ends at the edge goes on with its last color. A pattern spreads into the color or
+percent; one that repeats and ends at the edge goes on with its last color. When such a gradient would need more than 16,384 stops for that along
+the edge, or its edge lies more than 10,000 rings from its middle, the command gives an error and the live effect draws
+no traps. A pattern spreads into the color or
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
 `trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the

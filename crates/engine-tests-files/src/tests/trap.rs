@@ -276,17 +276,19 @@ fn a_pattern_goes_on_into_the_trap_at_the_tint_as_its_opacity() {
 
 #[test]
 fn a_hidden_fill_on_top_is_not_the_one_that_spreads() {
-    let (mut s, a, _) = abutting();
-    s.edit("hidden fill", |d, _| {
-        if let Some(n) = d.node_mut(a) {
-            let hidden = FillLayer { visible: false, ..FillLayer::new(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }) };
-            n.appearance.items.push(AppearanceItem::Fill(hidden));
-        }
-        Ok(())
-    })
-    .unwrap();
-    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
-    assert_eq!(traps(&s, &r)[0].appearance.fill_paint().color(), Some(YELLOW));
+    for (visible, opacity) in [(false, 1.0), (true, 0.0)] {
+        let (mut s, a, _) = abutting();
+        s.edit("hidden fill", |d, _| {
+            if let Some(n) = d.node_mut(a) {
+                let paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+                n.appearance.items.push(AppearanceItem::Fill(FillLayer { visible, opacity, ..FillLayer::new(paint) }));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
+        assert_eq!(traps(&s, &r)[0].appearance.fill_paint().color(), Some(YELLOW), "visible {visible}, opacity {opacity}");
+    }
 }
 
 #[test]
