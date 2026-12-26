@@ -15,7 +15,6 @@ use super::apply::{
     Applied, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, hidden_keys_draw, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
-use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
@@ -508,9 +507,10 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warningDetails");
     }
     // A placed document whose file can't be read stays linked, also when nothing else changes.
-    if let Some(warning) = unread_warning(applied.unread) {
+    let noted = applied.file_warnings();
+    if !noted.is_empty() {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
-        details.push(json!(warning));
+        details.extend(noted.into_iter().map(Value::from));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
         out["warningDetails"] = json!(details);
     }

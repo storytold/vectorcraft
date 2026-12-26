@@ -85,19 +85,130 @@ fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
     assert_eq!((r["activated"].as_bool(), h.session.active_index()), (Some(true), Some(2)), "{r}");
 }
 
-/// A document opened from a file Save does not write back to has no file of its own, so the file
-/// opens as a new document each time.
-#[test]
-fn headless_open_of_a_file_save_does_not_write_back_to_reads_it_each_time() {
-    let dir = TempFolder::new("fileio-reopen-dxf");
+/// [`two_boards`] with its art exported as `a.dxf` in `dir`, a file Save does not write back to,
+/// and that file open as the second document → (session, the file's path).
+fn open_dxf(dir: &TempFolder) -> (Headless, String) {
     let mut h = two_boards();
-    let path = tmp(&dir, "a.dxf");
+    let path = tmp(dir, "a.dxf");
     text(&call_tool(&mut h, "export", &json!({"path": path, "format": "dxf"})));
-    for opened in 1..=2 {
-        let r = text(&call_tool(&mut h, "open_file", &json!({"path": path})));
-        assert!(r.get("activated").is_none(), "read again: {r}");
-        assert_eq!((h.session.documents().len(), h.session.active_index()), (1 + opened, Some(opened)), "{r}");
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_eq!((h.session.documents().len(), h.session.doc().unwrap().path.as_deref()), (2, None));
+    (h, path)
+}
+
+/// `open_file` with `args` reads the file into a new document in front.
+fn assert_opens_new(h: &mut Headless, args: &Value) {
+    let before = h.session.documents().len();
+    let r = text(&call_tool(h, "open_file", args));
+    assert!(r.get("activated").is_none(), "read into a new document: {r}");
+    assert_eq!((h.session.documents().len(), h.session.active_index()), (before + 1, Some(before)), "{r}");
+}
+
+/// `open_file` with `args` brings the open document `index` to the front → its answer.
+fn assert_brings_forward(h: &mut Headless, args: &Value, index: usize) -> Value {
+    let before = h.session.documents().len();
+    let r = text(&call_tool(h, "open_file", args));
+    assert_eq!(r["activated"], true, "{r}");
+    assert_eq!((h.session.documents().len(), h.session.active_index()), (before, Some(index)), "{r}");
+    r
+}
+
+/// A document converted from a file Save does not write back to comes to the front with its unsaved
+/// edits when the file is opened again, also once the file is gone.
+#[test]
+fn headless_open_of_a_converted_file_brings_its_document_to_the_front() {
+    let dir = TempFolder::new("fileio-reopen-dxf");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "shape.ellipse", "params": {"x": 50, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let edited = h.call("document.json", json!({})).unwrap();
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    let r = assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    assert_eq!(r["format"], "dxf", "the format of the file asked for: {r}");
+    for none in [json!(null), json!({})] {
+        let r = h.open(&json!({"path": path, "params": none})).unwrap();
+        assert_eq!(r["activated"], true, "no parameters are given: {r}");
     }
+    assert_eq!(h.call("document.json", json!({})).unwrap(), edited, "with its edits");
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+}
+
+/// A converted document counts as its file only until it is saved under a name.
+#[test]
+fn a_converted_document_saved_under_a_name_no_longer_stands_for_its_file() {
+    let dir = TempFolder::new("fileio-reopen-saved");
+    let (mut h, path) = open_dxf(&dir);
+    let named = tmp(&dir, "b.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": named})));
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_brings_forward(&mut h, &json!({"path": named}), 1);
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A converted document can't be reverted to its file, so a file that changed on disk since opens
+/// as a new document.
+#[test]
+fn a_converted_file_that_changed_on_disk_opens_again() {
+    let dir = TempFolder::new("fileio-reopen-changed");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    h.call("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 40, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let longer = tmp(&dir, "longer.dxf");
+    text(&call_tool(&mut h, "export", &json!({"path": longer, "format": "dxf"})));
+    let size = |p: &str| std::fs::metadata(p).unwrap().len();
+    assert!(size(&longer) > size(&path));
+    std::fs::copy(&longer, &path).unwrap();
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A file opened with import options can be another document than the file opened without them.
+#[test]
+fn a_converted_file_opened_with_import_options_opens_again() {
+    let dir = TempFolder::new("fileio-reopen-options");
+    let (mut h, path) = open_dxf(&dir);
+    assert_opens_new(&mut h, &json!({"path": path, "params": {"density": 7}}));
+    // The document opened with options isn't the one that comes forward, though it is in front.
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    h.call("engine.execute", json!({"command": "file.close", "params": {"index": 1}})).unwrap();
+    for options in [
+        json!({"path": path, "dxf": {"mergeLayers": true}}),
+        json!({"path": path, "colorMode": "cmyk"}),
+        json!({"path": path, "loadDocumentFonts": true}),
+    ] {
+        text(&call_tool(&mut h, "run_command", &json!({"command": "document.open", "params": options})));
+    }
+    assert_opens_new(&mut h, &json!({"path": path}));
+}
+
+/// A document whose own file is asked for comes before one converted from that file.
+#[test]
+fn a_document_with_the_file_as_its_own_comes_before_a_converted_one() {
+    let dir = TempFolder::new("fileio-reopen-own");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 2}})).unwrap();
+    h.session.doc_mut().unwrap().path = Some(path.clone());
+    // The converted document is in front.
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A template opens as a new untitled document each time, by opening it and by New from Template.
+#[test]
+fn a_template_opens_again_each_time() {
+    let dir = TempFolder::new("fileio-reopen-template");
+    let (mut h, path) = open_dxf(&dir);
+    let template = tmp(&dir, "t.vctemplate");
+    h.call("engine.execute", json!({"command": "file.saveAsTemplate", "params": {"path": template}})).unwrap();
+    for _ in 0..2 {
+        assert_opens_new(&mut h, &json!({"path": template}));
+    }
+    h.call("engine.execute", json!({"command": "file.close", "params": {"index": 1}})).unwrap();
+    h.call("engine.execute", json!({"command": "file.newFromTemplate", "params": {"path": path}})).unwrap();
+    assert_opens_new(&mut h, &json!({"path": path}));
 }
 
 /// A session confined to some folders gets no document whose file lies outside them, one that is

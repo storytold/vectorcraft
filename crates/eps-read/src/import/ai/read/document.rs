@@ -1,15 +1,18 @@
-use super::super::brush;
+use super::super::{brush, plates};
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
+use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Tok, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
+    Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
+use crate::import::ai::obj::ReadAs;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
+use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
 
 /// `%AI5_RulerUnits` → [`Unit`] (Illustrator 7 spec table 3; centimeters is 4; pixels is 6 in later files).
@@ -35,20 +38,26 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
     for (id, art) in drawn {
         let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
-        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+        *art = drawn_as(envelope, art);
     }
+}
+
+/// The drawn art `art` of `envelope` with the envelope's own properties, to take its place.
+pub(super) fn drawn_as(envelope: &Node, art: &Node) -> Node {
+    Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() }
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
 /// gives it when `taken` holds the document's swatch and colour group names (or its pattern names,
-/// for a pattern), a long `base` cut to make room for the number ([`obj::numbered_name`]); `taken`
-/// takes the name returned. `next` has the number to try first for each [`obj::numbered_stem`]
-/// numbered before.
-fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
+/// for a pattern), a `base` that a plate can have shortened where the number takes it past a plate's
+/// longest name ([`plates::numbered`]), and a longer one cut to make room for the number
+/// ([`obj::numbered_name`]); `taken` takes the name returned. `next` has the number to try first for
+/// each [`obj::numbered_stem`] numbered before.
+pub(crate) fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
     let name = if taken.contains(base) {
         let next = next.entry(obj::numbered_stem(base).to_string()).or_insert(2);
         loop {
-            let name = obj::numbered_name(base, *next);
+            let name = if base.len() <= MAX_NAME { plates::numbered(base, *next) } else { obj::numbered_name(base, *next) };
             *next += 1;
             if !taken.contains(&name) {
                 break name;
@@ -59,6 +68,25 @@ fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut Ha
     };
     taken.insert(name.clone());
     name
+}
+
+/// The names that a new swatch of `doc` can't have: those of its swatches and color groups, and the
+/// registration color's. The name of a spot swatch comes with its color.
+fn swatch_names(doc: &Document) -> HashMap<String, Option<vectorcraft_color::Color>> {
+    let others = doc.swatch_groups.iter().map(|g| g.name.clone()).chain([vectorcraft_color::swatch::REGISTRATION.to_string()]);
+    let mut names: HashMap<_, _> = others.map(|name| (name, None)).collect();
+    // A link takes the first swatch of its name, so that one's color counts.
+    let mut seen = std::collections::HashSet::new();
+    names.extend(doc.swatches_iter().filter(|s| seen.insert(&s.name)).map(|s| (s.name.clone(), spot_color(s))));
+    names
+}
+
+/// The color of `swatch` when it is a spot ink's.
+fn spot_color(swatch: &Swatch) -> Option<vectorcraft_color::Color> {
+    match &swatch.paint {
+        Paint::Solid { color, .. } if swatch.spot => Some(*color),
+        _ => None,
+    }
 }
 
 /// An artboard of the `/Document`'s `ArtboardArray`: its name, its rect in art space and its
@@ -565,7 +593,13 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
+    /// The note for the patterns left out because their tiles hold type.
+    pub note: Option<&'static str>,
 }
+
+/// The note for [`PaletteSwatches::note`].
+pub(crate) const TYPED_TILES_LEFT_OUT: &str =
+    "pattern swatches with type in their tiles are left out, as only a file whose layers are read gives them their type";
 
 /// The editing data's patterns `defined`, for a document that has the patterns `have` (those of a
 /// file's PDF part or page): each keeps its name, except one whose name a pattern of `have` already
@@ -592,40 +626,65 @@ fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>
     (defined, renamed)
 }
 
-/// The names of the swatches and patterns `paint` is linked to, those of its gradient stops included.
-fn paint_links(paint: &Paint) -> Vec<&str> {
+/// The name a paint is linked to, with its kind: `None` for a color swatch.
+type PaintLink<'a> = (Option<Global>, &'a str);
+
+/// The links of `paint` to swatches and patterns, those of its gradient stops included.
+fn paint_links(paint: &Paint) -> Vec<PaintLink<'_>> {
     match paint {
         Paint::None => vec![],
-        Paint::Solid { swatch, .. } => swatch.as_deref().into_iter().collect(),
-        Paint::Gradient(g) => g.swatch.as_deref().into_iter().chain(g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref())).collect(),
-        Paint::Pattern { pattern, .. } => vec![pattern.as_str()],
+        Paint::Solid { swatch, .. } => swatch.iter().map(|s| (None, s.as_str())).collect(),
+        Paint::Gradient(g) => {
+            let stops = g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref()).map(|s| (None, s));
+            g.swatch.iter().map(|s| (Some(Global::Gradient), s.as_str())).chain(stops).collect()
+        }
+        Paint::Pattern { pattern, .. } => vec![(Some(Global::Pattern), pattern.as_str())],
     }
 }
 
-/// The names of the objects in `art` and what they hold, masks included, and of the swatches and
-/// patterns their paints are linked to.
-fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> Vec<&'a str> {
+/// The object names in `art` and what it holds, masks included, and separately its paint links.
+fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> (Vec<&'a str>, Vec<PaintLink<'a>>) {
     use vectorcraft_doc::swatches::{graph_paints, node_paints, override_paints};
     let mut stack: Vec<&Node> = art.into_iter().collect();
     let mut names = vec![];
+    let mut paints = vec![];
     while let Some(n) = stack.pop() {
         stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c));
         names.extend(n.name.as_deref());
-        names.extend(node_paints(n).chain(override_paints(n)).chain(graph_paints(n)).flat_map(paint_links));
+        paints.extend(node_paints(n).chain(override_paints(n)).chain(graph_paints(n)).flat_map(paint_links));
         if let NodeKind::Mesh(mesh) = &n.kind {
-            names.extend(mesh.points.iter().filter_map(|p| p.swatch.as_deref()));
+            paints.extend(mesh.points.iter().filter_map(|p| p.swatch.as_deref()).map(|s| (None, s)));
         }
     }
-    names
+    (names, paints)
 }
 
-/// The names read for the patterns `added` that the patterns don't show as their own: those
-/// `renamed` replaced, and the names in their art ([`art_names`]).
-fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections::BTreeMap<String, String>) -> Vec<&'a str> {
+/// The object names in the kept patterns, and separately their paint links and the patterns' names
+/// before and after renaming.
+fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections::BTreeMap<String, String>) -> (Vec<&'a str>, Vec<PaintLink<'a>>) {
     let shown: std::collections::HashSet<&str> = added.iter().map(|p| p.name.as_str()).collect();
-    let mut names: Vec<&str> = renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str()).collect();
-    names.extend(art_names(added.iter().flat_map(|p| p.art.iter().map(|a| &**a))));
-    names
+    let (names, mut paints) = art_names(added.iter().flat_map(|p| p.art.iter().map(|a| &**a)));
+    let old = renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str());
+    paints.extend(old.chain(shown.iter().copied()).map(|name| (Some(Global::Pattern), name)));
+    (names, paints)
+}
+
+/// Keep notes on the names in use: the objects' names `used`, the links `paints` with the names the file
+/// has for them, and the gradient and pattern names `keys` as [`obj::Names::paint`] gives them. A
+/// pattern of the page or a renamed one can have the name of a gradient of the editing data, so a link
+/// keeps the notes of its own kind only, the one that names were shortened included. The link to a color
+/// keeps none on a gradient's or pattern's name.
+fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>], keys: &[(ReadAs, &str)]) {
+    let shown: std::collections::HashSet<PaintLink<'_>> = paints.iter().copied().collect();
+    let in_use = |kind: Global, n: &str| shown.contains(&(Some(kind), n));
+    let read = r.global_names.read_as(in_use);
+    let used: Vec<&str> = used.iter().copied().chain(paints.iter().filter(|(kind, _)| kind.is_none()).map(|(_, n)| *n)).collect();
+    let linked = paints.iter().filter_map(|(kind, n)| kind.map(|kind| (ReadAs::of(kind), *n)));
+    let keys: Vec<(ReadAs, &str)> = keys.iter().copied().chain(linked).chain(read).collect();
+    names.absorb_among(std::mem::take(&mut r.names), &used, &keys);
+    if r.global_names.shortened(in_use) {
+        names.note_shortened_paint();
+    }
 }
 
 /// `n` and what it holds painting with the patterns `renamed` renames (old to new) by their new names.
@@ -652,21 +711,17 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
 /// `%AI9_ColorModel` is in `mode`, the color mode of the document they go to, from the start, so that
 /// the paints the reader compares are the ones they end up with. Where the reader comes to a header
 /// that gives the other mode, the data is read again in that one. Names that aren't UTF-8 are read in
-/// `encoding`, `large_canvas` is as [`read`] takes it, and `symbol_pdfs` gives the room for the PDFs
-/// placed in symbols.
-fn read_definitions(
-    data: &[u8],
-    mode: ColorMode,
-    encoding: NameEncoding,
-    large_canvas: bool,
-    symbol_pdfs: impl Fn() -> SymbolPdfs,
-) -> Box<Reader<'_>> {
+/// `encoding`, and `large_canvas` is as [`read`] takes it. The PDFs placed in symbols are read, and the
+/// patterns and spot inks of placed PDFs kept, only when the symbols are used (`for_symbols`).
+fn read_definitions(data: &[u8], mode: ColorMode, encoding: NameEncoding, large_canvas: bool, for_symbols: bool) -> Box<Reader<'_>> {
     let read = |mode: ColorMode, assumed: bool| {
         let mut r = Reader::boxed(data, encoding, &[], Some(mode));
         r.defs_only = true;
         r.mode_assumed = assumed;
         r.large_canvas = large_canvas.then_some(1.0);
-        r.symbol_pdfs = symbol_pdfs();
+        if !for_symbols {
+            r.read_no_symbol_pdfs();
+        }
         let _ = r.run();
         r
     };
@@ -679,6 +734,21 @@ fn read_definitions(
     read(given, false)
 }
 
+/// What the notes on the names of the swatches [`Reader::palette_swatches`] kept go by.
+#[derive(Default)]
+struct PaletteNameNotes {
+    /// The names as [`obj::Names::paint`] gives them: the labels of the gradient and pattern swatches, and
+    /// the names of the gradients that name a swatch.
+    keys: Vec<(ReadAs, String)>,
+    /// Whether a gradient that names a swatch has a shortened name.
+    shortened_gradient: bool,
+}
+
+/// The tiles of `patterns` by name, the first one's where two have a name.
+fn pattern_tiles(patterns: &[PatternDef]) -> HashMap<&str, Rect> {
+    patterns.iter().rev().map(|d| (d.name.as_str(), d.tile)).collect()
+}
+
 /// The swatches and color groups of the palette of the editing data `data`, for a file whose
 /// layers aren't read: the swatches its PDF part has are the defaults (#4036). They come as
 /// [`read`] makes them, with pattern swatches only for the patterns in `patterns` and those the
@@ -687,12 +757,13 @@ fn read_definitions(
 /// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
 /// keeps the notes on those the swatches take.
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
-    let mut r = read_definitions(data, mode, names.encoding, false, SymbolPdfs::none);
+    let mut r = read_definitions(data, mode, names.encoding, false, false);
     r.settle_definitions(&mut []);
-    let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
-    let mut known = patterns.to_vec();
-    known.extend(defined.iter().cloned());
-    let (mut swatches, mut groups) = r.palette_swatches(&known)?;
+    // The swatches come before the patterns are renamed: a name in the file is never one given here.
+    let defined = std::mem::take(&mut r.doc.patterns);
+    let mut palette_names = PaletteNameNotes::default();
+    let (mut swatches, mut groups) = r.palette_swatches(&defined, patterns, Some(&mut palette_names))?;
+    let (defined, renamed) = beside(defined, patterns);
     // A swatch of a pattern the editing data defines paints with that pattern, under the name it got.
     for s in swatches.iter_mut().chain(groups.iter_mut().flat_map(|g| &mut g.swatches)) {
         if let Paint::Pattern { pattern, .. } = &mut s.paint
@@ -713,16 +784,22 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
             images.insert(im.key.clone(), blob.clone());
         }
     });
-    let used: Vec<&str> = swatches
-        .iter()
-        .chain(groups.iter().flat_map(|g| &g.swatches))
-        .flat_map(|s| std::iter::once(s.name.as_str()).chain(paint_links(&s.paint)))
-        .chain(groups.iter().map(|g| g.name.as_str()))
-        .chain(added.iter().map(|p| p.name.as_str()))
-        .chain(pattern_names_read(&added, &renamed))
-        .collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(PaletteSwatches { swatches, groups, patterns: added, images })
+    let (mut used, mut paints) = pattern_names_read(&added, &renamed);
+    used.extend(groups.iter().map(|g| g.name.as_str()));
+    for swatch in swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)) {
+        // A gradient or pattern swatch's name is among the keys or the links.
+        if !matches!(swatch.paint, Paint::Gradient(_) | Paint::Pattern { .. }) {
+            used.push(&swatch.name);
+        }
+        paints.extend(paint_links(&swatch.paint));
+    }
+    let keys: Vec<(ReadAs, &str)> = palette_names.keys.iter().map(|(read_as, name)| (*read_as, name.as_str())).collect();
+    absorb_used(names, &mut r, &used, &paints, &keys);
+    if palette_names.shortened_gradient {
+        names.note_shortened_paint();
+    }
+    let note = r.typed_tile_left_out.then_some(TYPED_TILES_LEFT_OUT);
+    Some(PaletteSwatches { swatches, groups, patterns: added, images, note })
 }
 
 /// The brushes of a `.ai` file's editing data, as [`brushes`] reads them.
@@ -745,7 +822,7 @@ pub struct Brushes {
 pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<Brushes> {
     // Brush objects are plug-in objects: data without one isn't read again.
     memchr::memmem::find(data, b"BeginPluginObject")?;
-    let mut r = read_definitions(data, mode, names.encoding, false, SymbolPdfs::none);
+    let mut r = read_definitions(data, mode, names.encoding, false, false);
     let (mut lib, notes) = r.brush_library()?;
     r.settle_definitions(&mut lib);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
@@ -777,14 +854,11 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
             images.insert(im.key.clone(), blob.clone());
         }
     });
-    let used: Vec<&str> = lib
-        .iter()
-        .map(|b| b.name.as_str())
-        .chain(added.iter().map(|p| p.name.as_str()))
-        .chain(pattern_names_read(&added, &renamed))
-        .chain(art_names(lib.iter().flat_map(|b| b.art())))
-        .collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
+    let (mut used, mut paints) = pattern_names_read(&added, &renamed);
+    let (objects, links) = art_names(lib.iter().flat_map(|b| b.art()));
+    used.extend(lib.iter().map(|b| b.name.as_str()).chain(objects));
+    paints.extend(links);
+    absorb_used(names, &mut r, &used, &paints, &[]);
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -819,7 +893,7 @@ pub fn graphic_styles(
     if crate::import::ai::find(data, b"BeginArtStyleList").is_none() {
         return GraphicStyles { canvas_scale: 1.0, ..Default::default() };
     }
-    let mut r = read_definitions(data, mode, names.encoding, large_canvas, SymbolPdfs::none);
+    let mut r = read_definitions(data, mode, names.encoding, large_canvas, false);
     // No layer checks the symbols here: the heads of those defined after the styles.
     r.read_arrowheads();
     let space = match visible_space {
@@ -898,14 +972,11 @@ pub fn graphic_styles(
     shown.visit_paints(&mut collect_links);
     styles.iter().flat_map(|style| style.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::paint)).for_each(collect_links);
     let swatches = r.referenced_file_swatches(linked);
-    let used: Vec<&str> = styles
-        .iter()
-        .flat_map(|s| std::iter::once(s.name.as_str()).chain(s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))))
-        .chain(shown.patterns.iter().map(|p| p.name.as_str()))
-        .chain(swatches.iter().map(|s| s.name.as_str()))
-        .chain(pattern_names_read(&shown.patterns, &renamed))
-        .collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
+    let (mut used, mut paints) = pattern_names_read(&shown.patterns, &renamed);
+    used.extend(styles.iter().map(|s| s.name.as_str()));
+    paints.extend(styles.iter().flat_map(|s| s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))));
+    paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
+    absorb_used(names, &mut r, &used, &paints, &[]);
     GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
 }
 
@@ -942,15 +1013,23 @@ pub struct Symbols {
     pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
     /// The warning when a symbol whose 9-slice guides are on doesn't have them.
     pub guides_warning: Option<String>,
-    /// The image blobs the symbols' art shows, by key.
+    /// The warning when the placed PDFs in symbols have more spot inks than an import keeps.
+    pub inks_warning: Option<String>,
+    /// The image blobs the symbols' art and the tiles of `patterns` show, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
-    /// them to a document read from the layers.
+    /// The patterns that the content of placed PDFs in the symbols paints with, named apart from
+    /// the document's ([`beside`]).
+    pub patterns: Vec<PatternDef>,
+    /// The global and spot colors the symbols' art and the tiles of `patterns` are linked to, and the
+    /// spot inks of placed PDFs that their separated images have plates for, as swatches, as
+    /// [`read`] adds them to a document read from the layers.
     pub swatches: Vec<Swatch>,
     /// The data's declared large canvas scale (1 when it declares none), not applied to the art.
     pub canvas_scale: f64,
     /// [`Structure::symbols_own_size`].
     pub own_size: bool,
+    /// A symbol holds a blend that kept its drawn steps.
+    pub blends_drawn: bool,
 }
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
@@ -961,7 +1040,7 @@ pub struct Symbols {
 /// `visible`. `names` reads their names and keeps the notes on those it brings in.
 pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
-    let mut r = read_definitions(data, visible.color_mode, names.encoding, false, SymbolPdfs::default);
+    let mut r = read_definitions(data, visible.color_mode, names.encoding, false, true);
     r.check_symbols();
     r.order_symbols();
     if r.doc.symbols.is_empty() {
@@ -980,21 +1059,62 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     }
     let mut shown = Document::new(1.0, 1.0);
     shown.symbols = std::mem::take(&mut r.doc.symbols);
+    // The patterns and spot inks of the placed PDFs in the symbols.
+    let mut parts = r.placed_parts.take().unwrap_or_default();
+    let inks_warning = parts.inks_warning();
+    let mut used = PaintsUsed::default();
+    shown.symbols.iter().for_each(|s| used.art(&s.art));
+    let (patterns, renamed) = beside(parts.take_patterns(&mut used, &mut r.doc), &visible.patterns);
+    if !renamed.is_empty() {
+        for s in &mut shown.symbols {
+            repoint(Arc::make_mut(&mut s.art), &renamed);
+        }
+    }
+    shown.patterns = patterns;
+    let placed_inks = parts.inks_in(&used);
+    let mut inks = Document::new(1.0, 1.0);
+    inks.swatches.clear();
+    inks.swatch_groups.clear();
+    // The names of the swatches that are kept.
+    let mut linked = std::collections::HashSet::new();
+    let mut names_by_link = HashMap::new();
+    if !placed_inks.is_empty() {
+        // The swatches of the file's colors and those inks, and the names the inks got. An ink that
+        // only an image has a plate for has no paint linked to its swatch.
+        let renamed = r.file_swatches(&mut inks, true, &[], &placed_inks);
+        linked.extend(placed_inks.iter().filter_map(|ink| renamed.get(&ink.link).cloned()));
+        shown.map_solid_paints(&mut |_, link, _| {
+            let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
+            *link = Some(new.clone());
+            true
+        });
+        names_by_link = renamed;
+    }
+    // The colors the art is linked to that the file defines, once each.
+    let art = shown.symbols.iter_mut().map(|s| &mut s.art).chain(shown.patterns.iter_mut().flat_map(|p| &mut p.art));
+    for n in art {
+        vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut |_, link, _| {
+            linked.extend(link.clone());
+            false
+        });
+    }
+    let swatches = if placed_inks.is_empty() {
+        r.referenced_file_swatches(linked)
+    } else {
+        inks.swatches.iter().filter(|s| linked.contains(&s.name)).cloned().collect()
+    };
+    // These colors count before those of `visible`: where the two differ they get other names there,
+    // and the plates of their names with them.
+    let mut taken = swatch_names(visible);
+    taken.extend(swatches.iter().map(|s| (s.name.clone(), spot_color(s))));
+    plates::show_in(&mut shown, &parts.name_plates(&names_by_link, &taken, &mut r.doc.images));
     let mut images = std::collections::BTreeMap::new();
     shown.visit_images(|_, im| {
         if let Some(blob) = r.doc.images.get(&im.key) {
             images.insert(im.key.clone(), blob.clone());
         }
     });
-    // The colors the art is linked to that the file defines, once each.
-    let mut linked = std::collections::HashSet::new();
-    for s in &mut shown.symbols {
-        vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut |_, link, _| {
-            linked.extend(link.clone());
-            false
-        });
-    }
-    let swatches = r.referenced_file_swatches(linked);
+    let patterns = std::mem::take(&mut shown.patterns);
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
         .map(|s| {
@@ -1002,17 +1122,23 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
             (s, options)
         })
         .collect::<Vec<_>>();
-    let used: Vec<&str> = symbols
-        .iter()
-        .map(|(s, _)| s.name.as_str())
-        .chain(swatches.iter().map(|s| s.name.as_str()))
-        .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
-        .collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    let (mut used, mut paints) = art_names(symbols.iter().map(|(s, _)| &*s.art));
+    used.extend(symbols.iter().map(|(s, _)| s.name.as_str()));
+    paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
+    absorb_used(names, &mut r, &used, &paints, &[]);
+    let (canvas_scale, own_size) = (r.canvas_scale, r.symbols_own_size);
+    let blends_drawn = symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
+    Some(Symbols { symbols, guides_warning, inks_warning, images, patterns, swatches, canvas_scale, own_size, blends_drawn })
 }
 
 impl Reader<'_> {
+    /// Read none of the placed PDFs in symbols, and keep no patterns or spot inks of those elsewhere:
+    /// for a reader whose symbols and layers aren't used.
+    fn read_no_symbol_pdfs(&mut self) {
+        self.symbol_pdfs = SymbolPdfs::none();
+        self.placed_parts = None;
+    }
+
     /// The swatch colors of the styles that are one paint, which the text document's characters name
     /// for their fills and strokes, in the order of the styles' names.
     pub(super) fn type_colors(&self) -> Vec<(&String, &(Paint, Option<super::Named>))> {
@@ -1046,16 +1172,20 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
-/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// array, no moved object, no outline that Zig Zag or Pucker & Bloat draws, no Transform's copies, no
+/// path drawn with its brush, no colors, no group with drawn looks put back in it and no group with
+/// its own paint over live art against a drawn look, and it finds no area that a compound path with
+/// type clips to, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::MAX_MOVE_CHECKS`], [`super::ops::OutlineChecks`],
+/// [`super::CopyChecks`], [`super::super::brush::ChecksLeft`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
+/// [`super::member_looks::MAX_PAINT_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
 /// in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();
-    r.symbol_pdfs = SymbolPdfs::none();
+    r.read_no_symbol_pdfs();
     r
 }
 
@@ -1076,7 +1206,7 @@ fn artboards_read(data: &[u8], crops_are_artboards: bool, names: &mut obj::Names
     }
     let active = r.active_board.filter(|i| *i < r.artboards.len());
     let used: Vec<&str> = r.artboards.iter().map(|b| b.name.as_str()).collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
+    names.absorb_among(std::mem::take(&mut r.names), &used, &[]);
     (r.artboards.into_iter().map(|b| (b.name, b.rect)).collect(), active)
 }
 
@@ -1167,7 +1297,7 @@ pub fn variables(data: &[u8], names: &mut obj::Names) -> VariableRead {
 fn absorb_library_names(library: &VariableRead, read: obj::Names, names: &mut obj::Names) {
     let used: Vec<&str> =
         library.variables.variables.iter().map(|v| v.name.as_str()).chain(library.variables.datasets.iter().map(|d| d.name.as_str())).collect();
-    names.absorb_among(read, &used);
+    names.absorb_among(read, &used, &[]);
 }
 
 impl<'a> Reader<'a> {
@@ -1403,9 +1533,19 @@ impl<'a> Reader<'a> {
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            // The object's own: the state after a group can be its last member's ([`Reader::skip_if`]).
+            // One that isn't read is no object here, and has the state.
+            let state_shows = !self.gs.hidden;
+            let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
+            let skipped = self.skipped;
+            let mut partly_read = false;
             if enabled && self.legacy_mask_left_out() {
                 // It had no object to go to, and what it doesn't read matters to none.
             } else if let Some(art) = &mask.art {
+                if enabled {
+                    self.skipped += mask.skipped;
+                    partly_read = mask.partly_read;
+                }
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
@@ -1434,6 +1574,7 @@ impl<'a> Reader<'a> {
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") && !parts_take_mask {
+                    self.skip_if(owner_shows);
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
@@ -1446,12 +1587,32 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
+                for &note in mask.notes.iter().filter(|_| enabled) {
+                    self.warn_once_shown(note);
+                }
             } else if enabled {
+                self.skip_if(owner_shows);
                 self.unreadable("opacity masks without readable art", false);
+                partly_read = true;
+            }
+            if !owner_shows {
+                self.skipped = skipped;
+            }
+            // The mask is read after its object ended, hidden or not: a group with it keeps its drawn
+            // look when its style has fills or strokes ([`Reader::partly_read`]). Another mask with the
+            // object in its art isn't read whole either.
+            if partly_read {
+                self.leave_out_if(owner_shows);
+                if let Some(id) = self.last_object().map(|n| n.id) {
+                    self.partly_read.insert(id);
+                }
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
-        if let Some(wrap) = text_wrap(o, self.large_canvas.unwrap_or(1.0))
+        // A symbol's art is scaled whole ([`Self::symbol_scale`]), and VectorCraft writes the offsets in
+        // opacity masks at their own size.
+        let own_size = self.symbol.is_some() || (self.symbols_own_size && self.in_mask());
+        if let Some(wrap) = text_wrap(o, self.large_canvas.filter(|_| !own_size).unwrap_or(1.0))
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
@@ -1635,6 +1796,17 @@ impl<'a> Reader<'a> {
         if k.is_finite() && k > 0.0 { k } else { 1.0 }
     }
 
+    /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too.
+    fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
+        if crate::import::scale_read_symbols(doc, k) {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+        for step in self.drawn_steps.objects_mut() {
+            crate::import::place_instances_by(step, Affine::scale(1.0 / k));
+        }
+    }
+
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
     /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
@@ -1678,16 +1850,32 @@ impl<'a> Reader<'a> {
     }
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
-    /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`, placed as the palette has it in data VectorCraft wrote
-    /// ([`swatch_xf`](super::ops::swatch_xf)). `None` when the palette is empty.
-    fn palette_swatches(&mut self, patterns: &[PatternDef]) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
+    /// swatch only when its gradient was read, and a pattern swatch only for a pattern of the file's
+    /// that was read (in `own`), or, where the file doesn't define it, one of the page's, `page`,
+    /// placed as the palette has it in data VectorCraft wrote ([`swatch_xf`](super::ops::swatch_xf)).
+    /// `name_notes`, when given, collects the name-note keys of retained labels and inherited gradient
+    /// names. Returns `None` when the palette is empty.
+    fn palette_swatches(
+        &mut self,
+        own: &[PatternDef],
+        page: &[PatternDef],
+        mut name_notes: Option<&mut PaletteNameNotes>,
+    ) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
         }
         let palette = std::mem::take(&mut self.palette);
-        let swatch = |mut e: crate::import::ai::palette::Entry| -> Option<Swatch> {
+        // File keys and display names for shortened references resolved against page patterns.
+        let mut shown = Vec::new();
+        let own = pattern_tiles(own);
+        // The page's patterns, without those whose name the file gives a pattern of its own.
+        let mut page = pattern_tiles(page);
+        self.global_names.pattern_names().for_each(|name| {
+            page.remove(name);
+        });
+        let mut swatch = |mut e: crate::import::ai::palette::Entry| -> Option<Swatch> {
             use crate::import::ai::palette::Cell;
+            let label_of_paint = !e.from_paint && !matches!(e.cell, Cell::Color { .. });
             let (paint, global, spot) = match e.cell {
                 Cell::Color { color, global, spot } => (Paint::solid(color), global, spot),
                 // A swatch named by its gradient or pattern takes the name that got in the document.
@@ -1695,33 +1883,52 @@ impl<'a> Reader<'a> {
                 // gradient links to it.
                 Cell::Gradient(g) => {
                     let gp = vectorcraft_color::gradient::GradientPaint::new(self.gradients.get(&g)?.clone());
-                    if e.name == g {
+                    if e.from_paint {
                         e.name = self.global_names.get(Global::Gradient, &g).to_string();
+                        if let Some(notes) = name_notes.as_deref_mut() {
+                            notes.shortened_gradient |= obj::paint_shown(&g).1;
+                            notes.keys.push((ReadAs::GRADIENT, g));
+                        }
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
                 Cell::Pattern(p, matrix) => {
-                    let pattern = self.global_names.get(Global::Pattern, &p).to_string();
-                    let def = patterns.iter().find(|d| d.name == pattern)?;
-                    if e.name == p {
+                    let defined = self.global_names.defined(Global::Pattern, &p);
+                    let pattern = defined.map_or_else(|| obj::paint_text(&p), str::to_string);
+                    if defined.is_none() && self.global_names.pattern_is_unread(&p) {
+                        return None;
+                    }
+                    // A page pattern stands in only for one the editing data doesn't define.
+                    let known = if defined.is_some() { &own } else { &page };
+                    let found = *known.get(pattern.as_str())?;
+                    // The matrix goes by the tile of the file's own definition: `own` can have another
+                    // pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(found);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
+                    if defined.is_none() && pattern != p {
+                        shown.push((p, pattern.clone()));
+                    }
+                    if e.from_paint {
                         e.name.clone_from(&pattern);
                     }
-                    // The matrix goes by the tile of the file's own definition: `patterns` can have
-                    // another pattern of that name before it.
-                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(def.tile);
-                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
                     (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
+            if let Some(notes) = name_notes.as_deref_mut()
+                && let Some(label) = e.read_as.or_else(|| label_of_paint.then(|| e.name.clone()))
+            {
+                notes.keys.push((ReadAs::LABEL, label));
+            }
             Some(Swatch { name: e.name, paint, global, spot })
         };
         let mut swatches = vec![Swatch { name: "[None]".into(), paint: Paint::None, global: false, spot: false }];
-        swatches.extend(palette.swatches.into_iter().filter_map(swatch));
+        swatches.extend(palette.swatches.into_iter().filter_map(&mut swatch));
         let groups: Vec<_> = palette
             .groups
             .into_iter()
-            .map(|(name, s)| vectorcraft_color::swatch::SwatchGroup { name, swatches: s.into_iter().filter_map(swatch).collect() })
+            .map(|(name, s)| vectorcraft_color::swatch::SwatchGroup { name, swatches: s.into_iter().filter_map(&mut swatch).collect() })
             .collect();
+        shown.into_iter().for_each(|(name, shown)| self.global_names.show(name, shown));
         Some((swatches, groups))
     }
 
@@ -1756,9 +1963,13 @@ impl<'a> Reader<'a> {
     /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
     /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
     /// whose name another swatch has, take the first free "Name 2", "Name 3"…
-    /// ([`Document::free_swatch_name`]) once the other colors and the patterns have their swatches;
+    /// ([`free_swatch_name`]) once the other colors and the patterns have their swatches;
     /// a pattern a swatch already paints with gets no other.
-    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> HashMap<String, String> {
+    ///
+    /// The spot inks of placed PDFs (`placed`) come last, each new under its link: an ink takes the
+    /// spot swatch that has its name (or a numbered one an ink of that name got) and its color, else
+    /// it gets a swatch of its own, numbered in the same way when its name is taken.
+    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named], placed: &[&PlacedInk]) -> HashMap<String, String> {
         let mut defined = std::collections::HashSet::new();
         let mut clashes = vec![];
         // The swatch names there are, looked up rather than scanned for each name a file defines
@@ -1807,9 +2018,7 @@ impl<'a> Reader<'a> {
         }
         // Every color and pattern name now has a swatch, so a numbered name takes none of them. The
         // names taken and the patterns painted with are looked up rather than scanned for each one.
-        let mut taken: std::collections::HashSet<String> = doc.swatches_iter().map(|s| s.name.clone()).collect();
-        taken.extend(doc.swatch_groups.iter().map(|g| g.name.clone()));
-        taken.insert(vectorcraft_color::swatch::REGISTRATION.to_string());
+        let mut taken: std::collections::HashSet<String> = swatch_names(doc).into_keys().collect();
         let mut painted: std::collections::HashSet<String> = doc
             .swatches_iter()
             .filter_map(|s| match &s.paint {
@@ -1830,6 +2039,35 @@ impl<'a> Reader<'a> {
             let name = free_swatch_name(&mut taken, &mut next, &pattern);
             doc.swatches.push(Swatch { paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, name, global: false, spot: false });
         }
+        if placed.is_empty() {
+            return renamed;
+        }
+        // The spot swatches an ink of each name can take: the one of that name and those numbered
+        // for it. A swatch numbered for `Harbor` isn't one for another ink, named `Harbor 2`.
+        let mut spots: HashMap<String, Vec<(String, vectorcraft_color::Color)>> = HashMap::new();
+        for s in doc.swatches_iter().filter(|s| s.spot) {
+            if let Paint::Solid { color, .. } = &s.paint {
+                spots.entry(s.name.clone()).or_default().push((s.name.clone(), *color));
+            }
+        }
+        for (name, new) in &renamed {
+            if let Some(numbered) = spots.remove(new) {
+                spots.entry(name.clone()).or_default().extend(numbered);
+            }
+        }
+        for ink in placed {
+            let have = spots.entry(ink.name.clone()).or_default();
+            let name = match have.iter().find(|(_, color)| ink.is(color)) {
+                Some((name, _)) => name.clone(),
+                None => {
+                    let name = free_swatch_name(&mut taken, &mut next, &ink.name);
+                    have.push((name.clone(), ink.color));
+                    doc.swatches.push(ink.swatch(name.clone()));
+                    name
+                }
+            };
+            renamed.insert(ink.link.clone(), name);
+        }
         renamed
     }
 
@@ -1842,8 +2080,8 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let settings_unread = brush::settings_unread(&drafts, &self.brush_art);
-        let (lib, left_out) = brush::finish_brushes(drafts, &self.brush_art, self.brush_order.as_deref());
+        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
             if used.contains(&art.id) {
@@ -1911,11 +2149,7 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let patterned = st.simple_pattern_fill
-                || st.pattern_stroke
-                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
-            let scribbled =
-                patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
+            let (patterned, scribbled) = (st.patterned(), st.scribbled_pattern());
             if patterned && (scribbled || !st.plain) {
                 let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
                 notes.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
@@ -1926,6 +2160,7 @@ impl<'a> Reader<'a> {
                 let paint = super::ops::style_pattern(tile, matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, space);
                 if paint.is_none() {
                     tile_unread = true;
+                    let tile = obj::paint_text(tile);
                     notes.push(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
                 }
                 paint
@@ -1970,6 +2205,61 @@ impl<'a> Reader<'a> {
             return Err(Unread { error, again });
         }
         Ok(())
+    }
+
+    /// Moves the patterns of `parts` that the art of `doc`, the art of `brushes` or the art kept beside
+    /// the layers (drawn looks and envelopes, blends' drawn steps) paints with to `doc`. Returns what all
+    /// that art uses.
+    fn bring_placed_patterns(
+        &mut self,
+        parts: &mut PlacedParts,
+        doc: &mut Document,
+        brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+    ) -> PaintsUsed {
+        let mut used = PaintsUsed::default();
+        if parts.is_empty() {
+            return used;
+        }
+        doc.visit_paints(&mut |paint| used.paint(paint));
+        doc.visit_images(|_, image| used.image(&image.key));
+        self.art_apart(brushes).for_each(|n| used.art(n));
+        self.drawn_steps.objects().for_each(|n| used.art(n));
+        let patterns = parts.take_patterns(&mut used, doc);
+        doc.patterns.extend(patterns);
+        used
+    }
+
+    /// Links the colors of `doc`, of the art of `brushes`, of the patterns of graph designs (`designs`)
+    /// and of the art kept beside the layers (drawn looks and envelopes, blends' drawn steps) to the names
+    /// `renamed` has for theirs, and makes the images there show those that `keys` has for their keys.
+    fn follow_names(
+        &mut self,
+        renamed: &HashMap<String, String>,
+        keys: &HashMap<String, String>,
+        doc: &mut Document,
+        brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+        designs: &mut [(String, PatternDef)],
+    ) {
+        if renamed.is_empty() && keys.is_empty() {
+            return;
+        }
+        let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
+            let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
+            *link = Some(new.clone());
+            true
+        };
+        doc.map_solid_paints(&mut follow);
+        plates::show_in(doc, keys);
+        for n in self.art_apart(brushes) {
+            vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
+            plates::show(n, keys);
+        }
+        for n in designs.iter_mut().flat_map(|(_, p)| &mut p.art).chain(self.drawn_steps.objects_mut()) {
+            vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut follow);
+            if !keys.is_empty() {
+                plates::show(Arc::make_mut(n), keys);
+            }
+        }
     }
 
     /// The color mode of the document: the one the header gives (`%AI9_ColorModel`), or else the
@@ -2064,6 +2354,7 @@ impl<'a> Reader<'a> {
         self.paint_symbol_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        self.settle_waiting_groups();
         self.finish_perspective();
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
@@ -2071,6 +2362,7 @@ impl<'a> Reader<'a> {
             n.children().into_iter().flatten().for_each(|c| hold(c, held));
         }
         self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
         if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
@@ -2078,7 +2370,7 @@ impl<'a> Reader<'a> {
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
-            crate::import::scale_symbols(&mut doc, s);
+            self.scale_symbols(&mut doc, s);
             crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -2146,6 +2438,11 @@ impl<'a> Reader<'a> {
             let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
             (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
         }
+        // The patterns of placed PDFs that the art kept paints with, and their spot inks.
+        let mut parts = self.placed_parts.take().unwrap_or_default();
+        self.warnings.extend(parts.inks_warning());
+        let used = self.bring_placed_patterns(&mut parts, &mut doc, brushes.as_mut().map(|(lib, _)| lib));
+        let placed_inks = parts.inks_in(&used);
         if let Some(u) = self.ruler_units.and_then(ruler_unit) {
             doc.units = u;
             doc.units_from_file = true;
@@ -2164,7 +2461,7 @@ impl<'a> Reader<'a> {
             design.is_none()
         });
         // The file's own swatches in place of the defaults, in its order and colour groups.
-        let own_palette = match self.palette_swatches(&doc.patterns) {
+        let own_palette = match self.palette_swatches(&doc.patterns, &[], None) {
             Some((swatches, groups)) => {
                 (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
                 true
@@ -2173,7 +2470,7 @@ impl<'a> Reader<'a> {
         };
         let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
-        let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
+        let renamed = self.file_swatches(&mut doc, own_palette, &type_named, &placed_inks);
         let type_colors: Vec<(String, Paint)> = type_colors
             .into_iter()
             .map(|(style, (paint, _))| {
@@ -2214,8 +2511,8 @@ impl<'a> Reader<'a> {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
             if !links.is_empty() {
                 link_styles(&mut doc.layers, &links, &styles, 0);
-                for symbol in &mut doc.symbols {
-                    link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
+                for art in doc.symbols.iter_mut().map(|s| &mut s.art).chain(self.drawn_steps.objects_mut()) {
+                    link_styles(std::slice::from_mut(art), &links, &styles, 0);
                 }
                 for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
@@ -2230,21 +2527,10 @@ impl<'a> Reader<'a> {
         } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
             self.warnings.push(STYLES_UNREAD.to_string());
         }
-        // The colors linked to a color that took a free name follow it.
-        if !renamed.is_empty() {
-            let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
-                let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
-                *link = Some(new.clone());
-                true
-            };
-            doc.map_solid_paints(&mut follow);
-            for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
-                vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
-            }
-            for n in graph_labels.patterns.iter_mut().flat_map(|(_, p)| &mut p.art) {
-                vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut follow);
-            }
-        }
+        // The colors linked to a color that took a free name follow it, and so do the plates of images
+        // with such an ink. The plates of inks that aren't kept take no other color's name.
+        let keys = parts.name_plates(&renamed, &swatch_names(&doc), &mut doc.images);
+        self.follow_names(&renamed, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
@@ -2270,7 +2556,7 @@ impl<'a> Reader<'a> {
             // Merging objects would leave the own art of a blend that waits for its type, hidden, among
             // the art round it: that art leaves first, and the blends keep their drawn steps.
             if !self.typed_blends.is_empty() && doc.layers_too_deep() {
-                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0 };
+                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0, grown: None };
                 let slots = waiting.slots();
                 doc.walk(|n| {
                     let name = n.name.as_deref().filter(|_| slots.contains(&n.id));
@@ -2289,7 +2575,7 @@ impl<'a> Reader<'a> {
         // the document and type in a symbol into the symbol's space, each as its own place goes.
         // With them, those styles' swatch colors.
         let art = Affine::IDENTITY;
-        let text_paints = self
+        let type_paints: Vec<(String, Paint)> = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
@@ -2299,6 +2585,10 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        // With them, those styles' gradients, each read only for characters that name its style.
+        let file = Arc::new(FilePaints::new(self.gradients, self.global_names, renamed, art));
+        let type_gradients = self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
+        let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
@@ -2315,6 +2605,7 @@ impl<'a> Reader<'a> {
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
+            restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,
@@ -2333,8 +2624,9 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
-            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget, grown: None },
             frames_of_left_keys,
+            drawn_steps: self.drawn_steps,
             styles_read,
             text_paints,
             page_widths: Default::default(),
@@ -3107,9 +3399,10 @@ mod tests {
         named.extras_mut().mask = Some(Box::new(OpacityMask::new(filled(2, ink), false)));
         let dots = filled(3, Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
         let group = Node::group(NodeId(4), vec![Arc::new(named), Arc::new(dots)]);
-        let mut names = art_names([&group]);
-        names.sort_unstable();
-        assert_eq!(names, ["Cloud", "Dots", "Ink", "Sky", "Stop"]);
+        let (names, mut paints) = art_names([&group]);
+        paints.sort_unstable_by_key(|(_, name)| *name);
+        assert_eq!(names, ["Cloud"]);
+        assert_eq!(paints, [(Some(Global::Pattern), "Dots"), (None, "Ink"), (Some(Global::Gradient), "Sky"), (None, "Stop")]);
     }
 
     /// Patterns whose names the page's patterns have take free numbers, also where long names that

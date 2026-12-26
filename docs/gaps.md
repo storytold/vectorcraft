@@ -348,11 +348,14 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-10-16):** EPS legacy mesh corners and vector opacity masks retained; winding-declared compound member groups keep shared paint. Raster print-page minification no longer causes a false editing-data fallback; comparison limits remain unchanged. Synthetic regressions cover damage and missing artwork. This narrows G9; scores and estimates unchanged.
 
 - **Done (2026-11-05):** paths with a Calligraphic brush open as paths with the brush on their stroke, at their
-  weight, where the object's brush settings are the brush's own and its angle is on the page (#372, from a
+  weight, where the brush's angle is on the page (#372, from a
   user's file of 6D Art Pen strokes: all 455 of its brushed styles), and a Calligraphic brush's Tilt, Bearing and
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
-  the path has none of its own settings, variable width, effects or a swatch stroke in Tints. The brush may be
+  the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
+  (Calligraphic angle, roundness, size, variations and channels; Art width, flips and colorization) or whose Art
+  brush follows a variable width opens with them where the brush then draws the path's drawn look, for up to 256
+  such paths in a file; saving writes them the same way. The brush may be
   in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
   fixed width, stretched to the path or between guides, and flipped along or across.
   Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
@@ -367,9 +370,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, a path's own scale or guides for its Art brush, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
-  clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
+  clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups, symbol instances, gradient meshes, blends and envelopes that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
   ([file-format-parity.md](file-format-parity.md)). Save As
   `.ai` › Version: Legacy (version 7) writes the PostScript form from the published version 7 specification,
@@ -905,7 +908,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, Copy To and Move To another library, and renaming graphics.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 

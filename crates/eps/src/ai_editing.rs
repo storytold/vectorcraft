@@ -135,11 +135,11 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, kerning, language, baseline shift, scales, solid and pattern fills and
-//!   strokes and capitals of each run (a pattern as black that names an art style of one paint,
-//!   `/SimpleStyle :`, which holds the pattern and its place in the document or in the symbol the
-//!   type is in), the alignment, indents, spacing, hyphenation, justification options, tab
-//!   stops and direction of each paragraph, and the frame:
+//!   leading, tracking, kerning, language, baseline shift, scales, solid, pattern and gradient fills
+//!   and strokes and capitals of each run (a pattern or gradient as black that names an art style of
+//!   one paint, `/SimpleStyle :`, which holds the pattern or gradient and its place in the document,
+//!   a pattern's in the symbol the type is in), the alignment, indents, spacing, hyphenation,
+//!   justification options, tab stops and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
@@ -167,11 +167,14 @@
 //!   a gradient's take the art to the canvas's space turned y up about art space's origin there,
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
-//! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path or
-//!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
+//! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path,
+//!   group, clipping group, symbol instance, gradient mesh, blend or envelope without type (not in a
+//!   graph, nor in a symbol's art when it is an instance; the last three when they are written
+//!   live) with live effects or linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its bottom gradient fill; a group with its members) with its name and opacity
+//!   with nothing, or with its bottom gradient fill; a group with its members; an instance's, mesh's,
+//!   blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
@@ -187,12 +190,14 @@
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
-//!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
+//!   Graphic Styles panel's first, apart from those with pattern fills; the panel's order follows the
+//!   palette (`%AI9_BeginArtStyleList`). A panel style's gradient fill names its definition at the
+//!   style's angle (`2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`), and its pattern fill is a pattern's `p`.
 //!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
 //!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
 //!   is written with a style of its own, without its link to a graphic style. A Pathfinder effect
-//!   on a group is its operation's `Command` number with the default Pathfinder Options; with other
-//!   options, the group is written as its drawn look. That look has the group's hidden members
+//!   on a group is its operation's `Command` number with its Pathfinder Options; one that the reader
+//!   doesn't read, such as Trap, is written as its drawn look. That look has the group's hidden members
 //!   beside the pieces the operation makes, hidden ([`bake_keeping_hidden`]), and a style of the
 //!   group's other effects when the reader reads them back
 //!   (`writer::styles::Writer::applied_style`). A style is written only when the reader reads
@@ -205,8 +210,9 @@
 //!   the art's bounds and the art, or the art alone when it has no width or height), when the
 //!   document has brushes of its own or an object is written with one.
 //!   A path or compound path with a brush the reader reads live is written with an art style whose
-//!   stroke is the brush's filter (`writer::brushes`). A brush is written only when the reader reads
-//!   it back with its settings.
+//!   stroke is the brush's filter (`writer::brushes`), with the settings the path gives the brush and
+//!   the width profile an Art brush follows, for as many such paths as one import checks. A brush is
+//!   written only when the reader reads it back with its settings.
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
@@ -239,12 +245,13 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (threaded in opacity masks or there with
-//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
-//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
-//! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
-//! as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
+//! loss a warning: type the text document can't hold (threaded in opacity masks or pattern tiles or there with
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in a large canvas's
+//! pattern tiles and symbols, in patterns that an envelope distorts and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition, a pattern's tile or an envelope's
+//! contents, pattern paint in a pattern's tile, paint of a pattern that can't be written as a pattern or of a gradient that can't be
+//! written as a gradient, an appearance of its own that no art style holds or
+//! that is on type in perspective, a graph, an envelope, an opacity mask, a symbol or a pattern's tile or on a large canvas, a thread with
 //! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
@@ -282,7 +289,8 @@
 //! its shape left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
-//! blends the reader wouldn't read back live as their steps, other live objects (placed
+//! blends the reader wouldn't read back live and blends that make another number of steps at a large
+//! canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
@@ -337,6 +345,7 @@ use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
+mod program;
 mod read_symbols;
 mod writer;
 mod zstd;
@@ -344,6 +353,7 @@ pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
+use program::Program;
 use writer::Writer;
 
 /// The version comment's value: the creator version of the newest files users sent.
@@ -473,7 +483,15 @@ pub fn export_ai_editing(doc: &Document, o: &AiEditingOptions) -> Result<AiEditi
 
 /// [`export_ai_editing`] writing at most `max_objects` objects, counted as the reader counts them.
 fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Result<AiEditingOutput, String> {
-    export_held(doc, o, max_objects, true, None)
+    let Written { program, header, warnings } = export_held(doc, o, max_objects, true, None)?;
+    Ok(AiEditingOutput { program: program.to_vec().map_err(|e| e.to_string())?, header, warnings })
+}
+
+/// [`AiEditingOutput`] before its program is one run of bytes.
+struct Written {
+    program: Program,
+    header: Vec<u8>,
+    warnings: Vec<String>,
 }
 
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
@@ -482,23 +500,46 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art.
-fn export_held(
-    source: &Document,
-    o: &AiEditingOptions,
-    max_objects: usize,
-    keep_wraps: bool,
-    eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page));
-    let mut out = out?;
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
+    let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     Ok(out)
 }
+
+/// The graphic styles the data is written again without ([`export_held_inner`]): the names whose
+/// styles with pattern fills are left out, the names of the styles past those the list holds, which
+/// objects are written without, and how many times names were added.
+#[derive(Default)]
+struct Refused {
+    names: HashSet<String>,
+    past: HashSet<String>,
+    times: usize,
+}
+
+impl Refused {
+    /// What to write the data again without, `None` when it isn't written again: the names in `late`
+    /// too when the art is `whole`, those in `past` too when some was left out
+    /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
+    /// objects linked to the styles of those in [`Self::past`] stay without their links.
+    fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
+        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1 };
+        let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
+        added.retain(|name| !names.contains(name) && !self.past.contains(name));
+        let any = !added.is_empty();
+        names.extend(added);
+        (any && self.times < MAX_LINK_RETRIES).then_some(again)
+    }
+}
+
+/// The most times the data is written again for objects' links to graphic styles
+/// ([`export_held_inner`]).
+const MAX_LINK_RETRIES: usize = 8;
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
 /// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image was
@@ -506,13 +547,24 @@ fn export_held(
 /// symbol, pattern or brush for the object limit ([`Writer::image_effects_crowd`],
 /// [`Writer::image_effects_crowd_panels`]). At the object limit the graphs are written as their art
 /// first, which looks the same.
+///
+/// Whether no art was left out for the limits on objects and image data comes with it, apart from the
+/// patterns only graphic styles use; false after such a retry. Graphic styles with pattern fills
+/// whose names are in `refused` are left out. When such a style has no room and a later one of its
+/// name that an object is linked to is written in its place, the data is written again
+/// with the name refused, so that the object keeps its link. When art was left out and objects were
+/// written with styles that the list then has no place for, the data is written again without
+/// those links, which the reader drops, so that the art takes their room. Both happen up to
+/// [`MAX_LINK_RETRIES`] times in all, and what is written again is kept only when it leaves no art
+/// out.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
     (keep_wraps, designs_live, image_effects): (bool, bool, writer::ImageEffects),
     eps_page: Option<Rect>,
-) -> Result<AiEditingOutput, String> {
+    refused: &Refused,
+) -> Result<(Written, bool), String> {
     let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages, until the document is baked.
@@ -579,8 +631,9 @@ fn export_held_inner(
             unmark_design_copies(n);
         }
         crate::import::scale_document(&mut d, 1.0 / scale, true);
-        // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
-        // are scaled here.
+        // Symbol and pattern art is placed without scaling its strokes, effects and pattern tiles, so
+        // they are scaled here. Pattern art written in the pattern's space (a definition, or tiles) is
+        // taken from the document at its own size ([`Writer::symbol_doc`]).
         for s in d.symbols.iter_mut() {
             scale_strokes(Arc::make_mut(&mut s.art), 1.0 / scale);
         }
@@ -591,6 +644,12 @@ fn export_held_inner(
         }
         d
     });
+    let mut file_blends = writer::FileBlends::default();
+    let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
+    if scale != 1.0 {
+        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
+    }
     // Symbols are defined at their own size, whatever the canvas.
     let symbol_doc = doc;
     let doc = reduced.as_ref().unwrap_or(doc);
@@ -605,10 +664,13 @@ fn export_held_inner(
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
-    w.blends_live = scale == 1.0;
     w.designs_live = designs_live && scale == 1.0;
     w.symbols_ahead = designs_live;
     w.meshes_live = scale == 1.0;
+    w.canvas_scale = scale;
+    w.full_size = full_size;
+    w.full_size_symbols = full_size_symbols;
+    w.file_blends = file_blends;
     w.unbaked_blends = unbaked_blends;
     w.unbaked_on_path = unbaked_on_path;
     w.hidden_moved = hidden_moved;
@@ -631,7 +693,8 @@ fn export_held_inner(
         w.applied_groups = applied_groups;
         w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
-        w.panel_styles();
+        w.distorted_patterns = writer::distorted_patterns(doc);
+        w.panel_styles(&refused.names, &refused.past);
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
@@ -647,27 +710,31 @@ fn export_held_inner(
     if w.texts.loses_char_styles() {
         w.warnings.push(writer::CHARACTER_STYLES.to_string());
     }
+    if scale == 1.0 {
+        w.typed_patterns();
+    }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    let retry = |held| export_held_inner(source, o, max_objects, held, eps_page, refused).map(|(out, _)| (out, false));
     // Each retry lets go of this pass's image data before it writes its own.
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.designs_cut_art() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+        return retry((keep_wraps, false, image_effects));
     }
     if let Some(fewer) = w.image_effects_crowd() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.wrapped_type_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (false, designs_live, image_effects), eps_page);
+        return retry((false, designs_live, image_effects));
     }
     // The symbols no instance uses too; their art adds definitions.
     w.symbols();
@@ -678,15 +745,32 @@ fn export_held_inner(
     w.palette(&mut palette);
     if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
     }
     if w.designs_cut_art() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
+        return retry((keep_wraps, false, image_effects));
     }
     if let Some(fewer) = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels()) {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
+        return retry((keep_wraps, designs_live, fewer));
+    }
+    let whole = !w.art_left_out();
+    // The panel's styles with pattern fills: their patterns add definitions.
+    let (late, past) = w.patterned_panel_styles();
+    if let Some(refused) = refused.again(whole, late, past) {
+        let held = (keep_wraps, designs_live, image_effects);
+        let (mut out, again_whole) = export_held_inner(source, o, max_objects, held, eps_page, &refused)?;
+        if again_whole {
+            // Why the styles refused are left out. Without the links to styles past the list, what is
+            // written again gives its own reasons.
+            for limit in writer::SAVE_LIMITS {
+                if whole && w.warnings.iter().any(|x| x == limit) && !out.warnings.iter().any(|x| x == limit) {
+                    out.warnings.push(limit.to_string());
+                }
+            }
+            return Ok((out, true));
+        }
     }
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
@@ -744,39 +828,10 @@ fn export_held_inner(
         s.push_str(&w.texts.section(doc));
     }
     s.push_str("%%EndSetup\n");
-    s.push_str(&w.body);
-    s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n");
-    // Lines end in CR LF, as in the files users sent; line breaks inside strings are escaped.
-    let program = splice(&crlf(&s), &w.payloads);
-    Ok(AiEditingOutput { program, header: crlf(&header), warnings: w.warnings })
-}
-
-/// `s` with each line ending in CR LF.
-fn crlf(s: &str) -> Vec<u8> {
-    s.replace('\n', "\r\n").into_bytes()
-}
-
-/// `text` with each payload's mark (`\u{1}`, its index in `payloads`, `\u{1}`) replaced by its
-/// bytes. Strings are written with that byte escaped, so a mark is never part of one.
-fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
-    let mark = writer::PAYLOAD as u8;
-    if payloads.is_empty() {
-        return text.to_vec();
-    }
-    let mut out = Vec::with_capacity(text.len() + payloads.iter().map(Vec::len).sum::<usize>());
-    let mut parts = text.split(|b| *b == mark);
-    if let Some(first) = parts.next() {
-        out.extend_from_slice(first);
-    }
-    // The parts alternate: an index, then the text up to the next mark.
-    while let (Some(index), Some(rest)) = (parts.next(), parts.next()) {
-        let payload = std::str::from_utf8(index).ok().and_then(|i| i.parse::<usize>().ok()).and_then(|i| payloads.get(i));
-        if let Some(p) = payload {
-            out.extend_from_slice(p);
-        }
-        out.extend_from_slice(rest);
-    }
-    out
+    let end = "%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n".to_string();
+    let program = Program { text: vec![s, w.body, end], payloads: w.payloads };
+    // Lines end in CR LF, as in the program.
+    Ok((Written { program, header: header.replace('\n', "\r\n").into_bytes(), warnings: w.warnings }, whole))
 }
 
 /// `doc` with its geometry effects and group paint baked ([`vectorcraft_effects::bake_document`]),
@@ -1550,40 +1605,57 @@ fn with_parts(n: &Node, art: Option<Arc<Node>>, members: Vec<Option<Arc<Node>>>)
 /// version's files), its header as the `AIMetaData`, and the version numbers that go with that form; and what
 /// it couldn't hold.
 pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData, Vec<String>), String> {
-    let out = export_ai_editing(doc, o)?;
+    let Written { program, header, warnings } = export_held(doc, o, crate::import::MAX_EDITING_OBJECTS, true, None)?;
+    let program = program.reader();
     let p = match o.version.number() {
-        None => {
-            let mut data = ZSTD_MARKER.to_vec();
-            data.extend(zstd::compress(&out.program));
-            PrivateData {
-                data,
-                metadata: out.header,
-                container_version: CONTAINER_VERSION,
-                creator_version: CREATOR,
-                roundtrip_version: ROUNDTRIP_VERSION,
-                roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
-                editable_pdf: false,
-            }
-        }
+        None => PrivateData {
+            data: zstd::compress(program, ZSTD_MARKER.to_vec()).map_err(|e| e.to_string())?,
+            metadata: header,
+            container_version: CONTAINER_VERSION,
+            creator_version: CREATOR,
+            roundtrip_version: ROUNDTRIP_VERSION,
+            roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
+            editable_pdf: false,
+            active_artboard: active_artboard(doc),
+        },
         Some(number) => PrivateData {
-            data: zlib_data(&out.program).map_err(|e| e.to_string())?,
-            metadata: out.header,
+            data: zlib_data(program).map_err(|e| e.to_string())?,
+            metadata: header,
             container_version: CONTAINER_VERSION_OLDER,
             creator_version: number,
             roundtrip_version: number,
             roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE_OLDER,
             editable_pdf: false,
+            active_artboard: active_artboard(doc),
         },
     };
-    Ok((p, out.warnings))
+    Ok((p, warnings))
 }
 
 /// `program` compressed with zlib after [`ZLIB_MARKER`].
-fn zlib_data(program: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write as _;
+fn zlib_data(mut program: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut z = flate2::write::ZlibEncoder::new(ZLIB_MARKER.to_vec(), flate2::Compression::default());
-    z.write_all(program)?;
+    std::io::copy(&mut program, &mut z)?;
     z.finish()
+}
+
+/// A reader that ends where `inner` fails, and why it did: the Zstandard encoder panics on a
+/// source that fails.
+struct EndsAtError<'a, R> {
+    inner: R,
+    error: &'a mut Option<std::io::Error>,
+}
+
+impl<R: std::io::Read> std::io::Read for EndsAtError<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.error.is_some() {
+            return Ok(0);
+        }
+        self.inner.read(buf).or_else(|e| {
+            *self.error = Some(e);
+            Ok(0)
+        })
+    }
 }
 
 /// The editing section of an EPS, encoded as PostScript comments.
@@ -1592,14 +1664,23 @@ pub struct EpsEditingData(pub(crate) String);
 
 /// Write the editing program for an EPS printed over `page`, in document coordinates.
 pub fn eps_editing_data(doc: &Document, options: &AiEditingOptions, page: Rect) -> Result<(EpsEditingData, Vec<String>), String> {
+    use std::io::Read as _;
+
     let options = AiEditingOptions { version: AiVersion::Current, ..options.clone() };
     let out = export_held(doc, &options, crate::import::MAX_EDITING_OBJECTS, true, Some(page))?;
     let bounding_box = b"\n%%BoundingBox:";
     let split = out.header.windows(bounding_box.len()).position(|line| line == bounding_box).ok_or("editing data has no bounding box")? + 1;
-    let (header, program) = out.program.split_at(split);
-    let header = std::str::from_utf8(header).map_err(|_| "editing data has an invalid header")?;
+    let mut program = out.program.reader();
+    let mut header = vec![0; split];
+    program.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let header = std::str::from_utf8(&header).map_err(|_| "editing data has an invalid header")?;
     let header = header.strip_prefix(PS_HEADER).ok_or("editing data has an invalid version line")?;
-    let compressed = ruzstd::encoding::compress_to_vec(program, ruzstd::encoding::CompressionLevel::Fastest);
+    let mut error = None;
+    let compressed =
+        ruzstd::encoding::compress_to_vec(EndsAtError { inner: program, error: &mut error }, ruzstd::encoding::CompressionLevel::Fastest);
+    if let Some(e) = error {
+        return Err(e.to_string());
+    }
     let mut section = String::from("%AI9_PrivateDataBegin\n%!PS-Adobe-3.0 EPSF-3.0"); // brand-ok: DSC EPS header
     section.push_str(header);
     section.push_str("%AI24_DataStream\n");
@@ -1653,11 +1734,20 @@ fn unmark_design_copies(n: &mut Arc<Node>) {
     }
 }
 
-/// The strokes and effects of `n` and of what it holds, `k` times as large.
+/// The strokes, effects and pattern tiles of `n` and of what it holds, those of the paths that type
+/// is on too, `k` times as large. Characters' strokes and patterns follow the transform of their type,
+/// and the art of an opacity mask that isn't linked to its object stays at its own size.
 fn scale_strokes(n: &mut Node, k: f64) {
     n.appearance.scale_strokes(k);
     n.appearance.scale_effects(k, vectorcraft_effects::scale_effect);
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        path.scale_strokes(k);
+        path.scale_effects(k, vectorcraft_effects::scale_effect);
+    }
+    vectorcraft_doc::pattern::transform_pattern_paints(n, Affine::scale(k));
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
         scale_strokes(Arc::make_mut(&mut mask.art), k);
     }
     if let Some(children) = n.children_mut() {
@@ -1769,6 +1859,12 @@ fn ruler_units(u: Unit) -> u8 {
     }
 }
 
+/// The index of the artboard the editing data of `doc` names as its active one: the one
+/// [`Document::opened_artboard`] names, else the first.
+fn active_artboard(doc: &Document) -> usize {
+    doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0)
+}
+
 /// The `colr` number of the color model and background of `doc`'s raster effects: the document's
 /// model on white (0 RGB, 1 CMYK) or transparent (4 RGB, 5 CMYK), 6 grayscale, transparent. The
 /// numbers of the others aren't known: Bitmap is written as the document's model on its background
@@ -1804,12 +1900,12 @@ fn raster_settings(s: &mut String, doc: &Document) {
 
 /// The `/Document` dictionary: Document Raster Effects Settings ([`raster_settings`]), the artboards
 /// ([`artboards`], or in version 14 data [`crop_areas`]), then the index of the active artboard
-/// (`CropAreaActive`: the one [`Document::opened_artboard`] names, else the first), the canvas's size
+/// (`CropAreaActive`, [`active_artboard`]), the canvas's size
 /// and the `library` of variables, with the entries of the Asset Export collection and the Objects on
 /// Path groups after it. They are written in the `/Recorded` part of the dictionary, followed by the
 /// `/NotRecorded` part, which holds the document's ICC `profile`, if any ([`assigned_profile`]).
 fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
-    let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
+    let active = active_artboard(doc);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n");
     raster_settings(s, doc);
     s.push_str("%_/Array :\n");

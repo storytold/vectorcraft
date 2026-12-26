@@ -22,8 +22,9 @@
 //! is [`native`]'s job; other files are run through a small PostScript interpreter, or come in as
 //! their TIFF preview. The reader is `vectorcraft-eps-read`, whose functions this crate exports again,
 //! with the modules both halves use: `ps` (numbers, strings, paths and data encodings), `tiff` (the
-//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers) and `ai_graph`
-//! (the records of a live graph those two write around its group).
+//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers), `ai_graph`
+//! (the records of a live graph those two write around its group) and `gradient_key` (the key those
+//! two find gradient definitions by).
 //!
 //! - `scene`: the document walk that writes the page.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
@@ -31,12 +32,13 @@
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
-//! - `gradient_key`: the key those two find gradient definitions by.
+//! - `gradient_midpoints`: the midpoints of the gradients those two write.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
-mod gradient_key;
+mod colorants;
+mod gradient_midpoints;
 mod legacy_ai;
 mod ppd;
 mod print;
@@ -46,7 +48,7 @@ mod scene;
 mod import {
     pub(crate) use vectorcraft_eps_read::import::*;
 }
-use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, latin, ps, symbol_guides, tiff};
+use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, gradient_key, latin, ps, symbol_guides, tiff};
 
 pub use ai_editing::{
     AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
@@ -63,8 +65,8 @@ pub use vectorcraft_eps_read::import::import;
 pub use vectorcraft_eps_read::{
     AiLayers, DOS_HEADER, DOS_MAGIC, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, Raster,
     STYLES_UNREAD, Sections, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with,
-    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, dcs,
-    decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
+    ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    dcs, decode_ai_private, family_style, has_editable_eps_data, has_native, import_ai, import_names, import_trusting, import_with, is_eps,
     is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, metafile_preview, native, page, page_widths_note,
     sections, thumbnail,
 };
@@ -261,7 +263,8 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     let doc: &Document = &drawn;
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
-    let page = scene::Scene::new(doc, opts).run();
+    let mut page = scene::Scene::new(doc, opts).run();
+    page.warnings.extend(colorants::Colorants::new(doc).shortened_warnings(page.spots.iter().map(String::as_str)));
     let mut setting_notes = vec![];
     let thumb = thumbnail.and_then(|t| match tiff::png(t) {
         Ok(png) => Some(png),

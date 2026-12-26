@@ -859,7 +859,7 @@ fn encode_carrying_at(
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
-    for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
+    for warning in undecoded.map(str::to_owned).into_iter().chain(flat_notes.nested).chain(r.warnings).chain(fallback) {
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.

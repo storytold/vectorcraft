@@ -1525,7 +1525,7 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
   and `miterLimit`. Paints use the native file format's form: `{"type": "solid", "color", "swatch"?, "tint"?}`,
   `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
   color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
-  "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
+  "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100, "midpoints"?: "Smooth"}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
   "inward"|"outward"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors carry on past the ends
   (`"Pad"`), and without `repeats` the stops run once. Colours are `{"model": "rgb", r, g, b}`,
   `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.

@@ -116,31 +116,36 @@ pub use ai::blend_lays_turned;
 pub use ai::blend_work;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::objects_read;
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::with_type_paint_limit;
 pub use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
     MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,
     MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED,
-    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, affine_corners, blend_reads, brush_plugin_name, brushes_kept,
-    designs_read_within, envelope_outline, envelope_upright, holds_type, image_draws_as, last_copy_shows, mesh_reads, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style, read_style_list,
-    symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, warp_number, wrapped_around,
+    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, affine_corners, blend_reads,
+    brush_plugin_name, brushes_kept, designs_read_within, envelope_outline, envelope_upright, gradient_size, holds_blend, holds_type, image_draws_as,
+    laid_cost, last_copy_shows, mesh_reads, nested_cost, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
+    parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, puckers_outline, read_brush_object,
+    read_panel_style, read_parsed_style, read_style_list, same_steps_scaled, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
+    type_as_read, type_paint_limit, warp_number, wrapped_around,
 };
+pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
-pub use ai::{PAINTED_VISITS, use_test_look_comparisons};
+pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
     MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
     dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
-pub(crate) use native::scale_symbols;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
-    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
-    layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
+    decode_ai_private, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
-pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document};
+pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
+pub(crate) use native::{place_instances_by, scale_read_symbols};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
 pub use text::{document_font_kept, postscript_face, postscript_form, postscript_word};

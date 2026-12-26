@@ -1221,7 +1221,7 @@ impl Renderer {
                         source.appearance.effects = a.appearance.effects.clone();
                         source.extras_mut().image_marks = Some(marks.clone());
                     }
-                    let original = self.make_fx_art_with_inks(symbols, &Arc::new(source), type_rows);
+                    let original = self.make_fx_art_with_inks(symbols, &Arc::new(source), true, type_rows);
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if three_d => self.separate_group_three_d(f, symbols, a, &art),
@@ -1454,7 +1454,7 @@ impl Renderer {
     /// is made from live objects it evaluated ([`evaluates_live`]), or from type, symbol art or
     /// colors shaded through the color settings ([`reads_outside`]), is kept only while what it
     /// reads from outside `a` stays the same ([`Self::fx_art_found`]).
-    pub(super) fn fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Arc<Node> {
+    pub(crate) fn fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Arc<Node> {
         let key = Arc::as_ptr(a) as usize;
         let mut kept = None;
         if cache
@@ -1492,10 +1492,10 @@ impl Renderer {
                     warnings.replay();
                     (art, warnings)
                 } else {
-                    FxArtWarnings::capture(|| self.make_fx_art(symbols, a))
+                    FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()))
                 }
             }
-            None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
+            None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a, found.is_none())),
         };
         if cache && !effects::render_allowance::refused() {
             let bytes = crate::lru::node_bytes(&art);
@@ -1528,7 +1528,7 @@ impl Renderer {
             warnings.replay();
             return art.clone();
         }
-        let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a));
+        let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
@@ -1683,24 +1683,25 @@ impl Renderer {
         self.outside_found(symbols, a).map(|f| f.0)
     }
 
-    /// The art [`Self::fx_art`] draws for `a`, made now.
-    fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
-        self.make_fx_art_with_inks(symbols, a, false)
+    /// The art [`Self::fx_art`] draws for `a`, made now. `refresh`: read the placed files it shows
+    /// again where the color settings changed ([`crate::live::placed_resources_for_art`]).
+    fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool) -> Arc<Node> {
+        self.make_fx_art_with_inks(symbols, a, refresh, false)
     }
 
-    fn make_fx_art_with_inks(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, ink_links: bool) -> Arc<Node> {
+    fn make_fx_art_with_inks(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, ink_links: bool) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
         let draft = self.three_d_draft;
         let (art, solids) =
-            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, ink_links)));
+            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, refresh, ink_links)));
         self.stats.three_d_built += solids;
         art
     }
 
     /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
-    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, ink_links: bool) -> Arc<Node> {
-        let placed = crate::placed_document::shown_resources(symbols, a);
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, ink_links: bool) -> Arc<Node> {
+        let placed = crate::live::placed_resources_for_art(symbols, a, refresh);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
         let doc = symbols.document();

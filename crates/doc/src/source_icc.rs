@@ -59,28 +59,36 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
-    note_inks(&active, own.is_some(), false);
+    note(&InkSource::one_way(&active, own.is_some()), false);
     own.map_or(active, Arc::new)
+}
+
+/// Adds `inks` to what [`watch_inks`] notes on this thread: art read earlier, used now in place of a
+/// new read, whose inks became RGB through them. Nothing outside a watch.
+pub fn note_inks(inks: &InkSource) {
+    note(inks, false);
 }
 
 /// Notes, for [`watch_inks_and_previews`], that a CMYK image's inks were converted to the colors shown
 /// with the active settings, through the profile its file embeds with `own`.
 pub fn note_ink_preview(own: bool) {
-    note_inks(&vectorcraft_color::cms::active(), own, true);
+    note(&InkSource::one_way(&vectorcraft_color::cms::active(), own), true);
 }
 
-/// Notes the settings `active` for the read watched on this thread, a `preview` only when it counts them.
-fn note_inks(active: &Arc<Cms>, own: bool, preview: bool) {
+/// Adds `inks` to what the read watched on this thread notes, a `preview` only when it counts them. One
+/// read can turn the inks of several files into RGB, each through a space of its own: the first of each
+/// kind is kept.
+fn note(inks: &InkSource, preview: bool) {
     WATCHED.with(|watched| {
-        // One read can turn the inks of several files into RGB, each through a space of its own.
         if let Some((previews, noted)) = watched.borrow_mut().as_mut()
             && (!preview || *previews)
         {
             let noted = noted.get_or_insert_default();
-            if own {
-                noted.own_bpc.get_or_insert(active.settings().bpc);
-            } else {
-                noted.settings.get_or_insert_with(|| Arc::clone(active));
+            if let Some(settings) = &inks.settings {
+                noted.settings.get_or_insert_with(|| Arc::clone(settings));
+            }
+            if let Some(bpc) = inks.own_bpc {
+                noted.own_bpc.get_or_insert(bpc);
             }
         }
     });
@@ -97,6 +105,16 @@ pub struct InkSource {
 }
 
 impl InkSource {
+    /// Inks that went through the settings `active`, with `own` through the profile their file embeds.
+    fn one_way(active: &Arc<Cms>, own: bool) -> Self {
+        Self { settings: (!own).then(|| Arc::clone(active)), own_bpc: own.then_some(active.settings().bpc) }
+    }
+
+    /// Inks that went through `cms`, both through its CMYK space and through a profile of their file.
+    pub(crate) fn through(cms: Arc<Cms>) -> Self {
+        Self { own_bpc: Some(cms.settings().bpc), settings: Some(cms) }
+    }
+
     /// Would some of the inks become other colors in the color settings `now`? For those that went
     /// through their file's own profile, only black-point compensation counts.
     pub fn changed(&self, now: &Cms) -> bool {
@@ -111,9 +129,9 @@ std::thread_local! {
     static WATCHED: RefCell<Watched> = const { RefCell::new(None) };
 }
 
-/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
-/// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
-/// of a file, both are noted.
+/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread, or
+/// [`note_inks`] added: `None` when it turned no inks into RGB. When it used both the CMYK space of
+/// the settings and a profile of a file, both are noted. A watch around this one is not told.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     watch(false, read)
 }
@@ -135,6 +153,46 @@ fn watch<R>(previews: bool, read: impl FnOnce() -> R) -> (R, Option<InkSource>) 
     let r = read();
     let noted = WATCHED.with(|watched| watched.borrow_mut().take()).and_then(|(_, noted)| noted);
     (r, noted)
+}
+
+/// The color settings in effect on a thread that hands work over to another one
+/// ([`crate::depth::with_deep_stack`]), and whether it watches the inks that become RGB.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Handed {
+    /// The settings of [`vectorcraft_color::cms::with_active`], if the thread is inside it.
+    settings: Option<Arc<Cms>>,
+    /// Whether previews count too, if the thread watches the inks.
+    watched: Option<bool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Handed {
+    /// Those of this thread.
+    pub(crate) fn over() -> Self {
+        let watched = WATCHED.with(|watched| watched.borrow().as_ref().map(|(previews, _)| *previews));
+        Self { settings: vectorcraft_color::cms::scoped(), watched }
+    }
+
+    /// Runs `work` on the other thread under them → its result, and the inks noted there for
+    /// [`Self::take_back`].
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+        let work = || match self.settings {
+            Some(settings) => vectorcraft_color::cms::with_active(settings, work),
+            None => work(),
+        };
+        match self.watched {
+            Some(previews) => watch(previews, work),
+            None => (work(), None),
+        }
+    }
+
+    /// Notes, on the thread that handed the work over, the inks [`Self::run`] noted.
+    pub(crate) fn take_back(inks: Option<InkSource>) {
+        if let Some(inks) = inks {
+            // The watch there left out the previews that this one doesn't count.
+            note(&inks, false);
+        }
+    }
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
@@ -364,6 +422,39 @@ mod tests {
             assert!(!noted.changed(&settings(cms::DEVICE_CMYK, true)), "{tags:?}: the same settings");
             let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| noted.changed(&settings(cmyk, bpc)));
             assert_eq!(changed, changes, "{tags:?}");
+        }
+    }
+
+    /// Work moved to a thread with a deep stack turns inks into RGB with the color settings in effect
+    /// where it was moved from, and what it notes of them is noted there.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings_and_the_watch_of_the_inks() {
+        let settings = |cmyk: &str| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let magenta = || cmyk_source(None).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| (v * 255.0).round() as u8);
+        let moved = || crate::depth::with_deep_stack(magenta);
+        let (shown, noted) = cms::with_active(settings(cms::DEVICE_CMYK), || watch_inks(moved));
+        assert_eq!(shown, [255, 0, 255]);
+        let noted = noted.expect("noted where the work was moved from");
+        assert!(!noted.changed(&settings(cms::DEVICE_CMYK)) && noted.changed(&settings(cms::GENERIC_CMYK)));
+        let (read, noted) = watch_inks(|| crate::depth::with_deep_stack(|| 1));
+        assert!(read == 1 && noted.is_none(), "no inks became RGB");
+    }
+
+    /// Art read earlier depends on the same settings where it is used again: a watch told of its inks
+    /// notes the CMYK space and the compensation they went through, and only its own watch does.
+    #[test]
+    fn a_watch_told_of_inks_read_earlier_notes_their_settings() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        for (icc, changes) in [(None, [false, true]), (Some(&own[..]), [true, false])] {
+            let read = || watch_inks(|| drop(cmyk_source(icc))).1;
+            let (kept, around) = cms::with_active(settings(cms::DEVICE_CMYK, true), || watch_inks(read));
+            let kept = kept.unwrap();
+            assert!(around.is_none(), "a watch around another is not told");
+            let ((), told) = cms::with_active(settings(cms::GENERIC_CMYK, true), || watch_inks(|| note_inks(&kept)));
+            let told = told.unwrap();
+            let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| told.changed(&settings(cmyk, bpc)));
+            assert_eq!(changed, changes, "its own profile: {}", icc.is_some());
         }
     }
 

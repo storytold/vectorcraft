@@ -1193,6 +1193,8 @@ impl Renderer {
             if hashed.patterns && !f.doc.patterns.is_empty() {
                 vectorcraft_doc::placed_document::reads_revision().hash(&mut h);
             }
+            // Art kept while a file that a placed one links to was missing was replaced.
+            vectorcraft_doc::placed_document::stand_ins_revision().hash(&mut h);
         }
         if hashed.text {
             let o = f.opts;

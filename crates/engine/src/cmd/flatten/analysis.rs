@@ -52,6 +52,18 @@ impl<'a> OutlineOutput<'a> {
         }
     }
 
+    /// Checks the root against the output areas, including its own and enclosing clipping opacity masks.
+    pub(super) fn misses_with_masks(self, doc: &Document, n: &Node) -> bool {
+        let Some(bounds) = vectorcraft_render::painted_bounds(doc, n) else { return self.regions.is_some() };
+        let mut bounds = vec![bounds];
+        let enclosing = self.enclosing();
+        let knockout = enclosing.iter().rev().fold(self.source.page_knockout, |knockout, (parent, _)| parent.knocks_out(knockout));
+        if !knockout && !enclosing.iter().any(|(parent, _)| draws_member_shapes(parent)) {
+            keep_in_mask(n, &mut bounds, |art| vectorcraft_render::painted_bounds(doc, art));
+        }
+        OutlineOutput { enclosing: Some(&enclosing), ..self }.misses_bounds(doc, bounds, true)
+    }
+
     /// [`Self::misses`] for the part of an object inside `bounds`, which `in_masks` also keeps inside the
     /// clipping opacity masks of the groups and layers around the object ([`keep_in_mask`]).
     fn misses_bounds(self, doc: &Document, mut bounds: Vec<Rect>, in_masks: bool) -> bool {

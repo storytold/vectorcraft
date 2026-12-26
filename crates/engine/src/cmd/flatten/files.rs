@@ -8,8 +8,9 @@ use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
+use super::analysis::OutlineOutput;
 use super::apply::{paints_stroke, stroked};
-use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
+use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Rect, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
 
@@ -71,6 +72,13 @@ pub(super) struct Files {
     stay: HashSet<NodeId>,
     /// How many more objects the files' art may make.
     left: u64,
+    /// What was done to art of the opened files that nested too deep, each once.
+    nested: Vec<String>,
+    /// A file's art nested too deep, even if its placed document's frame does not show on the pages.
+    pub(super) nested_anywhere: bool,
+    /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages.
+    /// With `None`, `nested` reports files regardless of where the frame shows.
+    pub(super) pages: Option<Vec<Rect>>,
 }
 
 impl Files {
@@ -83,7 +91,37 @@ impl Files {
             opened: HashMap::new(),
             stay: HashSet::new(),
             left: MAX_EXPAND_NODES as u64,
+            nested: vec![],
+            nested_anywhere: false,
+            pages: None,
         }
+    }
+
+    /// What was done to art of the opened files that nested too deep, each once.
+    pub(super) fn into_nested(self) -> Vec<String> {
+        self.nested
+    }
+
+    /// Adds `notes` about the file's art. When pages are set, its placed document's frame must show on one of them.
+    fn note_nested(&mut self, d: &mut Document, id: NodeId, placed: Option<Node>, notes: Vec<String>) -> Result<()> {
+        self.nested_anywhere |= !notes.is_empty();
+        if !notes.iter().any(|note| !self.nested.contains(note)) {
+            return Ok(());
+        }
+        if let Some((pages, placed)) = self.pages.as_deref().zip(placed) {
+            let opened = std::mem::replace(d.node_mut(id).ok_or(EngineError::NoNode(id))?, placed);
+            let shows = d.is_visible(id) && d.node(id).is_some_and(|n| !OutlineOutput::new(pages, d, id).misses_with_masks(d, n));
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = opened;
+            if !shows {
+                return Ok(());
+            }
+        }
+        for note in notes {
+            if !self.nested.contains(&note) {
+                self.nested.push(note);
+            }
+        }
+        Ok(())
     }
 
     /// Whether `id` is art of a file that took the place of its placed document.
@@ -297,7 +335,9 @@ impl Files {
     /// that stays takes nothing off the limit.
     pub(super) fn open(&mut self, d: &mut Document, id: NodeId, file: Option<NodeId>) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        let Some(NodeKind::PlacedDocument(p)) = d.node(id).map(|n| n.kind.clone()) else { return Ok(()) };
+        let Some(n) = d.node(id) else { return Ok(()) };
+        let NodeKind::PlacedDocument(p) = &n.kind else { return Ok(()) };
+        let p = p.clone();
         let Some(read) = d.read_placed_file(&p) else {
             self.stay.insert(id);
             return Ok(());
@@ -306,7 +346,11 @@ impl Files {
         // The box that the art gets counts too.
         let made = read.art.count_with_masks() as u64 + if boxed { box_nodes(&p, &read) } else { 0 };
         let left = self.left.checked_sub(made).ok_or_else(too_many)?;
-        if expand_read(d, id, &read, boxed, C)? {
+        // The art left out draws no more once the file is opened.
+        let placed = self.pages.is_some().then(|| n.clone());
+        let mut notes = vec![];
+        if expand_read(d, id, &read, boxed, &mut notes, C)? {
+            self.note_nested(d, id, placed, notes)?;
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
@@ -422,7 +466,7 @@ pub(crate) fn live_instance_warning(text: bool, strokes: bool) -> Option<String>
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Point, Rect, shapes};
+    use craft_geom::{Affine, Point, shapes};
     use serde_json::json;
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Symbol, TextObject, TextRun};

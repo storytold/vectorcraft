@@ -16,7 +16,7 @@ use crate::import::native::compare::{non_printing_in, on_page};
 pub(super) struct InMask {
     pub(super) node: Node,
     /// Whether the document shows it: the masked object shows, its mask isn't disabled, and nothing
-    /// around the object in the mask is hidden.
+    /// around the object in the mask is hidden or at 0% opacity ([`Around::draws`]).
     pub(super) shown: bool,
     /// How deep it is in the document, where art that several objects share is the deepest.
     pub(super) depth: usize,
@@ -29,16 +29,51 @@ pub(super) struct InMask {
     pub(super) can_go: bool,
 }
 
-/// Does the page draw `n`, one of the layers or an object on them, as far as its visibility and its layer
-/// settings go ([`on_page`])? It draws the layers that don't print only where `non_printing`, which is
-/// [`non_printing_in`] for what `n` holds.
-pub(super) fn page_draws(n: &Node, non_printing: bool) -> bool {
-    n.visible && on_page(n, non_printing)
+/// What is around an object, as far as whether the page draws the object goes ([`Self::draws`]).
+#[derive(Clone, Copy)]
+pub(super) struct Around {
+    /// Whether the page draws the layers here that don't print ([`on_page`]).
+    non_printing: bool,
+    /// Whether an object here knocks out what is below it, at 0% opacity too unless its opacity defines the
+    /// shape it knocks out ([`Node::knockout_shape`]).
+    knockout: bool,
+    /// Whether an object at 0% opacity can also show here by its shape as it clips, or is somewhere in what
+    /// clips, in something other than a group or a layer, or in one with fills, strokes or effects of its own.
+    shapes: bool,
+}
+
+impl Around {
+    /// Around the root of a mask's art. The canvas draws it whether it is visible or not.
+    const MASK: Self = Self { non_printing: true, knockout: false, shapes: false };
+
+    /// Around the layers of a document whose page draws those that don't print where `non_printing`.
+    pub(super) fn layers(non_printing: bool) -> Self {
+        Self { non_printing, knockout: false, shapes: false }
+    }
+
+    /// Around the child `at` of `n`, itself with this around it.
+    pub(super) fn child(self, n: &Node, at: usize) -> Self {
+        let unpainted = n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+        let plain = unpainted && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !(at == 0 && n.clips());
+        Self { non_printing: non_printing_in(n, self.non_printing), knockout: n.knockout.resolve(self.knockout), shapes: self.shapes || !plain }
+    }
+
+    /// Does the page draw `n`, one of the layers or an object on them, as far as its visibility, its
+    /// opacity and its layer settings go?
+    pub(super) fn draws(self, n: &Node) -> bool {
+        n.visible && on_page(n, self.non_printing) && self.paints(n)
+    }
+
+    /// Does `n` leave paint at its opacity, or its shape without any?
+    fn paints(self, n: &Node) -> bool {
+        // With Opacity & Mask Define Knockout Shape, an object at 0% knocks out nothing either.
+        n.opacity > 0.0 || self.knockout && !n.knockout_shape || self.shapes
+    }
 }
 
 /// The objects of `wanted` in the art of the opacity masks on `layers` and on the art kept `aside` (each
-/// with how deep it would be), by id. Nothing kept aside shows, nor does what is on a layer that the page
-/// doesn't draw ([`page_draws`], `non_printing` as there).
+/// with how deep it would be), by id. Nothing kept aside shows, nor does what the page doesn't draw
+/// ([`Around::draws`], `non_printing` as in [`Around::layers`]).
 pub(super) fn objects_in_masks(
     layers: &[Arc<Node>],
     aside: &[(usize, &mut Node)],
@@ -46,11 +81,12 @@ pub(super) fn objects_in_masks(
     non_printing: bool,
 ) -> HashMap<NodeId, InMask> {
     let mut find = Find { wanted, passed: HashMap::new(), found: HashMap::new() };
+    let around = Around::layers(non_printing);
     for l in layers {
-        find.node(l, page_draws(l, non_printing), 1, false, non_printing);
+        find.node(l, around.draws(l), 1, false, around);
     }
     for (depth, n) in aside {
-        find.node(n, false, *depth, false, non_printing);
+        find.node(n, false, *depth, false, around);
     }
     find.found
 }
@@ -71,8 +107,8 @@ struct Find<'a> {
 
 impl Find<'_> {
     /// Looks through `n`, which shows or not (`shown`), is `depth` deep and is part of a mask's art or
-    /// not (`in_mask`). `non_printing` as in [`page_draws`] for `n`.
-    fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool, non_printing: bool) {
+    /// not (`in_mask`), with `around` it.
+    fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool, around: Around) {
         if in_mask && self.wanted.contains(&n.id) {
             let root = || InMask { node: n.clone(), shown, depth, place: None, clips: false, can_go: true };
             let found = self.found.entry(n.id).or_insert_with(root);
@@ -81,9 +117,9 @@ impl Find<'_> {
         if let Some(mask) = n.extras().mask.as_deref() {
             self.art(&mask.art, shown && !mask.disabled, depth + 1);
         }
-        let non_printing = non_printing_in(n, non_printing);
         for (at, c) in n.children().into_iter().flatten().enumerate() {
-            self.node(c, shown && page_draws(c, non_printing), depth + 1, in_mask, non_printing);
+            let around = around.child(n, at);
+            self.node(c, shown && around.draws(c), depth + 1, in_mask, around);
             if in_mask && let Some(found) = self.found.get_mut(&c.id) {
                 (found.place, found.clips, found.can_go) = (Some((n.id, at)), at == 0 && n.clips(), can_go(n, at));
             }
@@ -91,13 +127,14 @@ impl Find<'_> {
     }
 
     /// Looks through mask art `art` once, and again only when it is on an object that shows after ones
-    /// that don't, or deeper than before. The canvas draws the art's root whether the root is shown or not.
+    /// that don't, or deeper than before. The canvas draws the art's root whether the root is visible or not.
     fn art(&mut self, art: &Arc<Node>, shown: bool, depth: usize) {
+        let shown = shown && Around::MASK.paints(art);
         let before = self.passed.get(&Arc::as_ptr(art)).copied();
         if before.is_none_or(|(showed, deepest)| (shown && !showed) || depth > deepest) {
             let (showed, deepest) = before.unwrap_or_default();
             self.passed.insert(Arc::as_ptr(art), (shown || showed, depth.max(deepest)));
-            self.node(art, shown, depth, true, true);
+            self.node(art, shown, depth, true, Around::MASK);
         }
     }
 }
@@ -105,12 +142,13 @@ impl Find<'_> {
 /// The objects with a drawn look in `looks` that are compared with it on their own: those that show in the
 /// art of an opacity mask on `layers` outside the other such objects. What such an object holds, in it or in
 /// its opacity mask, is compared as part of it there, but for a mask that its look takes too ([`mask_for`]).
-/// The masks on the parts of a compound path don't show: it is drawn as one path. Nor do those on a layer
-/// that the page doesn't draw ([`page_draws`], `non_printing` as there).
+/// The masks on the parts of a compound path don't show: it is drawn as one path. Nor do those on what the
+/// page doesn't draw ([`Around::draws`], `non_printing` as in [`Around::layers`]).
 pub(super) fn compared_in_masks(layers: &[Arc<Node>], looks: &BTreeMap<NodeId, Node>, non_printing: bool) -> HashSet<NodeId> {
     let mut outermost = Outermost { looks, passed: HashSet::new(), found: HashSet::new() };
-    for l in layers.iter().filter(|l| page_draws(l, non_printing)) {
-        outermost.node(l, false, non_printing);
+    let around = Around::layers(non_printing);
+    for l in layers.iter().filter(|l| around.draws(l)) {
+        outermost.node(l, false, around);
     }
     outermost.found
 }
@@ -124,22 +162,24 @@ struct Outermost<'a> {
 }
 
 impl Outermost<'_> {
-    /// Looks through `n`, which shows and is part of a mask's art or not (`in_mask`). The canvas draws the
-    /// art's root whether the root is shown or not. `non_printing` as in [`page_draws`] for `n`.
-    fn node(&mut self, n: &Node, in_mask: bool, non_printing: bool) {
+    /// Looks through `n`, which shows and is part of a mask's art or not (`in_mask`), with
+    /// `around` it. The canvas draws the art's root whether the root is visible or not.
+    fn node(&mut self, n: &Node, in_mask: bool, around: Around) {
         let look = self.looks.get(&n.id).filter(|_| in_mask);
         let apart = look.is_none_or(|look| mask_for(n, look).is_some());
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| apart && !m.disabled)
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| apart && !m.disabled && Around::MASK.paints(&m.art))
             && self.passed.insert(Arc::as_ptr(&mask.art))
         {
-            self.node(&mask.art, true, true);
+            self.node(&mask.art, true, Around::MASK);
         }
         if look.is_some() {
             self.found.insert(n.id);
         } else if !matches!(n.kind, NodeKind::Compound { .. }) {
-            let non_printing = non_printing_in(n, non_printing);
-            for c in n.children().into_iter().flatten().filter(|c| page_draws(c, non_printing)) {
-                self.node(c, in_mask, non_printing);
+            for (at, c) in n.children().into_iter().flatten().enumerate() {
+                let around = around.child(n, at);
+                if around.draws(c) {
+                    self.node(c, in_mask, around);
+                }
             }
         }
     }

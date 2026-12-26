@@ -2,9 +2,10 @@ use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::legacy_object::LEGACY_TEXT;
+use super::placed_pdf::Brought;
 use super::raster::{self, Limits, Shape};
 use super::types::{
-    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PIXELS,
+    EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
     PlacedTail, UNSET_BLACK,
 };
@@ -16,7 +17,7 @@ use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{PlacedDocument, cancel};
+use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
 
 /// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
@@ -75,20 +76,17 @@ impl SymbolPdfs {
         left.is_some()
     }
 
-    /// Takes what the art of `pdf`, read from a placed PDF, has past the least that [`Self::start`]
-    /// took for it. Returns whether a symbol can keep the art: it holds no type, no pattern and no
-    /// spot ink, and there was room for it. Art that isn't kept is taken off what is left too, as
-    /// reading it took as long, and art there was no room for leaves none.
+    /// Takes what the art of `pdf`, read from a placed PDF, and the tiles of its patterns have past
+    /// the least that [`Self::start`] took for it. Returns whether a symbol can keep the art: it
+    /// holds no type, and there was room for it. Art that isn't kept is taken off what is left too,
+    /// as reading it took as long, and art there was no room for leaves none.
     pub(super) fn takes(&mut self, pdf: &Document) -> bool {
-        let (mut objects, mut plain) = (0usize, !pdf.swatches.iter().any(|s| s.spot) && !gradients_mix_inks(pdf));
-        for n in pdf.layers.iter().filter_map(|l| l.children()).flatten() {
+        let (mut objects, mut typed) = (0usize, false);
+        let tiles = pdf.patterns.iter().flat_map(|p| &p.art);
+        for n in pdf.layers.iter().filter_map(|l| l.children()).flatten().chain(tiles) {
             walk_with_masks(n, &mut |n| {
                 objects += 1;
-                plain &= !matches!(n.kind, NodeKind::Text(_))
-                    && !n.appearance.items.iter().any(|it| {
-                        let (AppearanceItem::Fill(FillLayer { paint, .. }) | AppearanceItem::Stroke(StrokeLayer { paint, .. })) = it;
-                        matches!(paint, Paint::Pattern { .. })
-                    });
+                typed |= matches!(n.kind, NodeKind::Text(_));
             });
         }
         let new = pdf.images.iter().filter(|(key, _)| self.images.insert((*key).clone()));
@@ -99,7 +97,7 @@ impl SymbolPdfs {
             return false;
         };
         (self.objects, self.bytes) = (objects, bytes);
-        plain
+        !typed
     }
 }
 
@@ -182,8 +180,8 @@ impl<'a> Reader<'a> {
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
     /// dictionary. Not one on `%_` lines (the look before it can draw the frame), unless the opacity
-    /// mask it is in is on them, where every object is ([`Self::style_marker`] leaves out the paint of
-    /// a frame that a look there draws). Nor one in another object's dictionary (an envelope's type),
+    /// mask or the pattern's definition it is in is on them, where every object is
+    /// ([`Self::style_marker`] leaves out the paint of a frame that a look there draws). Nor one in another object's dictionary (an envelope's type),
     /// unless that is in the art of text that was never updated, which takes the text's place, or in
     /// an opacity mask's art.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
@@ -192,7 +190,7 @@ impl<'a> Reader<'a> {
         // The art of the innermost opacity mask is art wherever its object is: only the dictionaries in it count.
         let mask = around.iter().rposition(|f| matches!(f.kind, Kind::Mask));
         let around = around.get(mask.unwrap_or(0)..).unwrap_or_default();
-        let hidden = text.hidden && !around.first().is_some_and(|f| mask.is_some() && f.hidden);
+        let hidden = text.hidden && self.pattern.is_none() && !around.first().is_some_and(|f| mask.is_some() && f.hidden);
         // A dictionary's art is one frame in it.
         let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
         let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
@@ -208,7 +206,7 @@ impl<'a> Reader<'a> {
         let gs = &mut self.gs;
         gs.take_paint(&before);
         (gs.opacity, gs.blend, gs.isolate) = (before.opacity, before.blend, before.isolate);
-        (gs.knockout, gs.knockout_shape) = (before.knockout, before.knockout_shape);
+        (gs.knockout, gs.knockout_shape, gs.set_in) = (before.knockout, before.knockout_shape, before.set_in);
         (self.pending_unread_fill, self.pending_unread_stroke) = unread;
     }
 
@@ -225,7 +223,8 @@ impl<'a> Reader<'a> {
                     && matches!(frame.kind, NodeKind::Path { clipping: false, guide: false, .. })
                     && frame.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) =>
             {
-                Some((frame.clone(), (frame.opacity, frame.blend) != (text.gs.opacity, text.gs.blend)))
+                let around = (text.gs.opacity, text.gs.blend, text.gs.knockout_shape);
+                Some((frame.clone(), (frame.opacity, frame.blend, frame.knockout_shape) != around))
             }
             _ => None,
         };
@@ -236,9 +235,6 @@ impl<'a> Reader<'a> {
     /// for it, named after its story.
     pub(super) fn text_slot(&mut self, o: &Obj, start: usize) -> Result<(), String> {
         let painted = self.painted_frame.take();
-        if self.pattern.is_some() {
-            self.unreadable("type in a pattern", false);
-        }
         // `1 /FreeUndo`: type in a drawn look. Its story is one of another text document
         // (`/AI11UndoFreeTextDocument`), which counts its stories on its own, so its slot has none.
         // In the look of a text object that has an appearance, the object itself follows the look,
@@ -255,6 +251,17 @@ impl<'a> Reader<'a> {
         // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
         if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
+        }
+        // So is type in a pattern's tile and in the opacity masks there (`take_tile_type`), in the
+        // pattern's space. A tile with type of an unknown story, a threaded frame after the first or
+        // type that a look draws, or without a template box, isn't read. Type in a brush's art isn't
+        // filled, so such art isn't read either.
+        if self.pattern.is_some() && (self.in_brush_art || story.is_none() || frame > 0 || self.canvas_origin().is_none()) {
+            self.unreadable("type in a pattern", false);
+        }
+        if story.is_none() && !look {
+            self.skip();
+            self.leave_out_if(!self.gs.hidden);
         }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
@@ -305,16 +312,20 @@ impl<'a> Reader<'a> {
     /// `/Bounds` the art's box in a space measured from `/Origin` with y down, and `/RTransform`
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
-    /// group. Without data, or with a PDF that can't be read or that takes the objects read past
-    /// [`MAX_NODES`], nothing is drawn.
+    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Without data,
+    /// or with a PDF that can't be read or that takes the objects read past [`MAX_NODES`], nothing is
+    /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
     /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
     /// draws nothing or past its page, holds type (the import matches the page's type with a
-    /// symbol's text slots only), a pattern or a spot ink (the document doesn't get the PDF's
-    /// patterns and swatches), or is more than [`SymbolPdfs`] has room for.
+    /// symbol's text slots only), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
-        let Some(text) = self.foreign_data.take() else { return Ok(()) };
+        self.skip();
+        let Some(text) = self.foreign_data.take() else {
+            self.leave_out_if(!self.gs.hidden);
+            return Ok(());
+        };
         let in_symbol = self.symbol.is_some();
         // A symbol left out already doesn't need the PDF.
         if self.symbol.as_ref().is_some_and(|head| head.left_out) {
@@ -338,8 +349,15 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         // The box the art is fitted by is that of its paths, which outlines of its strokes reach past.
-        // The strokes are kept in range below, at the size the art is drawn at.
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, line_outlines: false, strokes_in_range: false, ..Default::default() };
+        // The strokes are kept in range below, at the size the art is drawn at. The spot inks keep the
+        // names the PDF has for them, which the file's own swatches are looked up by.
+        let opts = vectorcraft_pdf::ImportOptions {
+            layers: false,
+            line_outlines: false,
+            strokes_in_range: false,
+            default_swatches: false,
+            ..Default::default()
+        };
         if in_symbol && !self.symbol_pdfs.start() {
             self.left_out_of_symbol();
             return Ok(());
@@ -401,9 +419,22 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
-        // Its objects count toward the objects read, the group they come in as when it is added. Art
-        // that there is no room for is left out, and the rest of the file still reads.
-        let nodes = art.iter().fold(self.nodes, |sum, n| sum.saturating_add(n.count_with_masks()));
+        // Kept below, once the art is.
+        let brought = match self.placed_parts.as_ref() {
+            Some(parts) => parts.read(&read.document, &mut self.global_names),
+            None => Brought::default(),
+        };
+        if brought.patterns_left_out {
+            // On a layer the rest of the art is drawn, and what the patterns left out paint is not.
+            self.foreign_left_out(&format!("patterns in placed PDFs are left out (the placed PDFs have more than {MAX_PATTERNS})"));
+            if in_symbol {
+                return Ok(());
+            }
+        }
+        // Its objects count toward the objects read, those in the tiles of its patterns included, and
+        // the group they come in as when it is added. Art that there is no room for is left out, and
+        // the rest of the file still reads.
+        let nodes = art.iter().fold(self.nodes.saturating_add(brought.objects()), |sum, n| sum.saturating_add(n.count_with_masks()));
         if nodes >= MAX_NODES {
             self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1).saturating_sub(self.design_objects));
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
@@ -419,11 +450,18 @@ impl<'a> Reader<'a> {
             * Affine::translate((bounds.x0, bounds.y1))
             * Affine::scale_non_uniform(bounds.width() / bbox.width(), -bounds.height() / bbox.height())
             * Affine::translate((-bbox.x0, -bbox.y0));
-        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
+        self.mixed_inks |=
+            read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || (!brought.all_inks && gradients_mix_inks(&read.document));
         for n in &mut art {
-            n.transform(fit, true);
+            brought.rename(n);
+            n.transform(fit, Scaling { strokes: true, patterns: true, ..Scaling::default() });
             n.keep_strokes_in_range();
-            // The PDF's swatches stay with it: its colours keep their values, unlinked.
+        }
+        // Before the new ids: an object keeps its links to the inks kept.
+        if let Some(parts) = self.placed_parts.as_mut() {
+            parts.keep(brought);
+        }
+        for n in &mut art {
             self.reid(n);
         }
         for (key, blob) in read.document.images {
@@ -432,6 +470,7 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
+        self.partly_read.insert(group.id);
         (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
             (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         // An `Xy` before the object was the object's, not its layer's, when the layer's `LB` follows.
@@ -447,6 +486,7 @@ impl<'a> Reader<'a> {
     /// when the page's art can take its place ([`Self::keep_pattern`]).
     fn foreign_left_out(&mut self, warning: &str) {
         self.foreign_incomplete = true;
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -592,6 +632,7 @@ impl<'a> Reader<'a> {
         node.knockout_shape = gs.knockout_shape;
         if clip && let Some(f) = self.frames.last_mut() {
             f.clips.push(f.children.len());
+            self.note_carried_look(node.id, gs.set_in);
         }
         node.edit_attrs(|a| {
             a.note = gs.note.clone().unwrap_or_default();
@@ -600,11 +641,15 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
+        if unread {
+            self.skip();
+        }
         if unread && self.pattern.is_some() {
             // Art in a pattern's definition painted with a pattern it doesn't have: the tile can't be read.
             self.unsupported.insert("pattern fills".into());
         } else if unread && ((hidden && !self.in_mask()) || gs.hidden || !self.shown()) {
             self.hidden_unread.insert("pattern fills".into());
+            self.leave_out_if(!gs.hidden);
         } else if unread && self.in_mask() {
             self.unreadable("pattern fills", false);
         } else if unread {
@@ -760,7 +805,7 @@ impl<'a> Reader<'a> {
             Some(p) if i.stroke => self.pending_stroke = Some(p),
             Some(p) => self.pending_fill = Some(p),
             None => {
-                let name = i.name.clone().unwrap_or_default();
+                let name = i.name.as_deref().map(super::obj::paint_text).unwrap_or_default();
                 self.warn(&format!("gradient “{name}” isn't defined in the file: a plain colour stands in for it"));
             }
         }
@@ -771,11 +816,16 @@ impl<'a> Reader<'a> {
     /// The samples after `XI`, its operands on the stack; `hidden` when they are on `%_` lines.
     pub(super) fn image(&mut self, data: &[u8], hidden: bool) -> Result<(), String> {
         let vals = self.operands();
-        // Operands that came before an `XI` on their own line.
-        let vals = match self.raster.as_mut().and_then(|r| r.operands.take()) {
-            Some(before) if !vals.iter().any(|v| matches!(v, V::Arr(_))) => before,
-            _ => vals,
-        };
+        // Operands that came before an `XI` on their own line are this image's, unless it has its own:
+        // then they are those of an image before it, whose samples nothing ended, which isn't read.
+        if vals.iter().any(|v| matches!(v, V::Arr(_))) && self.raster.as_ref().is_some_and(|r| r.operands.is_some()) {
+            self.images_incomplete = true;
+            self.count_open_image();
+            if let Some(r) = self.raster.as_mut() {
+                r.operands = None;
+            }
+        }
+        let vals = self.raster.as_mut().and_then(|r| r.operands.take()).unwrap_or(vals);
         self.image_hidden = hidden;
         let read = self.image_from(vals, data, false);
         self.image_hidden = false;
@@ -916,7 +966,10 @@ impl<'a> Reader<'a> {
         // Small 8-bit gray images keep the same channels as large ones. An image
         // in one ink still needs the colorization below.
         let gray8 = channels == 1 && *bits == 8.0 && !image_mask && ink.is_none();
-        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 {
+        // 1-bit CMYK images keep their ink amounts at every size, so they show as a fill in the same
+        // inks does, whatever CMYK space the document is shown through.
+        let cmyk1 = channels == 4 && *bits == 1.0;
+        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 || cmyk1 {
             // An image mask keeps the color that colorizes it, an ink image its ink.
             let colorize = if mask { Some(self.mask_paint()) } else { ink };
             let nodes = self.nodes;
@@ -926,11 +979,12 @@ impl<'a> Reader<'a> {
         }
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps a CMYK
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
-        if channels == 4
-            && *bits == 8.0
-            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None))
-        {
-            return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
+        if channels == 4 {
+            // One that can't be encoded is left to the page's art, as a large image is.
+            return match Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None)) {
+                Some(blob) => self.add_raster(blob, opacity, &m, (w as u32, h as u32), None),
+                None => self.too_large_image(&m, w, h),
+            };
         }
         if mask {
             let paint = self.mask_paint();
@@ -954,13 +1008,6 @@ impl<'a> Reader<'a> {
                 };
                 let px = match channels {
                     1 => [s(0); 3],
-                    4 => {
-                        let key = [s(0), s(1), s(2), s(3)];
-                        if self.cmyk_cache.len() > 1 << 16 {
-                            self.cmyk_cache.clear();
-                        }
-                        *self.cmyk_cache.entry(key).or_insert_with(|| cmyk_rgb(key))
-                    }
                     _ => [s(0), s(1), s(2)],
                 };
                 let a = opacity.and_then(|o| o.get(y * w as usize + x)).copied().unwrap_or(255);
@@ -1087,7 +1134,8 @@ impl<'a> Reader<'a> {
         // A PostScript page doesn't draw the placeholder: there its pixels are left out of the
         // comparisons with the page.
         if !hidden && !self.gs.hidden && self.shown() {
-            self.placeholders.push(xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h))));
+            let image = NodeId(self.doc.peek_next_id());
+            self.placeholders.push((image, xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)))));
         }
         let im = ImageObject { key, width: w, height: h, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
@@ -1198,6 +1246,8 @@ impl<'a> Reader<'a> {
     /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
         self.images_incomplete = true;
+        self.skip();
+        self.leave_out_if(!self.gs.hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -1269,6 +1319,7 @@ impl<'a> Reader<'a> {
     /// file whose bytes the data includes becomes a placed document of them ([`Self::placed_eps`]).
     /// One without a preview or those bytes, a path or a matrix isn't read.
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
+        self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
         if self.symbol.is_some() {
             self.place = None;
@@ -1702,8 +1753,8 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
-/// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
-/// a stop or between its stops? It loses that mix once its stops are unlinked.
+/// Does a gradient in `doc`, the art of opacity masks and pattern tiles included, mix a spot ink with
+/// another ink, at a stop or between its stops? It loses that mix once its stops are unlinked.
 fn gradients_mix_inks(doc: &Document) -> bool {
     let spots = doc.spot_ink_names();
     // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
@@ -1721,8 +1772,8 @@ fn gradients_mix_inks(doc: &Document) -> bool {
         inks.len() > 1
     };
     let mut found = false;
-    for layer in &doc.layers {
-        walk_with_masks(layer, &mut |n| {
+    for art in doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| {
             found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient)));
         });
     }
@@ -1747,13 +1798,6 @@ pub(super) fn two(v: &str) -> Option<(f64, f64)> {
         [a, b, ..] => Some((*a, *b)),
         _ => None,
     }
-}
-
-/// A CMYK sample in RGB.
-fn cmyk_rgb([c, m, y, k]: [u8; 4]) -> [u8; 3] {
-    let f = |v: u8| f32::from(v) / 255.0;
-    let rgb = vectorcraft_color::Color::cmyk(f(c), f(m), f(y), f(k)).to_rgba8(1.0);
-    [rgb[0], rgb[1], rgb[2]]
 }
 
 /// The colour channels of an image in the colour space `space` (`XN`), else of image type `kind`.
@@ -1811,6 +1855,15 @@ mod tests {
         assert!(mixes(gradient("Berry"), None), "an object's gradient");
         assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
         assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+        // A gradient that only a pattern's tile has.
+        for (to, mixed) in [("Berry", true), ("Harbor", false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            for name in ["Harbor", "Berry"] {
+                doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(object(100, gradient(to)))]));
+            assert_eq!(gradients_mix_inks(&doc), mixed, "a tile's gradient to {to}");
+        }
     }
 
     /// A placed PDF in a symbol counts as the least when it holds that many objects or fewer, and as
@@ -1834,6 +1887,36 @@ mod tests {
             assert_eq!(pdfs.takes(&pdf(objects)), kept, "{objects}");
             assert!(!pdfs.start(), "{objects}");
         }
+    }
+
+    /// The objects in the tiles of a placed PDF's patterns count as the art's do, and a symbol keeps
+    /// art with patterns and spot inks, but not type in a tile.
+    #[test]
+    fn a_placed_pdf_counts_the_objects_of_its_patterns() {
+        let path = || Arc::new(Node::path(NodeId(101), PathData::default(), Appearance::basic(Paint::None, Paint::None, 1.0)));
+        let pdf = |tile: Vec<Arc<Node>>| {
+            let mut layer = Node::layer(NodeId(100), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = vec![path()];
+            let mut doc = Document::new(10.0, 10.0);
+            doc.layers.clear();
+            doc.layers.push(Arc::new(layer));
+            doc.patterns = vec![vectorcraft_doc::PatternDef::new("Pattern 1", tile)];
+            doc.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            doc
+        };
+        for (tile, kept) in [(MIN_SYMBOL_PDF_OBJECTS - 1, true), (MIN_SYMBOL_PDF_OBJECTS, false)] {
+            let mut pdfs = SymbolPdfs { objects: MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
+            assert!(pdfs.start(), "{tile}");
+            assert_eq!(pdfs.takes(&pdf(vec![path(); tile])), kept, "{tile}");
+        }
+        let mut pdfs = SymbolPdfs { objects: 3 * MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
+        assert!(pdfs.start());
+        pdfs.takes(&pdf(vec![path(); MIN_SYMBOL_PDF_OBJECTS + 4]));
+        assert_eq!(pdfs.objects, 2 * MIN_SYMBOL_PDF_OBJECTS - 5, "the path and the tile's, past the least");
+        let text = Node::new(NodeId(102), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "Hi", Default::default()))));
+        let mut pdfs = SymbolPdfs::default();
+        assert!(pdfs.start());
+        assert!(!pdfs.takes(&pdf(vec![Arc::new(text)])), "type in a tile");
     }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.

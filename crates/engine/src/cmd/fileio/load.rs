@@ -23,7 +23,7 @@ use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
 use super::pdfimport::LoadOptions;
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
+use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
@@ -68,9 +68,10 @@ pub struct Loaded {
     pub(crate) icc_left_out: bool,
     /// What a raster image file says about its image's profile, which the profile question is about.
     pub(crate) image_profile: Option<ImageProfile>,
-    /// The color settings that turned inks of a raster image file, or of a drawing's bitmaps, into RGB
-    /// as it was decoded, which happens to an image whose inks can't be kept, such as one with
-    /// transparency. A drawing's are noted only when it opens as a document of its own.
+    /// The color settings that turned inks of a raster image file, or of the images of a drawing or a
+    /// Word file, into RGB as it was decoded, which happens to an image whose inks can't be kept, such as
+    /// one with transparency. Those of a drawing or a Word file are noted only when it opens as a
+    /// document of its own.
     pub(crate) inks: Option<InkSource>,
     /// A PSD or PSB file read as its merged image because its layers couldn't be read.
     pub(crate) layers_unread: bool,
@@ -80,6 +81,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Whether the file is a template (saved by Save as Template, or an .ait, .vctemplate, .cdt or
+    /// .dwt file), which opens as a new untitled document.
+    fn is_template(&self) -> bool {
+        self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
+    }
+
     /// The file with the grid of Preferences › Guides & Grid, unless it is a native document (also
     /// one that an SVG, PDF, `.ai` or EPS file carries, `restored`), which keeps the grid it was
     /// saved with.
@@ -410,6 +417,22 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
     reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
+/// The artboard that `doc`, restored from the document that `opened` carries, opens on: the one
+/// `named` by the carried document's description ([`vectorcraft_pdf::Editing::active_artboard`]). The
+/// editing copy beside it is unpacked only for a file without that note, written before there was
+/// one, whose document has artboards to choose from.
+fn restored_artboard(doc: &Document, named: Option<usize>, opened: &vectorcraft_pdf::Opened) -> Option<u32> {
+    if let Some(i) = named {
+        return vectorcraft_eps::ai_named_artboard(i, doc);
+    }
+    if doc.artboards.len() < 2 {
+        return None;
+    }
+    // Reading only the active artboard never warrants the large layer-import allowance.
+    let data = opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))?.ok()?;
+    vectorcraft_eps::ai_opened_artboard_decoded(&data, doc)
+}
+
 /// Refit the editing copy only when the PDF part supplied a subset its type can use.
 pub(super) fn refit_ai_layers(
     doc: &Document,
@@ -467,7 +490,9 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
+        let moved = crate::cmd::threads::frames_in_other_spaces(&doc);
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
+        crate::cmd::threads::keep_paint_places(&mut doc, &moved);
     }
     type_outlined(doc, warnings)
 }
@@ -526,8 +551,10 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        let source = if imported { ThreadSource::Import } else { ThreadSource::Native };
+        let (source, moved) =
+            if imported { (ThreadSource::Import, crate::cmd::threads::frames_in_other_spaces(doc)) } else { (ThreadSource::Native, vec![]) };
         reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, source, |_, _, _| true);
+        crate::cmd::threads::keep_paint_places(doc, &moved);
     }
 }
 
@@ -1318,16 +1345,18 @@ pub(crate) fn wait_for_native_type_fonts(d: &Document) {
 
 #[cfg(test)]
 std::thread_local! {
-    /// How many times this thread decoded the image or the layers of a file, or a drawing it opens
-    /// ([`noting_inks`]).
+    /// How many times this thread decoded the image or the layers of a file, or a drawing or a text file
+    /// it opens ([`noting_inks`]).
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What to run once this thread has decoded a file again, before its answer is applied again
     /// ([`ReadFile::decode_again`]).
     pub(crate) static AFTER_DECODE_AGAIN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    /// How many times this thread read the linked files of a document that opens ([`resolve_links`]).
+    pub(crate) static LINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `decode`, which reads the image or the layers of a file, or a drawing, with `through` as the
-/// color settings for the inks it turns into RGB, and notes them in `inks` when it does.
+/// Runs `decode`, which reads the image or the layers of a file, a drawing or a text file, with `through`
+/// as the color settings for the inks it turns into RGB, and notes them in `inks` when it does.
 fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorcraft_color::cms::Cms>, decode: impl FnOnce() -> R) -> R {
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
@@ -1361,7 +1390,7 @@ fn load_to_open(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> 
     load_through(name, bytes, opts, Some(&vectorcraft_color::cms::working()))
 }
 
-/// [`load_with`], the inks of a raster image file or of a drawing's bitmaps turned into RGB with the
+/// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
 fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>) -> Result<Loaded> {
@@ -1408,8 +1437,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
             let import = if matches!(format.id, "ai" | "ait") { vectorcraft_eps::import_ai } else { vectorcraft_eps::import_names };
             restore_or_import(editing, || {
-                let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
-                    .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                let read = || import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names);
+                let r = importing_drawing(&mut inks, through, read).map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
                 eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
@@ -1439,7 +1468,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
             let (mut doc, warnings, restored) = restore_or_import(editing, || {
-                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
                 svg_placeholders = read.placeholders;
                 Ok((read.document, read.warnings))
             })?;
@@ -1470,6 +1499,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // Restore the preserved document when opening all pages at their original size.
             let restore_native = opts.pages.is_none() && opts.native && !opts.explicit_crop_box;
             let native = restore_native.then(|| opened.as_ref().ok().and_then(|o| o.editing())).flatten();
+            let named_artboard = native.as_ref().and_then(|e| e.active_artboard);
             let fallback_to_pages =
                 format.id == "pdf" && restore_native && (native.is_some() || opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::has_editing_file));
             let editing = native
@@ -1653,10 +1683,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
                 && let Ok(o) = &opened
-                // Reading only the active artboard never warrants the large layer-import allowance.
-                && let Some(Ok(data)) = o.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
             {
-                read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
+                read.0.opened_artboard = restored_artboard(&read.0, named_artboard, o);
             }
             read
         }
@@ -1882,9 +1910,15 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
+    let file = read_with_prefs(s, name, bytes, path, p)?;
+    open_read(s, file)
+}
+
+/// The first half of [`open_bytes_with`]: [`read_for_open`] with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
+    read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -1897,6 +1931,9 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The file the document counts as open from when Save doesn't write back to it
+    /// ([`crate::DocState::source_file`]).
+    source_file: Option<crate::SourceFile>,
     /// What became of its linked files.
     links: Resolved,
     /// Whether the color management policies changed the document or its images
@@ -1936,9 +1973,31 @@ pub struct ReadFile {
     /// The document before its linked files were read, when reading them turned inks into RGB. Boxed,
     /// as `taken` is.
     linked: Option<Box<LinkedInks>>,
+    /// The file as it was before it was decoded again, while images it had are missing until the linked
+    /// files are read ([`ReadFile::keep_first_read`]).
+    first: Option<Box<FirstRead>>,
     /// The document before its dimensions were redrawn in its color mode, when some were. Boxed, as
     /// `taken` is.
     redrawn: Option<Box<RedrawnDimensions>>,
+}
+
+/// A file whose inks became RGB as it was before [`ReadFile::decode_again`] decoded it again: the fields of
+/// [`ReadFile`] that this replaces, to put back when its answer can't be applied any more or an image it had
+/// is missing ([`ReadFile::put_back`]).
+struct FirstRead {
+    /// Its [`images_read`].
+    had: Vec<bool>,
+    loaded: Loaded,
+    links: Resolved,
+    policy_changed: bool,
+    rest: Option<Rest>,
+    left: Option<Left>,
+    type_left: bool,
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+    taken: Option<Box<TakenImages>>,
+    tagged: Option<Box<TaggedDocument>>,
+    decoded: Option<Box<DecodedImages>>,
+    linked: Option<Box<LinkedInks>>,
 }
 
 /// A document whose dimensions were redrawn in its color mode as it was read, to redraw them again when
@@ -1989,8 +2048,8 @@ impl LinkedInks {
     }
 }
 
-/// A raster image file, or a drawing, whose inks became RGB as it was decoded, to decode it again when
-/// the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
+/// A raster image file, a drawing or a Word file whose inks became RGB as it was decoded, to decode it
+/// again when the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
 struct InkFile {
     name: String,
     /// `None` when there wasn't the memory to keep them: the file then opens in the colors it was
@@ -2010,19 +2069,16 @@ impl InkFile {
     }
 }
 
-/// What a [`ReadFile`] with its answer applied held before it was decoded again, to put back when the
-/// answer can't be applied any more ([`ReadFile::decode_again`]).
-struct Applied {
-    loaded: Loaded,
-    links: Resolved,
-    policy_changed: bool,
-    left: Option<Left>,
-    type_left: bool,
-    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    taken: Option<Box<TakenImages>>,
-    tagged: Option<Box<TaggedDocument>>,
-    decoded: Option<Box<DecodedImages>>,
-    linked: Option<Box<LinkedInks>>,
+/// Whether each image object shows a decoded image, in visiting order. Placeholders and previews are false.
+pub(crate) fn images_read(doc: &Document) -> Vec<bool> {
+    let mut read = Vec::new();
+    doc.visit_images(|_, image| read.push(!crate::cmd::links::previewing(doc, &image.key)));
+    read
+}
+
+/// Whether the reads differ in length or the second read is missing an image the first read had.
+pub(crate) fn lost_images(first: &[bool], second: &[bool]) -> bool {
+    first.len() != second.len() || first.iter().zip(second).any(|(&first, &second)| first && !second)
 }
 
 /// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
@@ -2079,7 +2135,7 @@ pub(crate) fn kept_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(kept)
 }
 
-/// The color settings that turn the inks of `doc`, read from a raster image file or a drawing, into RGB
+/// The color settings that turn the inks of `doc`, read from one of the files of [`InkFile`], into RGB
 /// where they can't be kept: with the CMYK profile an answer assigned the document, as its other inks
 /// show through it, else the working ones. Also whether that profile, if any, is the one they hold:
 /// the working ones stand in for a profile that is no longer loaded.
@@ -2165,6 +2221,8 @@ impl TakenImages {
 /// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
 /// of a file became RGB, in its pixels or its preview, as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
+    #[cfg(test)]
+    LINK_READS.with(|n| n.set(n.get() + 1));
     // A linked file's type is measured where it is placed, once: in the installed fonts.
     let _wait = FontWait::current().waiting().enter();
     watch_inks_and_previews(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
@@ -2252,6 +2310,17 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
+impl ReadFile {
+    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
+    /// a file replaced since then, also before it was decoded, counts as changed.
+    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
+        if let Some(source) = &mut self.source_file {
+            source.stamp = stamp;
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 impl ReadFile {
     /// The document as it was read, before it opens.
@@ -2281,10 +2350,14 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
 /// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
-/// [`load_to_open`] reads it with `opts`.
-fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
-    let text = FontWait::current().waiting().run(|| crate::cmd::place::text_document(name, bytes, p));
-    let Some((doc, format, warnings)) = text? else { return load_to_open(name, bytes, opts) };
+/// [`load_through`] reads it with `opts`. The inks of a Word file's pictures go through the color
+/// settings `through` where they can't be kept, as those of other files do.
+fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
+    use crate::cmd::place::{opens_as_text, text_document};
+    let mut inks = None;
+    let read = || FontWait::current().waiting().run(|| text_document(name, bytes, p));
+    let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, read)? } else { None };
+    let Some((doc, format, warnings)) = text else { return load_through(name, bytes, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -2303,10 +2376,43 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
-        inks: None,
+        inks,
         layers_unread: false,
         svg_placeholders: vec![],
     })
+}
+
+/// The params of `document.open` that choose which part of a file comes in, or how it is read.
+const IMPORT_OPTIONS: [&str; 19] = [
+    "pages",
+    "page",
+    "cropTo",
+    "crop",
+    "password",
+    "textAs",
+    "layers",
+    "hiddenLayers",
+    "layerComp",
+    "importSlices",
+    "editingData",
+    "legacyNameEncoding",
+    "linkPages",
+    "colorMode",
+    "profileChoice",
+    "dxf",
+    "text",
+    "importer",
+    "params",
+];
+
+/// Whether the `document.open` params `p` give import options: which pages, layout or layers of the
+/// file come in, how its text and colors are read, or what an importer plug-in is given. The same file opened
+/// with others can be another document, so such a document doesn't stand for its file
+/// ([`crate::DocState::source_file`]), nor does a request with them bring one to the front. The app
+/// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
+/// none.
+pub fn gives_import_options(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
 }
 
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
@@ -2324,6 +2430,11 @@ pub fn read_for_open_asking(
 ) -> Result<ReadFile> {
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
+    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
+    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
+    // other contents by now, so the document doesn't stand for it.
+    let stamp = path.as_deref().and_then(source_stamp);
+    let replaced = stamp.is_some_and(|now| now.size != bytes.len() as u64);
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2339,7 +2450,10 @@ pub fn read_for_open_asking(
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
             Some(plugin) => waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?,
-            None => text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?,
+            None => {
+                let kept = LoadOptions { color_mode: None, ..opts.clone() };
+                text_or_load(name, bytes, p, &kept, &vectorcraft_color::cms::working())?
+            }
         }
     };
     let editable_alternative = if ask
@@ -2353,12 +2467,18 @@ pub fn read_for_open_asking(
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
     let source = InkFile::of(name, bytes, &loaded, rest);
+    let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
+        path,
+        format: loaded.format.id.to_owned(),
+        stamp,
+    });
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        source_file,
         links: Resolved::default(),
         policy_changed: false,
         choice,
@@ -2374,6 +2494,7 @@ pub fn read_for_open_asking(
         decided: None,
         source,
         linked: None,
+        first: None,
         redrawn: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
@@ -2429,6 +2550,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        source_file: None,
         links: Resolved::default(),
         policy_changed: false,
         choice: None,
@@ -2444,6 +2566,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         decided: None,
         source,
         linked: None,
+        first: None,
         redrawn: None,
     };
     file.finish_read()?;
@@ -2569,7 +2692,7 @@ impl ReadFile {
     /// the type of an answered one? Once Color Settings changed so that they take in the images of a
     /// raster image file, or treat the profiles a document is tagged with, otherwise than they did,
     /// that is left to do again. A document whose profile question was answered stays as chosen. A
-    /// raster image file or a drawing whose inks became RGB as it was decoded is left to decode again
+    /// file whose inks became RGB as it was decoded ([`InkFile`]) is left to decode again
     /// once the color settings they go through changed, and so are linked files whose inks did and
     /// dimensions redrawn in the document's color mode.
     pub fn read_left(&self) -> bool {
@@ -2598,8 +2721,12 @@ impl ReadFile {
         self.apply_answer()?;
         // An answer that assigns the document a CMYK profile changes what its inks go through.
         self.decode_again()?;
-        self.read_links_again();
+        self.read_links_again()?;
         self.finish_left()?;
+        if self.keep_first_read() {
+            self.apply_answer()?;
+            self.finish_left()?;
+        }
         self.take_images_again()?;
         if self.type_left {
             self.finish_type()?;
@@ -2610,7 +2737,7 @@ impl ReadFile {
         Ok(())
     }
 
-    /// The color settings the inks of a raster image file or a drawing go through now, when it was
+    /// The color settings the inks of the file ([`InkFile`]) go through now, when it was
     /// decoded through others that give them other colors, and whether they hold the profile an answer
     /// assigned ([`ink_settings`]).
     fn inks_changed(&self) -> Option<(std::sync::Arc<vectorcraft_color::cms::Cms>, bool)> {
@@ -2619,20 +2746,28 @@ impl ReadFile {
         source.inks.changed(&through).then_some((through, assigned))
     }
 
-    /// Decode a raster image file or a drawing again when the color settings its inks went through
+    /// Decode a file whose inks became RGB ([`InkFile`]) again when the color settings they went through
     /// changed, and leave the rest to do as after the first time. Policies and an answer that were
     /// applied to it ([`Self::apply_answer`]) are applied again, the answer to the question it was given
     /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
     /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
     /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
-    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers.
+    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers. When
+    /// it comes without an image it had, the file as it was is kept until the linked files are read
+    /// ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<()> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
-        let loaded = bytes
-            .and_then(|bytes| load_through(&source.name, bytes, &opts, Some(&through)).ok())
-            .filter(|again| self.loaded.layers_unread || !again.layers_unread);
+        // A template is never read as text, and the `text` options are for plain text, which has no inks.
+        let decode = |bytes: &Vec<u8>| {
+            if self.as_template {
+                load_through(&source.name, bytes, &opts, Some(&through))
+            } else {
+                text_or_load(&source.name, bytes, &Value::Null, &opts, &through)
+            }
+        };
+        let loaded = bytes.and_then(|bytes| decode(bytes).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
         let rest = source.rest;
         #[cfg(test)]
         if let Some(run) = AFTER_DECODE_AGAIN.take() {
@@ -2640,15 +2775,20 @@ impl ReadFile {
         }
         vectorcraft_doc::cancel::check()?;
         let Some(loaded) = loaded else {
-            self.keep_ink_colors();
+            self.keep_old_inks();
             return Ok(());
         };
         let inks = loaded.inks.clone();
-        let applied = self.rest.replace(rest).is_none();
-        let before = Applied {
+        // The file as it was first read stays the one to keep when it is decoded a third time.
+        let had = self.first.as_ref().map_or_else(|| images_read(&self.loaded.doc), |first| first.had.clone());
+        let lost = lost_images(&had, &images_read(&loaded.doc));
+        let applied = self.rest.is_none();
+        let was = FirstRead {
+            had,
             loaded: std::mem::replace(&mut self.loaded, loaded),
             links: std::mem::take(&mut self.links),
             policy_changed: std::mem::take(&mut self.policy_changed),
+            rest: self.rest.replace(rest),
             left: self.left.take(),
             type_left: std::mem::take(&mut self.type_left),
             document_fonts: self.document_fonts.take(),
@@ -2658,45 +2798,91 @@ impl ReadFile {
             linked: self.linked.take(),
         };
         if applied && self.apply_answer().is_err() {
-            self.put_back(before);
+            self.put_back(was);
             vectorcraft_doc::cancel::check()?;
-            self.keep_ink_colors();
+            self.keep_old_inks();
             return Ok(());
         }
         self.source = self.source.take().zip(inks).map(|(source, inks)| InkFile { inks, ..source });
+        // The linked files that the import didn't find may be found from the document's folder.
+        self.first = if lost { self.first.take().or_else(|| Some(Box::new(was))) } else { None };
         Ok(())
     }
 
-    /// Put the file back as it was `before` it was decoded again, with its answer applied.
-    fn put_back(&mut self, before: Applied) {
-        let Applied { loaded, links, policy_changed, left, type_left, document_fonts, taken, tagged, decoded, linked } = before;
-        self.rest = None;
-        (self.loaded, self.links, self.policy_changed) = (loaded, links, policy_changed);
+    /// Put the file back as it `was` before it was decoded again.
+    fn put_back(&mut self, was: FirstRead) {
+        let FirstRead { loaded, links, policy_changed, rest, left, type_left, document_fonts, taken, tagged, decoded, linked, .. } = was;
+        (self.loaded, self.links, self.policy_changed, self.rest) = (loaded, links, policy_changed, rest);
         (self.left, self.type_left, self.document_fonts) = (left, type_left, document_fonts);
         (self.taken, self.tagged, self.decoded, self.linked) = (taken, tagged, decoded, linked);
     }
 
-    /// Leave a raster image file or a drawing in the colors it was decoded in, with a note, and don't
-    /// decode it again.
-    fn keep_ink_colors(&mut self) {
+    /// Don't decode the file again: note that its images keep the colors they were read with
+    /// ([`OLD_INK_COLORS`]), also for each document the file can be put back to.
+    fn keep_old_inks(&mut self) {
         self.source = None;
-        self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
-        if let Some(decoded) = &mut self.decoded {
-            decoded.warnings.push(OLD_INK_COLORS.to_owned());
-        }
-        if let Some(linked) = &mut self.linked {
-            linked.warnings.push(OLD_INK_COLORS.to_owned());
-        }
+        let kept = [
+            Some(&mut self.loaded.warnings),
+            self.decoded.as_mut().map(|decoded| &mut decoded.warnings),
+            self.tagged.as_mut().map(|tagged| &mut tagged.warnings),
+            self.linked.as_mut().map(|linked| &mut linked.warnings),
+        ];
+        kept.into_iter().flatten().for_each(|warnings| warnings.push(OLD_INK_COLORS.to_owned()));
     }
 
-    /// Put a document back as it was before its linked files were read, for [`Self::finish_left`] to
-    /// read them, when the color settings that turned inks of theirs into RGB changed since.
-    fn read_links_again(&mut self) {
-        if let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) {
-            let LinkedInks { doc, warnings, svg_placeholders, left, .. } = *linked;
-            (self.loaded.doc, self.loaded.warnings, self.loaded.svg_placeholders) = (doc, warnings, svg_placeholders);
-            self.left = Some(left);
+    /// Once the linked files of a file that was decoded again are read: put it back as it was before when
+    /// an image it had is missing, such as one it links to whose file is gone, with a note
+    /// ([`OLD_INK_COLORS`]) → whether it did. What was left to do then is left to do again.
+    fn keep_first_read(&mut self) -> bool {
+        let Some(first) = self.first.take().filter(|first| lost_images(&first.had, &images_read(&self.loaded.doc))) else { return false };
+        self.put_back(*first);
+        // Its linked files aren't read again, so the images they gave stay.
+        self.linked = None;
+        self.keep_old_inks();
+        true
+    }
+
+    /// Read the linked files of a document again, from the document as it was before they were read, when
+    /// the color settings that turned inks of theirs into RGB changed since. When an image comes without
+    /// its file this time, the document stays as it was, with a note ([`OLD_INK_COLORS`]). A cancel, an
+    /// error, leaves it as it was and the files to read again.
+    fn read_links_again(&mut self) -> Result<()> {
+        let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) else { return Ok(()) };
+        let LinkedInks { inks, doc, warnings, svg_placeholders, left } = *linked;
+        let had = images_read(&self.loaded.doc);
+        let was = (self.replace_document(doc, warnings, svg_placeholders), std::mem::take(&mut self.links), self.type_left);
+        self.left = Some(left);
+        let read = self.finish_left();
+        if read.is_ok() && !lost_images(&had, &images_read(&self.loaded.doc)) {
+            return Ok(());
         }
+        let ((doc, warnings, svg_placeholders), links, type_left) = was;
+        let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);
+        (self.links, self.type_left) = (links, type_left);
+        match read {
+            // Canceled: `finish_left` left the document as it was given.
+            Err(_) => self.linked = self.left.take().map(|left| Box::new(LinkedInks { inks, doc, warnings, svg_placeholders, left })),
+            Ok(()) => {
+                self.linked = None;
+                self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
+            }
+        }
+        read
+    }
+
+    /// Put `doc`, with its warnings and SVG placeholders, in the place of the document → what was there.
+    fn replace_document(
+        &mut self,
+        doc: Document,
+        warnings: Vec<String>,
+        svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
+    ) -> (Document, Vec<String>, Vec<vectorcraft_svg::LinkPlaceholder>) {
+        let loaded = &mut self.loaded;
+        (
+            std::mem::replace(&mut loaded.doc, doc),
+            std::mem::replace(&mut loaded.warnings, warnings),
+            std::mem::replace(&mut loaded.svg_placeholders, svg_placeholders),
+        )
     }
 
     /// Redraw dimensions through changed color settings, using the fonts already loaded.
@@ -2882,8 +3068,7 @@ impl ReadFile {
 }
 
 /// The note for images whose inks became RGB and that couldn't be decoded again for the color settings of
-/// their document: those of a raster image file or a drawing that opens, or a placed, embedded or
-/// pasted one.
+/// their document: those of a file that opens, or of a placed, embedded or pasted one.
 pub const OLD_INK_COLORS: &str =
     "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
@@ -2953,7 +3138,18 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
 pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
+    // Font choices that differ from Preferences give another document than File › Open does.
+    let as_file_open = !file.as_template
+        && !file.loaded.is_template()
+        && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
+        && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
+    let st = s.doc_mut()?;
+    // A document that Save writes back to its file has that file as its own.
+    if st.path.is_none() {
+        st.source_file = source_file;
+    }
     attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
@@ -3057,6 +3253,7 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
+    let template = as_template || loaded.is_template();
     let Loaded {
         mut doc,
         format,
@@ -3075,9 +3272,6 @@ fn open_loaded(
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
-    // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
-    // new untitled document.
-    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");
     if template {
         doc.template = false;
         doc.title = s.next_untitled();
@@ -3174,6 +3368,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 }
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    let stamp = str_param(p, "path").and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let src = match str_param(p, "path") {
         Some(path) => Source { name: path, bytes: super::importer::read_path(path, p)?, path: Some(path) },
@@ -3202,7 +3397,8 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
-    open_bytes_with(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)
+    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), &src.bytes, path.clone(), p)?;
+    open_read(s, file.read_when(stamp))
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {

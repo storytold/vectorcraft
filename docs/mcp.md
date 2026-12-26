@@ -2097,7 +2097,7 @@ cannot be captured, the press acts at once.
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files and the artboard's background color behind its art, leaves out the temporary layer of symbol or opacity mask editing, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
-| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), AVIF (`.avif`, in native builds), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). When an open document was opened from or saved to this file, under this or another spelling of its path, it comes to the front with its unsaved edits instead, and the reply is `{index, title, fileInfoTitle, format, warnings: [], activated: true}`, without `restored` and the link lists that reading a file gives; of several such documents the active one stays in front. In the desktop app, while a dialog, a question or a drag holds the active document, the reply is `null` instead: the open document comes to the front once that ends, and no second reply is sent. The file is not read again, also when another program has changed it: `importer` or `run_command document.open` reads it into a new document. A document that Save does not write back to the file it was opened from (a PNG or DXF, a `.ai` without its VectorCraft document, some pages of a PDF) does not count: that file opens as a new document each time. Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply for a file that is read is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
+| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), AVIF (`.avif`, in native builds), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). When an open document was opened from or saved to this file, under this or another spelling of its path, it comes to the front with its unsaved edits instead, and the reply is `{index, title, fileInfoTitle, format, warnings: [], activated: true}`, without `restored` and the link lists that reading a file gives; of several such documents the active one stays in front. In the desktop app, while a dialog, a question or a drag holds the active document, the reply is `null` instead: the open document comes to the front once that ends, and no second reply is sent. When the file is the open document's own file, it is not read again even if another program has changed it. To read it into a new document, specify `importer` or use `run_command document.open`. A document converted from a file Save does not write back to (a PNG, a `.ai` without its VectorCraft document) counts until it is saved under a name, and `format` is then the file's. That file opens as a new document if it has changed on disk since conversion, if the document was opened with import options (some pages of a PDF, the layers of a PSD file, a DXF layout, also when a dialog asked for them), or if `params` contains at least one value (`null` and `{}` do not count). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply for a file that is read is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
 | `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A document that `library.editGraphic` or `library.editText` opened, saved without a path, format or option while it has no file of its own and its library holds the item, puts its art or text back into the library instead of a file, and the reply is `{library, kind: "graphic" or "text", item, name, warnings}`. A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 6; default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; a document on an infinite canvas can't be written below version 6, and an older version is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), a PNG of the first artboard is embedded unless `preview: false` is given or remembered, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out (in rasters, PDF, SVG, EPS, DXF, DWG, EMF, WMF, PICT, HP-GL and CMX, a layer's own fills, strokes and effects are drawn without its template sublayers), live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `color` is one color in the forms of `text.create`; `set_paint` gives the type a gradient, swatch or pattern. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
@@ -3574,9 +3574,12 @@ points, 14,400 pt at most.
 The editing data of a saved `.ai` file writes a layer's opacity mask on one group that holds the layer's art. VectorCraft
 opens that group as the layer's mask and art again; other apps open the masked group. The sublayers in that group are
 written as groups, with a warning. VectorCraft opens them as sublayers, and other apps open them as groups without their
-color and their Template, Print, Preview and Dim Images settings. A layer with Crop Marks loses its opacity mask in the
-editing data, with a warning. So does a layer that is itself 8 or more levels deep in opacity masks, symbols, live objects
-and pattern tiles: opacity masks on objects and on layers are kept 8 deep. Layers in the art of an opacity mask open as
+color and their Template, Print, Preview and Dim Images settings. When another app puts the objects of one of these
+groups on a path (Objects on Path), VectorCraft opens it as an Objects on Path group, and a masked group keeps its mask
+there. A sublayer's group that is itself an object on a path stays a group. A layer with Crop Marks keeps its opacity,
+blend mode, isolation, knockout and opacity mask, and its marks open as lines in the layer. A layer that is itself 8 or
+more levels deep in opacity masks, symbols, live objects and pattern tiles loses its opacity mask in the editing data,
+with a warning: opacity masks on objects and on layers are kept 8 deep. Layers in the art of an opacity mask open as
 layers.
 
 The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EPS with `editableEps`, stores RGB and Lab colors in
@@ -3679,7 +3682,8 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
 swatches, brushes, symbols, variables and data sets, and the text values and graph labels of data sets) are read as Windows-1252 unless
 `document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
-unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
+unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest. Where only part of
+the editing data is read (its symbols, brushes, styles or swatches), they leave out the names of gradients and patterns that part doesn't use.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
 
 Opening a PDF (or `.ai`) imports every page as an artboard and layer; `document.open` takes `pages` ("2-3, 5", 1-based),
@@ -3733,6 +3737,18 @@ open in RGB so each draw keeps its transfer function. Images whose soft mask dec
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+A DeviceN image over DeviceCMYK whose color space defines each of its spot inks (a Separation space
+per ink in the `/Colorants` of its attributes) opens as one separated image: a plate for each of its 2 to 32 inks in the
+file's order, a global spot swatch for each spot ink, and its mask (a soft mask without `/Matte`, a stencil mask or a
+color key) as an opacity mask. Its samples can have 8 or 16 bits, a Decode array and any filter other than an image codec.
+The importer keeps the plates only when the tint transform shows each process ink as itself and the inks of each pixel
+printed over one another or added up. It also compares the color the transform gives a spot ink with the ink's own
+definition and with the file's first one, where those are in CMYK, and doesn't keep the plates when they differ. The limits
+below on the space, the samples and the file apply to spaces without those definitions. An image whose space has them can
+have up to 67,108,864 pixels and 536,870,912 ink amounts (its pixels times its inks), its color space array can take up to
+16,384 bytes, and its pixels, at 4 bytes per ink and 8 more each, can take up to 2 GiB (512 MiB in the web app). These
+limits are VectorCraft's own, and an image over one of them gives a warning and uses its alternate appearance, if that can be decoded. What the draw
+needs applies to both, and a page that draws images under a transfer function keeps no plates.
 A DeviceN image of one process plate and one spot ink can open as one separated image. The plates follow the file's order,
 the spot ink becomes a global spot swatch, and a supported gray soft mask becomes an opacity mask.
 Import requires a four-entry DeviceN space with a DeviceCMYK alternate and an unfiltered calculator function that copies
@@ -3794,9 +3810,23 @@ area type and type on a path), and what can't be is left out with a warning. Non
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
 as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
 whose PDF can't be read, or whose objects take the file past the 4,000,000 that one read of the editing data allows, is
-left out with a warning, and a pattern that holds it isn't kept in a file with page art. A symbol that holds such
-content isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past its page
-(its strokes included), holds type, a pattern or a spot ink, or takes more than the limit for symbols. Its instances
+left out with a warning, and a pattern that holds it isn't kept in a file with page art. The patterns it paints
+with come in as patterns named `Placed Pattern`, `Placed Pattern 2` and so on, one for each different tile however many
+placed PDFs have it, and its spot inks stay linked to spot swatches: an ink takes the spot swatch of its name when the
+color is the same, else a new one, numbered when its name is taken, and a separated image names its plate after that
+swatch. That holds for placed PDFs on layers and in symbols. When the file opens from its page art, the brushes, graphic
+styles and pattern swatches read from the editing data don't keep the patterns and spot inks of the placed PDFs in them:
+what such a pattern paints is not drawn, and the colors of the inks are not linked. At most 1,024 spot inks of placed
+PDFs are kept, and the colors of the others are not linked, with a warning. A separated image's plate for one of the others gets a
+number when its name is another color's, so it doesn't show in that color. At most 4,096 patterns of placed PDFs are
+kept: what the others paint is not drawn, with a warning, and a symbol with one of them isn't kept. A symbol that holds
+such content also isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past
+its page (its strokes included), holds type, or takes more than the limit for symbols, the tiles of its patterns
+included. What the PDF of a symbol that isn't kept adds to the 1,024 inks and the 4,096 patterns depends on where the
+symbol is left out.
+It adds nothing when the symbol was left out before the PDF is read, when the PDF fails one of these checks, when one of
+its patterns is past the limit, or when its objects take the file past the 4,000,000. It adds both when the symbol is
+left out after the PDF came in. The symbol's instances
 then come in as the page draws them; a file saved without PDF compatibility has no page art to take their place, and
 one with such an instance doesn't open. A PDF that passes these checks doesn't keep every instance live: one with
 appearance changes of its own, for example, still comes in as the page draws it, as for any other symbol. The limit is
@@ -3937,7 +3967,19 @@ encoding has (髙, ～) makes its text object outlines, and vertical type and ty
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
 names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
 burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
-the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type written as text also keeps each
+paragraph's word and letter spacing, Roman Hanging Punctuation, hyphenation (on or off, After First, Before Last and
+Hyphen Limit) and tab stops, and the language of its characters when it is US or UK English, French, German, Spanish,
+Dutch, Italian, Swedish, Norwegian, Finnish, Danish or Hungarian. Area type with Dynamic Text's Block on is written
+with the word spacing it is drawn with, its word gap, in place of its paragraphs' own desired word spacing, and
+`warnings` says that Dynamic Text is lost. A paragraph's tab stops are written sorted by position, one at each position
+and at most 1,024, from 0 to 100,000 pt. `warnings` names what is left out or changed: tab
+leaders, a decimal tab's own character, a second tab stop at one position, tab stops stored out of order, outside
+that range or past the first 1,024 by position, a distance
+between default tab stops other than a half inch in a paragraph with a tab, glyph scaling, single word justification, the other hyphenation options, other
+languages and values out of range. When a text object whose paragraphs differ in the file has more than 1,048,576 tab
+stops (VectorCraft's own limit), the file has them all, but when VectorCraft opens it, a paragraph whose tab stops
+would pass that limit has the default ones in place of all of its own; `warnings` says so. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
@@ -4074,7 +4116,10 @@ change its colors least. Each run keeps its ends; sharp steps and swatch-linked 
 but a run with more of them than its share of the limit loses some. The same applies to a gradient along or across a
 stroke, and to CSS's conic gradient, past 16,384 stops, and to Outline Stroke's mesh past 1,024. For CSS the 16,384
 counts the gradient's stops before they are written: CSS then adds a stop for each midpoint, and for a Perceptual
-gradient or one mixed around the hue wheel stops along each span's curve, so the written gradient can hold more. PDF
+gradient or one mixed around the hue wheel stops along each span's curve, so the written gradient can hold more. When
+the repeats hold more than 256 Smooth midpoints, the stops along their curves are added first and count too; PDF and
+EPS export warn when they leave some of those out. In PDF and EPS, a midpoint between a swatch and another color, whose
+inks one stop can't hold, gets no such stops: it is written Straight, and the export warns. PDF
 import finds a sharp step between two colors in an axial or radial shading by halving the spans between its samples,
 so the step reads back where it is in the file (to 1/64 × 2^-14 of the axis) instead of blurred across the samples
 around it. A shading takes at most 16,384 samples, so the steps past the point where that budget runs out stay
@@ -4372,11 +4417,17 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
   can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
-  warning. A CDR, FreeHand or Affinity drawing with bitmaps whose inks were converted to RGB when it was read is decoded
-  again the same way, and the linked files of a document are read again when the settings their inks went through
-  changed. That is VectorCraft's own rule. It does not cover a CMYK image with transparency in an SVG or Word file (one
-  that the SVG file links to included), or one that a placed document links to: such an image keeps the colors it was
-  first read in. The inks of a file that a document links to go through that document's own settings also when
+  warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
+  converted to RGB when it was read is decoded again the same way, and the linked files of a document are read again
+  when the settings their inks went through changed. When one of them is gone by then, the document keeps its images as
+  they were first read, with the same warning. That is VectorCraft's own rule. It does not cover a CMYK image
+  with one bit for each ink and up to 33,554,432 pixels in the editing data of a `.ai` file: such an image keeps the
+  colors it was first read in. A placed document is read again too when it shows such inks, so each open
+  document shows the same file in its own colors. While a file that the placed document links to can't be read,
+  it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
+  Changed settings don't make its stored preview again, also when its file can be read. So a document saved without
+  its linked files and opened again can show a placed document on the canvas in the colors its preview was made in.
+  The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
   in front. The inks of a file that a placed document links to, or that the defaults `file.newProfiles.applyDefaults`
   takes use, go through the settings of the document that takes them in. In each of these cases, inks of a linked file
@@ -4412,10 +4463,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
   front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
   embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
-  decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
-  The CMYK bitmaps with
-  transparency of a CDR, FreeHand or Affinity drawing, and the 1-bit bitmaps of a CDR drawing that show a CMYK color,
-  are stored as RGB the same way when the drawing is opened, and through the document's settings when it is placed. An
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. A drawing or Word file whose art
+  is embedded when it is placed is read again the same way. One that stays linked as a document, such as an EPS file
+  placed with `link`, is not: its art is kept apart from the document's color settings. A file that comes without an
+  image it had when it is read again, such as one that links to a file that is gone, keeps its images as they were first
+  read, with the same warning. That is VectorCraft's own rule.
+  The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
+  to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
+  an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
+  opened, and through the document's settings when it is placed. An
   Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
   or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
@@ -8561,12 +8617,20 @@ Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
-members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
-and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
-That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
-When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
-groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
-left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.
+members come back as elements of the group around it. Place and the `clipboard.import*` commands leave the layers of a
+file out, and put the objects of a knockout layer in one knockout group, without its template sublayers and ruler guides
+(Place leaves out the paths made into guides too). Both also make a group of a layer with another look of its own (see
+Place). A layer that directly contains paths made into guides and nothing else makes no group. `clipboard.import*` brings
+those guides in loose.
+`warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
+`clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
+That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
+When editable art of any file nests too deep where `file.place` or a paste after `clipboard.import*` puts it (inside an
+isolated group, or in place of an object in groups), the deepest objects are merged into the group around them, and
+symbol instances and pattern paints drawn too deep are left out; `warnings` reports both. A place where the art's group
+fits but nothing in it does is still refused. When only a clipping path is left, it is kept if it is visible and paints,
+or if a group around it in the art paints its members, and for a paste also if the group pasted into or one around that
+does.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.
@@ -12740,8 +12804,8 @@ size and a PNG `thumbnail` in base64; colours with `name`, `hex` and `color`; st
 the panel shows) is meant.
 
 `library.add {library?, kind, ids?, name?, color?, swatch?, group?, before? | after?}` adds from the selection:
-`graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
-takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
+`graphic` (a copy of the objects, stacked as in the document whatever the order of `ids`, with the images, symbols,
+patterns, swatches, styles and brushes they use, as Copy takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
 `charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
 256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
@@ -12776,8 +12840,8 @@ Of the rest of the document, the graphic keeps the swatches, styles, symbols and
 layer that does not print, whose art prints in the graphic, and what the graphic does not keep: Page Isolated Blending
 or Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. `library.use` centers the
 art that shows, which the size measures. Copies placed before stay as they are. Once the document is saved to a file of
-its own, or the graphic or its library is deleted (the document then counts as not saved), Save works as in any other
-document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
+its own, or the graphic is moved to another library or it or its library is deleted (the document then counts as not
+saved), Save works as in any other document; scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A
 `command.batch` that fails puts the document back, not the library: what a step saved there stays, also from a second
 document opened from the same graphic, and the document counts as not saved. A double click on a graphic in the panel,
 or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
@@ -12797,8 +12861,9 @@ art. `library.renameItem {library?, kind, item, name}` renames an item in place,
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on every kind of item but a color. A right-click on a
-character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
-Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Copy To, Move
+To, Move to Group, Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+On one of several selected items the menu has only Copy To, Move To, Move to Group and Delete, for all of them.
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
@@ -12868,13 +12933,13 @@ first frame. Anything else, and type without characters, is an error. The object
 path), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
-removing the resolved wrap moves the lines; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
+removing the resolved wrap moves the lines, or moves words from one frame of a threaded text to another; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
 objects above it in its own top-level layer, and a placed graphic is in one layer, so a wrap object added from another
 top-level layer can change the flow. So can a clipping path added without its clip group, or one
-that clips a layer, since a graphic doesn't keep layers. With `ids`, name the frames and the wrap objects in the order the
-document stacks them, from the bottom up: a graphic stacks the objects it copies in the order of `ids` (an object inside a
-group that is named too stays in the group).
-A graphic made from the selection keeps the stacking of the document.
+that clips a layer, since a graphic doesn't keep layers. A graphic stacks the objects it copies as the document does,
+whatever the order of `ids` (an object inside a group that is named too stays in the group).
+When a file ends a frame of a threaded text early and a wrap object moves words out of a later frame, the `warning` can leave out this flow until the text is edited,
+so its absence does not show that the item keeps the flow of such a text.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
@@ -12913,7 +12978,7 @@ library keeps what it had, and the document can be saved to it again. When the w
 overwrite the library's file, the error names the copies that are kept: put the file back from the one of the file as
 it was before saving to the library again, or save the document to a file of its own. A library whose file was deleted is written again.
 When that write fails partway, there is no file as it was to put back, and the error names only the copy of the new content: remove the partial
-library file before saving to the library again, or save the document to a file of its own. Deleting the item or its library in VectorCraft makes the
+library file before saving to the library again, or save the document to a file of its own. Moving the item to another library, or deleting it or its library, in VectorCraft makes the
 document one that was never saved, as for a graphic. Copies placed before stay as they are. A double click on a text item in the panel,
 or Edit in its context menu, runs the command. Scripts and plug-ins can't run it. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
@@ -12929,6 +12994,38 @@ of its kind), just before or after that item in the order its kind is listed and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
 [{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"text"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
+
+`library.copyItems {library?, items: [{kind, item}], to}` copies items to the library `to` (an id or a name), and
+`library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
+the added items follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and
+contents, is not added again (`existing: true`) and keeps its place and group; the names of a color theme's colors are
+part of its contents. A name another item of its kind has there gets a number (`Blue 2`), and a graphic
+whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
+is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. An item that `items` names twice, such as a
+graphic by its id and by its name, goes once. A document open to edit a moved graphic or text item is one that was
+never saved from then on. The file of `to` is written also when `to` has every item already.
+A library file and the symbolic links to it in the library folder are one library, under the name of the file, and
+`library.delete` deletes those links with it. Both
+commands return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in or kept in the same file, are errors that
+change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
+library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
+a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
+leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
+file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
+first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
+whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
+file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
+not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
+not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
+from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
+panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
+Copy To and Move To (submenus of the other libraries, with the file names of those that share a name), Move to Group and Delete for the whole selection; the first two
+are in the menu of a single item too
+([help page](https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/create-and-manage-creative-cloud-libraries.html)).
+Dragging a selected item in the panel moves the selected items of its list with it; dropped on the canvas, only the
+grabbed graphic or text item is placed.
 
 `library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
@@ -13101,10 +13198,12 @@ overlaps no transparency stays linked, except with `textToOutlines` when its fil
 envelope, a blend, a live Repeat or another live object that holds the placed document, `strokesToOutlines` alone
 leaves the placed document linked. The command otherwise replaces the placed
 document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
-Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
-instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
-fill or stroke set on the placed document itself, which the page does not show, is left out. A placed document that is
-or is in a clipping path stays linked. A placed document whose file is missing or changed also stays linked, unless the app
+Type takes the fonts the file carries. Images and gradients in the art keep their kind. Art that nests too deep where it
+takes the place of the placed document is merged or left out with a warning, which PDF, EPS and print output also give
+when the bounds of the placed document reach an exported page. A placed document or a symbol instance in the art is
+replaced the same way when it holds such type or strokes, and stays as it is when it does not. A fill or stroke set on
+the placed document itself, which the page does not show, is left out. A placed document that is or is in a clipping path
+stays linked. A placed document whose file is missing or changed also stays linked, unless the app
 still has the contents that were placed, which the page then shows and the command converts. In the art, a symbol
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
@@ -19354,8 +19453,23 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. The art's bounds of a placed file hold its type by its
-layout box. A placed document's art and symbols draw, on the canvas and in
+with `link: false` or from `dataBase64` it is one group. A top-level layer of the file with an opacity, blend mode,
+isolation, knockout, knockout shape, fill, stroke, effect or opacity mask of its own becomes an unlocked group with it.
+A top-level clipping layer that is placed becomes an unlocked clip group, which keeps any of these that the layer has.
+Other top-level layers give their objects. Hidden and template top-level layers are left out. On a clipped artboard, a
+layer that has a visible effect, or a fill or stroke that draws, comes in with its art beside the artboard too, since
+that art can change what the look draws; when the bounds of that layer do not reach the artboard, the whole layer is
+left out. From any other layer that does not clip, such as one with only an opacity or a hidden effect, only the objects
+directly in it that reach the artboard come in; a group that reaches it comes in whole.
+With `crop: "bounding"` that holds for every layer that does not clip, and the layer's own effect measures the objects
+that come in. With either, a clipping layer whose bounds reach the artboard comes in whole, with its objects beside the
+artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
+its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
+draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
+effects add. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
@@ -20861,6 +20975,14 @@ these include the EMF's notes, such as type written as outlines, which no query 
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
 replies still list every note of their own format.
 
+The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
+group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
+guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
+in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
+of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too, except with
+`clipboard.importSvg`, which brings both in visible.
+Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
+
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every
 object of its editing data comes in as `document.open` reads it, each layer's objects in stacking order and a hidden
@@ -21694,7 +21816,8 @@ documents every field:
   under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
   lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
   is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
-  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. A name longer than 127
+  bytes, the most a PostScript name holds, is shortened with a warning. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
   color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
@@ -23602,7 +23725,10 @@ dictionaries (the standard ones are values in `systemdict`; `dictstack`, `intern
 intervals share storage, resources (categories made from `Generic`, `resourceforall`), executable filters (`cvx exec`
 runs their data; `flushfile` skips it), axial and radial shadings and shading patterns (gradients; one in several inks gets
 more stops where its tint transform doesn't mix the colors of two stops linearly), images and image
-masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures), and type as
+masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures; an image of two or more
+inks in a DeviceN space over DeviceCMYK opens as one separated image with a plate per ink and a swatch per spot ink, or as a CMYK image when
+its inks are all process inks, if its plates fit in the import's memory and its tint transform operates only on its own operands and shows the inks printed over one another or added up, else in RGB; an image
+of one ink opens in RGB; an image whose data source is a DCT filter (a JPEG) opens in the JPEG's own gray, RGB or CMYK colors, whatever its color space, and keeps no plates), and type as
 point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning; a CMap of the file that extends such a predefined CMap (`usecmap`) reads the codes it doesn't map itself by the predefined CMap, whose collection it takes when it gives none, or when it gives Adobe-Identity and the CIDFont's name tells none, and codes from a Unicode CMap such as `UniJIS-UTF16-H` set their characters whatever the collection, except that those from a `UniHojo` or `UniAKR` CMap take the file's notdef mapping, else CID 0, with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
