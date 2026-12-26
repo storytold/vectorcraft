@@ -870,7 +870,7 @@ These rules are VectorCraft's own:
   graphics and commands refuse them, as when the triangles take more faces than a 3D effect draws. Every solid of
   the object (a fill's, and a stroke's outline) carries the graphics. The handle sits on the point of the puffed
   face above the graphic's center, and only where the viewer sees that face. The cutting into straight pieces,
-  the seam strokes and the limits below are those of Revolve; when the triangles take more faces than a 3D
+  the cuts past shared edges and the limits below are those of Revolve; when the triangles take more faces than a 3D
   effect draws, the object draws without its graphics and commands refuse them.
 - On Revolve a graphic lies on the swept side, which has one face (Front), unrolled flat. X runs around the axis:
   the angle from the middle of the side times the profile's distance from the axis at that point, so a graphic
@@ -887,9 +887,10 @@ These rules are VectorCraft's own:
   half a turn from the middle, and the end caps take no graphic; a part
   that runs past the end of the profile reaches the curved rim of the cap and stops there. On a group or layer the
   graphics go once, on the side of the member with the longest profile. Curves
-  are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part takes a 0.3 pt stroke of
-  its paint over the seams between faces; a part filled with a pattern, or whose gradient has a transparent stop
-  or point, takes none. A graphic larger than the half of the side seen from the front starts
+  are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part is cut up to 0.875 pt
+  past each edge its face shares with another face, so the later face's art covers the seam between them; a
+  translucent part, one with a blending mode other than Normal, one filled with a pattern, or one whose gradient has a transparent stop or point, is cut at the
+  edge. A graphic larger than the half of the side seen from the front starts
   scaled to fit it. The panel shows no handle for a Revolve's graphics; X and Y move them. Expand Appearance keeps
   every face of a surface with graphics.
 - On Extrude & Bevel a graphic on the Side lies on the walls and bevels, unrolled flat. X runs along the art's own
@@ -902,8 +903,8 @@ These rules are VectorCraft's own:
   nearest half way around from X = 0. On a compound shape the graphics go on its longest contour that is not a hole, and on an object
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
-  part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a
-  piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
+  part of the graphic that falls on it, shaded as the piece is, cut as on Revolve; a
+  piece of a stroke's face cut where it passes through a wall draws the part within its own outline, and an opaque part also over the edges it shares. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
   piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
   the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).

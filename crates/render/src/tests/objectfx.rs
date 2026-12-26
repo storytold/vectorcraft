@@ -2389,6 +2389,89 @@ fn each_copy_of_a_symbol_instances_transform_effect_draws_its_own_shadow() {
     assert!(b.x1 >= 77.5 - 1e-9, "{b:?}");
 }
 
+/// Art on the side of a revolved shape is cut at every face. A white ring on a blue side shows
+/// the side through its hole, with none of the cut lines, and none of the side through its solid
+/// part, where the seam of each face lies over the art on the face before.
+#[test]
+fn a_ring_on_a_revolved_side_is_solid_with_a_clear_hole() {
+    // The side narrows toward its middle, so its faces are cut across as well as down.
+    let profile = craft_geom::BezPath::from_svg("M50 5L95 5C88 25 85 40 85 50C85 60 88 75 95 95L50 95").unwrap();
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&profile), blue);
+    // A 40 × 40 square around a 20 × 20 hole.
+    let ring = craft_geom::BezPath::from_svg("M0 0L40 0L40 40L0 40Z M10 10L10 30L30 30L30 10Z").unwrap();
+    let ring = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&ring), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let straight = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0});
+    let with = |extra: Value| {
+        let mut p = straight.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for (effect, params) in [
+        ("threeD.classicRevolve", with(json!({"surface": "none", "mapArt": [{"surface": 1, "symbol": "Ring"}]}))),
+        ("threeD.revolve", with(json!({"shade": false, "graphics": [{"symbol": "Ring"}]}))),
+    ] {
+        let mut bare = params.clone();
+        bare.as_object_mut().unwrap().retain(|key, _| key != "mapArt" && key != "graphics");
+        let [d, bare] = [params, bare].map(|params| {
+            n.appearance.effects = vec![fx(effect, params)];
+            let mut d = Document::new(100.0, 100.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(ring.clone()) });
+            doc_with(d, n.clone())
+        });
+        for scale in [1u32, 4] {
+            let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let draw = |d: &Document| Renderer::new().render(d, 100 * scale, 100 * scale, Affine::scale(f64::from(scale)), &options);
+            let (img, bare) = (draw(&d), draw(&bare));
+            let over = |x: std::ops::Range<u32>| {
+                (44 * scale..56 * scale)
+                    .flat_map(move |y| (x.start * scale..x.end * scale).map(move |x| (x, y)))
+                    .map(|(x, y)| (x, y, img.pixel(x, y)))
+                    .collect::<Vec<_>>()
+            };
+            // The hole is 35 · sin(10 / 35), nearly 10, to each side of the middle. It shows the side
+            // as it is without the ring, where the seams of the faces let at most a trace of the
+            // background through.
+            for (x, y, p) in over(43..57) {
+                assert_eq!(p, bare.pixel(x, y), "{effect} at {scale}x: the hole at {x}, {y}");
+                assert!(p[0] <= 1 && p[1] <= 1 && p[2] == 255, "{effect} at {scale}x: the side at {x}, {y} is {p:?}");
+            }
+            // The left side of the ring is 10 to 19 from the middle.
+            for (x, y, p) in over(33..38) {
+                assert!(p[0] >= 225, "{effect} at {scale}x: the ring at {x}, {y} is {p:?}");
+            }
+        }
+    }
+}
+
+/// Solid art on a rounded bevel covers the seams between its curved bands.
+#[test]
+fn solid_art_on_a_rounded_bevel_covers_its_curved_seams() {
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut n = Node::path(NodeId(0), shapes::ellipse(Rect::new(26.0, 26.0, 74.0, 74.0)), blue);
+    n.appearance.effects.push(fx(
+        "threeD.classicExtrude",
+        json!({
+            "rotationX": 0, "rotationY": 0, "rotationZ": 0, "depth": 20,
+            "bevel": "rounded", "bevelHeight": 20, "surface": "none",
+            "mapArt": [{"surface": 3, "symbol": "Red"}]
+        }),
+    ));
+    let mut d = Document::new(100.0, 100.0);
+    let symbol = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 80.0)), red);
+    d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(symbol) });
+    let d = doc_with(d, n);
+    let scale = 4;
+    let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let img = Renderer::new().render(&d, 100 * scale, 100 * scale, Affine::scale(f64::from(scale)), &options);
+    // The bevel runs from radius 24 to 44. This patch crosses several bands at radii about 28 to 40.
+    // Less red there is the surface showing through, and more green is the background.
+    let patch = (12 * scale..23 * scale).flat_map(|y| (58 * scale..61 * scale).map(move |x| (x, y)));
+    let bad: Vec<_> = patch.map(|(x, y)| (x, y, img.pixel(x, y))).filter(|(_, _, p)| p[0] < 225 || p[1] >= 30 || p[2] >= 30).collect();
+    assert!(bad.is_empty(), "{} pixels on the bevel are not the red art: {:?}", bad.len(), &bad[..bad.len().min(8)]);
+}
+
 /// Each copy of the Transform effect of a symbol instance in perspective draws the drop shadow
 /// listed before the effect under itself, scaled with it. The projection draws the instance at 38 to
 /// 57 across with its shadow 10 pt to its right, and its copy scaled 150 % about the center of the
