@@ -19,7 +19,8 @@ const INNER: &str = "https://example.com/inner";
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
     if skip {
-        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "craft-fonts is required");
+        eprintln!("SKIPPED: needs craft-fonts");
     }
     skip
 }
@@ -100,6 +101,44 @@ fn a_linked_member_of_a_linked_group_or_layer_keeps_its_own_link() {
     }
 }
 
+/// Hidden members that the options keep have the link of the group around them, and import gives it back
+/// to them, also when a knockout group writes them as its own. One that writes nothing has no `<a>`.
+#[test]
+fn hidden_members_have_the_link_of_the_group_around_them() {
+    for knockout in [false, true] {
+        let mut d = Document::new(100.0, 40.0);
+        let hidden = |mut n: Arc<Node>| {
+            Arc::make_mut(&mut n).visible = false;
+            n
+        };
+        let members = vec![
+            square(&mut d, 5.0, INNER),
+            hidden(square(&mut d, 30.0, "")),
+            hidden(square(&mut d, 55.0, INNER)),
+            hidden(Arc::new(Node::path(d.alloc_id(), Default::default(), Appearance::default_art()))),
+        ];
+        let mut g = Node::group(d.alloc_id(), members);
+        link(&mut g, OUTER);
+        if knockout {
+            g = Node::group(d.alloc_id(), vec![Arc::new(g)]);
+            g.knockout = Knockout::On;
+        }
+        add(&mut d, g);
+        let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+        assert_eq!(leads(&svg), [[INNER], [OUTER], [OUTER]], "knockout {knockout}: {svg}");
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let displays: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("a")).map(|n| n.attribute("display")).collect();
+        assert_eq!(displays, [None, Some("none"), Some("none")], "knockout {knockout}: {svg}");
+        let mut paths = vec![];
+        import(&svg).unwrap().walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                paths.push((n.visible, n.url().unwrap_or_default().to_string()));
+            }
+        });
+        assert_eq!(paths, [(true, INNER.to_string()), (false, OUTER.to_string()), (false, OUTER.to_string())], "knockout {knockout}: {svg}");
+    }
+}
+
 /// The opacity of a linked group applies to the group as a whole, also with a link of its own in it.
 #[test]
 fn a_translucent_linked_group_with_a_linked_member_looks_the_same() {
@@ -133,8 +172,7 @@ fn a_linked_group_without_other_links_has_one_link() {
     }
 }
 
-/// A guide with a link has no `<a>`, and neither has an object that writes nothing in a group whose link
-/// goes around each of its objects.
+/// Guides and objects that write nothing leave no `<a>` for their own or inherited links.
 #[test]
 fn objects_that_write_nothing_leave_no_empty_link() {
     for outer in ["", OUTER] {
@@ -143,7 +181,9 @@ fn objects_that_write_nothing_leave_no_empty_link() {
         let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut line).kind else { unreachable!() };
         *guide = true;
         let missing = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
-        let members = vec![line, square(&mut d, 25.0, INNER), Arc::new(missing), square(&mut d, 45.0, "")];
+        let mut empty = Node::path(d.alloc_id(), Default::default(), Appearance::default_art());
+        link(&mut empty, INNER);
+        let members = vec![line, square(&mut d, 25.0, INNER), Arc::new(missing), Arc::new(empty), square(&mut d, 45.0, "")];
         let mut g = Node::group(d.alloc_id(), members);
         link(&mut g, outer);
         add(&mut d, g);

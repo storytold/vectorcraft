@@ -65,7 +65,8 @@ fn a_linked_object_exports_a_link_over_its_bounds() {
 #[test]
 fn type_copied_by_a_transform_effect_exports_one_link_per_copy() {
     if vectorcraft_text::CRAFT_FONTS.is_empty() {
-        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "craft-fonts is required");
+        eprintln!("SKIPPED: needs craft-fonts");
         return;
     }
 

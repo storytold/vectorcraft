@@ -59,6 +59,10 @@ pub(super) struct Links {
     found: Option<FoundLinks>,
 }
 
+/// A hidden member of a knockout group ([`Writer::kept_hidden`]): the number of the group's elements
+/// below it, the member and the link it inherits from a flattened group.
+type HiddenMember<'n> = (usize, &'n Node, Option<&'n str>);
+
 /// The links of some objects: one URL that all of them have, or several.
 #[derive(Clone)]
 enum FoundLinks {
@@ -2202,8 +2206,8 @@ impl Writer<'_> {
     /// The `children` of the knockout group being written, as `plan` says.
     fn blending_children(&mut self, children: &[Arc<Node>], plan: &BlendingKnockout) {
         let elements = Node::knockout_elements(children);
-        let links = self.unwrapped_links(children);
         let hidden = self.kept_hidden(children);
+        let links = self.unwrapped_links(children, &hidden);
         if plan.lifted.iter().flatten().any(|l| l.lost) {
             self.warn_blends(KNOCKOUT_BLENDS);
         }
@@ -2243,8 +2247,8 @@ impl Writer<'_> {
             return;
         }
         let elements = Node::knockout_elements(children);
-        let links = self.unwrapped_links(children);
         let hidden = self.kept_hidden(children);
+        let links = self.unwrapped_links(children, &hidden);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
@@ -2288,7 +2292,7 @@ impl Writer<'_> {
         &mut self,
         all: &[&Node],
         links: &[Option<&str>],
-        mut hidden: VecDeque<(usize, &Node)>,
+        mut hidden: VecDeque<HiddenMember<'_>>,
         plan: &KnockoutPlan,
         lifted: &[Option<Lifted>],
         blends: bool,
@@ -2308,7 +2312,8 @@ impl Writer<'_> {
             let depth = self.depth + levels(i) + usize::from(own.is_some());
             let c = lifted(i).map_or(*c, |l| &l.node);
             self.wrapped = wrapped(i);
-            let body = self.detached(depth, |w| w.with_link(links, i, |w| w.knockout_element(c, i > 0 && own.is_none() && blends)));
+            let url = links.get(i).copied().flatten();
+            let body = self.detached(depth, |w| w.with_link(url, |w| w.knockout_element(c, i > 0 && own.is_none() && blends)));
             written.push((before, body, masks..self.masks.written.len()));
         }
         self.knockout_levels = outer;
@@ -2379,39 +2384,43 @@ impl Writer<'_> {
     }
 
     /// The hidden members of a knockout group made of `children` that the options keep, bottom
-    /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it.
-    fn kept_hidden<'n>(&self, children: &'n [std::sync::Arc<Node>]) -> VecDeque<(usize, &'n Node)> {
-        fn push<'n>(children: &'n [std::sync::Arc<Node>], elements: &mut usize, out: &mut VecDeque<(usize, &'n Node)>) {
+    /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it
+    /// and the link it inherits from a flattened group.
+    fn kept_hidden<'n>(&self, children: &'n [Arc<Node>]) -> VecDeque<HiddenMember<'n>> {
+        fn push<'n>(children: &'n [Arc<Node>], around: Option<&'n str>, elements: &mut usize, out: &mut VecDeque<HiddenMember<'n>>) {
             for c in children.iter().filter(|c| !c.is_ruler_guide()) {
                 match c.children() {
-                    _ if !c.visible => out.push_back((*elements, c)),
-                    Some(ch) if c.passes_knockout_through() => push(ch, elements, out),
+                    _ if !c.visible => {
+                        let url = around.filter(|_| !c.is_guide() && !c.is_template());
+                        out.push_back((*elements, c, url));
+                    }
+                    Some(ch) if c.passes_knockout_through() => push(ch, c.url().or(around), elements, out),
                     _ => *elements += 1,
                 }
             }
         }
         let mut out = VecDeque::new();
         if self.opts.hidden_layers {
-            push(children, &mut 0, &mut out);
+            push(children, None, &mut 0, &mut out);
         }
         out
     }
 
     /// Writes the members from `hidden` ([`Self::kept_hidden`]) that have at most `elements`
     /// elements below them, and takes them out of it.
-    fn hidden_up_to(&mut self, hidden: &mut VecDeque<(usize, &Node)>, elements: usize) {
-        while let Some((_, n)) = hidden.pop_front_if(|(below, _)| *below <= elements) {
-            self.node(n);
+    fn hidden_up_to(&mut self, hidden: &mut VecDeque<HiddenMember<'_>>, elements: usize) {
+        while let Some((_, n, url)) = hidden.pop_front_if(|(below, _, _)| *below <= elements) {
+            self.with_link(url, |w| w.node(n));
         }
     }
 
     /// The `elements` of a knockout group, with their `links` ([`Self::unwrapped_links`]), and its
     /// `hidden` members, in order and without masks. `blends`: whether an element over another can blend
     /// ([`Self::knockout_element`]).
-    fn plain_elements(&mut self, elements: &[&Arc<Node>], links: &[Option<&str>], mut hidden: VecDeque<(usize, &Node)>, blends: bool) {
+    fn plain_elements(&mut self, elements: &[&Arc<Node>], links: &[Option<&str>], mut hidden: VecDeque<HiddenMember<'_>>, blends: bool) {
         for (i, c) in elements.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
-            self.with_link(links, i, |w| w.knockout_element(c, i > 0 && blends));
+            self.with_link(links.get(i).copied().flatten(), |w| w.knockout_element(c, i > 0 && blends));
         }
         self.hidden_up_to(&mut hidden, elements.len());
     }
@@ -2690,7 +2699,7 @@ impl Writer<'_> {
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
     /// is left out of its mask. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
     /// place.
-    fn warp_pieces(&mut self, elements: &[&Arc<Node>], links: &[Option<&str>], mut hidden: VecDeque<(usize, &Node)>) {
+    fn warp_pieces(&mut self, elements: &[&Arc<Node>], links: &[Option<&str>], mut hidden: VecDeque<HiddenMember<'_>>) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
             let b = c.knockout_outline()?.geometric_bounds()?;
@@ -2701,6 +2710,7 @@ impl Writer<'_> {
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces);
         for (i, c) in elements.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
+            let url = links.get(i).copied().flatten();
             let Some((own, reach)) = &silhouettes[i] else { continue };
             let reach = reach.inflate(1.0, 1.0);
             let overlaps = |b: &Rect| b.x0 <= reach.x1 && reach.x0 <= b.x1 && b.y0 <= reach.y1 && reach.y0 <= b.y1;
@@ -2712,7 +2722,7 @@ impl Writer<'_> {
                 .map(|(n, _)| n)
                 .collect();
             if above.is_empty() {
-                self.with_link(links, i, |w| w.node(c));
+                self.with_link(url, |w| w.node(c));
                 continue;
             }
             let region = self.region_attrs(&[own]);
@@ -2728,7 +2738,7 @@ impl Writer<'_> {
             self.def(1, "</mask>");
             self.line(&format!("<g mask=\"url(#{mid})\">"));
             self.depth += 1;
-            self.with_link(links, i, |w| w.node(c));
+            self.with_link(url, |w| w.node(c));
             self.depth -= 1;
             self.line("</g>");
         }
@@ -2750,8 +2760,8 @@ impl Writer<'_> {
         self.layer_nest += layer;
         // A link of the object's own wins over the one passed on by the group or layer around it.
         let passed = self.links.passed.take();
-        let linkable = n.visible && !n.is_guide() && !n.is_template() && !self.anonymous;
-        let own = n.url().filter(|_| linkable);
+        let linkable = (n.visible || self.opts.hidden_layers) && !n.is_guide() && !n.is_template() && !self.anonymous;
+        let own = self.own_link(n);
         if let Some(url) = own {
             self.links.find(url);
         }
@@ -2765,6 +2775,12 @@ impl Writer<'_> {
         if let Some(kept) = kept {
             self.wrapped = kept;
         }
+    }
+
+    /// The URL of `n` when it is written as a link. A hidden object that the options keep is written
+    /// without its own, inside the link of the group or layer around it.
+    fn own_link<'n>(&self, n: &'n Node) -> Option<&'n str> {
+        n.url().filter(|_| n.visible && !n.is_guide() && !n.is_template() && !self.anonymous)
     }
 
     /// Object `n`, which links to `url`: its own link (`own`) or that of a group or layer around it.
@@ -2786,15 +2802,16 @@ impl Writer<'_> {
             return;
         }
         let start = self.body.len();
-        self.line(&format!("<a xlink:href=\"{}\">", xml_attr_escape(url)));
+        let display = if n.visible { "" } else { " display=\"none\"" };
+        self.line(&format!("<a xlink:href=\"{}\"{display}>", xml_attr_escape(url)));
         let art = self.body.len();
         self.links.open = Some(url.to_string());
         self.depth += 1;
         self.node_body(n);
         self.depth -= 1;
         self.links.open = None;
-        // A passed link has nothing to go around on an object that writes nothing.
-        if !own && self.body.len() == art {
+        // Remove the link wrapper if the object wrote nothing.
+        if self.body.len() == art {
             self.body.truncate(start);
             return;
         }
@@ -2820,14 +2837,15 @@ impl Writer<'_> {
             .enumerate()
             .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !c.is_guide() && !c.is_template())
             .any(|(i, c)| {
-                let other = c.visible && c.url().is_some_and(|u| u != url);
+                let other = self.own_link(c).is_some_and(|u| u != url);
                 (other || self.holds_other_link(c, url)) && (i > 0 || !n.clips() || painted(c))
             })
     }
 
     /// For each element of a knockout group without a link of its own, the link of its innermost
-    /// linked plain group flattened by [`Node::knockout_elements`].
-    fn unwrapped_links<'n>(&mut self, children: &'n [Arc<Node>]) -> Vec<Option<&'n str>> {
+    /// linked plain group flattened by [`Node::knockout_elements`]. Notes these links and those of the
+    /// `hidden` members ([`Self::kept_hidden`]).
+    fn unwrapped_links<'n>(&mut self, children: &'n [Arc<Node>], hidden: &VecDeque<HiddenMember<'n>>) -> Vec<Option<&'n str>> {
         fn push<'n>(children: &'n [Arc<Node>], around: Option<&'n str>, out: &mut Vec<Option<&'n str>>) {
             for c in children.iter().filter(|c| c.visible && !c.is_ruler_guide()) {
                 match c.children() {
@@ -2841,18 +2859,18 @@ impl Writer<'_> {
         if self.anonymous {
             return links;
         }
-        for url in links.iter().flatten() {
+        for url in links.iter().copied().chain(hidden.iter().map(|&(_, _, url)| url)).flatten() {
             self.links.find(url);
-            if self.links.open.as_deref().is_some_and(|open| open != *url) {
+            if self.links.open.as_deref().is_some_and(|open| open != url) {
                 self.warn(NESTED_LINKS);
             }
         }
         links
     }
 
-    /// Writes element `i` of a knockout group with its link in `links` ([`Self::unwrapped_links`]).
-    fn with_link(&mut self, links: &[Option<&str>], i: usize, write: impl FnOnce(&mut Self)) {
-        let Some(url) = links.get(i).copied().flatten() else { return write(self) };
+    /// Writes a knockout group member with the link it inherits from a flattened group.
+    fn with_link(&mut self, url: Option<&str>, write: impl FnOnce(&mut Self)) {
+        let Some(url) = url else { return write(self) };
         let around = self.links.passed.replace(url.to_string());
         write(self);
         self.links.passed = around;
