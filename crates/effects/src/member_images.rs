@@ -285,8 +285,7 @@ fn changes_placed_appearance(leaf: &Node, scale: Option<f64>, moves_patterns: bo
     });
     scales_effects
         || a.items.iter().filter(|i| crate::draws(i)).any(|i| {
-            (scale.is_some() && (!i.is_fill() || i.effects().iter().any(|e| e.visible)))
-                || (moves_patterns && matches!(i.paint(), Paint::Pattern(_)))
+            (scale.is_some() && (!i.is_fill() || i.effects().iter().any(|e| e.visible))) || (moves_patterns && matches!(i.paint(), Paint::Pattern(_)))
         })
 }
 
@@ -526,9 +525,11 @@ mod tests {
 
     /// The composed map of the Transform effects of `n`.
     fn placement_map(n: &Node) -> Affine {
-        n.appearance.effects.iter().filter(|e| e.id == "distort.transform").fold(Affine::IDENTITY, |map, e| {
-            crate::distort::transform_affine(Rect::ZERO, &crate::merged_params(&e.id, &e.params), n.id.0) * map
-        })
+        n.appearance
+            .effects
+            .iter()
+            .filter(|e| e.id == "distort.transform")
+            .fold(Affine::IDENTITY, |map, e| crate::distort::transform_affine(Rect::ZERO, &crate::merged_params(&e.id, &e.params), n.id.0) * map)
     }
 
     fn placed(n: &Node, at: (f64, f64)) -> craft_geom::Point {

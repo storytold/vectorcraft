@@ -12,13 +12,16 @@ use vectorcraft_doc::{Appearance, Effect};
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
 };
+use crate::warp::map_version;
 
 fn diag(b: Rect) -> f64 {
     b.width().hypot(b.height()).max(1e-6)
 }
 
-/// Free Distort: bilinear map of the bounding box onto four new corners (unit box coordinates),
-/// making at most `max` anchors ([`map_nonlinear_within`]).
+/// Free Distort: bilinear map of the bounding box onto four new corners (unit box coordinates).
+/// With map `version` 1 ([`map_version`]) each anchor and each handle is moved by itself: no anchor
+/// is added, and a side without handles stays straight. Without it the whole outline follows the
+/// map in short pieces, making at most `max` anchors ([`map_nonlinear_within`]).
 pub fn free_distort(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let c = free_distort_corners(b, p);
     let (w, h) = (b.width().max(1e-9), b.height().max(1e-9));
@@ -29,6 +32,13 @@ pub fn free_distort(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData
         let bot = c[3].lerp(c[2], u);
         top.lerp(bot, v)
     };
+    if map_version(p) > 0 {
+        let mut out = path.clone();
+        for an in out.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+            *an = Anchor::with_handles(f(an.p), f(an.h_in), f(an.h_out));
+        }
+        return out;
+    }
     map_nonlinear_within(path, diag(b) / 16.0, max, f)
 }
 
