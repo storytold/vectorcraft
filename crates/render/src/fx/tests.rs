@@ -8817,6 +8817,49 @@ fn a_clipping_path_of_rasterized_type_clips_to_the_letters_where_a_transform_mov
     assert!(apart > 0, "an image puts the letter on another baseline than the type has");
 }
 
+/// A clipping path of type whose Rasterize image is over its limits clips to the letters on the frame's
+/// pixels in one place of the image and in places a whole number of pixels apart. In places on different
+/// parts of a pixel it clips to the letters before they move.
+#[test]
+fn a_clipping_path_of_type_with_an_image_over_its_limits_clips_to_the_letters_in_each_place() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let opts = page_options(crate::AntiAlias::Type);
+    let cases = [
+        ("one place", json!({"moveV": 7}), true),
+        ("places whole pixels apart", json!({"moveH": 26, "copies": 1}), true),
+        ("places half a pixel apart", json!({"moveH": 26.5, "copies": 1}), false),
+    ];
+    for (name, transform, follows) in cases {
+        let draw = |x: f64, y: f64| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+            let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(x, y), "H", style), Point::ZERO, &[]);
+            let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+            let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+            clip.appearance.effects = [point_pixels("type", false), ("distort.transform", transform.clone())]
+                .into_iter()
+                .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+                .collect();
+            let pixels = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+            // How much of each pixel the black square covers: the letter below it is white.
+            pixels.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect::<Vec<u8>>()
+        };
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let (between, whole, next) = with_fonts_unchanged(|| {
+            let budget = RASTERIZE_BUDGET.replace(50.0);
+            let drawn = (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0));
+            RASTERIZE_BUDGET.set(budget);
+            drawn
+        });
+        assert!(RASTERIZED_FROM_FRAME.get() > from_frame, "{name}: the image is drawn at the frame's resolution");
+        assert!(most_off(&whole, &next) > 40, "{name}: the clipped art shows in the letter");
+        let off = most_off(&between, &whole);
+        assert_eq!(off <= 4, follows, "{name}: the clipped art in a pixel is {off} levels off that of the letter on whole pixels");
+    }
+}
+
 /// Output clips to the fill's image grid when the text paints a fill, and to the stroke's grid
 /// otherwise, also where a Transform effect moves the image.
 #[test]

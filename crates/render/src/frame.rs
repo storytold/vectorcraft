@@ -149,8 +149,15 @@ pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
 
 /// The [`ArtInTypeGrid`] of `n` drawn through `view`.
 pub(crate) fn art_in_type_grid(n: &Arc<Node>, view: Affine) -> ArtInTypeGrid {
+    let (linear, phase) = type_grid(view);
+    (Arc::as_ptr(n) as usize, linear.map(f64::to_bits), phase)
+}
+
+/// The linear coefficients of `view`, and its [`type_phase`]: views with equal ones put type on the
+/// same whole pixels.
+pub(crate) fn type_grid(view: Affine) -> ([f64; 4], [i64; 2]) {
     let [a, b, c, d, _, _] = view.as_coeffs();
-    (Arc::as_ptr(n) as usize, [a, b, c, d].map(f64::to_bits), type_phase(view))
+    ([a, b, c, d], type_phase(view))
 }
 
 /// Where `view` puts the document's origin between whole pixels, in steps of 2^-30 pixels.

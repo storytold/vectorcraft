@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
-use crate::frame::FxArtWarnings;
+use crate::frame::{FxArtWarnings, type_grid};
 use crate::pattern::with_nesting;
 use crate::view_items::ViewItems;
 
@@ -1822,8 +1822,9 @@ impl Renderer {
     }
 
     /// [`Self::type_image_grid`] of `stage` drawn in each of the places `maps` ([`Self::placed_type`]).
-    /// `None` when effects draw its letters as outlines, and when the places have different grids, as
-    /// they can where the image is too large to be made.
+    /// `None` when effects draw its letters as outlines, and when the places have different grids. An image
+    /// that is too large to be made has the grid of the frame in each place: places that are whole pixels
+    /// apart share it, and places on different parts of a pixel, or turned or scaled differently, do not.
     pub(crate) fn placed_type_grid(&mut self, f: &Frame, stage: &Arc<Node>, maps: &[Affine]) -> Option<LettersGrid> {
         if effects::outlines_type(stage) {
             return None;
@@ -1833,7 +1834,8 @@ impl Renderer {
         let fx = RasterFx::Rasterize(r);
         let mut grids = maps.iter().filter(|map| places(**map)).map(|map| self.letters_grid(&f.placed_by(*map), (&fx, &r), rect, 72.0 / ppi));
         let grid = grids.next()?;
-        grids.all(|other| other == grid).then_some(grid)
+        let shared = type_grid(grid.0);
+        grids.all(|(view, anti_alias)| anti_alias == grid.1 && type_grid(view) == shared).then_some(grid)
     }
 
     /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
