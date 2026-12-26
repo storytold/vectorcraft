@@ -612,20 +612,22 @@ impl Node {
         if shared.is_none() {
             return;
         }
-        // The sources can be in different layers, so each is measured on its own.
+        let units = crate::text::wrap_outline_units(self);
+        // The sources can be in different layers, so each is measured on its own. Measuring one can
+        // take the overlap of its clipping path, so it waits until the size matters.
         let shown = sources.iter().filter(|n| n.visible);
-        let from = shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
-        if wrap_fits(crate::text::wrap_outline_units(self), from) {
+        let from = || shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
+        if units <= crate::text::MAX_TAKEN_WRAP || units <= from() {
             self.extras_mut().wrap = shared;
         }
     }
 
     /// The text wrap options of this object, else those that the shown members of a group share. The
-    /// clipping path of a clip group does not count.
+    /// clipping path of a clip group, its first member, does not count.
     fn found_text_wrap(&self) -> Option<crate::TextWrap> {
         self.extras().wrap.or_else(|| match &self.kind {
-            NodeKind::Group { children, .. } => {
-                same_text_wrap(children.iter().filter(|c| c.visible && !c.is_clipping_path()).map(|c| c.found_text_wrap()))
+            NodeKind::Group { children, clip } => {
+                same_text_wrap(children.iter().skip(usize::from(*clip)).filter(|c| c.visible).map(|c| c.found_text_wrap()))
             }
             _ => None,
         })
@@ -654,8 +656,8 @@ impl Node {
     fn found_wrap_objects<'a>(&'a self, found: &mut Vec<&'a Node>) {
         if self.extras().wrap.is_some() {
             found.push(self);
-        } else if let NodeKind::Group { children, .. } = &self.kind {
-            for c in children.iter().filter(|c| c.visible && !c.is_clipping_path()) {
+        } else if let NodeKind::Group { children, clip } = &self.kind {
+            for c in children.iter().skip(usize::from(*clip)).filter(|c| c.visible) {
                 c.found_wrap_objects(found);
             }
         }
@@ -665,8 +667,8 @@ impl Node {
     fn set_found_text_wrap(&mut self, wrap: crate::TextWrap) {
         if self.extras().wrap.is_some() {
             self.extras_mut().wrap = Some(wrap);
-        } else if let NodeKind::Group { children, .. } = &mut self.kind {
-            for c in children.iter_mut().filter(|c| c.visible && !c.is_clipping_path()) {
+        } else if let NodeKind::Group { children, clip } = &mut self.kind {
+            for c in children.iter_mut().skip(usize::from(*clip)).filter(|c| c.visible) {
                 Arc::make_mut(c).set_found_text_wrap(wrap);
             }
         }

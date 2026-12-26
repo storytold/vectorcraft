@@ -13445,7 +13445,8 @@ fill or stroke given to it or to a member paints the compound shape. Open paths 
 no area and contributes no area to the shape. When a member is or holds such a path, the reply's `warning` says so
 and names Object › Path › Outline Stroke. The members stay editable (Direct Selection,
 the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` sets the mode of the members the
-selection is or is in, `object.compoundShape.release` gives the members back as they were, and
+selection is or is in, `object.compoundShape.release` gives the members back as they were, except
+that they can take the shape's text wrap options (see Text Wrap around groups), and
 `object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
 reads as Add.

@@ -1823,6 +1823,27 @@ fn a_live_object_gathers_and_gives_the_text_wrap_of_its_shown_objects() {
     assert_eq!(text_wraps(&given), [(1, own), (2, wrap), (3, wrap), (5, own)]);
 }
 
+/// The clipping path of a clip group does not count for the options that an object made of the group
+/// takes, and keeps its own when the clipped art gets others, also when it is not marked as one.
+#[test]
+fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let new = crate::TextWrap { offset: 3.0, invert: false };
+    for marked in [false, true] {
+        let mut clip = (*wrap_squares(2, 1, Some(own))[0]).clone();
+        clip.set_clipping_path(marked);
+        let mut group = Node::group(NodeId(1), std::iter::once(Arc::new(clip)).chain(wrap_squares(3, 2, Some(wrap))).collect());
+        group.set_clips(true);
+
+        let mut image = (*wrap_squares(8, 1, None)[0]).clone();
+        image.take_shared_text_wrap(&[&group]);
+        assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
+
+        assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
+        assert_eq!(text_wraps(&group), [(2, own), (3, new), (4, new)], "marked {marked}");
+    }
+}
+
 /// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
 /// options in it, and it gives them none when it has options of its own. An object combined from
 /// others goes without theirs when its outline is past the limit and larger than theirs together.

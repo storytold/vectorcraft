@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected; when a shape has text wrap options, its shown members get them in place of their own, unless their outlines together are over 20,000 anchors and subpaths and larger than the shape's → {ids}",
             has_compound_shape,
             release
         ),
