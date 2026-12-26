@@ -205,14 +205,14 @@ pub(super) struct SymbolSpace<'a> {
     pub(super) scale: f64,
 }
 
-/// Do the type's dimensions, spacing and bounds fit the document's ranges?
+/// Do the type's dimensions, spacing and bounds fit the document's ranges? The lengths clamped when
+/// the type is made are compared before that ([`Story::clamped_lengths_fit`](crate::import::ate::Story::clamped_lengths_fit)).
 fn within_ranges(node: &Node) -> bool {
     let NodeKind::Text(t) = &node.kind else { return true };
     let runs = t.runs.iter().all(|run| {
         let mut kept = run.style.clone();
         kept.keep_dimensions_in_range();
-        let same = (kept.size, kept.leading, kept.baseline_shift) == (run.style.size, run.style.leading, run.style.baseline_shift);
-        same && run.style.stroke_width < vectorcraft_doc::MAX_COORD
+        (kept.size, kept.leading, kept.baseline_shift) == (run.style.size, run.style.leading, run.style.baseline_shift)
     });
     let paras = std::iter::once(&t.para).chain(&t.paras).all(|para| {
         let mut kept = para.clone();
@@ -298,7 +298,7 @@ fn symbol_content(
     }
     let own = Affine::scale(scale);
     let to = own * to_symbol(template);
-    if scale != 1.0 && infos.iter().zip(stories.iter().flatten()).any(|(info, story)| !story.area_lengths_fit(info.frame, to)) {
+    if scale != 1.0 && infos.iter().zip(stories.iter().flatten()).any(|(info, story)| !story.clamped_lengths_fit(info.frame, to)) {
         return Err(SYMBOL_TYPE_TOO_LARGE);
     }
     for info in &mut infos {

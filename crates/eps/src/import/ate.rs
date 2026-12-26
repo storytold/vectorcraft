@@ -2393,11 +2393,27 @@ impl Story {
         frame_turn(self.frames.get(frame)?, frame > 0).map(|(scale, _)| scale)
     }
 
-    /// Do the area's gutters and first baseline minimum fit at the frame's scale in the document?
-    pub(super) fn area_lengths_fit(&self, frame: usize, to_doc: Affine) -> bool {
-        let Some(FrameKind::Area(_, options, _)) = self.frames.get(frame) else { return true };
+    /// Do the lengths that making the type clamps (the weights of its strokes, and an area's gutters
+    /// and first baseline minimum) fit at the frame's scale in the document?
+    pub(super) fn clamped_lengths_fit(&self, frame: usize, to_doc: Affine) -> bool {
         let Some(scale) = self.own_scale(frame) else { return true };
         let scale = scale * art_scale(to_doc);
+        if !self.blank_point(frame) {
+            let mut remaining = if frame == 0 { self.text.strip_suffix('\r').unwrap_or(&self.text).chars().count() } else { 0 };
+            // An empty frame keeps the first run's style.
+            let runs = if remaining == 0 { &self.runs[..self.runs.len().min(1)] } else { &self.runs[..] };
+            for (index, (n, st)) in runs.iter().enumerate() {
+                // The last run's style also covers any characters beyond the run lengths.
+                if (*n != 0 || index + 1 == runs.len()) && st.stroke.is_some() && st.stroke_width * scale > vectorcraft_doc::MAX_COORD {
+                    return false;
+                }
+                remaining = remaining.saturating_sub(*n);
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        let Some(FrameKind::Area(_, options, _)) = self.frames.get(frame) else { return true };
         [options.column_gutter, options.row_gutter, options.first_baseline.map(|(_, min)| min)]
             .into_iter()
             .flatten()
@@ -5058,6 +5074,40 @@ mod tests {
             vertical: false,
             tabs_left_out: false.into(),
         }
+    }
+
+    /// A stroke whose weight reaches the document's limit at the frame's scale and the art's fits, a
+    /// heavier one doesn't, and the weight of type without a stroke doesn't count.
+    #[test]
+    fn a_stroke_fits_up_to_the_weight_limit() {
+        let mut s = story("Type\r", &[0.0], &Para::default());
+        let matrix = [50.0, 0.0, 0.0, 50.0, 0.0, 0.0];
+        s.frames = vec![FrameKind::Point(matrix)];
+        let at = Affine::scale(10.0);
+        for (stroke, width, fits) in [(Some(Color::BLACK), 8000.0, true), (Some(Color::BLACK), 8001.0, false), (None, 8001.0, true)] {
+            (s.runs[0].1.stroke, s.runs[0].1.stroke_width) = (stroke, width);
+            assert_eq!(s.clamped_lengths_fit(0, at), fits, "{stroke:?} {width}");
+        }
+        (s.runs[0].1.stroke, s.runs[0].1.stroke_width) = (Some(Color::BLACK), 8000.0);
+        let node = s.node(NodeId(1), 0, (0.0, 0.0), at).unwrap();
+        let NodeKind::Text(t) = &node.kind else { panic!("{node:?}") };
+        assert_eq!(t.runs[0].style.stroke_width, vectorcraft_doc::MAX_COORD);
+
+        let mut heavy = s.runs[0].1.clone();
+        heavy.stroke_width = 8001.0;
+        s.runs[0].0 = 4;
+        s.runs.push((1, heavy.clone()));
+        assert!(s.clamped_lengths_fit(0, at), "stroke on the final return");
+        s.runs[0].0 = 3;
+        s.runs[1].0 = 2;
+        assert!(!s.clamped_lengths_fit(0, at), "stroke on a kept character");
+
+        let mut blank = story("\r", &[0.0], &Para::default());
+        blank.runs[0].1 = heavy;
+        blank.frames[0] = FrameKind::Point(matrix);
+        assert!(blank.clamped_lengths_fit(0, at), "blank point story");
+        blank.frames[0] = FrameKind::Area(vec![], AreaFrame::default(), matrix);
+        assert!(!blank.clamped_lengths_fit(0, at), "blank area frame");
     }
 
     /// A layout of glyphs `advances` wide round a circle of radius `radius` (y down), from its left,
