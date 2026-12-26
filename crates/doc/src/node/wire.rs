@@ -578,6 +578,7 @@ impl From<NodeWire> for Node {
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
+            type_copies: false,
             object_pieces: false,
             bent_type: None,
             pattern_tiles: false,

@@ -331,6 +331,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the copies that a Transform effect makes of one type object, and has that
+    /// object's attributes: its link leads from each copy, not from the space between them. Baking
+    /// the effect sets it; documents do not save it.
+    pub type_copies: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
@@ -452,6 +456,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    type_copies: false,
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,

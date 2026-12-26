@@ -2080,7 +2080,6 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     plain.extras_mut().mask = None;
     plain.appearance.effects.clear();
     let mut g = group_of_type(n.id, moved_type(&plain, &moves)?);
-    g.name = n.name.clone();
     g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
@@ -2094,20 +2093,24 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     Some(g)
 }
 
-/// The `copies` of one type object ([`moved_type`]) as a group with id `id`. The group has the
-/// object's attributes (its link, data, events and classes), which the copies don't repeat. It is one
-/// element of a knockout group around it, as the type is: the copies never knock each other out.
+/// The `copies` of one type object ([`moved_type`]) as a group with id `id`, marked as such
+/// ([`vectorcraft_doc::NodeExtras::type_copies`]). The group has the object's name, which the copies
+/// have too, and its attributes (its link, data, events and classes), which they don't repeat. It is
+/// one element of a knockout group around it, as the type is: the copies never knock each other out.
 fn group_of_type(id: NodeId, mut copies: Vec<Node>) -> Node {
+    let name = copies.first().and_then(|c| c.name.clone());
     let mut attrs = None;
     for c in copies.iter_mut().filter(|c| c.extras().attrs.is_some()) {
         let own = c.extras_mut().attrs.take();
         attrs = attrs.or(own);
     }
     let mut g = Node::group(id, copies.into_iter().map(Arc::new).collect());
+    g.name = name;
     g.knockout = Knockout::Off;
-    if attrs.is_some() {
-        g.extras_mut().attrs = attrs;
-    }
+    let mut extras = g.extras_mut();
+    extras.type_copies = true;
+    extras.attrs = attrs;
+    drop(extras);
     g
 }
 

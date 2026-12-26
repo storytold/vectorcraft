@@ -89,21 +89,27 @@ fn type_copied_by_a_transform_effect_exports_one_link_per_copy() {
     assert!(page.windows(2).all(|pair| pair[0].1[3] <= pair[1].1[1]), "{page:?}");
 }
 
+/// A linked group of type that no effect made has one link over all of it, also when its objects have
+/// the same text and it has Knockout Group off, as the copies that a Transform effect makes do.
 #[test]
-fn a_linked_group_of_different_text_objects_exports_one_link() {
-    let mut d = doc(200.0, 200.0);
-    let mut text = |y, label| {
-        let style = CharStyle { size: 24.0, ..Default::default() };
-        Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), label, style)))))
-    };
-    let mut group = Node::group(NodeId(0), vec![text(40.0, "First"), text(100.0, "Second")]);
-    group.knockout = Knockout::Off;
-    group.edit_attrs(|a| a.url = "https://example.com/group".into());
-    add(&mut d, group);
+fn a_linked_group_of_type_exports_one_link_over_the_group() {
+    for second in ["First", "Second"] {
+        let mut d = doc(200.0, 200.0);
+        let mut text = |y, label| {
+            let style = CharStyle { size: 24.0, ..Default::default() };
+            Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), label, style)))))
+        };
+        let mut group = Node::group(NodeId(0), vec![text(40.0, "First"), text(140.0, second)]);
+        group.knockout = Knockout::Off;
+        group.edit_attrs(|a| a.url = "https://example.com/group".into());
+        add(&mut d, group);
 
-    let pages = links(&export(&d, &PdfOptions::default()).unwrap());
-    let [(uri, _)] = pages[0].as_slice() else { panic!("one link: {pages:?}") };
-    assert_eq!(uri, "https://example.com/group");
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let [(uri, r)] = pages[0].as_slice() else { panic!("one link with {second}: {pages:?}") };
+        assert_eq!(uri, "https://example.com/group");
+        // The baselines are 100 pt apart.
+        assert!(r[3] - r[1] > 90.0, "with {second}: {r:?}");
+    }
 }
 
 #[test]

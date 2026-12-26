@@ -2,10 +2,6 @@
 //! object's bounds on the page that opens its URL (ISO 32000-1 §12.5.6.5 Link Annotations, with a
 //! URI action, §12.6.4.7).
 
-use std::sync::Arc;
-
-use vectorcraft_doc::Knockout;
-
 use super::{Affine, Exporter, Node, NodeKind, Rect, krilla};
 
 /// Most links written on one page: the rest are left out with a warning.
@@ -19,18 +15,6 @@ pub(super) const TOO_MANY_LINKS: &str = "a page has more linked objects than a P
 fn opens(uri: &str) -> bool {
     let scheme = uri.trim().split_once(':').map_or("", |(s, _)| s);
     ["http", "https", "mailto"].iter().any(|k| scheme.eq_ignore_ascii_case(k))
-}
-
-/// Returns the children of a group that matches the form of type copied by a Transform effect.
-/// The effect translates clones with matching names and runs and keeps the URL on the group.
-fn type_copies(n: &Node) -> Option<&[Arc<Node>]> {
-    let NodeKind::Group { children, clip: false } = &n.kind else { return None };
-    let (first, rest) = children.split_first()?;
-    let NodeKind::Text(text) = &first.kind else { return None };
-    (n.knockout == Knockout::Off
-        && first.url().is_none()
-        && rest.iter().all(|c| matches!(&c.kind, NodeKind::Text(t) if t.runs == text.runs) && c.name == first.name && c.url().is_none()))
-    .then_some(children.as_slice())
 }
 
 /// A link to write: the URI it opens, and the area it covers in page space (y down).
@@ -65,16 +49,13 @@ impl Exporter<'_> {
         }
         let uri = n.url().filter(|u| opens(u));
         // The link of type that a Transform effect copies covers each copy, not the space between them.
-        if let Some(uri) = uri
-            && let Some(copies) = type_copies(n)
-        {
-            for child in copies.iter().filter(|c| c.visible) {
-                if let Some(b) = self.measure_for_links(child) {
-                    Self::push_link(uri, b, within, to_page, links, more);
-                }
+        let of_copies = uri.filter(|_| n.extras().type_copies);
+        if let Some(uri) = of_copies {
+            for b in n.children().into_iter().flatten().filter(|c| c.visible).filter_map(|c| self.measure_for_links(c)) {
+                Self::push_link(uri, b, within, to_page, links, more);
             }
-            return;
         }
+        let uri = uri.filter(|_| of_copies.is_none());
         // Only a link and a clipping group read the box.
         let bounds = (uri.is_some() || n.clips()).then(|| self.measure_for_links(n)).flatten();
         if let (Some(uri), Some(b)) = (uri, bounds) {
