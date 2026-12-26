@@ -510,6 +510,39 @@ pub(crate) fn fix_reference(e: &mut Effect, seed: u64, measure: impl Fn(Affine) 
     Some(())
 }
 
+/// Leaves out of Transform effect `e` the reference point ([`fix_reference`]) and the raster effects
+/// ([`crate::raster::pin_transforms`]) stored on it, so that it measures its reference point on the
+/// object it is on.
+pub(crate) fn forget_measured(e: &mut Effect) {
+    if let Some(p) = e.params.as_object_mut() {
+        p.remove(REFERENCE_POINT);
+        p.remove(vectorcraft_doc::random_transform::RASTER_BEFORE);
+    }
+}
+
+/// Adds `by` to the move of the Transform effect with params `p`, whose Random is off. `None`, with `p`
+/// as it was, when the sum is longer than [`MAX_MOVE`] along an axis.
+pub(crate) fn add_move(p: &mut Value, by: Vec2) -> Option<()> {
+    /// The rounding of the two reference points that `by` comes from.
+    const ROUNDING: f64 = 1e-9;
+    if by.x.abs().max(by.y.abs()) <= ROUNDING {
+        return Some(());
+    }
+    let own = move_values(p);
+    let to = move_map(p).map_or(own, |map| mapped_move(map, own)) + by;
+    if !to.is_finite() || to.x.abs().max(to.y.abs()) > MAX_MOVE {
+        return None;
+    }
+    if !p.is_object() {
+        *p = Value::Object(Map::new());
+    }
+    let p = p.as_object_mut()?;
+    p.remove(MOVE_MAP);
+    p.insert("moveH".into(), serde_json::json!(to.x));
+    p.insert("moveV".into(), serde_json::json!(to.y));
+    Some(())
+}
+
 /// The furthest (pt) from the origin that a stored reference point is used at, along each axis. Art within
 /// [`MAX_REACH`] and the room of its raster effects have their reference points well inside it.
 const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;
@@ -518,6 +551,62 @@ const MAX_REFERENCE: f64 = 1000.0 * MAX_REACH;
 fn pinned_reference(p: &Value) -> Option<Point> {
     let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REFERENCE, MAX_REFERENCE));
     Some(Point::new(x, y))
+}
+
+/// The most Transform effects that [`pinned_transforms`] scales with, and the most it moves with.
+const MOST_STEPS: i32 = 8;
+
+/// Transform effects that together move an object by `map`, whatever its bounds, with Scale Strokes &
+/// Effects as `strokes` says: one that scales and then turns it about the origin, after one that turns
+/// it when `map` skews it, and more of them when `map` scales or moves it by more than one Transform
+/// effect does. Returns `None` when `map` flattens the object, needs more than [`MOST_STEPS`] of either,
+/// or either residual scale changes by more than `1e-3` relative error when read by [`transform_affine`].
+pub(crate) fn pinned_transforms(map: Affine, strokes: bool) -> Option<Vec<Effect>> {
+    let [a, b, c, d, x, y] = map.as_coeffs();
+    if !map.is_finite() || !map.inverse().is_finite() || map.determinant().abs() <= 1e-12 {
+        return None;
+    }
+    // Two sides at right angles stay so when the map scales along the axes and then turns.
+    let square = (a * c + b * d).abs() <= 1e-12 * a.hypot(b) * c.hypot(d);
+    let (first, scales, turn) = if square {
+        let h = a.hypot(b);
+        (0.0, (h, map.determinant() / h), b.atan2(a))
+    } else {
+        // `map` as a turn, scales along the axes and another turn.
+        let (e, f, g, h) = ((a + d) / 2.0, (a - d) / 2.0, (b + c) / 2.0, (b - c) / 2.0);
+        let (even, uneven) = (e.hypot(h), f.hypot(g));
+        let (from, to) = (g.atan2(f), h.atan2(e));
+        let scale = even + uneven;
+        ((to - from) / 2.0, (scale, map.determinant() / scale), (to + from) / 2.0)
+    };
+    // What one Transform effect does not scale or move goes in steps before and after it.
+    let (step, most) = (MAX_SCALE / 100.0, scales.0.abs().max(scales.1.abs()));
+    let ups = (0..=MOST_STEPS).find(|n| most <= step.powi(*n))?.max(1) - 1;
+    let moves = (1..=MOST_STEPS).find(|n| x.abs().max(y.abs()) <= MAX_MOVE * f64::from(*n))?;
+    let rest = (scales.0 / step.powi(ups), scales.1 / step.powi(ups));
+    if [rest.0, rest.1].into_iter().any(|s| ((1.0 + (s - 1.0)) - s).abs() > 1e-3 * s.abs()) {
+        return None;
+    }
+    let to = (x / f64::from(moves), y / f64::from(moves));
+    let transform = |turn: f64, scales: (f64, f64), to: (f64, f64)| {
+        let mut params = serde_json::json!({
+            "rotate": -turn.to_degrees(),
+            "scaleH": scales.0 * 100.0,
+            "scaleV": scales.1 * 100.0,
+            "moveH": to.0,
+            "moveV": to.1,
+            "strokes": strokes,
+        });
+        params[REFERENCE_POINT] = serde_json::json!([0.0, 0.0]);
+        Effect { id: "distort.transform".into(), params, visible: true }
+    };
+    let mut list: Vec<Effect> = (0..ups).map(|_| transform(0.0, (step, step), (0.0, 0.0))).collect();
+    if first != 0.0 {
+        list.push(transform(first, (1.0, 1.0), (0.0, 0.0)));
+    }
+    list.push(transform(turn, rest, to));
+    list.extend((1..moves).map(|_| transform(0.0, (1.0, 1.0), to)));
+    Some(list)
 }
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for

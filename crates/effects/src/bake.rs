@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
@@ -1136,7 +1136,9 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return None;
     }
-    let out = bake_object(d, n);
+    // The raster pass evaluates this type's geometry together with its raster effects.
+    let deferred = RASTERIZING_TYPE.with(|f| f.borrow().as_ref().is_some_and(|f| type_rows_need_frame(n) && f(n)));
+    let out = if deferred { None } else { bake_object(d, n) };
     let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
         return out;
     };
@@ -1151,14 +1153,28 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     Some(out)
 }
 
+/// Whether rasterizing type's appearance rows needs the painted frame as their backdrop.
+pub fn type_rows_need_frame(n: &Node) -> bool {
+    crate::has_type_row_raster(n)
+        && crate::has_painted_type_frame(n)
+        && !crate::below_only_from(n, crate::over_art_without_frame(n))
+        && n.appearance.items.iter().any(|i| {
+            crate::draws(i)
+                && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
+        })
+}
+
 /// Type `n` as a group of its painted frame or path and its characters
-/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
-/// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
-/// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
-/// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
-/// out, apart from the build that draws it and from the room for its copies
+/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` when the rows need the
+/// frame in the raster image, or when a 3D effect of `n` or of its fills and strokes builds art.
+/// A 3D effect builds art from the frame and the characters together, and the Pathfinder effects
+/// of `n` combine its faces. When there are no faces, the group leaves those Pathfinder effects out.
+/// The solid is checked apart from the build that draws it and from the room for its copies
 /// ([`vectorcraft_doc::live::with_copy_room`]).
-pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
+pub fn separate_type_path(doc: &Document, n: &Node, rasterizing: bool) -> Option<Node> {
+    if rasterizing && type_rows_need_frame(n) {
+        return None;
+    }
     if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
     }
@@ -1346,7 +1362,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        && let Some(group) = separate_type_path(d, n)
+        && let Some(group) = separate_type_path(d, n, false)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
         FACES.set(faces && own_three_d);
@@ -2325,11 +2341,10 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// copy stroked by that stroke alone (its weight, caps, joins, dashes, arrowheads, alignment and
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
-/// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
-/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
-/// transparency, opacity mask and remaining (raster) effects. A single piece
-/// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// stroke's opacity and blend mode placed by [`hoist_transparency`], in paint order, as the members
+/// of a group that keeps `n`'s id, name, transparency, opacity mask and remaining raster effects.
+/// A single piece without transparency or effects of its own takes `n`'s place itself. Hidden fills,
+/// strokes and effects are dropped, and so are Pathfinder effects, which do nothing on a path.
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
@@ -2362,16 +2377,22 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 }
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
-/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object. They stay on one
-/// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
+/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it, so
+/// its shadows and outer glows can show through its paint. A white Rasterize or an SVG filter also
+/// keeps them on the row, where they apply to the paint supplied to the effect.
+/// They also stay on an overprinting item ([`AppearanceItem::darkened`]), whose blend mode a 3D effect leaves out.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
         && !item.darkened()
     {
         let fx = crate::raster_effects(item.effects());
-        if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
+        let paints_without_input = fx.iter().any(|f| match f {
+            crate::RasterFx::Rasterize(r) => r.white,
+            crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
+            _ => false,
+        });
+        if paints_without_input || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below)) {
             return p;
         }
         let (opacity, blend) = match item {
@@ -2451,7 +2472,7 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
 /// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)))), false).ok().flatten()
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st))))).ok().flatten()
 }
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
@@ -2462,12 +2483,12 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
         let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
         Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
     };
-    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
+    bake_appearance_as(doc, n, Some(outline)).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some)), false))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some))))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -2477,22 +2498,15 @@ pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<No
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None, false).ok().flatten()
-}
-
-/// [`bake_type_appearance`] that also keeps each stroke of no weight whose effects can draw
-/// ([`crate::draws_effects`]), on a piece of its own.
-pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None, true).ok().flatten()
+    bake_appearance_as(doc, n, None).ok().flatten()
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
-/// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
 /// `Ok(None)` as well when the placement work limit refuses the art.
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
+fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::reserve_placement_work;
 
     if !reserve_placement_work(|| 0) {
@@ -2525,7 +2539,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         if object.is_some() {
             crate::reshape::mark_source(&mut m, object, false);
         }
-        bake_appearance_pieces(doc, &mut m, outline, weightless)?;
+        bake_appearance_pieces(doc, &mut m, outline)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
@@ -2533,8 +2547,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !geometric && !n.appearance.items.iter().any(outlined) {
         return Ok(None);
     }
-    let kept = |i: &AppearanceItem| makes_piece(i) || (weightless && crate::draws_effects(n, i) && !item_effects(i).is_empty());
-    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| kept(item)).count().saturating_add(1)) {
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| makes_piece(item)).count().saturating_add(1)) {
         return Ok(None);
     }
     let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
@@ -2554,7 +2567,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         made
     };
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| kept(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it, ctx.seed);
         let made = match (&it, outline) {
@@ -2636,9 +2649,9 @@ fn bake_gradient_stroke(
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<(), TooComplex> {
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline, weightless)? {
+        if let Some(m) = bake_appearance_as(doc, n, outline)? {
             *n = m;
         }
         return Ok(());
@@ -2647,7 +2660,7 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline, weightless)?;
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
     }
     Ok(())
 }
@@ -2657,6 +2670,26 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
+}
+
+type RasterizingType = Box<dyn Fn(&Node) -> bool>;
+
+thread_local! {
+    static RASTERIZING_TYPE: std::cell::RefCell<Option<RasterizingType>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Bake geometry before flattening raster effects, deferring type that needs its painted frame
+/// when `rasterizing` selects it for an image.
+pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -> bool + 'static) -> Option<Document> {
+    struct RestoreRasterizingType(Option<RasterizingType>);
+    impl Drop for RestoreRasterizingType {
+        fn drop(&mut self) {
+            RASTERIZING_TYPE.with(|f| drop(f.replace(self.0.take())));
+        }
+    }
+
+    let _restore = RestoreRasterizingType(RASTERIZING_TYPE.with(|f| f.replace(Some(Box::new(rasterizing)))));
+    bake_document(doc)
 }
 
 /// [`bake_document`] for a `doc` whose layers hold objects taken out of the groups and layers around

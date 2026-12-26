@@ -19,7 +19,7 @@ use vectorcraft_engine_art::plain_shape;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
-use super::expand::{fill_shape, reshaped, seeded};
+use super::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, seeded, unexpanded_copy};
 use super::oncanvas::holding;
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
@@ -3009,12 +3009,16 @@ fn is_live_outline(e: &Effect) -> bool {
 }
 
 /// Path `source` with its visible strokes that have paint and positive width outlined in
-/// appearance order. Runs of fills stay on copies of the path, and each outlined stroke becomes
+/// appearance order. Runs of fills, and of the strokes of no weight whose effects draw, stay on
+/// copies of the path ([`unexpanded_copy`]), and each outlined stroke becomes
 /// its outline (or brush art), grouped when there are several.
 /// As on the canvas, the path's geometry effects ([`reshaped`]) shape the path first, and each
 /// stroke's own geometry effects then shape the path that stroke outlines; [`outlined_stroke`]
 /// gets the stroke without them. A fill with a random Transform or live Outline Stroke effect
-/// paints the outline its geometry effects make of the path, on a copy of its own. A path whose
+/// paints the outline its geometry effects make of the path, on a copy of its own, except when a
+/// Transform effect places its Rasterize image ([`placed_image_items`]): both effects then stay on the
+/// copy. When Transform effects place the Rasterize image of the path or of a stroke, the stroke is
+/// outlined in that image, and the outline is placed as the image is ([`outlined_image`]). A path whose
 /// Transform effect copies it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
 /// canvas draws for it, each copy with its own gradient, stroke width and pattern, and its strokes
 /// outlined before the art gets new ids. Random in a Transform effect takes its seed
@@ -3028,67 +3032,67 @@ pub(crate) fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush
 }
 
 fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, has_transform_art, reshape, without_geometry};
+    use vectorcraft_render::effects::{PlacedImage, draws, has_geometry, has_transform_art, without_geometry};
     if !source.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
         return Ok(None);
     }
+    if let Some(image) = PlacedImage::of(source)
+        && let Some(placed) = outlined_image(d, brushes, &image)?
+    {
+        return Ok(Some(stand_in(d, source, placed)));
+    }
+    let images = placed_image_items(source);
+    let strokes = item_images(source, |i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
     if has_transform_art(source) {
-        let Some(mut art) = reshape(Some(&*d), source, None) else { return Ok(None) };
-        outline_member_strokes(d, brushes, &mut art)?;
-        return Ok(Some(d.reid(&art)));
+        if images.is_empty() && strokes.is_empty() {
+            return outline_reshaped(d, brushes, source);
+        }
+        return outline_beside_images(d, brushes, source, &images, &strokes);
     }
     let reshaped = reshaped(d, source);
+    let placing = reshaped.as_ref().and_then(|_| placing_images(d, source));
     let l = reshaped.as_ref().unwrap_or(source);
     let Some((path, rule)) = node_path(l) else { return Ok(None) };
-    let ctx = GeomContext::of(l);
     // A fill belongs to the source path, whether open or closed. Converting its stroke
     // preserves that fill on a separate copy (including compound member geometry).
     let mut parts: Vec<Node> = vec![];
-    let mut fills: Vec<AppearanceItem> = vec![];
-    for item in &l.appearance.items {
+    let mut kept: Vec<usize> = vec![];
+    for (at, item) in l.appearance.items.iter().enumerate() {
         match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => {
                 // Outline Stroke on a fill reads the object's stroke settings. Evaluate it before
                 // moving the fill to a copy without those strokes, together with its other geometry effects.
                 let live_outline = f.effects.iter().any(is_live_outline);
-                let shaped =
-                    (live_outline || f.effects.iter().any(seeded)).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
+                let random = !images.contains(&at) && f.effects.iter().any(seeded);
+                let shaped = (live_outline || random).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
                 let Some((shape, _, _, moved)) = shaped else {
                     if !live_outline {
-                        fills.push(item.clone());
+                        kept.push(at);
                     }
                     continue;
                 };
-                if !fills.is_empty() {
-                    parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
+                if !kept.is_empty() {
+                    parts.push(unexpanded_copy(d, l, placing.as_ref(), &std::mem::take(&mut kept)));
                 }
                 let mut plain = moved;
                 *plain.effects_mut() = without_geometry(plain.effects(), l.id.0);
                 parts.push(styled_copy(d, &shape, vec![plain]));
             }
             AppearanceItem::Stroke(st) if outlinable(st) => {
-                if !fills.is_empty() {
-                    parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
+                if !kept.is_empty() {
+                    parts.push(unexpanded_copy(d, l, placing.as_ref(), &std::mem::take(&mut kept)));
                 }
-                let mut plain = st.clone();
-                let stroked = match path.bounds() {
-                    Some(b) if has_geometry(&st.effects) => {
-                        let ctx = ctx.item(item);
-                        let (stroked, carry) = apply_geometry_carrying(&st.effects, &path, b, &ctx);
-                        // Its raster effects follow only the Transform effects that moved it.
-                        carry.hide_skipped(&mut plain.effects);
-                        stroked
-                    }
-                    _ => path.clone(),
-                };
-                plain.effects = without_geometry(&plain.effects, l.id.0);
-                parts.extend(outlined_stroke(d, brushes, &stroked, rule, &plain)?);
+                let placed = image_at(&strokes, at).map(|image| outlined_image(d, brushes, image)).transpose()?.flatten();
+                let art = if placed.is_some() { placed } else { outlined_row(d, brushes, l, (&path, rule), (item, st))? };
+                parts.extend(art);
             }
+            // A stroke of no weight whose effects draw, such as a Rasterize with a white background.
+            AppearanceItem::Stroke(_) if draws(item) => kept.push(at),
             _ => {}
         }
     }
-    if !fills.is_empty() {
-        parts.push(styled_copy(d, l, fills));
+    if !kept.is_empty() {
+        parts.push(unexpanded_copy(d, l, placing.as_ref(), &kept));
     }
     let reshapes = reshaped.is_some()
         || l.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st) && has_geometry(&st.effects)));
@@ -3097,6 +3101,110 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
         parts.push(Node::group(d.alloc_id(), vec![]));
     }
     Ok(assemble(d, l, parts))
+}
+
+/// Stroke `st` of path `l` (`path` and its fill rule), the item `item` of its appearance, outlined
+/// ([`outlined_stroke`]) along the path that its own geometry effects make of `path`.
+fn outlined_row(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    l: &Node,
+    (path, rule): (&PathData, FillRule),
+    (item, st): (&AppearanceItem, &StrokeLayer),
+) -> Result<Option<Node>> {
+    use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, without_geometry};
+    let mut plain = st.clone();
+    let stroked = match path.bounds() {
+        Some(b) if has_geometry(&st.effects) => {
+            let (stroked, carry) = apply_geometry_carrying(&st.effects, path, b, &GeomContext::of(l).item(item));
+            // Its raster effects follow only the Transform effects that moved it.
+            carry.hide_skipped(&mut plain.effects);
+            stroked
+        }
+        _ => path.clone(),
+    };
+    plain.effects = without_geometry(&plain.effects, l.id.0);
+    outlined_stroke(d, brushes, &stroked, rule, &plain)
+}
+
+/// The art of Rasterize image `image` with its strokes outlined, where the Transform effects place the
+/// image ([`PlacedImage::placed`](vectorcraft_render::effects::PlacedImage::placed)). `None` when it has no
+/// stroke to outline or cannot be placed.
+fn outlined_image(d: &mut Document, brushes: &[vectorcraft_brush::Brush], image: &vectorcraft_render::effects::PlacedImage) -> Result<Option<Node>> {
+    let art = outline_strokes(d, brushes, &image.art)?;
+    Ok(art.and_then(|art| image.placed(d, art, usize::MAX)))
+}
+
+/// The art the canvas draws for path `source`, which its effects make into separate objects
+/// ([`reshape`](vectorcraft_render::effects::reshape)), with new ids and its strokes outlined.
+fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
+    let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
+    outline_member_strokes(d, brushes, &mut art)?;
+    Ok(Some(d.reid(&art)))
+}
+
+/// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
+/// ([`has_transform_art`](vectorcraft_render::effects::has_transform_art)), when Transform effects place
+/// Rasterize images of its fills and strokes. Those at the indices `images` ([`placed_image_items`])
+/// stay on copies of the path ([`unexpanded_copy`]), and the strokes with the images `strokes`
+/// ([`item_images`]) are outlined in their images ([`outlined_image`]). Each run of the others becomes
+/// the art that a path with only them makes.
+fn outline_beside_images(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    source: &Node,
+    images: &[usize],
+    strokes: &[ItemImage],
+) -> Result<Option<Node>> {
+    use vectorcraft_render::effects::{draws, has_transform_art, is_geometry, pin_transforms, reshape};
+    let reshaped = reshaped(d, source);
+    let placing = reshaped.as_ref().and_then(|_| placing_images(d, source));
+    let l = reshaped.as_ref().unwrap_or(source);
+    let mut others = source.clone();
+    let items = std::mem::take(&mut others.appearance.items);
+    // Its own Transform effects keep the reference points that its raster effects give them.
+    pin_transforms(&mut others);
+    others.appearance.effects.retain(|e| e.visible && is_geometry(&e.id));
+    (others.name, others.visible, others.locked) = (None, true, false);
+    (others.opacity, others.blend, others.isolate) = (1.0, BlendMode::Normal, false);
+    (others.knockout, others.knockout_shape) = (Knockout::default(), false);
+    others.extras_mut().mask = None;
+    let drawn: Vec<usize> = items.iter().enumerate().filter(|(_, i)| draws(i)).map(|(at, _)| at).collect();
+    let mut parts = vec![];
+    let kind = |at: usize| (images.contains(&at), image_at(strokes, at).is_some());
+    for run in drawn.chunk_by(|a, b| kind(*a) == kind(*b)) {
+        if run.iter().any(|at| images.contains(at)) {
+            parts.push(unexpanded_copy(d, l, placing.as_ref(), run));
+            continue;
+        }
+        let in_images: Vec<_> = run.iter().filter_map(|at| Some((items.get(*at)?, image_at(strokes, *at)?))).collect();
+        for (item, image) in &in_images {
+            if let Some(placed) = outlined_image(d, brushes, image)? {
+                parts.push(placed);
+            } else {
+                others.appearance.items = vec![(*item).clone()];
+                parts.extend(outline_reshaped(d, brushes, &others)?);
+            }
+        }
+        if !in_images.is_empty() {
+            continue;
+        }
+        others.appearance.items = run.iter().filter_map(|at| items.get(*at)).cloned().collect();
+        if others.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
+            parts.extend(outline_strokes(d, brushes, &others)?);
+        } else if !has_transform_art(&others) {
+            parts.push(unexpanded_copy(d, l, None, run));
+        } else if let Some(art) = reshape(Some(&*d), &others, None) {
+            parts.push(d.reid(&art));
+        }
+    }
+    Ok(assemble(d, l, parts).map(|mut root| {
+        root.isolate = source.isolate;
+        if root.is_container() {
+            root.knockout = Knockout::Off;
+        }
+        root
+    }))
 }
 
 /// Retry a failed outline without eligible transparent stroke rows. The second result holds the
@@ -3147,21 +3255,32 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
     f
 }
 
-/// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
-/// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
-/// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
-/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
-pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
-    let root = match parts.len() {
-        0 => return None,
-        1 if parts[0].appearance.effects.is_empty() => parts.remove(0),
-        _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
-    };
+/// `root`, which takes the place of object `l`, with `l`'s transparency, name, opacity mask, and hidden,
+/// locked and knockout-shape states. It keeps its own effects, and isolated blending when it has it.
+pub(super) fn stand_in(d: &mut Document, l: &Node, root: Node) -> Node {
     let mut root = with_transparency(d, root, l.opacity, l.blend);
+    root.isolate |= l.isolate;
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
+    root
+}
+
+/// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
+/// group when it has effects of its own, or transparency that effects of `l` apply to) or a group of
+/// them, with `l`'s transparency, name, opacity mask, effects, and hidden, locked and knockout-shape
+/// states ([`stand_in`]). A group leaves out `l`'s visible
+/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
+/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
+pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
+    // The effects of `l` apply to what the one part paints with its own opacity and blend mode.
+    let blends = |part: &Node| (part.opacity < 1.0 || part.blend != BlendMode::Normal) && l.appearance.effects.iter().any(|e| e.visible);
+    let root = match parts.len() {
+        0 => return None,
+        1 if parts[0].appearance.effects.is_empty() && !blends(&parts[0]) => parts.remove(0),
+        _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
+    };
+    let mut root = stand_in(d, l, root);
     if matches!(root.kind, NodeKind::Group { .. }) {
         let clipping = || l.is_clipping_path() || super::flatten::in_clipping_path(d, l.id);
         vectorcraft_render::effects::take_group_effects(d, &mut root, l, clipping);
