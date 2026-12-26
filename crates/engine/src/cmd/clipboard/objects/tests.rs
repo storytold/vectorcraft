@@ -2870,6 +2870,27 @@ fn a_dropped_fallback_that_no_image_replaces_leaves_the_format_out() {
     assert!(super::to_objects_with_limit(&clip, source.len() - 1).is_none());
 }
 
+/// A Repeat of a distorted image that is too large for a PNG copies with the pictures of its members as
+/// drawn while those fit. When they do not, the copy goes without this format, so the members are never
+/// missing from what it holds.
+#[test]
+fn distorted_images_that_do_not_fit_and_no_image_replaces_leave_the_format_out() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let image = clip.nodes[0].children().unwrap()[1].clone();
+    assert!(image.is_distorted_image());
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![image], 3, Some(500_000.0));
+    clip.nodes = vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))];
+
+    let payload = to_objects(&clip);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    let size: usize = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).sum();
+    assert!(size > 0);
+
+    for (limit, fits) in [(size, true), (size - 1, false), (0, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {size} bytes");
+    }
+}
+
 /// A path too large for a PNG, whose brush places an image along it, copies with the image while its file
 /// fits. When it does not, the copy goes without this format, so the path never pastes without its
 /// brush art.

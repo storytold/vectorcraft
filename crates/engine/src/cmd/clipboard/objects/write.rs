@@ -117,7 +117,8 @@ pub(super) struct Writer<'a> {
     /// The bytes of [`Self::images`], or more than any limit once a file did not fit.
     stored_image_bytes: usize,
     offer_limit: usize,
-    /// How many times nodes were dropped after an image in them did not fit in the offer limit.
+    /// How many times nodes were dropped after an image in them did not fit in the offer limit, and how
+    /// many times the picture of a distorted image did not fit ([`Self::draw_distorted_images`]).
     too_large: u64,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
@@ -1049,7 +1050,11 @@ impl<'a> Writer<'a> {
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
             if keys.insert(key.clone()) && !self.images.contains("image/png", &blob.bytes) {
-                bytes = bytes.checked_sub(blob.bytes.len())?;
+                let Some(left) = bytes.checked_sub(blob.bytes.len()) else {
+                    self.too_large += 1;
+                    return None;
+                };
+                bytes = left;
             }
             let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: Some(Arc::new(blob)) };
             let mut drawn = Node::new(n.id, NodeKind::Image(Box::new(image)));
