@@ -114,17 +114,8 @@ pub(crate) fn effects_leave_pixels(effects: &[Effect], area: bool) -> bool {
 }
 
 /// The elements of an SVG filter that only work on what they read: clear input stays clear.
-pub const INPUT_PRIMITIVES: &[&str] = &[
-    "feBlend",
-    "feDisplacementMap",
-    "feDropShadow",
-    "feGaussianBlur",
-    "feMerge",
-    "feMergeNode",
-    "feMorphology",
-    "feOffset",
-    "feTile",
-];
+pub const INPUT_PRIMITIVES: &[&str] =
+    &["feBlend", "feDisplacementMap", "feDropShadow", "feGaussianBlur", "feMerge", "feMergeNode", "feMorphology", "feOffset", "feTile"];
 
 /// Whether `effect`, when it is an SVG filter, has a filter tag and a primitive that can create pixels
 /// without painted input: any but [`INPUT_PRIMITIVES`]. The tags are scanned, and the XML is not

@@ -389,8 +389,7 @@ impl Node {
         let background = self
             .type_path_shape()
             .filter(|frame| {
-                self.visible
-                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i)) || effects_leave_pixels(&frame.appearance.effects, true))
+                self.visible && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i)) || effects_leave_pixels(&frame.appearance.effects, true))
             })
             .map(|mut frame| {
                 if !self.effects_on_pieces().is_empty() {
