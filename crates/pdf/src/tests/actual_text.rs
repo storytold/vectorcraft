@@ -670,6 +670,31 @@ fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     }
 }
 
+/// Two filled spaces in place of the one the file draws with an outline may reach farther than its
+/// glyph, but not back over the letters far before them: an opaque stroke there still goes over the
+/// see-through one it touches.
+#[test]
+fn spaces_with_an_outline_far_from_a_stroke_do_not_keep_it_on_the_line() {
+    let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
+    let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
+    let states = "/ExtGState << /H << /CA 0.5 /TK false >> /O << /CA 1 /TK false >> >>";
+    let show = |state: &str, x: usize, glyph: u32| format!("/{state} gs 1 0 0 1 {x} 700 Tm <{glyph:04X}> Tj ");
+    let in_span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown}EMC ");
+    let touching = in_span("M", &show("H", 20, letter)) + &in_span("M", &show("O", 34, letter));
+    let filled = in_span("M", &show("O", 110, letter)) + &in_span("  ", &show("O", 185, space));
+    let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {touching}0 Tr {filled}"), states, "Identity-H", 2, &mappings);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    let mut strokes: Vec<(f32, String)> = vec![];
+    report.document.walk(|node| {
+        if let NodeKind::Text(t) = &node.kind {
+            let stroked: String = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.text.as_str()).collect();
+            // The space read from the gap after a letter goes with it.
+            strokes.extend((!stroked.is_empty()).then(|| (node.opacity, stroked.trim_end().to_string())));
+        }
+    });
+    assert_eq!(strokes, [(128.0 / 255.0, "M".to_string()), (1.0, "M".to_string())], "{:?}", report.warnings);
+}
+
 /// The union of the bounds of the paths `report` imported that draw.
 fn path_ink(report: &ImportReport) -> Option<kurbo::Rect> {
     let mut ink: Option<kurbo::Rect> = None;
