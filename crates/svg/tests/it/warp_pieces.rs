@@ -357,6 +357,23 @@ fn warp_pieces_with_translucent_mask_art_knock_out_the_fill_of_their_clipping_pa
     }
 }
 
+/// Warp pieces cut by clipping paths need a knockout mask for the fill when an opacity mask on their
+/// image makes it translucent.
+#[test]
+fn warp_clip_groups_with_masked_images_knock_out_the_fill_of_their_clipping_path() {
+    let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+    let white = Appearance::basic(Paint::solid(Color::rgb8(255, 255, 255)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), white);
+    art.opacity = 0.5;
+    let mask = vectorcraft_doc::OpacityMask::new(art, true);
+    clip_warp_pieces(&mut d, true, |piece| {
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        image.extras_mut().mask = Some(Box::new(mask.clone()));
+    });
+    let svg = export_full(&d, &ExportOptions::default(), None).svg;
+    assert_eq!(masks_around_the_fill(&svg), 1, "{svg}");
+}
+
 /// Opaque warp pieces with a blend mode need a knockout mask for the clipping path's fill.
 #[test]
 fn opaque_warp_pieces_with_a_blend_mode_knock_out_the_fill_of_their_clipping_path() {
