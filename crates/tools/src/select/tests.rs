@@ -6146,6 +6146,33 @@ fn selection_edge_mask_sampling_composites_alpha_and_keeps_uncertain_coverage() 
     }
 }
 
+/// A white square in a template layer of a mask's art lets the masked art show only while the view
+/// shows template layers; art beside it counts either way.
+#[test]
+fn selection_edge_mask_sampling_leaves_out_hidden_template_layers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+    let white = |id, x: f64| {
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 60.0));
+        std::sync::Arc::new(Node::path(NodeId(id), square, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(50), "Template", LayerColor::Preset(0));
+    if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+        *template = true;
+        children.push(white(51, 20.0));
+    }
+    let mask = OpacityMask::new(Node::group(NodeId(52), vec![std::sync::Arc::new(layer), white(53, 100.0)]), true);
+    let d = Document::new(200.0, 200.0);
+    let (s, paint) = (Selection::default(), paint());
+    let lets_through = |hide_templates: bool, x: f64| {
+        let c = ToolContext { hide_templates, ..cx(&d, &s, &paint) };
+        crate::xform::eyedropper::sample_mask_value(&c, &mask, Point::new(x, 40.0)).unwrap() > 0.0
+    };
+    assert!(lets_through(false, 40.0), "the template is shown");
+    assert!(!lets_through(true, 40.0), "the template is hidden");
+    assert!(lets_through(true, 120.0), "art outside the template");
+}
+
 #[test]
 fn selection_edge_mask_coverage_qualifies_the_margin() {
     use vectorcraft_color::{Color, Paint};

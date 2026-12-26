@@ -76,6 +76,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "text.useDocumentFonts",
     "text.documentFonts",
     "text.fontList",
+    "text.paste",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.
     "proof.",
@@ -863,6 +864,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "text.paste",
             "object.repeater.tool",
             "prefs.set",
             "select.clearSizeReference",

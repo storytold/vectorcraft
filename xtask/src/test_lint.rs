@@ -25,7 +25,9 @@
 //!   receiver, or the call the receiver is bound to), when nothing changes the source or a local
 //!   the receiver passes as a selector (`r.items(active)`) in between;
 //!   and a call to a function of the file that lists every row of a non-empty constant table
-//!   without filtering it. A change anywhere in the test counts as a change to the hit;
+//!   without filtering it. A change anywhere in the test counts as a change to the hit.
+//!   `assert!(xs.is_subset(&ys))` and `assert!(ys.is_superset(&xs))` pass for an empty `xs` too and
+//!   are reported in the same way ([`subset`]);
 //! * `only-weak`: every assertion is `is_ok()`, `is_some()`, `!is_empty()` or `len() > 0`, and the
 //!   test calls no asserting helper;
 //! * `self-compare`: `assert_eq!(x, x)` or `assert_ne!(x, x)` on the same expression, when that
@@ -172,9 +174,13 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]).
+//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace, and the parameters that the code of a command reads and its text does not list
+//!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
+//! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
+//!   parameters that the commands need ([`bare_refusal`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
 //!   which passes when an item is there twice ([`set_compare`]).
 //! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
@@ -200,8 +206,12 @@
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
+//! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
+//!   still pending ([`unheld_answer`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `last-by-name`: the last control of a name in an accessibility tree, which lists the controls in no
+//!   order ([`last_by_name`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
 //! - `fill-presence`: a check that some path of a list is filled, whatever its shape
@@ -211,6 +221,18 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
+//!   that does its work on another thread ([`thread_limit`]).
+//! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
+//!   draws ([`private_guides`]).
+//! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
+//!   merge into a list that does not compile ([`counted_rows`]).
+//!
+//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
+//!   ([`name_scan`]).
+//! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
+//!   result ([`paired_search`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -239,10 +261,14 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_refusal;
 mod cache_key;
 mod clock_step;
 mod color_presence;
 mod command_params;
+pub mod command_reads;
+mod command_specs;
+mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -259,14 +285,19 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+mod last_by_name;
 mod link_time;
+mod loops;
 mod memo;
 mod message_borrow;
+mod name_scan;
 mod name_scopes;
 mod os_paths;
+mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod private_guides;
 mod reach;
 mod render_origin;
 mod section_name;
@@ -274,9 +305,12 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod subset;
 mod tag_count;
+mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
+mod unheld_answer;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
@@ -367,6 +401,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     SessionFonts,
+    BareRefusal,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
@@ -380,16 +415,23 @@ pub enum Rule {
     MessageBorrow,
     DroppedFrame,
     HeldWait,
+    UnheldAnswer,
     WrittenId,
+    LastByName,
     EmptyMaximum,
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    ThreadLimit,
+    PrivateGuides,
+    CountedRows,
+    NameScanInLoop,
+    PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 58] = [
+    pub const ALL: &[Rule] = &[
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -429,6 +471,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
+        Rule::BareRefusal,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
@@ -442,12 +485,19 @@ impl Rule {
         Rule::MessageBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::UnheldAnswer,
         Rule::WrittenId,
+        Rule::LastByName,
         Rule::EmptyMaximum,
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::ThreadLimit,
+        Rule::PrivateGuides,
+        Rule::CountedRows,
+        Rule::NameScanInLoop,
+        Rule::PairedSearch,
     ];
 
     pub fn id(self) -> &'static str {
@@ -491,6 +541,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
+            Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
@@ -504,12 +555,19 @@ impl Rule {
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
+            Rule::LastByName => "last-by-name",
             Rule::EmptyMaximum => "empty-maximum",
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::ThreadLimit => "thread-limit",
+            Rule::PrivateGuides => "private-guides",
+            Rule::CountedRows => "counted-rows",
+            Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::PairedSearch => "paired-search",
         }
     }
 
@@ -594,6 +652,9 @@ impl Rule {
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
+            Rule::BareRefusal => {
+                "clone the parameters of the row and change only the one that has to be refused, or assert that the error names it: a missing parameter is refused too"
+            }
             Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
             Rule::SilentFontSkip => {
                 "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
@@ -625,8 +686,14 @@ impl Rule {
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
+            Rule::UnheldAnswer => {
+                "set `hold_answers = true` before the save or the pick that starts the comparison, make the assertion before the next frame, and then take the answer with `wait_for_checks`: the thread can answer first"
+            }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::LastByName => {
+                "look for the control among the nodes inside its dialog, or keep the controls of the name in a local and assert that `found.len()` is 1: the tree lists its nodes in the order of a hash map"
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
@@ -643,11 +710,26 @@ impl Rule {
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
+            Rule::ThreadLimit => {
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
+            }
+            Rule::PrivateGuides => {
+                "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
+            }
+            Rule::CountedRows => {
+                "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
+            }
+            Rule::NameScanInLoop => {
+                "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::PairedSearch => {
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
+            }
         }
     }
 
     fn from_id(id: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|r| r.id() == id)
+        Rule::ALL.iter().copied().find(|r| r.id() == id)
     }
 }
 
@@ -695,8 +777,8 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, and the parameters each command
-/// lists.
+/// titles of the collapsible sections with whether each starts open, the parameters each command
+/// lists, and by crate the limits of a thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -704,6 +786,7 @@ pub struct Ctx {
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: HashMap<String, BTreeSet<String>>,
+    pub threads: thread_limit::Threads,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -728,6 +811,41 @@ fn route_gate_changed(
     gate_changed(gates, changed)
         || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
+/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
+/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
+/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
+/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
+/// and an equal loop elsewhere in the file does not stand in for one.
+fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    if !hits.iter().any(slow) {
+        return Ok(vec![]);
+    }
+    // With the blank lines at its start, which the lines of the diff count.
+    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
+    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+}
+
+/// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
+/// or `None` for a line that the change adds.
+fn base_line(diff: &str, line: usize) -> Option<usize> {
+    let mut old = line;
+    for hunk in diff.lines().filter_map(|l| l.strip_prefix("@@ ")) {
+        let ((old_start, old_count), (start, count)) = (hunk_side(hunk, '-')?, hunk_range(hunk)?);
+        // The first line after the hunk: a side without lines names the line before it.
+        let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
+        if line >= next {
+            old = old_next + (line - next);
+        } else {
+            return (count == 0 || line < start).then_some(old);
+        }
+    }
+    Some(old)
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -759,7 +877,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::listed(&sources);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
+        let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -796,9 +915,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     let beside = read_all(root, &helper_files)?;
     // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
+    let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -825,10 +945,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
+        let lines = changed.get(&path).and_then(Option::as_ref);
+        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
-                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
-            {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -837,7 +958,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
+        let hits = lint_file(path, &src, &ctx);
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -1065,7 +1188,7 @@ fn report(hits: &[Hit], files: usize) -> String {
         *by_crate.entry(crate_of(&h.path)).or_default().entry(h.rule).or_default() += 1;
     }
     let mut out = format!("test-lint --all: {} hit(s) in {files} Rust file(s)\n\nby rule:\n", hits.len());
-    for rule in Rule::ALL {
+    for &rule in Rule::ALL {
         out += &format!("  {:<22} {}\n", rule.id(), hits.iter().filter(|h| h.rule == rule).count());
     }
     out += "\nby crate:\n";
@@ -1218,11 +1341,10 @@ fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String>
     Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
 }
 
-/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
-/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
-/// of the file.
-fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
-    let diff = git(
+/// The patch from `base` to the work tree of the files that `files`, a Git pathspec, names, without
+/// lines around the changed ones.
+fn line_diff(root: &Path, base: &str, files: &str) -> Result<String, String> {
+    git(
         root,
         &[
             "-c",
@@ -1241,9 +1363,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "--dst-prefix=b/",
             base,
             "--",
-            "*.rs",
+            files,
         ],
-    )?;
+    )
+}
+
+/// The changed files since `base` with their changed lines (new numbering); `None` for a file that
+/// is new or untracked. A pure deletion marks the lines before and after it, or line 1 at the top
+/// of the file.
+fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTreeSet<usize>>>, String> {
+    let diff = line_diff(root, base, "*.rs")?;
     // A base line inside a literal or a test can affect a finding even when it looks inert.
     // A file that cannot be read counts as all such lines.
     let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1360,8 +1489,7 @@ fn parse_diff_in(
 
 /// The first old line of a hunk header's `-a,b +c,d @@`.
 fn hunk_old_start(hunk: &str) -> Option<usize> {
-    let old = hunk.split_whitespace().find(|w| w.starts_with('-'))?.trim_start_matches('-');
-    old.split(',').next()?.parse().ok()
+    hunk_side(hunk, '-').map(|(start, _)| start)
 }
 
 /// Base lines where deleting a blank line or comment can change a test finding.
@@ -1437,10 +1565,16 @@ fn patch_path(label: &str) -> Option<String> {
 /// `(start, count)` of the new side of a hunk header's `-a,b +c,d @@`. A pure deletion has count 0
 /// and sits between lines c and c + 1; c = 0 places it before line 1.
 fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
-    let new = hunk.split_whitespace().find(|w| w.starts_with('+'))?.trim_start_matches('+');
-    match new.split_once(',') {
+    hunk_side(hunk, '+')
+}
+
+/// `(start, count)` of the side of a hunk header that `sign` marks: `-` for the old one, `+` for the
+/// new one.
+fn hunk_side(hunk: &str, sign: char) -> Option<(usize, usize)> {
+    let side = hunk.split_whitespace().find_map(|w| w.strip_prefix(sign))?;
+    match side.split_once(',') {
         Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
-        None => Some((new.parse().ok()?, 1)),
+        None => Some((side.parse().ok()?, 1)),
     }
 }
 
@@ -3012,6 +3146,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
+    hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
@@ -3025,12 +3160,19 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(last_by_name::hits(&file));
     hits.extend(empty_maximum::hits(&file));
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(thread_limit::hits(&file, &ctx.threads));
+    hits.extend(private_guides::hits(&file));
+    hits.extend(counted_rows::hits(&file));
+    hits.extend(name_scan::hits(&file, inherited_cfgs));
+    hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -3266,14 +3408,21 @@ fn let_pattern_end(body: &[u8], mut end: usize) -> usize {
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
 /// (`let cb: body = …`) or as a field label (`let Row { near: _ } = …`).
 fn pattern_binds(body: &[u8], name: &[u8], start: usize, end: usize) -> bool {
+    !pattern_places(body, name, start, end).is_empty()
+}
+
+/// Where the `let` pattern in `body[start..end]` binds `name`, as [`pattern_binds`] tells it.
+fn pattern_places(body: &[u8], name: &[u8], start: usize, end: usize) -> Vec<usize> {
     let annotation = annotation_start(body, start, end);
-    words(body, name, start, annotation).into_iter().any(|at| {
+    let mut places = words(body, name, start, annotation);
+    places.retain(|&at| {
         let after = skip_ws(body, at + name.len());
         let label = after != annotation && body.get(after) == Some(&b':') && body.get(after + 1) != Some(&b':');
         // A path segment (`let model::near = …`) names a constant or unit struct.
         let path = body[..at].trim_ascii_end().ends_with(b"::") || body[after..].starts_with(b"::");
         !label && !path
-    })
+    });
+    places
 }
 
 /// The offset of a `let` pattern's type annotation in `body[start..end]`: its `:` outside the
@@ -3562,15 +3711,13 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
     if checked {
         return vec![];
     }
+    let members = subset::members(v);
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
-        .filter(|a| {
+        .filter_map(|a| {
             let at = a.at - v.t.open;
             let (any_item, item_roots) = first_item_guard(&body, &sizes, at);
-            if any_item {
-                return false;
-            }
             let end = a.args.last().map_or(at, |&(_, to)| to - v.t.open);
             let cond = v.first_arg(a);
             // The body offset of each byte of `cond`, which has no whitespace.
@@ -3629,22 +3776,49 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     root.is_none_or(|r| r == name) && least >= need && unchanged
                 })
             };
-            if alls.is_empty() {
-                return item_roots.is_empty() && !guards(None, 1, at);
-            }
-            !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
-        })
-        .filter(|a| {
-            let cond = v.first_arg(a);
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
-            unguarded_all(&cond, &v.file.m[v.t.open..a.at], &sizes)
-        })
-        .map(|a| {
-            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!(…all(…)) with no length or emptiness check in the test", a.name));
+            let test_body = &v.file.m[v.t.open..a.at];
+            let all = !any_item
+                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
+                && unguarded_all(&cond, test_body, &sizes);
+            // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
+            // and nothing between the two assertions may remove it.
+            let has_member = |source: &str| {
+                members.iter().any(|(name, from, to)| {
+                    name == source
+                        && subset::same_local(&body, name, *from, at)
+                        && if *to < at {
+                            subset::always_runs(&body[..at], *from, name) && !may_shrink(&body[..at], name.as_bytes(), *to)
+                        } else {
+                            // A `return` before a later assertion can end the test without it.
+                            *from <= at
+                                || (subset::always_runs(&body, *from, name)
+                                    && words(&body, b"return", end, *from).is_empty()
+                                    && !may_change(&body[..*from], name.as_bytes(), end, false))
+                        }
+                })
+            };
+            // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
+            // guards `.all(…)` only.
+            let shown = |set: &str, call: usize| {
+                !may_be_empty(set, 1, test_body, &sizes)
+                    || panicking_first_binding(&body)
+                    || subset::sources(set, test_body).iter().any(|source| {
+                        subset::has_item(source, test_body, &sizes) || has_member(source) || (plain_local(source) && guards(Some(source), 1, call))
+                    })
+            };
+            let what = if all {
+                "…all(…)"
+            } else if subset::sites(&cond).into_iter().any(|(i, set)| !shown(set, offsets.get(i).copied().unwrap_or(at))) {
+                "a subset check"
+            } else {
+                return None;
+            };
+            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!({what}) with no length or emptiness check in the test", a.name));
             h.first = v.file.lines.of(v.t.attr);
             h.last = v.file.lines.of(v.t.close);
-            h
+            Some(h)
         })
         .collect()
 }
@@ -6518,24 +6692,28 @@ fn panicking_first_binding(body: &[u8]) -> bool {
 /// negations or `!=` comparisons joined only by `&&`), and a collection the test shows cannot be
 /// empty ([`least_items`]).
 fn unguarded_all(cond: &str, body: &[u8], sizes: &Sizes) -> bool {
-    all_with_polarity(cond, true, body, sizes)
+    let mut operands = vec![];
+    boolean_operands(cond, true, 0, &mut operands);
+    operands.into_iter().any(|(positive, _, op)| positive && positive_all(op, body, sizes))
 }
 
-/// Tracks negation through boolean operands and comparisons with `false`.
-fn all_with_polarity(cond: &str, positive: bool, body: &[u8], sizes: &Sizes) -> bool {
+/// The operands that `&&` and `||` join in `cond`, which starts at `at` of the whole condition, each
+/// with whether it has to hold (tracking negation and comparisons with `false`) and where it starts.
+fn boolean_operands<'a>(cond: &'a str, positive: bool, at: usize, out: &mut Vec<(bool, usize, &'a str)>) {
     if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
-        return all_with_polarity(&cond[1..cond.len() - 1], positive, body, sizes);
+        boolean_operands(&cond[1..cond.len() - 1], positive, at + 1, out);
+    } else if let Some(split) = boolean_split(cond) {
+        boolean_operands(&cond[..split], positive, at, out);
+        boolean_operands(&cond[split + 2..], positive, at + split + 2, out);
+    } else if let Some(expr) = cond.strip_suffix("==false") {
+        boolean_operands(expr, !positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("false==") {
+        boolean_operands(expr, !positive, at + "false==".len(), out);
+    } else if let Some(expr) = cond.strip_prefix('!') {
+        boolean_operands(expr, !positive, at + 1, out);
+    } else {
+        out.push((positive, at, cond));
     }
-    if let Some(at) = boolean_split(cond) {
-        return all_with_polarity(&cond[..at], positive, body, sizes) || all_with_polarity(&cond[at + 2..], positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_suffix("==false").or_else(|| cond.strip_prefix("false==")) {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_prefix('!') {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    positive && positive_all(cond, body, sizes)
 }
 
 /// Finds a boolean operator outside parentheses, brackets and braces.
@@ -6558,11 +6736,17 @@ fn positive_all(cond: &str, test_body: &[u8], sizes: &Sizes) -> bool {
         let body = arg.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(arg, |(_, body)| body);
         let none_match = not_equal_conjunction(body);
         let (receiver, need) = receiver_need(&cond[..i], sizes);
-        // A parenthesized range of literals or constants: `(0..3).all(…)`.
-        let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
-        let known = least_items(receiver, test_body, sizes).max(range);
-        !none_match && known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
+        !none_match && may_be_empty(receiver, need, test_body, sizes)
     })
+}
+
+/// Whether the test does not show that `receiver`, a collection without its iterator method, has the
+/// `need` items that a check of every item needs to read one.
+fn may_be_empty(receiver: &str, need: usize, test_body: &[u8], sizes: &Sizes) -> bool {
+    // A parenthesized range of literals or constants: `(0..3).all(…)`.
+    let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
+    let known = least_items(receiver, test_body, sizes).max(range);
+    known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
 }
 
 /// Whether an earlier equality assertion compares what `receiver` is made from with a non-empty
@@ -7147,8 +7331,9 @@ fn derived_locals(receiver: &str, body: &[u8]) -> Vec<(String, usize)> {
 }
 
 /// The length a `const` or `static` item of the file declares for a plain name
-/// (`const NAME: [T; N]`), taking the smallest length across all declarations of that name,
-/// or 0 when any declaration has an unknown or non-array type.
+/// (`const NAME: [T; N]`), or the length of the literal of `const NAME: &[T] = &[…]`, taking the
+/// smallest length across all declarations of that name, or 0 when any declaration has an unknown
+/// length or another type.
 fn item_len(receiver: &str, sizes: &Sizes) -> usize {
     let name = array_receiver(receiver);
     if !plain_local(name) {
@@ -7165,11 +7350,20 @@ fn item_len(receiver: &str, sizes: &Sizes) -> usize {
         }
         let colon = skip_ws(file, at + name.len());
         let ty = skip_ws(file, colon + 1);
-        if file.get(colon) != Some(&b':') || file.get(ty) != Some(&b'[') {
+        if file.get(colon) != Some(&b':') {
             return 0;
         }
-        let Some(close) = matching(file, ty) else { return 0 };
-        let count = repeat_count(&file[ty + 1..close], sizes).unwrap_or(0);
+        let count = match file.get(ty) {
+            Some(b'[') => {
+                let Some(close) = matching(file, ty) else { return 0 };
+                repeat_count(&file[ty + 1..close], sizes).unwrap_or(0)
+            }
+            Some(b'&') => {
+                let item = norm(&file[ty..statement_end(file, ty)]);
+                item.split_once("=&").map_or(0, |(_, value)| expr_len(value, sizes, ""))
+            }
+            _ => return 0,
+        };
         len = Some(len.map_or(count, |n: usize| n.min(count)));
     }
     len.unwrap_or(0)
@@ -7265,8 +7459,21 @@ fn collection_operand(operand: &str) -> &str {
     operand.strip_suffix(".as_slice()").or_else(|| operand.strip_suffix("[..]")).unwrap_or(operand)
 }
 
-/// The length of an operand that is wholly an array literal or `vec![…]`, else 0.
+/// Where the argument list of a collection's `from` or `from_iter` opens in the expression `e`, which
+/// starts with that call: `BTreeSet::from([1, 2])`.
+fn built_from(e: &str) -> Option<usize> {
+    let at = e.find("::from")?;
+    let after = &e[at + "::from".len()..];
+    let open = e.len() - after.strip_prefix("_iter").unwrap_or(after).len();
+    (e.as_bytes().get(open) == Some(&b'(') && known_collection(&e[..at].replace("::<", "<"))).then_some(open)
+}
+
+/// The length of an operand that is wholly an array literal or `vec![…]`, one for a collection built
+/// from such a literal ([`built_from`]), else 0.
 fn literal_len(operand: &str, sizes: &Sizes) -> usize {
+    if built_from(operand).is_some() {
+        return expr_len(operand, sizes, "");
+    }
     let b = operand.strip_prefix("vec!").unwrap_or(operand).as_bytes();
     if b.first() == Some(&b'[') && matching(b, 0) == Some(b.len() - 1) { array_len(&b[1..b.len() - 1], sizes) } else { 0 }
 }
@@ -7351,8 +7558,8 @@ fn open_at_end(body: &[u8], at: usize) -> bool {
 }
 
 /// For a `let` at `at` that binds `name` (allowing `mut`): the fewest items its array type
-/// annotation gives (which decides when there is one), else its initializer gives ([`expr_len`]),
-/// and where the statement ends. `None` for a binding of another name.
+/// annotation gives (which decides when there is one, unless its length is `_`), else its
+/// initializer gives ([`expr_len`]), and where the statement ends. `None` for a binding of another name.
 fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(usize, usize)> {
     let mut at = skip_ws(body, at + 3);
     if body[at..].starts_with(b"mut") && body.get(at + 3).is_some_and(u8::is_ascii_whitespace) {
@@ -7377,6 +7584,8 @@ fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(
     if let Some(ty) = annotation.strip_prefix(':')
         && ty.starts_with('[')
         && matching(ty.as_bytes(), 0) == Some(ty.len() - 1)
+        // The compiler takes the length `_` from the initializer.
+        && !ty.ends_with(";_]")
     {
         return Some((repeat_count(&ty.as_bytes()[1..ty.len() - 1], sizes).unwrap_or(0), stop));
     }
@@ -7404,12 +7613,17 @@ fn statement_end(body: &[u8], from: usize) -> usize {
 /// a literal range, either followed only by methods that keep at least one item of a non-empty
 /// input (`map`, `iter`, `into_iter`, `cloned`, `copied`, `enumerate`, `rev`, `chain`, `to_vec`,
 /// `to_owned`, `clone`, and `collect` into a known collection or `step_by`, after which at least
-/// one is known). Only a final `collect` without a turbofish can use the binding's type. 0 for
-/// anything else.
+/// one is known). Only a final `collect` without a turbofish, or a final `into`, can use the
+/// binding's type. A collection built from such an expression ([`built_from`]) has one known item,
+/// since a set keeps equal items once. 0 for anything else.
 fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
     let e = e.strip_prefix("vec!").unwrap_or(e);
     let b = e.as_bytes();
     let (mut n, mut rest) = match b.first() {
+        _ if let Some(open) = built_from(e) => {
+            let Some(close) = matching(b, open) else { return 0 };
+            (expr_len(&e[open + 1..close], sizes, "").min(1), &e[close + 1..])
+        }
         Some(b'[') => {
             let Some(close) = matching(b, 0) else { return 0 };
             (array_len(&b[1..close], sizes), &e[close + 1..])
@@ -7445,7 +7659,7 @@ fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
         let Some(close) = matching(tail.as_bytes(), open) else { return 0 };
         match method {
             "map" | "iter" | "into_iter" | "cloned" | "copied" | "enumerate" | "rev" | "chain" | "to_vec" | "to_owned" | "clone" => {}
-            "collect" => {
+            "collect" | "into" => {
                 let target = if open > end {
                     &tail[end + 3..open - 1]
                 } else if close + 1 == tail.len() {
@@ -7650,6 +7864,12 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         "join",
         "keys",
         "values",
+        "is_subset",
+        "is_superset",
+        "is_disjoint",
+        "difference",
+        "intersection",
+        "union",
     ];
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let local = std::str::from_utf8(name).is_ok_and(plain_local);
@@ -7690,7 +7910,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             }
             target
         };
+        // A second `let` with a type (`let xs: Vec<_> = …`) replaces the local as `let xs = …` does.
+        let binding = prefix.strip_suffix(b"mut").map_or(prefix, <[u8]>::trim_ascii_end);
+        let rebound = after.starts_with(b":") && binding.strip_suffix(b"let").is_some_and(|head| !head.last().copied().is_some_and(is_ident));
         let assigned = plain_assign(method_call)
+            || rebound
             || destructured
             || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| method_call.starts_with(op.as_bytes()));
         let called = if method_call.first() == Some(&b'.') {
@@ -12784,7 +13008,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
+        block_like_close(b, other).is_some_and(|close| other <= to && to <= close) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -16761,14 +16985,28 @@ mod tests {
             "const NAMES: [&str; 2] = [\"a\", \"b\"];\n",
             "static NAMES: [u8; N] = [0; N];\nconst N: usize = 4;\n",
             "pub(crate) static mut NAMES: [u8; 1] = [0];\n",
+            "const NAMES: &[&str] = &[\"a\"];\n",
+            "static NAMES: &'static [(&str, [u8; 2])] = &[\n    (\"a\", [0; 2]),\n];\n",
         ] {
             let src = format!("{decl}{test}");
             assert_eq!(hits(&src), [], "{decl}");
         }
-        for decl in ["const NAMES: [&str; 0] = [];\n", "const NAMES: &[&str] = &[\"a\"];\n", "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n", ""] {
+        for decl in [
+            "const NAMES: [&str; 0] = [];\n",
+            "const NAMES: &[&str] = &[];\n",
+            "const NAMES: &[&str] = names();\n",
+            "const NAMES: &[&str] = &OTHER;\n",
+            "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n",
+            "",
+        ] {
             let src = format!("{decl}{test}");
             let line = src.lines().position(|l| l.contains("assert!")).map_or(0, |p| p + 1);
             assert_eq!(hits(&src), [(line, "all-unguarded")], "{decl}");
+        }
+        for (value, found) in [("[\"a\", \"b\"]", false), ("[]", true), ("names()", true)] {
+            let src = format!("#[test]\nfn t() {{\n    let names: [&str; _] = {value};\n    assert!(names.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!(hits(&src), want, "{value}");
         }
         let shadowed = "const NAMES: [&str; 2] = [\"a\", \"b\"];\n#[test]\nfn t() {\n    let NAMES = items();\n    assert!(NAMES.iter().all(|n| valid(n)));\n}\n";
         assert_eq!(hits(shadowed), [(5, "all-unguarded")], "a local of the same name");
@@ -20583,6 +20821,18 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_followed_to_the_base_through_the_hunks_before_it() {
+        // Two lines added after line 3, line 10 replaced, two lines deleted from line 20 on.
+        let diff = "--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\n-f\n";
+        let lines = [(3, Some(3)), (4, None), (5, None), (6, Some(4)), (11, Some(9)), (12, None), (13, Some(11)), (21, Some(19)), (22, Some(22))];
+        for (line, base) in lines {
+            assert_eq!(base_line(diff, line), base, "line {line}");
+        }
+        assert_eq!(base_line("@@ -1,2 +0,0 @@\n-a\n-b\n", 1), Some(3), "the first lines are deleted");
+        assert_eq!(base_line("", 7), Some(7), "a file without a change");
+    }
+
+    #[test]
     fn deleting_the_first_attribute_changes_the_remaining_test() {
         let path = "crates/x/src/tests.rs";
         for (prefix, anchor) in [("", 0), ("fn before() {}\n", 1)] {
@@ -21549,6 +21799,72 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
+        let child = "crates/x/src/child.rs";
+        let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let cfgs = |lib: &str| {
+            let read = |p: &str| (p == "crates/x/src/lib.rs").then(|| lib.to_owned());
+            module_cfgs(&[child.to_owned()], &read, &Overrides::new())
+        };
+        let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+        assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
+        let repo = TempRepo::new("slow-loop");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let counted = |src: &str, lib: &str, base: Option<&str>| {
+            // The file has another name at the base when it is new.
+            let before = repo.join(if base.is_some() { child } else { "crates/x/src/other.rs" });
+            let _ = std::fs::remove_file(repo.join(child));
+            std::fs::write(before, base.unwrap_or_default()).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(child), src).unwrap();
+            let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            slow.iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        for (lib, base, lines, case) in [
+            ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
+            ("mod child;\n", Some(src), vec![], "it shipped at the base"),
+            ("#[cfg(unix)]\nmod child;\n", Some(src), vec![], "it shipped on some systems at the base"),
+            ("mod child;\n", None, vec![], "a new file, whose own lines count"),
+        ] {
+            assert_eq!(counted(src, lib, base), lines, "{case}");
+        }
+        // Blank lines at the start of the file count in both sources.
+        let blank = format!("\n\n{src}");
+        assert_eq!(counted(&format!("{blank}fn next() {{}}\n"), "mod child;\n", Some(&blank)), Vec::<usize>::new());
+        // An inline module of the file, which has the lines of the loop at the base too.
+        let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
+        for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
+            assert_eq!(counted(&inline(""), "mod child;\n", Some(&inline(attr))), lines, "{attr}");
+        }
+        // The same loop also ships in another module at the base, and only the one in `old` is new.
+        let twice = |attr: &str| format!("{}mod new {{\n{src}}}\n", inline(attr));
+        assert_eq!(counted(&twice(""), "mod child;\n", Some(&twice("#[cfg(test)]\n"))), [3]);
+        // The change also takes the loop that shipped away, which has the same line.
+        let gone = |attr: &str, end: &str| format!("{}{}", inline(attr), src.replace("s.find('b') {", end));
+        assert_eq!(counted(&gone("", "9 {"), "mod child;\n", Some(&gone("#[cfg(test)]\n", "s.find('b') {"))), [3]);
+        // A module with another name has the loop it had.
+        let renamed = inline("").replace("mod old", "mod new");
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&inline(""))), Vec::<usize>::new());
+        // So does one that takes the name of a module that the change removes.
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("{}mod new {{}}\n", inline("")))), Vec::<usize>::new());
+        assert_eq!(counted(&renamed, "mod child;\n", Some(&format!("mod new {{}}\n{}", inline("")))), Vec::<usize>::new());
+        // The module that shipped the loop goes, and the one that only test builds had ships it under
+        // another name. In the other order, the test code goes and the loop that shipped stays.
+        let module = |attr: &str, name: &str, before: &str| format!("{attr}mod {name} {{\n{before}{src}}}\n");
+        let (tested, note) = ("#[cfg(test)]\n", "fn note() {}\n");
+        let promoted = module("", "a", "") + &module(tested, "t", note);
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&promoted)), [4]);
+        let kept = module("", "a", note) + &module(tested, "t", "");
+        assert_eq!(counted(&module("", "u", note), "mod child;\n", Some(&kept)), Vec::<usize>::new());
+        let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
+        assert_ne!(src, allowed);
+        assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
     }
 
     #[test]

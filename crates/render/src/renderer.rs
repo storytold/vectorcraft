@@ -183,6 +183,7 @@ impl Renderer {
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
+            apart_of: 0,
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
             three_d_draft: false,
             measured: PtrMap::default(),
@@ -685,6 +686,8 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        // No knockout element is drawn yet: another object can be at the same address by now.
+        (self.shape_of, self.apart_of) = (0, 0);
         self.shared_masks = Default::default();
         self.mask_art_depth = 0;
         self.masks_retried = 0;
@@ -836,7 +839,7 @@ impl Renderer {
             for ab in &f.doc.artboards {
                 clip.extend(ab.rect.path_elements(0.1));
             }
-            let blends = self.children_blend(&f.doc.layers);
+            let blends = self.children_blend(f.symbols, &f.doc.layers);
             let trim = Composite { clip: Some((&clip, FillRule::NonZero)), blends, ..Default::default() };
             self.group(&mut ctx, f, trim, &mut |r, c, fr| r.draw_page(c, fr));
         } else {
@@ -886,7 +889,7 @@ impl Renderer {
             r.knockout = false;
         };
         if page_group {
-            let blends = self.children_blend(&layers);
+            let blends = self.children_blend(f.symbols, &layers);
             self.group(ctx, f, Composite { isolated: doc.page_isolate, blends, ..Default::default() }, &mut draw);
         } else {
             draw(self, ctx, f);

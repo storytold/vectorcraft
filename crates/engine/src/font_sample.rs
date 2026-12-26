@@ -1,12 +1,12 @@
 //! The sample text of a Create Font project set in its font, as outlines that fit any size: the preview draws them again
 //! at the size, density and ink of the place it shows them in.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathData, Vec2};
+use craft_geom::{Affine, BezPath, PathData, Rect, Shape as _, Vec2};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_doc::{Appearance, Dash, Document, Node, NodeId};
 
 use crate::font_export::{Features, Letters, ShapeData, proof_instance, proof_lines, shape_glyphs};
 use crate::font_specimen::glyph_outline;
@@ -14,12 +14,17 @@ use crate::font_specimen::glyph_outline;
 /// The most characters of a sample line that are set.
 const LINE_CHARACTERS: usize = 80;
 
+/// How much of the ink the box of a missing letter has.
+const MISSING_OPACITY: f32 = 0.6;
+
 /// A glyph of a sample line, in font units with the pen's origin of the line at zero.
 struct Glyph {
     outline: Arc<BezPath>,
     at: Vec2,
     /// The color of a color layer; `None` for a glyph that takes the ink of the place it is drawn in.
     paint: Option<Paint>,
+    /// Whether a dashed box shows in place of the outline, because the glyph is not drawn yet.
+    missing: bool,
 }
 
 /// A line of the sample with the horizontal extent of its glyphs and their advances, in font units.
@@ -33,6 +38,8 @@ struct Line {
 /// A sample set in a font.
 pub struct SampleArt {
     lines: Vec<Line>,
+    /// The characters behind the dashed boxes.
+    missing: BTreeSet<char>,
     units_per_em: f64,
     /// The highest and the lowest point of the font's lines, in font units above the baseline.
     top: f64,
@@ -48,7 +55,9 @@ impl std::fmt::Debug for SampleArt {
 impl SampleArt {
     /// `sample` set in the TTF font `bytes` that `letters` build, with the variations, alternates and palette `features`
     /// previews. It takes the samples the PNG proof takes: 1 to 20 lines of up to 80 characters, or the first 80
-    /// characters of a single line.
+    /// characters of a single line. With letters collected for a preview
+    /// ([`collect_for_preview`](crate::font_export::collect_for_preview)) a character that is not drawn yet, or not
+    /// mapped, is a dashed box; otherwise an unmapped one is an error.
     pub fn new(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Self, String> {
         let samples = proof_lines(sample, true)?;
         let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
@@ -56,16 +65,25 @@ impl SampleArt {
         let instance = proof_instance(&mut face, &hb, letters, features)?;
         let data = ShapeData::new(&face, &hb, letters);
         let shaper = data.shaper(&hb, &instance);
+        let stand_ins = letters.stand_in_glyphs();
+        // The glyphs of the characters follow the box and the space.
+        let characters: HashMap<u16, char> = (2..=u16::MAX).zip(letters.keys().copied()).collect();
+        let mut missing_characters = BTreeSet::new();
         let mut outlines = HashMap::new();
         let mut lines = Vec::with_capacity(samples.len());
         let (mut top, mut bottom) = (f64::from(face.ascender()), f64::from(face.descender()));
         for sample in samples {
             let text: String = sample.chars().take(LINE_CHARACTERS).collect();
             let bidi = unicode_bidi::BidiInfo::new(&text, None);
-            let (placed, advance) = shape_glyphs(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
+            let (placed, advance, unmapped) = shape_glyphs(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
+            missing_characters.extend(unmapped.chars().filter(|ch| !letters.contains_key(ch)));
             let mut glyphs = Vec::with_capacity(placed.len());
             let (mut left, mut right) = (0_f64, f64::from(advance).max(0.));
             for (glyph, x, y, paint) in placed {
+                let missing = stand_ins.contains(&glyph.0);
+                missing_characters.extend(characters.get(&glyph.0).filter(|_| missing));
+                // The box of a missing color layer takes the ink too.
+                let paint = paint.filter(|_| !missing);
                 let found = outlines.entry(glyph.0).or_insert_with(|| glyph_outline(&face, glyph).map(|(path, bounds)| (Arc::new(path), bounds)));
                 let Some((outline, bounds)) = found else { continue };
                 let at = Vec2::new(f64::from(x), f64::from(y));
@@ -73,11 +91,17 @@ impl SampleArt {
                 right = right.max(at.x + bounds.x1);
                 top = top.max(at.y + bounds.y1);
                 bottom = bottom.min(at.y + bounds.y0);
-                glyphs.push(Glyph { outline: outline.clone(), at, paint });
+                glyphs.push(Glyph { outline: outline.clone(), at, paint, missing });
             }
             lines.push(Line { text, glyphs, left, right });
         }
-        Ok(Self { lines, units_per_em: f64::from(face.units_per_em()), top, bottom })
+        Ok(Self { lines, missing: missing_characters, units_per_em: f64::from(face.units_per_em()), top, bottom })
+    }
+
+    /// The characters the sample shows a dashed box for. A letter typed as a base and an accent counts as the glyph it is
+    /// set with.
+    pub fn missing(&self) -> &BTreeSet<char> {
+        &self.missing
     }
 
     /// The text of each line.
@@ -114,6 +138,11 @@ impl SampleArt {
             let place = Affine::new([scale, 0., 0., -scale, start, baseline]);
             for glyph in &line.glyphs {
                 let at = place * Affine::translate(glyph.at);
+                if glyph.missing {
+                    let node = missing_box(doc.alloc_id(), at.transform_rect_bbox(glyph.outline.bounding_box()), ink);
+                    nodes.push(Arc::new(node));
+                    continue;
+                }
                 let mut paint = glyph.paint.clone().unwrap_or_else(|| Paint::solid(ink));
                 if let Paint::Gradient(gradient) = &mut paint {
                     gradient.transform(at);
@@ -138,6 +167,19 @@ impl SampleArt {
     }
 }
 
+/// A thin dashed box in a dimmed `ink` inside `bounds`: the place of a letter that is not drawn yet.
+fn missing_box(id: NodeId, bounds: Rect, ink: Color) -> Node {
+    let width = (bounds.width().min(bounds.height()) / 8.).min(1.);
+    let outline = PathData::from_bezpath(&bounds.inset(-width / 2.).to_path(0.1));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(ink), width);
+    if let Some(stroke) = look.stroke_mut() {
+        stroke.dash = Some(Dash { pattern: vec![3. * width, 2. * width], align_corners: true, ..Dash::default() });
+    }
+    let mut node = Node::path(id, outline, look);
+    node.opacity = MISSING_OPACITY;
+    node
+}
+
 /// `color` of a font's palette, which holds sRGB numbers, in the working RGB space a drawing is shown in.
 fn palette_color(color: Color) -> Color {
     Color::from_display_rgb(color.to_rgb_uncalibrated())
@@ -145,12 +187,52 @@ fn palette_color(color: Color) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Rect, Shape};
-
     use super::*;
-    use crate::font_export::export;
+    use crate::font_export::{collect_for_preview, collect_with_metrics, export};
 
     const INK: Color = Color::WHITE;
+
+    /// A drawing with an artboard for each of `names`. A rectangle is drawn on those that are `true`.
+    fn drawing(names: &[(&str, bool)]) -> Result<Document, String> {
+        let mut doc = Document::new(500., 1000.);
+        let layer = doc.layers[0].id;
+        for (index, (name, drawn)) in names.iter().enumerate() {
+            let x = 600. * index as f64;
+            if index > 0 {
+                let id = doc.next_artboard_id();
+                let board = vectorcraft_doc::Artboard { id, rect: Rect::new(x, 0., x + 500., 1000.), ..doc.artboards[0].clone() };
+                doc.artboards.push(board);
+            }
+            doc.artboards[index].name = (*name).into();
+            if *drawn {
+                let outline = PathData::from_bezpath(&Rect::new(x + 20., 100., x + 480., 800.).to_path(0.1));
+                let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+                doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(doc)
+    }
+
+    /// The letters of `doc` for a preview, and `sample` set in them.
+    fn preview(doc: &Document, sample: &str, features: &Features) -> Result<(Letters, SampleArt), String> {
+        let mut letters = collect_for_preview(doc, "", 800, false, 50, features)?;
+        features.apply(&mut letters)?;
+        let art = art(&letters, sample, features)?;
+        Ok((letters, art))
+    }
+
+    /// Whether each path of the drawing is a dashed outline instead of a filled one.
+    fn dashed(doc: &Document) -> Vec<bool> {
+        let mut found = Vec::new();
+        doc.walk(|node| {
+            if node.path_data().is_some() {
+                let dashes = node.appearance.stroke().is_some_and(|stroke| stroke.dash.as_ref().is_some_and(Dash::is_dashed));
+                assert_ne!(dashes, node.appearance.fill().is_some_and(|fill| fill.paint.color().is_some()));
+                found.push(dashes);
+            }
+        });
+        found
+    }
 
     fn block(width: f64) -> (BezPath, u16) {
         (Rect::new(20., 0., width, 700.).to_path(0.1), 500)
@@ -287,6 +369,140 @@ mod tests {
         for sample in ["A\n".repeat(21), format!("A\n{}", "A".repeat(81))] {
             assert_eq!(art(&letters, &sample, &settings).err().as_deref(), Some("Use 1 to 20 proof lines of up to 80 characters each."));
         }
+        Ok(())
+    }
+
+    /// A preview shows the drawn letters. A letter with an empty artboard and one without an artboard are dashed boxes that
+    /// stay inside the drawing.
+    #[test]
+    fn a_letter_that_is_not_drawn_is_a_dashed_box() -> Result<(), String> {
+        let doc = drawing(&[("A", true), ("B", false), ("glyph:A.alt", false)])?;
+        let (letters, art) = preview(&doc, "ABZ", &Features::default())?;
+        assert_eq!(letters.drawn().collect::<String>(), "A");
+        assert_eq!(letters.undrawn_names().collect::<Vec<_>>(), ["A.alt"]);
+        let drawn = art.fit(400., 120., 80., INK)?;
+        assert_eq!(dashed(&drawn), [false, true, true]);
+        let all = whole(&glyphs(&drawn));
+        assert!(all.x0 >= 0. && all.x1 <= 400. && all.y0 >= 0. && all.y1 <= 120., "{all:?}");
+        Ok(())
+    }
+
+    /// An export needs every mapped artboard drawn, and its error names the empty one. A letter without an artboard stays an
+    /// error in the letters of an export.
+    #[test]
+    fn an_export_still_needs_every_letter() -> Result<(), String> {
+        let features = Features::default();
+        for (name, named) in [("B", "B"), ("glyph:A.alt", "A.alt")] {
+            let doc = drawing(&[("A", true), (name, false)])?;
+            let built = collect_with_metrics(&doc, "", 800, false, 50, &features, "ttf").and_then(|letters| export(&letters, "Proof", "", "ttf"));
+            let error = built.err().ok_or("the font was built")?;
+            assert_eq!(error, format!("The artboard for {named} has no filled shape. Draw a closed path with a fill on it."));
+            assert_eq!(crate::font_export::error_subject(&error), Some(named));
+        }
+        assert_eq!(crate::font_export::error_subject("Close the path.\nQ"), Some("Q"));
+        let letters = collect_with_metrics(&drawing(&[("A", true)])?, "", 800, false, 50, &features, "ttf")?;
+        let error = art(&letters, "Z", &features).err();
+        assert_eq!(error.as_deref(), Some("The font cannot display this part of the sample.\nZ"));
+        Ok(())
+    }
+
+    /// Color layers, gradients, weight masters and recipes that use a letter that is not drawn yet do not stop the preview. A
+    /// letter built only from drawn ones counts as drawn.
+    #[test]
+    fn settings_that_use_a_missing_letter_do_not_stop_the_preview() -> Result<(), String> {
+        let doc = drawing(&[("A", true), ("B", false), ("C", false), ("D", false)])?;
+        let settings = [
+            Features { layers: "A=A#FF0000+B#00FF00".into(), ..Default::default() },
+            Features { layers: "A=A#FF0000+B@gradient".into(), ..Default::default() },
+            Features { layers: "A=A#FF0000+B@gradient".into(), palettes: vec![[("123456".to_owned(), [1, 2, 3])].into()], ..Default::default() },
+            Features { weight_masters: "A=B".into(), weight_instances: [(650, "Medium".to_owned())].into(), ..Default::default() },
+            // The undrawn glyph of a weight family is built from another one, or is drawn while its weight is not.
+            Features { weight_masters: "A=B".into(), components: "B=C".into(), ..Default::default() },
+            Features { weight_masters: "B=D".into(), components: "B=A".into(), ..Default::default() },
+        ];
+        for features in &settings {
+            let (letters, art) = preview(&doc, "A", features)?;
+            assert!(letters.drawn().any(|ch| ch == 'A') && !letters.drawn().any(|ch| ch == 'D'));
+            assert!(dashed(&art.fit(400., 120., 80., INK)?).contains(&false), "{} {}", features.layers, features.weight_masters);
+        }
+        let recipes = Features { components: "C=A,D=B".into(), ..Default::default() };
+        let (letters, art) = preview(&doc, "CD", &recipes)?;
+        assert_eq!(letters.drawn().collect::<String>(), "AC");
+        assert_eq!(dashed(&art.fit(400., 120., 80., INK)?), [false, true]);
+        Ok(())
+    }
+
+    /// With fitted margins the box for a heavy letter or a ligature is as wide as neither the anchors nor the carets need,
+    /// which does not stop the preview. The weights of a family that is drawn stay.
+    #[test]
+    fn fitted_boxes_need_no_matching_anchors_or_carets() -> Result<(), String> {
+        let doc = drawing(&[("A", true), ("B", false), ("C", true), ("D", true), ("\u{301}", true)])?;
+        let features = Features {
+            weight_masters: "A=B,C=D".into(),
+            base_anchors: "A=top:200:700,B=top:200:700".into(),
+            mark_anchors: "\u{301}=top:100:0".into(),
+            ligatures: "CC=B".into(),
+            ligature_carets: "B=600".into(),
+            ..Default::default()
+        };
+        let mut letters = collect_for_preview(&doc, "", 800, true, 50, &features)?;
+        features.apply(&mut letters)?;
+        assert_eq!(letters.plan.masters.keys().collect::<String>(), "C");
+        art(&letters, "A", &features)?;
+        Ok(())
+    }
+
+    /// The box of a letter with a custom bearing starts at the bearing. Where the box would pass the coordinate limit there, it
+    /// keeps its place on the artboard, 50 units from the left, and does not stop the preview. A recipe that uses the letter
+    /// follows it.
+    #[test]
+    fn a_box_that_does_not_fit_at_its_bearing_keeps_its_place() -> Result<(), String> {
+        let doc = drawing(&[("A", true), ("B", false), ("C", false)])?;
+        for true_type_bearings in [None, Some(false)] {
+            for auto_space in [false, true] {
+                for (left_bearing, left) in [(90, 90), (15_500, 15_500), (15_990, 50)] {
+                    let features = Features {
+                        glyph_metrics: [('B', crate::font_export::GlyphMetrics { advance: 500, left_bearing })].into(),
+                        components: "C=B".into(),
+                        true_type_bearings,
+                        ..Default::default()
+                    };
+                    let case = format!("{true_type_bearings:?}, {auto_space}, {left_bearing}");
+                    let mut letters = collect_for_preview(&doc, "", 800, auto_space, 50, &features)?;
+                    features.apply(&mut letters).map_err(|error| format!("{case}: {error}"))?;
+                    let art = art(&letters, "ABC", &features).map_err(|error| format!("{case}: {error}"))?;
+                    let placed = |ch: char| letters[&ch].0.bounding_box().x0 + f64::from(letters.plan.bearing_offset(ch));
+                    assert_eq!((placed('B').round(), placed('C').round()), (f64::from(left), f64::from(left)), "{case}");
+                    assert_eq!(dashed(&art.fit(400., 120., 80., INK)?), [false, true, true], "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The missing characters are those of the glyphs the sample is set with: a base and an accent count as the letter they
+    /// make.
+    #[test]
+    fn the_missing_characters_are_those_of_the_boxes() -> Result<(), String> {
+        for (drawn, missing) in [(true, "Z"), (false, "Z\u{C9}")] {
+            let doc = drawing(&[("E", true), ("\u{C9}", drawn)])?;
+            let (_, art) = preview(&doc, "E\u{301}ZE", &Features::default())?;
+            assert_eq!(art.missing().iter().collect::<String>(), missing);
+        }
+        Ok(())
+    }
+
+    /// Artwork that no export can use stops the preview too.
+    #[test]
+    fn an_open_path_stops_the_preview() -> Result<(), String> {
+        let mut doc = drawing(&[("A", true), ("B", false)])?;
+        let mut open = BezPath::new();
+        open.move_to((620., 100.));
+        open.line_to((1000., 100.));
+        open.line_to((1000., 700.));
+        let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+        doc.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&open), Appearance::default_art())).map_err(|error| error.to_string())?;
+        assert!(collect_for_preview(&doc, "", 800, false, 50, &Features::default()).is_err());
         Ok(())
     }
 

@@ -52,6 +52,12 @@ pub(crate) fn finger_navigates_only() -> bool {
     SOURCE.with(Cell::get) == Source::Finger && pen_seen()
 }
 
+/// Whether the pointer on the canvas has no cursor of the system's: the screen is touched (`touched`) by a finger, or by
+/// a pen the platform tells apart as one. A pen with a reading of its own (`pen`) moves the desktop's cursor.
+pub(crate) fn without_cursor(touched: bool, pen: bool) -> bool {
+    touched && (!pen || SOURCE.with(Cell::get) != Source::Mouse)
+}
+
 /// The command a tap of `fingers` runs: two undo, three redo. In the Touch workspace (`touch_workspace`)
 /// two switch between the Selection tool and the last drawing tool ([`TOGGLE_MODE`]).
 pub(crate) fn tap_command(fingers: usize, touch_workspace: bool) -> Option<&'static str> {
