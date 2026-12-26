@@ -113,31 +113,35 @@ fn type3(first: usize, upm: f64) -> Vec<String> {
 }
 
 /// A Type 3 font with a ToUnicode CMap. Its `c` is half an em wide and strokes a slanted line with the
-/// pen of the page.
+/// pen of the page. Its `d` strokes an `A` of `/F1` ([`page`]) with that pen, in a space twice as wide as
+/// high.
 fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
     let s = 1.0 / upm;
     let (h, w) = (upm * 0.5, upm);
     let a = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 {} {} re f", h * 0.8, upm * 0.7));
     let b = stream("", &format!("{w} 0 0 0 {w} {upm} d1 0 0 {} {} re f", w * 0.9, upm * 0.7));
     let c = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 m {} {} l S", h * 0.8, upm * 0.7));
+    let d = stream("", &format!("{w} 0 0 0 {w} {upm} d1 2 0 0 1 0 0 cm BT /F1 {} Tf 1 Tr (A) Tj ET", upm * 0.7));
     let to_u = stream(
         "",
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
          /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /T3-UCS def /CMapType 2 def \
-         1 begincodespacerange <00> <FF> endcodespacerange 3 beginbfchar\n<61> <0061>\n<62> <0062>\n<63> <0063>\n\
+         1 begincodespacerange <00> <FF> endcodespacerange 4 beginbfchar\n<61> <0061>\n<62> <0062>\n<63> <0063>\n<64> <0064>\n\
          endbfchar endcmap CMapName currentdict /CMap defineresource pop end end",
     );
     let font = format!(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 {w} {w}] /FontMatrix [{s} 0 0 {s} 0 0] \
-         /CharProcs << /a {} 0 R /b {} 0 R /c {} 0 R >> \
-         /Encoding << /Type /Encoding /Differences [97 /a /b /c] >> /FirstChar 97 /LastChar 99 /Widths [{h} {w} {h}] \
-         /ToUnicode {} 0 R /Resources << >> >>",
+         /CharProcs << /a {} 0 R /b {} 0 R /c {} 0 R /d {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [97 /a /b /c /d] >> /FirstChar 97 /LastChar 100 /Widths [{h} {w} {h} {w}] \
+         /ToUnicode {} 0 R /Resources << /Font << /F1 {} 0 R >> >> >>",
         first + 1,
         first + 2,
         first + 3,
-        first + 4
+        first + 4,
+        first + 5,
+        first_extra(1) + 2
     );
-    vec![font, a, b, c, to_u]
+    vec![font, a, b, c, d, to_u]
 }
 
 /// A 300 × 200 pt page drawing `content`, plus `entries` in the page dictionary, with fonts:
@@ -583,6 +587,24 @@ fn a_blended_type3_letter_over_itself_in_an_actual_text_span_is_told_with_a_warn
         let warnings = report.warnings.iter().filter(|w| w.contains("which they replace")).count();
         assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
     }
+}
+
+/// Type that a Type 3 glyph strokes in a stretched space comes in as the outline of its lines, a filled
+/// path. The glyph drawn again with another pen of the page still counts as one that draws lines, so its
+/// art comes in over the type.
+#[test]
+fn a_type3_letter_that_strokes_type_in_a_stretched_space_comes_in_again_with_another_pen() {
+    let at = "1 0 0 1 20 50 Tm";
+    let content = format!("1 0 0 rg /Span << /ActualText (XY) >> BDC BT /T3U 20 Tf {at} (d) Tj 200 w {at} (d) Tj ET EMC");
+    let d = open_as(&page(&content, ""), TextAs::Text);
+    assert_eq!(plain(&d).concat(), "XY");
+    let mut art = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            art.push((is_glyph_line_outlines(n), n.appearance.stroke().is_some()));
+        }
+    });
+    assert_eq!(art, [(true, false)], "the outline of the line round `A`, without a stroke");
 }
 
 /// Invisible Type 3 glyphs in a span whose ActualText is empty are no text: they are left out
