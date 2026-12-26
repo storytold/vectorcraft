@@ -6,6 +6,11 @@ use super::graphics::TILINGS_COMPARED;
 use super::interp::{max_live, max_ops, with_live_limit, with_ops_limit};
 use super::obj::ARRAYS_LEFT;
 
+thread_local! {
+    /// How many times what a program drew was made into a document ([`super::finish`]) on this thread.
+    pub(super) static FINISHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The limits in force on a thread.
 pub(super) struct Limits {
     data: usize,
@@ -36,18 +41,26 @@ pub(super) struct Counts {
     split: Option<(usize, usize)>,
     tilings: u64,
     arrays_left: usize,
+    finished: u64,
 }
 
 impl Counts {
     /// The counts of this thread, which start again.
     fn take() -> Self {
-        Self { measured: MEASURED.take(), split: SPLIT.take(), tilings: TILINGS_COMPARED.take(), arrays_left: ARRAYS_LEFT.take() }
+        Self {
+            measured: MEASURED.take(),
+            split: SPLIT.take(),
+            tilings: TILINGS_COMPARED.take(),
+            arrays_left: ARRAYS_LEFT.take(),
+            finished: FINISHED.take(),
+        }
     }
 
     /// Add these to the counts of this thread. The last split and the arrays left are the latest.
     pub fn add(self) {
         MEASURED.set(MEASURED.get() + self.measured);
         TILINGS_COMPARED.set(TILINGS_COMPARED.get() + self.tilings);
+        FINISHED.set(FINISHED.get() + self.finished);
         if self.split.is_some() {
             SPLIT.set(self.split);
         }
