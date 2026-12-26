@@ -310,6 +310,16 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
         ("rect{font:inherit!important}#a{font:initial!important}", ""),
         ("rect{font:inherit!important}", "font:initial!important"),
         ("", "font:inherit!important;font:initial!important"),
+        // A keyword after an important size overrides it, in the same block or another.
+        ("", "font-size:5px!important;font:initial!important"),
+        ("rect{font-size:5px!important;font:initial!important}", ""),
+        ("rect{font-size:5px!important}rect{font:initial!important}", ""),
+        ("#a{font:initial!important}rect{font-size:5px!important}", ""),
+        ("rect{font-size:5px!important}", "font:initial!important"),
+        // A size that isn't important doesn't override one of several that are.
+        ("", "font:inherit!important;font:initial!important;font-size:1px"),
+        ("rect{font:inherit!important}#a{font:initial!important}", "font-size:1px"),
+        ("rect{font:initial!important}.unused,g{font:inherit!important}g{font-size:1px!important}", "font-size:1px"),
     ];
     for (sheet, style) in sheets {
         let group = format!(r#"<g style="font-size:1px"><rect id="a" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
@@ -318,12 +328,13 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
         assert_eq!(drawn(sheet, &past).0, "nothing", "{sheet} {style}");
     }
     // The inherited size, 20 units, counts once: a square 40 units wide.
-    for size in ["2em", "2em!important"] {
+    let important = "font:initial!important;font:inherit!important";
+    for (size, style) in [("2em", "font-size:1px;font:inherit"), ("2em!important", "font-size:1px;font:inherit"), ("2em", important)] {
         let square = |at: i32| {
-            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="font-size:1px;font:inherit"/>"#);
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="{style}"/>"#);
             drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:{size}">{rect}</g></g>"#))
         };
-        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size}");
+        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size} {style}");
     }
     // So it does from a rule that usvg doesn't read, alone or beside an element with two important sizes.
     for other in ["", r#"<rect class="c"/>"#] {
