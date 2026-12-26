@@ -1624,7 +1624,7 @@ fn closed(segments: &[[f64; 8]]) -> bool {
 /// length. Each segment is measured where it lies in the document, as [`path_of`] carries it there
 /// with `template` and `to_doc`, by [`arc_length`]: as the text engine measures the path to place
 /// the type, and as [`turn_under`] measures it.
-pub(crate) fn length_fraction(segments: &[[f64; 8]], t: f64, template: (f64, f64), to_doc: Affine) -> f64 {
+pub fn length_fraction(segments: &[[f64; 8]], t: f64, template: (f64, f64), to_doc: Affine) -> f64 {
     let at = |x: f64, y: f64| {
         let (x, y) = to_art((x, y), template);
         to_doc * Point::new(x, y)
