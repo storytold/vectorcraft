@@ -256,6 +256,29 @@ fn a_leader_is_its_line_and_a_filled_arrowhead() {
 }
 
 #[test]
+fn a_leader_whose_style_says_by_block_takes_its_stored_color() {
+    let by_block = overrides(&[("41", (1040, "12")), ("176", (1070, "0"))]);
+    let green = overrides(&[("41", (1040, "12")), ("176", (1070, "3"))]);
+    for (stored, vars, want) in [
+        (Some("5"), &by_block, BLUE),
+        // The style's own color comes first.
+        (Some("5"), &green, GREEN),
+        // "By block", "by layer" and no color leave the entity's.
+        (Some("0"), &by_block, RED),
+        (Some("256"), &by_block, RED),
+        (None, &by_block, RED),
+    ] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(stored.map(|v| (77, v)));
+        p.entities.extend(vars.iter().copied());
+        let r = p.open();
+        let parts = parts(&r.document);
+        let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+        assert_eq!((stroke(line), fill(arrow)), (want, want), "group 77 is {stored:?}");
+    }
+}
+
+#[test]
 fn a_leader_takes_its_look_and_hook_line_from_its_dimension_style() {
     // With text 30 wide: the hook line runs the gap and the text's width on from the last point.
     for (more, end) in [
@@ -637,6 +660,40 @@ fn multileaders_report_what_is_left_out() {
         lines.insert(11, tag);
         let r = Parts::entities(&[NOTE, &lines, &[(170, "1"), (172, "2")]].concat()).open();
         assert!(warned(&r, what), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn fills_behind_multiline_text_are_reported() {
+    // Groups 291 and 292 of a multileader's context; at the entity's level they are its dogleg and
+    // its frame.
+    let lines = [(170, "1"), (172, "2")];
+    for (tag, filled) in [((291, "1"), true), ((292, "1"), true), ((292, "0"), false)] {
+        let r = Parts::entities(&[NOTE, &[tag], TWO_LINES, &lines].concat()).open();
+        assert_eq!(warned(&r, "fills behind"), filled, "{tag:?}: {:?}", r.warnings);
+        assert!(!warned(&r, "frames"), "{:?}", r.warnings);
+    }
+    for tag in [(291, "1"), (292, "1")] {
+        let r = note(&[&lines[..], &[tag]].concat()).open();
+        assert!(!warned(&r, "fills behind"), "{tag:?}: {:?}", r.warnings);
+    }
+    // Group 90 of multiline text: 1 and 2 are fills, 16 is a frame.
+    let text = [(0, "MTEXT"), (8, "Off"), (10, "4"), (20, "30"), (40, "7"), (1, "Drill two holes")];
+    for (flags, filled) in [("0", false), ("1", true), ("2", true), ("3", true), ("16", false)] {
+        let r = Parts::entities(&[&text[..], &[(90, flags)]].concat()).open();
+        assert_eq!(warned(&r, "fills behind"), filled, "{flags}: {:?}", r.warnings);
+    }
+    // A block's text or multileader on a layer that is off never shows.
+    let mut leader = [NOTE, &[(292, "1")], TWO_LINES, &lines].concat();
+    leader[1] = (8, "Off");
+    let text = [&text[..], &[(90, "1")]].concat();
+    for (art, color, filled) in [(&text, "7", true), (&text, "-7", false), (&leader, "7", true), (&leader, "-7", false)] {
+        let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Holes"), (10, "0"), (20, "0")]);
+        p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")];
+        p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Holes"), (70, "0"), (10, "0"), (20, "0")];
+        p.blocks.extend(art.iter().copied().chain([(0, "ENDBLK")]));
+        let r = p.open();
+        assert_eq!(warned(&r, "fills behind"), filled, "layer color {color}: {:?}", r.warnings);
     }
 }
 
@@ -1056,6 +1113,32 @@ fn multiline_attributes_keep_their_lines() {
     assert_eq!(words(&texts), ["LINE A\nLINE B"]);
     let NodeKind::Text(t) = &texts[0].kind else { panic!() };
     assert_eq!(t.first_style().font_family, "DejaVuSans");
+}
+
+#[test]
+fn fills_behind_multiline_attributes_are_reported() {
+    let (tables, blocks) = tag_block(1);
+    for (flags, filled) in [("0", false), ("1", true)] {
+        let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (90, flags), (1, "LINE A\\PLINE B")];
+        // Before the ENDBLK or SEQEND, so in the attribute or its definition.
+        let with_lines = |entities: &[(i32, String)]| {
+            let mut out = entities.to_vec();
+            out.splice(out.len() - 1..out.len() - 1, embedded.map(|(c, v)| (c, v.to_string())));
+            out
+        };
+        // Of a constant definition, in the block's art.
+        let r = owned_drawing(&tables, &with_lines(&with_flags(&blocks, "2")), &tag_insert(""));
+        assert_eq!(symbol_words(&r), ["LINE A\nLINE B"]);
+        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
+        // Of a multileader, whose definition holds the fill.
+        let r = owned_drawing(&tables, &with_lines(&blocks), &block_note(1));
+        assert_eq!(words(&texts(&r.document)), ["No 0"]);
+        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
+        // Of an insert.
+        let r = owned_drawing(&tables, &blocks, &with_lines(&tag_insert("LINE A\\PLINE B")));
+        assert_eq!(words(&texts(&r.document)), ["LINE A\nLINE B"]);
+        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
+    }
 }
 
 #[test]

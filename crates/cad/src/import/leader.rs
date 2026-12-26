@@ -162,6 +162,13 @@ impl Converter {
         for (name, tag) in model::objects::dim_overrides(e.tags) {
             dim.set(name, tag);
         }
+        // Group 77 colors a leader whose style's color is "by block". Only a color index counts:
+        // converted DWG drawings always store "by layer" (256) there.
+        if dim.color == model::Color::ByBlock
+            && let Some(index @ 1..=255) = e.groups().i(77)
+        {
+            dim.color = model::Color::from_index(index);
+        }
         let pts: Vec<Point> = l.vertices.iter().map(|p| point(*p)).collect();
         let mut hook = None;
         // The hook line under (or over) the text, which the file does not store.
@@ -247,6 +254,7 @@ impl Converter {
         if more.frame {
             self.warn(TEXT_FRAMES);
         }
+        self.note_fill(more.fill, &own.layer);
         if m.leader_type != Some(0) && m.roots.iter().any(|r| underlined(m, r, along.unwrap_or(Vec2::from_angle(lines.angle)))) {
             self.warn(TEXT_UNDERLINES);
         }
@@ -300,6 +308,7 @@ impl Converter {
                 break;
             }
             self.leader_attribs += 1;
+            self.note_fill(def.fill, &own.layer);
             let xf = cell * Affine::translate(-def.base.to_vec2()) * set.xf;
             attribs.extend(self.attribute(&def.props, TextItem { xf, ..set }));
         }
@@ -350,6 +359,8 @@ struct More {
     block_color: model::Color,
     /// Group 292.
     frame: bool,
+    /// Group 291 or 292 of the context: a fill behind the text.
+    fill: bool,
     /// A line has breaks (group 11 of a line, 12 of a leader).
     breaks: bool,
     /// Group 93 of a line: it overrides the look of the entity.
@@ -399,6 +410,7 @@ impl More {
             (Part::Context, 90) => self.text_color = raw_color(t.i64()),
             (Part::Context, 93) => self.block_color = raw_color(t.i64()),
             (Part::Context, 304) => self.text = t.str(),
+            (Part::Context, 291 | 292) => self.fill |= t.i64() != 0,
             (Part::Line, 93) => self.line_looks |= t.i64() != 0,
             (Part::Line, 11) | (Part::Leader, 12) => self.breaks = true,
             _ => {}

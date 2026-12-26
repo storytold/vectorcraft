@@ -20265,7 +20265,7 @@ an insert or multileader is left out when its layer is off or frozen, unless the
 too; one on layer 0 takes the layer of its insert or multileader. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
-vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+vertices are missing, pattern hatches drawn as their boundaries, fills behind multiline text, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 External references draw the DXF or DWG drawings they name, where they are inserted. A reference's file is looked
 for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder

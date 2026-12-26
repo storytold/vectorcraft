@@ -12,7 +12,7 @@ use craft_dxf::model::{self, EntityRecord, Groups};
 use craft_geom::Point;
 
 use super::build::{family_of, text_width};
-use super::entity::{Props, TextItem, attribute_definition, attribute_lines, constant_attribute, mtext, text_in_range};
+use super::entity::{Props, TextItem, attribute_definition, attribute_fill, attribute_lines, constant_attribute, mtext, text_in_range};
 use super::reader::point;
 
 /// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
@@ -212,6 +212,8 @@ pub(crate) struct AttributeDef {
     pub text: TextItem,
     /// The same when its text has several lines; the contents are empty.
     pub multiline: Option<model::MText>,
+    /// Its several lines have a fill behind them.
+    pub fill: bool,
 }
 
 /// The dimension variables that leaders use.
@@ -347,7 +349,8 @@ impl Refs {
                 let def = attribute_definition(e)
                     .filter(|(props, text)| [&props.layer, &props.linetype, &text.style].iter().all(|s| s.len() <= MAX_NAME))
                     .map_or(Attribute::Hidden, |(props, text)| {
-                        Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), flags, props, text, multiline }))
+                        let fill = attribute_fill(e.tags);
+                        Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), flags, props, text, multiline, fill }))
                     });
                 refs.attributes.insert(handle, def);
             }

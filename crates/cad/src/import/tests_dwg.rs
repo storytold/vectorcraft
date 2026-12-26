@@ -124,6 +124,8 @@ fn a_leader_of_a_2018_dwg_runs_along_its_text() {
     let text = d.add_entity(EntityType::MText(Box::new(text))).unwrap();
     let mut leader = Leader::from_vertices([(0.0, 0.0), (100.0, 0.0), (120.0, 20.0)].map(|(x, y)| Vector3::new(x, y, 0.0)).to_vec());
     leader.annotation_handle = text;
+    // Its dimension style's color is "by block", so it keeps its own.
+    leader.common.color = acadrust::Color::Index(1);
     d.add_entity(EntityType::Leader(leader)).unwrap();
     let dwg = acadrust::DwgWriter::write_to_vec(&d).unwrap();
     assert_eq!(craft_dwg::version(&dwg).as_deref(), Some(DxfVersion::R2018.acadver()));
@@ -135,8 +137,11 @@ fn a_leader_of_a_2018_dwg_runs_along_its_text() {
         NodeKind::Group { children, .. } => children.first(),
         _ => None,
     });
-    let end = line.unwrap().geometric_bounds().unwrap().x1;
+    let line = line.unwrap();
+    let end = line.geometric_bounds().unwrap().x1;
     assert!((end - 152.0).abs() < 1e-9, "{end}");
+    let Some(Paint::Solid { color, .. }) = line.appearance.stroke().map(|s| &s.paint) else { panic!("{:?}", line.appearance) };
+    assert_eq!(color.to_rgba8(1.0), [255, 0, 0, 255]);
 }
 
 #[test]
