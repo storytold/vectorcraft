@@ -87,6 +87,24 @@ fn a_repeater_from_the_last_settings_takes_the_preference() {
     }
 }
 
+/// A make recorded before the option existed gives the Repeater none, whatever the preference is when it plays. A
+/// stretch recorded with it scales the Repeater whole.
+#[test]
+fn a_replayed_make_without_the_option_leaves_the_repeater_without_one() {
+    for on in [false, true] {
+        let mut s = session();
+        prefer(&mut s, on);
+        shapes(&mut s);
+        let id = id_of(&s.replay("object.repeater.make", &json!({"clipped": true})).unwrap());
+        assert_eq!(own(&s, id), None, "preference {on}");
+
+        let (w, h, copies) = cells_and_copies(&mut s);
+        s.replay("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+        assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies), "preference {on}");
+        assert_eq!(own(&s, id), None, "preference {on}");
+    }
+}
+
 #[test]
 fn makes_own_option_wins_over_the_preference() {
     for on in [false, true] {

@@ -13039,12 +13039,16 @@ With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBo
 `object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary; with
 `repeaterExtent: false` it scales the whole Repeater. Without the param, each Repeater follows its own
 `resizeChangesCount` option (Repeater panel › Resize Changes Copy Count), which `object.repeater.make` and
-`object.repeater.options` set, `object.repeater.info` reports and the file keeps. Transform Again defaults to the
+`object.repeater.options` set, `object.repeater.info` reports and the file keeps. A stretch that scales a Repeat also
+scales the Repeaters in the art it repeats whole, whatever `repeaterExtent` or their own option says; a stretch that
+resizes only a Repeater's boundary leaves them at their size. Transform Again defaults to the
 `repeaterExtent` given to the transform it repeats, else to each Repeater's option.
 A saved step without `repeaterExtent` follows each Repeater's own option, while a filter plug-in's Transform Again
 uses the live default when the plug-in run is replayed.
 A new Repeater whose call and starting settings do not give the option starts with the preference
-`repeaterResizeChangesCount`. A Repeater from a file saved before the option existed has none: it follows that
+`repeaterResizeChangesCount`, except in a saved step or a call from a running filter plug-in. These do not read the
+preference, and leave the new Repeater without the option when neither `resizeChangesCount` nor `data` gives it. A
+Repeater from a file saved before the option existed has none either. A Repeater without the option follows that
 preference, and `info` reports the preference, until a change gives it an option of its own in the same undo step. An
 explicit `resizeChangesCount`, or pasted or applied geometry that holds the option, gives it that value. Any other
 changed option or geometry, and the first stretch that follows the preference, give it the preference's value. A
@@ -17315,12 +17319,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
 - `repeaterResizeChangesCount` (Repeater panel › Resize Changes Copy Count with no Repeater selected, off by default):
   what new Repeaters start with as their own `resizeChangesCount` option, which the same checkbox changes for a selected
-  Repeater. A Repeater that a running filter plug-in makes starts without the option unless the call gives
-  `resizeChangesCount` or its `data` holds the option. A Repeater saved before the option existed follows the preference
-  until a change gives it an option of its own (see `object.repeater.make`). On, a stretch of a Repeater with Grid
-  geometry and no template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies
-  and its own strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the
-  whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
+  Repeater. A Repeater that a saved step or a running filter plug-in makes starts without the option unless the call
+  gives `resizeChangesCount` or its `data` holds the option. Such a Repeater, or one saved before the option existed,
+  follows the preference until a change gives it an option of its own (see `object.repeater.make`). On, a stretch of a
+  Repeater with Grid geometry and no template, along the page's axes or a turned bounding box's, resizes only its
+  boundary, so its copies and its own strokes and effects keep their size and more or fewer copies fit (see
+  `object.repeater.make`). Off, the whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
   the window, closes it and opens the Repeater panel.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
