@@ -460,9 +460,12 @@ fn reshaped_group(d: &Document, n: &Node) -> Option<Node> {
     let source = group_operands(d, n);
     let hook = |c: &Node| effects::outline_object(Some(d), c);
     let mut art = effects::shape_art(Some(d), &source, Some(&hook))?;
-    if source.is_compound_shape() && !art.is_compound_shape() {
+    if source.is_compound_shape()
+        && !art.is_compound_shape()
+        && let Some(children) = art.children_mut()
+    {
         // The pieces a plug-in paints are drawn inside the opacity and blend mode of the shape.
-        for c in art.children_mut().into_iter().flatten() {
+        for c in children {
             let c = Arc::make_mut(c);
             Style::of(c).within(n).apply(c);
         }

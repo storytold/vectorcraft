@@ -614,6 +614,22 @@ fn a_transform_on_a_group_or_compound_shape_reshapes_what_takes_part() {
     assert_area(area_of(&mut s, "unite"), 10_000.0);
 }
 
+/// Minus Front keeps the opacity and blend mode of a transformed compound shape at the back.
+#[test]
+fn a_transformed_compound_shape_keeps_its_opacity_and_blend_mode() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    select(&mut s, &members);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    let shape = NodeId(made["id"].as_u64().unwrap());
+    edit(&mut s, shape, |n| (n.opacity, n.blend) = (0.5, vectorcraft_color::BlendMode::Multiply));
+    widen(&mut s, shape);
+    let front = bar(&mut s, 200.0, 250.0, yellow());
+    select(&mut s, &[shape, front]);
+    let n = run(&mut s, "minusFront").unwrap();
+    assert_eq!((n.opacity, n.blend), (0.5, vectorcraft_color::BlendMode::Multiply));
+}
+
 /// The copies that a Transform effect makes of a group take part, each once. A path with a
 /// fill and a stroke and its copy are two shapes.
 #[test]
