@@ -191,7 +191,10 @@ impl TypePaint {
                 pattern_places(xf)
             }
             Paint::Gradient(g) => {
-                g.transform(to_text);
+                // One already in the type's space keeps its place to the last digit.
+                if to_text != Affine::IDENTITY {
+                    g.transform(to_text);
+                }
                 g.geom.is_some_and(|p| p.start.is_finite() && p.end.is_finite() && p.aspect.is_finite() && p.focal.is_none_or(|f| f.is_finite()))
             }
             _ => true,

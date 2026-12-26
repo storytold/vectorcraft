@@ -16,8 +16,9 @@ use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use crate::import::ai::masked_type::put_looks_in;
 use craft_geom::SubPath;
 use kurbo::Point;
+use std::borrow::Cow;
 use vectorcraft_doc::live::BlendSpacing;
-use vectorcraft_doc::{Appearance, OpacityMask, ShapeMode, TextKind, TextObject, TextWrap, VariableKind};
+use vectorcraft_doc::{Appearance, OpacityMask, PatternDef, ShapeMode, TextKind, TextObject, TextWrap, VariableKind};
 
 /// The transparency of an object that has none of its own.
 const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
@@ -2684,7 +2685,11 @@ impl<'a> Reader<'a> {
             Some(symbol) => {
                 // Its transparency is the `Xy` after it, as a group's is.
                 let gs = self.gs.clone();
-                let node = self.new_node(NodeKind::SymbolInstance { symbol, xf }, &gs);
+                let kind = match self.instance_as_art(&symbol, xf)? {
+                    Some(art) => NodeKind::Group { children: vec![Arc::new(art)], clip: false },
+                    None => NodeKind::SymbolInstance { symbol, xf },
+                };
+                let node = self.new_node(kind, &gs);
                 self.add(node, hidden)
             }
             None => {
@@ -2698,6 +2703,34 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+    }
+
+    /// The art of `symbol`, a symbol of the document, placed by `xf` with the patterns that a placed PDF
+    /// in it paints with, where an instance would show those elsewhere: an instance leaves patterns where
+    /// the symbol has them, so it is only right where `xf` moves them by whole tiles. `None` where it is,
+    /// in a symbol's art, and for a symbol whose instances draw more than its art moved (9-slice guides,
+    /// changes to its parts) or that has type, which isn't made yet. An error past the limit of objects.
+    fn instance_as_art(&mut self, symbol: &str, xf: super::Affine) -> Result<Option<Node>, String> {
+        let Some(parts) = self.placed_parts.as_ref().filter(|_| self.symbol.is_none()) else { return Ok(None) };
+        let Some(def) = self.doc.symbols.iter().find(|s| s.name == symbol).filter(|s| !s.dynamic) else { return Ok(None) };
+        let mut moved = false;
+        vectorcraft_doc::swatches::visit_node_paints(&def.art, &mut |paint| {
+            if let Paint::Pattern { pattern, xf: place } = paint
+                && let Some(tile) = parts.tile(pattern)
+            {
+                moved |= !moves_by_tiles(place.inverse() * xf * *place, tile);
+            }
+        });
+        let guided = self.symbol_guides.iter().any(|(name, _)| name == symbol);
+        if !moved || guided || holds_text_slot(&def.art, 0) || masks_with_text_slot(&def.art, 0) {
+            return Ok(None);
+        }
+        let art = Arc::clone(&def.art);
+        self.count_copies(self.copy_weight(&art, 1))?;
+        let mut art = self.doc.reid(&art);
+        self.reid_masks(&mut art, 0);
+        vectorcraft_doc::pattern::place_art(&mut art, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+        Ok(Some(art))
     }
 
     /// The art box (symbol space) of the symbol read under `name` (its name in the file), measured
@@ -3159,8 +3192,9 @@ impl<'a> Reader<'a> {
         let mut envelope = drawn.clone();
         envelope.kind = kind;
         super::perspective::take_plane(&mut envelope, drawn);
-        let layer = self.doc.alloc_id();
-        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let (layer, mark) = (self.doc.alloc_id(), self.doc.alloc_id());
+        let patterns = marked_typed_tiles(&self.doc.patterns, mark);
+        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
@@ -3873,6 +3907,32 @@ fn holds_parts(n: &Node) -> bool {
     }
 }
 
+/// Does `m`, in the space of a pattern with the tile `tile`, move its tiles onto each other?
+fn moves_by_tiles(m: kurbo::Affine, tile: craft_geom::Rect) -> bool {
+    let [a, b, c, d, x, y] = m.as_coeffs();
+    let near = |v: f64, to: f64| (v - to).abs() < 1e-6;
+    let whole = |v: f64, step: f64| (v / step - (v / step).round()).abs() < 1e-3;
+    near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) && whole(x, tile.width()) && whole(y, tile.height())
+}
+
+/// `patterns` as an envelope is compared with its drawn art in them: the type in a tile isn't made yet,
+/// and one with nothing else would draw nothing on either, wherever it is. A black mark in a quarter of
+/// the tile stands for it, so both show where they put the pattern. `mark` is an id that no object of
+/// the two or of the patterns has.
+fn marked_typed_tiles(patterns: &[PatternDef], mark: NodeId) -> Cow<'_, [PatternDef]> {
+    let typed = |p: &PatternDef| p.art.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0));
+    if !patterns.iter().any(typed) {
+        return Cow::Borrowed(patterns);
+    }
+    let mut marked = patterns.to_vec();
+    for p in marked.iter_mut().filter(|p| typed(p)) {
+        let quarter = craft_geom::Rect::from_origin_size(p.tile.origin(), p.tile.size() / 2.0);
+        let paint = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        p.art.push(Arc::new(Node::path(mark, craft_geom::shapes::rectangle(quarter), paint)));
+    }
+    Cow::Owned(marked)
+}
+
 /// `kids`, members of a compound path with type, with the paths of those that only hold paths ([`holds_parts`]) in their
 /// place, also in groups. The fills read apart from a compound path (`clip_fills`) go to `fills`. What is in a group or in
 /// such a member has its transparency too.
@@ -3893,6 +3953,15 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
         // First, so that a group or a compound path among them passes it on to its paths.
         for c in &mut children {
             take_transparency(c, look_of(&k));
+        }
+        // The fill of a compound path that was read apart from it ([`Reader::fill_apart`]) is no longer its paths' either.
+        let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
+        if matches!(k.kind, NodeKind::Compound { .. }) && !k.appearance.items.iter().any(is_fill) {
+            for c in children.iter_mut().filter(|c| c.appearance.items.iter().any(is_fill)) {
+                let mut rest = (*c.appearance).clone();
+                rest.items.retain(|i| !is_fill(i));
+                c.appearance = rest.into();
+            }
         }
         let children = parted(children, clip_fills, fills);
         if holds_parts {
