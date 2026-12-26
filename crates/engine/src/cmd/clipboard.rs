@@ -48,7 +48,7 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
-use crate::{DocState, EngineError};
+use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
@@ -939,7 +939,7 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// The error of command `cmd` for an import without objects when `warnings` tell that template
 /// sublayers were left out.
-fn only_templates(cmd: &str, warnings: &[String]) -> Option<EngineError> {
+fn only_templates(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
     use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
 
     if warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING) {
