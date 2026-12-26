@@ -110,6 +110,7 @@ vectorcraft-engine-test-support = { path = "crates/engine-test-support" }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
+vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
 vectorcraft-mcp = { path = "crates/mcp" }
 vectorcraft-testkit = { path = "crates/testkit" }
