@@ -1488,7 +1488,7 @@ fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
         assert_eq!(counts, (3, 0), "{what}: only the instance is charged");
         let [red, green, _, alpha] = pixel(&image, 20, 20);
         assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
-        let green_pixels = image.pixels.chunks_exact(4).filter(|p| p[1] > 200 && p[0] < 50).count();
+        let green_pixels = image.pixels.as_chunks::<4>().0.iter().filter(|p| p[1] > 200 && p[0] < 50).count();
         if shared {
             assert!(green_pixels > 0, "{what}: the shadow uses the same image as the red art");
         } else {
@@ -1499,7 +1499,7 @@ fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
     // A shadow in the darkened colors of the image, 40 points to its right, is cast by an image of its own.
     let darkness = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 40, "y": 0, "blur": 0, "shade": "darkness", "darkness": 25}));
     let d = art_doc(Art::Symbol, &[vec![white_raster(), darkness]]);
-    let beside = |r: &Rendered| r.pixels.chunks_exact(4).enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
+    let beside = |r: &Rendered| r.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
     let (denied, _) = limited(&d, 3, 0);
     let [red, green, _, alpha] = pixel(&denied, 20, 20);
     assert!(alpha == 255 && red > 200 && green < 50, "the red art shows");
