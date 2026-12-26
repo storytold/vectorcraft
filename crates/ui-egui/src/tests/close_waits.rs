@@ -1317,6 +1317,48 @@ fn a_persons_close_all_counts_beside_a_saved_steps_close() {
     }
 }
 
+/// A document that nothing holds closes at once for a saved step, and it is listed when a person's Close All that waits
+/// for another one would close it too. Once the person cancels the Close All, the step's close is the step's.
+#[test]
+fn a_saved_steps_close_at_once_counts_as_a_waiting_close_alls() {
+    for cancel in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let free = app.session.active().unwrap().uid;
+        let saving = start_save(&mut app, A);
+        assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+        if cancel {
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
+        let closed = app.replay("file.close", json!({"index": 0})).unwrap();
+        assert!(closed.get("pending").is_none(), "{closed}");
+        assert_eq!(uids(&app), [saving]);
+        release(&mut app, &gate);
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        assert_eq!(listed, if cancel { vec![] } else { vec![saving, free] }, "canceled: {cancel}");
+    }
+}
+
+/// A control request's Close All waits for the files and closes everything before a person's Close All goes on. The
+/// documents are listed as the person's.
+#[test]
+fn a_requests_close_all_counts_as_a_waiting_close_alls() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let free = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    gate.open();
+    crate::file_asks::as_automated(&mut app, true, |app| app.run("file.closeAll", json!({}))).unwrap();
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [saving, free]);
+}
+
 /// The document in front when a person asked for Close All is listed first, also when a saved step's close of it goes on
 /// before the Close All does.
 #[test]

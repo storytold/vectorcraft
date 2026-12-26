@@ -328,6 +328,30 @@ fn a_canceled_read_leaves_the_closed_version_listed() {
     assert_eq!(listed(&app), ["a.vectorcraft"]);
 }
 
+/// Cancel Opening drops a file that waits to ask for its import options, and the closed version of it stays listed when
+/// the file is opened again while the other file's question is still open.
+#[test]
+fn a_canceled_wait_for_import_options_leaves_the_closed_version_listed() {
+    let folder = TempDir::new("reopen-waits");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.ai");
+    let page = || vectorcraft_testkit::pdf::PdfPage::new(50.0, 50.0, "");
+    let pages = vectorcraft_testkit::pdf::pdf(&[page(), page()], None);
+    close(&mut app, 0);
+    std::fs::write(&path, &pages).unwrap();
+    assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+    // Another file asks for its pages before the answer.
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    answer_changed(&mut app, PromptChoice::Alternate);
+    assert!(!app.import_opens.is_empty(), "the file waits for the other one's question: {}", app.ui.status);
+    run(&mut app, "file.cancelOpen", json!({}));
+    assert!(app.import_opens.is_empty());
+
+    io::open_path_with(&mut app, &path, &json!({"page": 1})).unwrap();
+    assert_eq!(titles(&app).len(), 1);
+    assert_eq!(listed(&app), ["a.ai"]);
+}
+
 /// A document made from the file as a template while the closed one's file is read is a new one: the closed document
 /// stays on the list for the file still being read.
 #[test]

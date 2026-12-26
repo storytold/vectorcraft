@@ -104,10 +104,15 @@ impl Waiting {
         self.all.is_some() || !self.docs.is_empty()
     }
 
+    /// Does a Close All or Quit wait that a person asked for?
+    fn all_by_person(&self) -> bool {
+        self.all.is_some() && self.by_others.iter().all(|other| other.1.is_some())
+    }
+
     /// Who asked for the waiting close of document `doc`, or of all of them, which goes on now. A Close All or Quit that
     /// a person still waits for closes `doc` too, so it is theirs.
     fn take_by(&mut self, doc: Option<u64>) -> By {
-        let all_by_person = self.all.is_some() && self.by_others.iter().all(|other| other.1.is_some());
+        let all_by_person = self.all_by_person();
         let waiting = self.by_others.len();
         self.by_others.retain(|other| other.1 != doc);
         if all_by_person {
@@ -553,12 +558,22 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     close_by(app, i, by)
 }
 
+/// Who closes documents when `by` asks for it and nothing holds them: the person, while their Close All or Quit waits,
+/// which closes them too.
+fn closes_now(app: &mut VectorcraftApp, by: By) -> By {
+    let waits = matches!(by, By::Other) && app.close_waits.all_by_person();
+    let Some(began) = app.close_waits.began.as_mut().filter(|_| waits) else { return by };
+    app.session.closing_all_goes_on(began);
+    By::Person(Some(began.before_step()))
+}
+
 fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String> {
     refuse_while_picking(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     if let Some(waits) = put_off(app, (Then::Close, Some(uid)), &by) {
         return Ok(waits);
     }
+    let by = closes_now(app, by);
     finish_tool_edit(app);
     let i = position(app, uid).ok_or("no such document")?;
     let doc = app.session.documents().get(i).ok_or("no such document")?;
@@ -607,7 +622,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         return Ok(waits);
     }
     finish_tool_edit(app);
-    let by = by.begin_all(app);
+    let by = closes_now(app, by).begin_all(app);
     // The save that is not waited for may never end.
     if then == Then::QuitNow {
         copy_changes(app);

@@ -561,9 +561,10 @@ pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
     clear_status(app, opening.iter().map(|c| &c.label));
-    let read: Vec<&str> = opening.iter().filter_map(|c| c.path.as_deref()).collect();
+    let asking = app.import_opens.cancel_waiting();
+    let read: Vec<&str> = opening.iter().map(|c| c.path.as_deref()).chain(asking.iter().map(Option::as_deref)).flatten().collect();
     crate::closed_docs::reads_canceled(app, &read);
-    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + asking.len()
 }
 
 /// The status bar no longer says that a file with one of the `labels` is opening or converting.

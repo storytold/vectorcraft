@@ -96,9 +96,17 @@ pub struct ClosingAll {
     /// The place of the first document of `order`, below 0 for those opened since it began.
     first: i64,
     tabs: Vec<u64>,
+    /// It lists a document that a saved step closes ([`ClosingAll::before_step`]).
+    lists_steps: bool,
 }
 
 impl ClosingAll {
+    /// This Close All, for a close that a saved step asks for while it waits: the person asked first, so the document is
+    /// listed.
+    pub fn before_step(&self) -> Self {
+        Self { lists_steps: true, ..self.clone() }
+    }
+
     /// The place of document `uid` from the front, past the others when it is not one of them.
     fn place(&self, uid: u64) -> i64 {
         self.order.iter().zip(self.first..).find(|(u, _)| **u == uid).map_or(i64::MAX, |(_, place)| place)
@@ -169,7 +177,7 @@ impl Session {
     pub fn closing_all(&mut self) -> ClosingAll {
         self.closed.groups += 1;
         let order = self.front_order().into_iter().filter_map(|i| self.docs.get(i)).map(|d| d.uid).collect();
-        ClosingAll { id: self.closed.groups, order, first: 0, tabs: self.docs.iter().map(|d| d.uid).collect() }
+        ClosingAll { id: self.closed.groups, order, first: 0, tabs: self.docs.iter().map(|d| d.uid).collect(), lists_steps: false }
     }
 
     /// The Close All `began` waited and goes on now: the documents opened since stand in front of the ones it began with,
@@ -212,7 +220,8 @@ impl Session {
 
     /// Whether a document closed now goes on the list.
     pub(super) fn keeps_closed(&self) -> bool {
-        self.closed.keeping && self.batch_stash.is_none() && !self.replaying && !self.script_in_run && !self.plugin_events.is_dispatching()
+        let step = self.replaying && !self.closed.all.as_ref().is_some_and(|all| all.lists_steps);
+        self.closed.keeping && self.batch_stash.is_none() && !step && !self.script_in_run && !self.plugin_events.is_dispatching()
     }
 
     /// Put `st`, just closed, on the list. `tabs` are the uids of the documents that were open with

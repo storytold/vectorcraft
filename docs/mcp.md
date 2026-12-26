@@ -1141,8 +1141,10 @@ the suite) keep the agent to the folders you give it:
   the list. `position` (1 to 5, 1 the newest) picks another document of the list, as `file.reopenClosed1` to
   `file.reopenClosed5`, the submenu's other rows, do. It returns `{index, title}`. The list holds the 5 documents a person
   closed last. Close All lists the front document first, and a document closed by a control request, a script, an action
-  or a plug-in is not listed. When the document's file is open in a tab already, that tab comes to the front and the
-  reply is `document.activate`'s; the closed one stays on the list when it had unsaved changes or the file has changed.
+  or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
+  `file.close` or `file.closeAll` counts as the person's, so what it closes is listed.
+  When the document's file is open in a tab already, that tab comes to the front and the reply is `document.activate`'s;
+  the closed one stays on the list when its contents are still kept and it had unsaved changes or the file has changed.
   While the file is still being opened the reply is `null`. When the file has changed on disk since and the closed version
   is still kept, a dialog asks which version to open and the reply is `{pending: "reopenClosed"}`. When the closed version
   is no longer kept, the file opens as it is now. The kept documents share the undo history's memory limit with the open
