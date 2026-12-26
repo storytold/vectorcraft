@@ -66,7 +66,8 @@ impl TextObject {
     /// document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
-    /// keep the size they are drawn at.
+    /// keep the size they are drawn at. Type with characters that no Horizontal Scale draws as the
+    /// stretch does (`CharStyle::takes_stretch`) keeps an uneven stretch in `xf`.
     ///
     /// Vertical type keeps any stretch in `xf`: across the column it makes letters that lie on their
     /// side taller and characters that stand upright wider, so no one Horizontal Scale gives both.
@@ -100,6 +101,11 @@ impl TextObject {
         let Some(mut scale) = self.style_scale() else { return Ok(false) };
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let (mut sx, sy) = (a.hypot(b), c.hypot(d));
+        // Characters a Horizontal Scale would draw another way keep a stretch on the object.
+        if !self.proxy_styles().all(CharStyle::takes_stretch) {
+            scale.horizontal = 1.0;
+            sx = sy;
+        }
         if sx <= 1e-12 || sy <= 1e-12 {
             return Ok(false);
         }
