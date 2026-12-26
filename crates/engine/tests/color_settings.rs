@@ -6041,6 +6041,60 @@ fn a_document_of_linked_pages_takes_a_color_mode_through_its_own_settings() {
     assert_ne!(red(&s), through(Some(cms::DEVICE_CMYK)));
 }
 
+/// The saved previews of the placed documents in the document in front, in paint order.
+#[allow(clippy::unwrap_used, reason = "a test helper: a placed document without a preview fails the test")]
+fn placed_previews(s: &Session) -> Vec<Vec<u8>> {
+    let d = &s.doc().unwrap().doc;
+    let mut previews = vec![];
+    d.walk(|n| {
+        if let vectorcraft_doc::NodeKind::PlacedDocument(p) = &n.kind {
+            previews.push(d.images[&p.key].proxy.as_ref().unwrap().to_vec());
+        }
+    });
+    previews
+}
+
+/// `document.open` with `linkPages` reads the pages with the working color settings, whatever profile
+/// the document in front is assigned. The same file placed in that document shows its colors there,
+/// whether it is placed before or after the file opens.
+#[test]
+fn linked_pages_open_in_the_same_colors_whatever_document_is_in_front() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("linked-pages-front");
+    let file = pdf(&["0 1 0 0 k 0 0 100 50 re f", "1 0 0 0 k 0 0 100 50 re f"].map(|art| PdfPage::new(100.0, 50.0, art)), None);
+    // Each case has a copy of the file of its own, since a file read before can be taken as it was read.
+    let copy = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, &file).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let open = |s: &mut Session, path: &str| {
+        exec(s, "document.open", json!({"path": path, "linkPages": true, "cropTo": "crop"}));
+        placed_previews(s)
+    };
+    let place = |s: &mut Session, path: &str| {
+        exec(s, "file.place", json!({"path": path, "link": true, "page": 1, "cropTo": "crop"}));
+        placed_previews(s)
+    };
+    let alone = open(&mut Session::new(), &copy("alone.pdf"));
+    assert_eq!(alone.len(), 2);
+    let in_front = place(&mut session_through(Some(cms::DEVICE_CMYK)), &copy("placed.pdf"));
+    assert_eq!(in_front.len(), 1);
+    assert!(in_front[0] != alone[0], "the assigned profile shows the inks in other colors");
+
+    let path = copy("opened.pdf");
+    assert!(open(&mut session_through(Some(cms::DEVICE_CMYK)), &path) == alone, "not colored by the document in front");
+    assert!(place(&mut session_through(Some(cms::DEVICE_CMYK)), &path) == in_front, "placed after the file opened");
+
+    let path = copy("placed-first.pdf");
+    let mut s = session_through(Some(cms::DEVICE_CMYK));
+    assert!(place(&mut s, &path) == in_front, "placed before the file opens");
+    assert!(open(&mut s, &path) == alone, "opened after the file was placed");
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.

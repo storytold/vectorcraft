@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
+use vectorcraft_color::cms::{Intent, ProfileKind};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
@@ -443,9 +444,12 @@ fn read_source(
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
-    // needs the same path, and nothing is shared with or from a confined (automation) caller.
+    // needs the same path, and nothing is shared with or from a confined (automation) caller. The
+    // preview shows the colors of the settings it was drawn with, so a hit needs the same ones.
     let confined = crate::file_access::current().is_some();
-    if !confined && let Some((_, mut s)) = lock_memo().iter().find(|(at, s)| s.key == key && at.as_deref() == path).cloned() {
+    let colors = ColorsShown::now();
+    let kept = || lock_memo().iter().find(|m| m.is_of(&key, path) && m.colors == colors).map(|m| m.source.clone());
+    if !confined && let Some(mut s) = kept() {
         // The same bytes: the copy given is kept instead, so the pages that share it go on sharing.
         if let Some(b) = shared {
             s.blob.bytes = b.clone();
@@ -457,6 +461,8 @@ fn read_source(
     // Primed reads are the same as reads through the loader.
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
     let (doc, art) = doc.read_with_open_fills_hidden(art);
+    // The art read for drawing is found by this copy of the bytes, so a read with other color settings
+    // needs a copy of its own: with a shared one, both documents would draw the art read last.
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
@@ -478,10 +484,12 @@ fn read_source(
     if !confined {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
+        // Only the last read of a file is kept, whatever its colors: each keeps a copy of the file.
+        m.retain(|m| !m.is_of(&s.key, path));
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push((path.map(str::to_string), s.clone()));
+        m.push(Remembered { path: path.map(str::to_string), colors, source: s.clone() });
     }
     Ok(s)
 }
@@ -489,10 +497,43 @@ fn read_source(
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
-/// Files read lately for placing, by key.
-static MEMO: std::sync::Mutex<Vec<(Option<String>, Source)>> = std::sync::Mutex::new(Vec::new());
+/// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
+/// the black point compensation. It does not keep the profiles loaded.
+#[derive(PartialEq, Eq)]
+struct ColorsShown {
+    profiles: [Option<String>; 2],
+    intent: Intent,
+    bpc: bool,
+}
 
-fn lock_memo() -> std::sync::MutexGuard<'static, Vec<(Option<String>, Source)>> {
+impl ColorsShown {
+    /// Those of the active color settings.
+    fn now() -> Self {
+        let cms = vectorcraft_color::cms::active();
+        let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
+}
+
+/// A file read for placing.
+struct Remembered {
+    /// Where the file is: its links are found from there.
+    path: Option<String>,
+    /// The colors its preview shows.
+    colors: ColorsShown,
+    source: Source,
+}
+
+impl Remembered {
+    fn is_of(&self, key: &str, path: Option<&str>) -> bool {
+        self.source.key == key && self.path.as_deref() == path
+    }
+}
+
+/// Files read lately for placing, one read for each key and path.
+static MEMO: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {
     // Entries are only pushed and removed: a panic while held leaves it whole.
     MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
