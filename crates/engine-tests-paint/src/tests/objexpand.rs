@@ -1016,6 +1016,9 @@ fn a_moved_rasterize_image_expands_blended_with_the_art_behind_it() {
     }
 }
 
+const BLEND_LOSS_WARNING: &str =
+    "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
+
 /// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
 /// shadow and a blur, on however many objects.
 #[test]
@@ -1032,8 +1035,37 @@ fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
     }
     run(&mut s, "select.set", json!({"ids": ids}));
     let out = run(&mut s, "effect.expandAppearance", json!({}));
-    let lost = "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
-    assert_eq!(out["warningDetails"], json!([lost]));
+    assert_eq!(out["warningDetails"], json!([BLEND_LOSS_WARNING]));
+}
+
+/// Two shadows with different modes share one image. Nothing is lost when only one of them shows, or
+/// when the object isolates its blending.
+#[test]
+fn shadows_with_two_modes_warn_only_when_a_blend_is_lost() {
+    let shadow = |mode: &str, opacity: f64| json!({"x": 6, "y": 6, "blur": 0, "opacity": opacity, "mode": mode});
+    for (hidden, isolate, warns) in [(false, false, true), (true, false, false), (false, true, false)] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 50}))["id"].as_u64().unwrap());
+        let multiply = shadow("multiply", if hidden { 0.0 } else { 75.0 });
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": multiply, "item": null}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow("normal", 75.0), "item": null}));
+        s.edit("Isolate", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            assert_eq!(n.appearance.effects.len(), 2, "both shadows");
+            n.isolate = isolate;
+            Ok(())
+        })
+        .unwrap();
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        let expected = warns.then(|| json!([BLEND_LOSS_WARNING]));
+        assert_eq!(out.get("warningDetails"), expected.as_ref(), "hidden {hidden}, isolated {isolate}: {out}");
+        let (mut images, mut live) = (0, 0);
+        selected(&s).walk(&mut |n| {
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>();
+        });
+        assert_eq!((images, live), (1, 0), "hidden {hidden}, isolated {isolate}: the shadows expand into one image");
+    }
 }
 
 /// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on
