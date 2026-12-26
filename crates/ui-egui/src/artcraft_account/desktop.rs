@@ -987,14 +987,14 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         }
         News::SignedOut => {
             remember(app, String::new());
-            // The list can still have an account whose session is gone. It is not a new sign-in.
-            let left = host(app).and_then(|host| host.store.listed().ok().flatten());
+            // The list can still have the account, whose session is gone. Another one is a new sign-in.
+            let left = host(app).and_then(|host| host.store.listed().ok().flatten()).map(|(id, _)| id);
             let runtime = &mut app.artcraft_account;
             runtime.read = None;
             runtime.failures = 0;
             runtime.last = None;
             runtime.from_other_app = None;
-            runtime.listed_id = left.map(|(id, _)| id);
+            runtime.listed_id = left.filter(|id| runtime.shown.as_ref().is_none_or(|gone| gone == id));
             runtime.account = Some(Account::SignedOut(SignedOut::ByChoice));
             match sign_out_dialog(app, nested, job) {
                 Some(dialog) => dialog.finish(),

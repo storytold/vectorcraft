@@ -377,6 +377,26 @@ fn the_box_in_properties_shows_the_setting_of_the_running_trace() {
     }
 }
 
+/// So it does while a picture is traced for the first time.
+#[test]
+fn the_box_in_properties_shows_the_setting_of_a_first_trace() {
+    let (mut app, _) = app(20, true, Does::Takes);
+    app.trace_runs.off_the_ui_thread = true;
+    app.ui.image_trace_enlarge = false;
+    app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+    let mut panel = Panel::new(app, properties::show);
+    assert!(!on(&panel));
+    crate::trace_runs::start(&mut panel.app(), "imageTrace.make", json!({"preset": "Mine"}), false).unwrap();
+    panel.frame();
+    assert!(on(&panel), "the trace runs with it");
+    panel.click(ROW);
+    assert!(!on(&panel));
+    assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+    crate::trace_runs::poll(&mut panel.app());
+    panel.frame();
+    assert_eq!(stored(&panel)["params"]["enlarge"], json!(false));
+}
+
 /// The box changed while the object is traced with another preset keeps that preset, and it shows a saved preset's own
 /// setting.
 #[test]
