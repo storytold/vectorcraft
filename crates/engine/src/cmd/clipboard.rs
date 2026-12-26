@@ -459,7 +459,7 @@ impl Clipboard {
             _ => None,
         };
         let copy = |t: &TextObject, a, b| t.fragment_to_document(vectorcraft_text::edit::copy_range(t, a, b));
-        let fragment = match range {
+        let mut fragment = match range {
             Some(r) => copy(text(id)?, r.start, r.end),
             None => {
                 let mut all = TypeFragment::default();
@@ -482,6 +482,8 @@ impl Clipboard {
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_measured = doc.type_measured.clone();
         clip.source_canvas = doc.canvas;
+        // As `gather` does for the point type.
+        Session::resolve_copied_fonts(doc, &mut fragment.runs);
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -536,19 +538,28 @@ impl Clipboard {
                 source_layers.push(source_layer);
             }
         }
-        // Symbol instances are measured by their art.
-        let symbols = d.symbol_boxes();
-        let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
-        let board = bounds.and_then(|b| d.artboard_at(b.center()));
+        let artboard = |nodes: &[Node], art: &Document| {
+            let symbols = art.symbol_boxes();
+            let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+            bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
+        };
+        let (clip, source_artboard) = if d.unresolved_fonts.is_empty() {
+            let board = artboard(&nodes, d);
+            (Self::gather(d, nodes), board)
+        } else {
+            let clip = Self::gather(d, nodes);
+            let board = artboard(&clip.nodes, &clip.measuring_document());
+            (clip, board)
+        };
         Self {
-            source_artboard: board.and_then(|i| d.artboards.get(i)).map(|a| a.rect),
+            source_artboard,
             source_layers,
             source_doc: Some(st.uid),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
-            ..Self::gather(d, nodes)
+            ..clip
         }
     }
 

@@ -330,6 +330,8 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
+    // The document model keeps what is read, its type as measured here: in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
     let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
