@@ -381,11 +381,28 @@ impl Kept {
     }
 }
 
+/// The ids of the Pathfinder effects that replace the members of a group or layer by the areas their
+/// operation makes of them. Trap keeps the members.
+pub const PATHFINDER_OPERATIONS: [&str; 12] = [
+    "pathfinder.add",
+    "pathfinder.intersect",
+    "pathfinder.exclude",
+    "pathfinder.subtract",
+    "pathfinder.minusBack",
+    "pathfinder.divide",
+    "pathfinder.trim",
+    "pathfinder.merge",
+    "pathfinder.crop",
+    "pathfinder.outline",
+    "pathfinder.hardMix",
+    "pathfinder.softMix",
+];
+
 /// Does what `n` draws replace its members by the closed areas a Pathfinder operation makes of them:
 /// is it a compound shape, or an object that a Pathfinder effect acts on ([`Node::runs_pathfinder`])
-/// with a visible one other than Trap?
-fn joins_members(n: &Node) -> bool {
-    let joins = |e: &Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
+/// with a visible one of [`PATHFINDER_OPERATIONS`]?
+pub(crate) fn joins_members(n: &Node) -> bool {
+    let joins = |e: &Effect| e.visible && PATHFINDER_OPERATIONS.contains(&e.id.as_str());
     n.is_compound_shape() || (n.appearance.effects.iter().any(joins) && n.runs_pathfinder())
 }
 

@@ -938,7 +938,10 @@ fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Op
     }
     #[cfg(test)]
     DRAWN_EVALUATED.with(|c| c.set(c.get() + 1));
-    let art = f(symbols, n);
+    let mut art = f(symbols, n);
+    if let Some(art) = &mut art {
+        drop_unpainted_mask_pieces(n, art);
+    }
     let reach = art.as_ref().and_then(|a| a.reach_bounds_with(symbols));
     let art = Rc::new(art.into_iter().collect::<Vec<_>>());
     let size = art_size(&art).saturating_add(art_size(std::slice::from_ref(n)));
@@ -962,6 +965,100 @@ fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Op
         });
     }
     Some((art, reach))
+}
+
+/// Is `n` a clipping layer with a visible Pathfinder operation that combines the clipping path with
+/// the layer's other members? A clip group's own Pathfinder effect does not run, so the group goes
+/// on clipping, and so does a layer while nothing is registered that evaluates its art
+/// ([`set_drawn_art`]).
+fn combines_mask(n: &Node) -> bool {
+    n.is_layer() && n.clips() && DRAWN_ART.get().is_some() && crate::open_fills::joins_members(n)
+}
+
+/// Leaves out of `art`, the art object `n` draws, the pieces without paint that a Pathfinder effect
+/// makes of the clipping path of a clipping layer in `n` or of `n` itself ([`combines_mask`]). Such
+/// a piece neither shows nor clips, so no click or marquee takes it. Pieces that show stay: those of
+/// a sublayer whose Preview is off, in outline, and those covered by a single shape painted by a
+/// group or layer that holds the clipping path, including the combining layer. The bounds must
+/// fit within 0.01 pt, and every outline segment's start and midpoint must lie within 0.01 pt of
+/// the painted shape's outline or inside its area when its fill draws.
+fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
+    const SLOP: f64 = 0.01;
+
+    // Each clipping path object shares the painted ancestors of the clipping path.
+    fn find(n: &Node, ancestors: &mut Vec<NodeId>, masks: &mut HashMap<NodeId, Rc<Vec<NodeId>>>) {
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return };
+        let paints = n.appearance.paints_members();
+        if paints {
+            ancestors.push(n.id);
+        }
+        if combines_mask(n)
+            && let Some(mask) = children.first()
+        {
+            let painters = Rc::new(ancestors.clone());
+            mask.walk(&mut |c| {
+                masks.insert(c.id, Rc::clone(&painters));
+            });
+        }
+        for child in children.iter().filter(|c| !previews_off(c)) {
+            find(child, ancestors, masks);
+        }
+        if paints {
+            ancestors.pop();
+        }
+    }
+    fn drop_in(art: &mut Node, gone: &impl Fn(&Node) -> bool) {
+        // A clipping path in the art still clips there.
+        let mut clips = art.clips();
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut art.kind else { return };
+        children.retain(|c| std::mem::take(&mut clips) || !gone(c));
+        for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !c.is_compound_shape()) {
+            drop_in(Arc::make_mut(c), gone);
+        }
+    }
+    fn is_shape(c: &Node) -> bool {
+        matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+    }
+    // Shapes painted by a group or layer's own fills and strokes share its id, which they are listed by.
+    fn collect_painted(c: &Node, painters: &HashSet<NodeId>, painted: &mut HashMap<NodeId, Vec<(Rect, Node)>>) {
+        if !c.visible || c.opacity <= 0.0 {
+            return;
+        }
+        if is_shape(c)
+            && painters.contains(&c.id)
+            && c.appearance.paints_members()
+            && let Some(bounds) = c.geometric_bounds()
+        {
+            painted.entry(c.id).or_default().push((bounds.inflate(SLOP, SLOP), c.clone()));
+        }
+        for child in c.children().into_iter().flatten() {
+            collect_painted(child, painters, painted);
+        }
+    }
+    let mut masks = HashMap::new();
+    find(n, &mut Vec::new(), &mut masks);
+    if masks.is_empty() {
+        return;
+    }
+    let painters: HashSet<_> = masks.values().flat_map(|ids| ids.iter().copied()).collect();
+    let mut painted = HashMap::new();
+    if !painters.is_empty() {
+        collect_painted(art, &painters, &mut painted);
+    }
+    let covered = |c: &Node, b: Rect, painters: &[NodeId]| {
+        let outline = OnceCell::new();
+        let near = painters.iter().filter_map(|id| painted.get(id)).flatten();
+        near.filter(|(a, _)| a.x0 <= b.x0 && a.y0 <= b.y0 && b.x1 <= a.x1 && b.y1 <= a.y1).any(|(_, shape)| {
+            let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }) = &shape.kind else { return false };
+            let (Some(piece), Some(paint)) = (outline.get_or_init(|| c.stroke_path()), shape.stroke_path()) else { return false };
+            let contains = |p| (shape.appearance.has_drawn_fill() && fill_contains(&paint, *rule, p)) || stroke_contains(&paint, 0.0, SLOP, p);
+            piece.segments().all(|seg| contains(seg.start()) && contains(seg.eval(0.5)))
+        })
+    };
+    let shows = |c: &Node, painters: &[NodeId]| {
+        c.appearance.paints_members() || (!painted.is_empty() && c.geometric_bounds().is_some_and(|b| covered(c, b, painters)))
+    };
+    drop_in(art, &|c| is_shape(c) && masks.get(&c.id).is_some_and(|painters| !shows(c, painters)));
 }
 
 /// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, an Intertwine group with
@@ -996,7 +1093,9 @@ fn live_reshaped(n: &Node) -> bool {
 /// fills and strokes of its own: `None` in outline (`outline`, where the canvas draws no effects),
 /// for other objects, and when no geometry effect changes what it draws. Also `None` for a clip group
 /// or layer whose art holds only its clipping path and that path's strokes, not the art it clips: its
-/// members are then tested one by one. A blend, envelope, repeat, mesh or placed document whose art
+/// members are then tested one by one. A clipping layer whose Pathfinder effect combines its
+/// clipping path with its members ([`combines_mask`]) is hit where that result is drawn, whichever
+/// members it leaves. A blend, envelope, repeat, mesh or placed document whose art
 /// paints nothing, such as a placed document whose file is not read, gives `None` too, and stays
 /// selectable at its own place.
 fn drawn_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<Node>>> {
@@ -1004,7 +1103,8 @@ fn drawn_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<No
         return None;
     }
     let (art, reach) = drawn(symbols, n)?;
-    let shown = !art.is_empty() && (!n.clips() || holds_clipped_art(n, &art)) && (reach.is_some() || !live_reshaped(n));
+    let holds_members = !n.clips() || combines_mask(n) || holds_clipped_art(n, &art);
+    let shown = !art.is_empty() && holds_members && (reach.is_some() || !live_reshaped(n));
     shown.then_some(art)
 }
 
@@ -1540,7 +1640,8 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
         let below = start.scope.and_then(|s| chain.iter().position(|a| *a == s)).map_or(0, |i| i + 1);
         let masked = nodes.iter().enumerate().rev().skip(1).any(|(k, n)| {
             let outline = start.outline || !start.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
-            n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| clip.id != id && !click_reaches_clipped(clip, p, outline))
+            let clip = n.children().and_then(|c| c.first()).filter(|_| n.clips() && (outline || !combines_mask(n)));
+            clip.is_some_and(|clip| clip.id != id && !click_reaches_clipped(clip, p, outline))
         });
         // Art no mask hides doesn't count, so how a click reaches it is not looked up.
         if !masked {
@@ -3551,12 +3652,13 @@ fn hit_children(
     // art is drawn.
     let art = if edited || edits_sources(parent, opt.scope) { None } else { drawn_art(symbols, parent, opt.outline) };
     if let Some(clip) = clip {
-        // The clipping mask's outline first, where it is drawn.
-        let drawn_clip = art.as_deref().and_then(|a| a.first()).filter(|a| a.clips()).and_then(|a| a.children()?.first());
-        let kind = match drawn_clip {
+        // The clipping mask's outline first, where it is drawn. Drawn art that does not clip as a
+        // whole has the outlines of the clipping groups in it tested with it ([`art_hit`]).
+        let kind = match art.as_deref() {
             Some(drawn) => {
                 let takes = opt.clip_outlines && editable_only && may_reach(parent, 0, clip, opt, editable_only);
-                takes.then(|| clip_outline(drawn, p, opt)).flatten()
+                let drawn_clip = drawn.first().filter(|a| takes && a.clips()).and_then(|a| a.children()?.first());
+                drawn_clip.and_then(|drawn| clip_outline(drawn, p, opt))
             }
             None => clip_outline_hit(parent, clip, p, opt, symbols, editable_only),
         };

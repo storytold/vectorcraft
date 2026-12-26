@@ -1988,22 +1988,20 @@ fn artboard_bounds_copied_add_replacement_clip_leaves_the_gap_empty() {
         visible: true,
     });
     let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
-    assert!(art.clips(), "the evaluated Add layer still clips");
-    let clip = &art.children().unwrap()[0];
-    assert_ne!(clip.id, mask_id, "Add replaces the authored mask with a result carrying another ID");
-    assert_eq!(clip.id, top_id, "the replacement clip takes the top operand's ID");
-    assert!(matches!(clip.kind, NodeKind::Group { clip: false, .. }), "the replacement clip's copies form a placement group");
-    assert!(!crate::effects::needs_bake(clip), "the evaluated clip needs no further baking");
+    assert!(!art.clips(), "the evaluated Add layer does not clip its result");
+    let result = &art.children().unwrap()[0];
+    assert_ne!(result.id, mask_id, "Add replaces the authored mask with a result carrying another ID");
+    assert_eq!(result.id, top_id, "the result takes the top operand's ID");
+    assert!(matches!(result.kind, NodeKind::Group { clip: false, .. }), "the result's copies form a placement group");
+    assert!(!crate::effects::needs_bake(result), "the evaluated result needs no further baking");
     let mut renderer = Renderer::new();
     let image = renderer.render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the replacement clip placements leave the gap clear");
+    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the placements of the result leave the gap clear");
     for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(150.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)] {
         let on = crate::encode::art_bounds_on(&d, board);
         let cached = renderer.art_bounds_on(&d, board);
-        assert_eq!(on, cached, "both entry points measure the replacement clip placements alike: {board:?}");
-        if board.x0 == 150.0 {
-            assert!(on.is_none(), "an artboard in the gap between the replacement clip placements has no art bounds: {on:?}");
-        }
+        assert_eq!(on, cached, "both entry points measure the placements of the result alike: {board:?}");
+        assert_eq!(on.is_some(), board.x0 != 150.0, "only artboards over a placement of the result have art bounds: {board:?}: {on:?}");
     }
 }
 
@@ -2024,22 +2022,117 @@ fn artboard_bounds_copied_add_replacement_group_clip_leaves_the_gap_empty() {
         visible: true,
     });
     let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
-    assert!(art.clips(), "the evaluated Add layer still clips");
-    let clip = &art.children().unwrap()[0];
-    assert_ne!(clip.id, group_id, "Add replaces the authored group mask");
-    assert_eq!(clip.id, top_id, "the replacement clip takes the top operand's ID");
-    assert!(matches!(clip.kind, NodeKind::Group { clip: false, .. }), "the replacement clip's copies form a placement group");
-    assert!(!crate::effects::needs_bake(clip), "the evaluated clip needs no further baking");
+    assert!(!art.clips(), "the evaluated Add layer does not clip its result");
+    let result = &art.children().unwrap()[0];
+    assert_ne!(result.id, group_id, "Add replaces the authored group mask");
+    assert_eq!(result.id, top_id, "the result takes the top operand's ID");
+    assert!(matches!(result.kind, NodeKind::Group { clip: false, .. }), "the result's copies form a placement group");
+    assert!(!crate::effects::needs_bake(result), "the evaluated result needs no further baking");
     let mut renderer = Renderer::new();
     let image = renderer.render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
-    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the replacement group clip placements leave the gap clear");
+    assert_eq!(drawn_pixels(&image, 150..200, 0..100), 0, "the placements of the result leave the gap clear");
     for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(150.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)] {
         let on = crate::encode::art_bounds_on(&d, board);
         let cached = renderer.art_bounds_on(&d, board);
-        assert_eq!(on, cached, "both entry points measure the replacement group clip placements alike: {board:?}");
-        if board.x0 == 150.0 {
-            assert!(on.is_none(), "an artboard in the gap between the replacement group clip placements has no art bounds: {on:?}");
+        assert_eq!(on, cached, "both entry points measure the placements of the result alike: {board:?}");
+        assert_eq!(on.is_some(), board.x0 != 150.0, "only artboards over a placement of the result have art bounds: {board:?}: {on:?}");
+    }
+}
+
+/// The columns, each in the middle of a stretch between the edges of the shapes, where
+/// [`clipping_layer_with`] draws each Pathfinder effect's result: the unpainted clipping path at x 0
+/// to 50 is one of the shapes the operation combines, and does not clip what it leaves.
+const RESULT_COLUMNS: &[(&str, &[u32])] = &[
+    ("pathfinder.add", &[25, 75, 550]),
+    ("pathfinder.exclude", &[75, 550]),
+    ("pathfinder.minusBack", &[550]),
+    ("pathfinder.divide", &[25, 75, 550]),
+    ("pathfinder.trim", &[25, 75, 550]),
+    ("pathfinder.merge", &[25, 75, 550]),
+    ("pathfinder.hardMix", &[75, 550]),
+    ("pathfinder.softMix", &[75, 550]),
+    // The outlines at the outer edges of the far rectangle.
+    ("pathfinder.outline", &[500, 599]),
+];
+
+/// [`clipping_layer_with`] `id` in four documents: with that effect alone, with a Transform effect that
+/// moves the result 2 pt down, with a Drop Shadow 2 pt below it, and in a layer with that Transform
+/// effect. Each draws the row at y 50 alike.
+fn clipping_layers_beside_other_effects(id: &str) -> [(&'static str, Document); 4] {
+    let down = || vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 2}), visible: true };
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 0, "y": 2, "blur": 0, "opacity": 100, "mode": "normal"}),
+        visible: true,
+    };
+    let with = |effect| {
+        let mut d = clipping_layer_with(id);
+        Arc::make_mut(&mut d.layers[0]).appearance.effects.push(effect);
+        d
+    };
+    let mut nested = clipping_layer_with(id);
+    let mut around = Node::layer(nested.alloc_id(), "Around", vectorcraft_doc::LayerColor::Preset(1));
+    around.appearance.effects.push(down());
+    around.children_mut().unwrap().push(nested.layers[0].clone());
+    nested.layers[0] = Arc::new(around);
+    [("alone", clipping_layer_with(id)), ("with Transform", with(down())), ("with Drop Shadow", with(shadow)), ("in a moved layer", nested)]
+}
+
+/// Every piece that a Pathfinder effect makes of a clipping layer draws, whatever other effects the
+/// layer or the layer around it has, on the canvas and in the document that an export writes.
+#[test]
+fn a_clipping_layer_draws_every_pathfinder_piece_with_and_without_other_effects() {
+    for &(id, columns) in RESULT_COLUMNS {
+        for (case, d) in clipping_layers_beside_other_effects(id) {
+            let baked = vectorcraft_effects::bake_document(&d).unwrap();
+            for (what, d) in [("canvas", &d), ("export", &baked)] {
+                let r = Renderer::new().render(d, 600, 110, Affine::IDENTITY, &RenderOptions::default());
+                for &x in columns {
+                    assert!(r.pixel(x, 50)[3] > 0, "{id} {case}, {what}: the result draws at x {x}");
+                }
+                assert_eq!(drawn_pixels(&r, 110..490, 0..110), 0, "{id} {case}, {what}: nothing draws between the rectangles");
+            }
         }
+    }
+}
+
+/// The bounds of a clipping layer with a Pathfinder effect and other effects reach the ends of the
+/// result, where its first piece ends before them.
+#[test]
+fn a_clipping_layers_bounds_hold_every_pathfinder_piece_with_and_without_other_effects() {
+    for id in ["pathfinder.divide", "pathfinder.trim", "pathfinder.merge"] {
+        for (case, d) in clipping_layers_beside_other_effects(id) {
+            let (symbols, layer) = (d.symbol_boxes(), &d.layers[0]);
+            let bounds = [
+                ("effect bounds", effect_bounds(&symbols, layer)),
+                ("a renderer's effect bounds", Renderer::new().effect_bounds(&symbols, layer)),
+                ("Rasterize's bounds", crate::bounds::drawn_bounds(&d, layer)),
+                ("an export's art bounds", crate::encode::art_bounds(&d)),
+            ];
+            for (what, b) in bounds {
+                assert!(b.is_some_and(|b| b.x0 <= 0.5 && b.x1 >= 599.5), "{id} {case}: {what} hold both rectangles: {b:?}");
+            }
+            let far = Rect::new(450.0, 0.0, 650.0, 100.0);
+            assert!(crate::encode::art_bounds_on(&d, far).is_some(), "{id} {case}: an artboard over the far rectangle has art bounds");
+        }
+    }
+}
+
+/// A clip group's own Pathfinder effect does not run, so the group goes on clipping what it holds with
+/// another effect beside it too.
+#[test]
+fn a_clip_group_with_a_pathfinder_effect_still_clips_with_another_effect() {
+    for (case, mut d) in clipping_layers_beside_other_effects("pathfinder.divide").into_iter().take(3) {
+        let id = d.alloc_id();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        let mut g = Node::new(id, NodeKind::Group { children: std::mem::take(layer.children_mut().unwrap()), clip: true });
+        g.appearance = layer.appearance.clone();
+        layer.appearance.effects.clear();
+        layer.set_clips(false);
+        layer.children_mut().unwrap().push(Arc::new(g));
+        let r = Renderer::new().render(&d, 600, 110, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(r.pixel(25, 50), BLACK, "{case}: inside the clipping path");
+        assert_eq!(drawn_pixels(&r, 55..600, 0..110), 0, "{case}: outside the clipping path");
     }
 }
 
