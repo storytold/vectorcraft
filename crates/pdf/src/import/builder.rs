@@ -6,9 +6,7 @@ use super::entry::{
     SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
     UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{
-    MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs,
-};
+use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
