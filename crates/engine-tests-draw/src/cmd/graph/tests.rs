@@ -4294,12 +4294,6 @@ fn gradient_place(paint: &Paint, b: craft_geom::Rect) -> Vec<f64> {
     points.flat_map(|p| [(p.x - b.x0) / b.width(), (p.y - b.y0) / b.height()]).collect()
 }
 
-/// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
-fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
-    let b = mark.geometric_bounds().unwrap();
-    if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
-}
-
 /// The fill (`stroke` false) or stroke of every path of series 0, the legend swatch included, has a gradient at `place` on
 /// its own box, and the gradients are not all at one place in the document. Returns how many paths were checked.
 fn series_0_gradients_at(s: &Session, id: NodeId, stroke: bool, place: &[f64]) -> usize {
@@ -4341,31 +4335,37 @@ fn a_gradient_placed_on_a_series_mark_takes_the_same_place_on_every_mark() {
     series_0_gradients_at(&s, id, false, &place);
 }
 
-/// A gradient placed on a mark of a rotated graph's series is drawn again where it was placed: the graph keeps it as it
-/// stands on the mark along the graph's own axes.
+/// A gradient placed on a mark of a rotated graph's series, sheared or not, is drawn again where it was placed: the graph
+/// keeps it as it stands on the mark along the graph's own axes.
 #[test]
 fn a_gradient_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
     let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
-    let (mut s, id, _, _) = column_marks();
-    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
-    let first = |s: &Session| {
-        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
-        series(&n, 0).children().unwrap()[0].clone()
-    };
-    let mark = first(&s).id;
-    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
-    s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
-    let ends = |p: &Paint| {
-        let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
-        let geom = g.geom.as_ref().unwrap();
-        [geom.start, geom.end]
-    };
-    let placed = ends(&first(&s).appearance.fill_paint());
-    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
-    let drawn = ends(&first(&s).appearance.fill_paint());
-    for (a, b) in placed.iter().zip(&drawn) {
-        assert!(a.distance(*b) < 1e-6, "the gradient placed at {placed:?} is drawn at {drawn:?}");
+    for sheared in [false, true] {
+        let (mut s, id, _, _) = column_marks();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        if sheared {
+            // Along the graph's own x axis, so the redraw leaves the marks where they are.
+            s.execute("object.shear", &json!({"angle": 25, "axis": 30})).unwrap();
+        }
+        let first = |s: &Session| {
+            let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+            series(&n, 0).children().unwrap()[0].clone()
+        };
+        let mark = first(&s).id;
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
+        let ends = |p: &Paint| {
+            let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+            let geom = g.geom.as_ref().unwrap();
+            [geom.start, geom.end]
+        };
+        let placed = ends(&first(&s).appearance.fill_paint());
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let drawn = ends(&first(&s).appearance.fill_paint());
+        for (a, b) in placed.iter().zip(&drawn) {
+            assert!(a.distance(*b) < 1e-6, "sheared {sheared}: the gradient placed at {placed:?} is drawn at {drawn:?}");
+        }
     }
 }
 
@@ -7718,38 +7718,303 @@ fn restyling_a_graphs_labels_leaves_the_plot_in_place() {
     assert!((scaled.x0 - moved.x0).abs() < 1e-6 && (scaled.y0 - moved.y0).abs() < 1e-6, "{scaled:?}");
 }
 
+/// A sheared graph stays sheared when it is drawn again, square to the page before the shear or rotated: its series'
+/// shapes keep their places in the layers, and after the file is saved and opened.
+#[test]
+fn a_sheared_graph_keeps_its_shear_when_drawn_again() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    for turn in [0, 30] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if turn != 0 {
+            s.execute("object.rotate", &json!({"angle": turn})).unwrap();
+        }
+        // Along the graph's own x axis, a shear changes neither its width nor its height along its axes.
+        s.execute("object.shear", &json!({"angle": 20, "axis": turn})).unwrap();
+        let sheared = shapes(&s);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&sheared, &shapes(&s), &format!("at {turn}°, after Graph Data"));
+        let dir = vectorcraft_testkit::TempDir::new("graph-shear");
+        let path = dir.join("sheared.vectorcraft");
+        s.execute("document.save", &json!({"path": path})).unwrap();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        // The opened file has nothing selected, and Graph Data needs a selection.
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&sheared, &shapes(&s), &format!("at {turn}°, opened from a file"));
+    }
+    assert!(serde_json::to_value(GraphSpec::default()).unwrap().get("shear").is_none(), "nothing is written for a graph with no slant");
+}
+
+/// A rotated graph scaled unevenly along the page, sheared down the page or given any other transform keeps the plot the
+/// transform made of its own when it is drawn again, and its columns keep the directions of their sides. The labels keep
+/// their size, so the columns may take another share of the plot; a second redraw changes nothing.
+#[test]
+fn a_rotated_graph_scaled_along_the_page_keeps_its_slant_when_drawn_again() {
+    use craft_geom::{Affine, Point};
+
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let slant = 20_f64.to_radians().tan();
+    for (command, params, moved) in [
+        ("object.scale", json!({"sx": 150, "sy": 100, "basis": "page", "origin": [0, 0]}), Affine::scale_non_uniform(1.5, 1.0)),
+        ("object.shear", json!({"angle": 20, "axis": "vertical", "origin": [0, 0]}), Affine::new([1.0, slant, 0.0, 1.0, 0.0, 0.0])),
+        ("object.transform", json!({"matrix": [1, 0.2, 0.3, 1.1, 5, 7]}), Affine::new([1.0, 0.2, 0.3, 1.1, 5.0, 7.0])),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+        let plot = |s: &Session| {
+            let g = spec(s, id);
+            let r = g.rect;
+            [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)].map(|p| g.axes() * p)
+        };
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let expected = plot(&s).map(|p| moved * p);
+        s.execute(command, &params).unwrap();
+        let transformed = shapes(&s);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let drawn_plot = plot(&s);
+        for (a, b) in expected.iter().zip(&drawn_plot) {
+            assert!(a.distance(*b) < 1e-6, "{command}: the plot {expected:?} became {drawn_plot:?}");
+        }
+        let drawn = shapes(&s);
+        assert_eq!(transformed.len(), drawn.len(), "{command}");
+        assert!(!drawn.is_empty(), "{command}");
+        for ((was, was_angle), (now, angle)) in transformed.iter().zip(&drawn) {
+            assert!((was_angle - angle).abs() < 1e-6, "{command}: a column's box at {was_angle}° is now at {angle}°");
+            assert!(was.len() == 4 && now.len() == 4, "{command}: a column has four corners");
+            for (w, n) in was.windows(2).zip(now.windows(2)) {
+                let (w, n) = (w[1] - w[0], n[1] - n[0]);
+                assert!(w.hypot() > 1e-3 && n.hypot() > 1e-3, "{command}: the side has a length");
+                assert!((w.cross(n) / (w.hypot() * n.hypot())).abs() < 1e-6, "{command}: a side along {w:?} is now along {n:?}");
+            }
+        }
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&drawn, &shapes(&s), &format!("{command}, drawn a second time"));
+    }
+}
+
+/// A rotated graph sheared with the Free Transform tool, which slides the top of its turned box along itself, stays
+/// sheared when it is drawn again.
+#[test]
+fn a_graph_sheared_with_free_transform_keeps_its_shear_when_drawn_again() {
+    use vectorcraft_tools::bbox::Handle;
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotated = shapes(&s);
+    let b = s.transform_box(&[id]).unwrap();
+    let top = b.to_doc() * Handle::Top.pos(b.rect);
+    let along = b.to_doc() * (Handle::Top.pos(b.rect) + craft_geom::Vec2::new(60.0, 0.0));
+    let v = crate::ViewInfo::default();
+    s.select_tool("freeTransform", v).unwrap();
+    let cmd = Mods { cmd: true, ..Default::default() };
+    for (kind, p, m) in [(PointerKind::Down, top, Mods::default()), (PointerKind::Drag, along, cmd), (PointerKind::Up, along, cmd)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(m), v).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Shear"));
+    let sheared = shapes(&s);
+    assert_ne!(sheared, rotated);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    assert_same_shapes(&sheared, &shapes(&s), "after Graph Data");
+}
+
+/// The labels of a sheared graph show the size, leading and horizontal scale a command gave them, before and after the
+/// graph is drawn again, and a later change of another attribute leaves the kept size as it is.
+#[test]
+fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    let check = |s: &Session, when: &str| {
+        let mut labels = 0;
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let st = t.effective_char_style(&t.first_style()).unwrap();
+                let shown = [st.size, st.leading.unwrap(), st.h_scale];
+                for (a, b) in shown.iter().zip([14.0, 20.0, 80.0]) {
+                    assert!((a - b).abs() < 1e-6, "{when}: a label shows {shown:?}");
+                }
+                labels += 1;
+            }
+        });
+        assert!(labels > 0, "{when}");
+    };
+    s.execute("text.setStyle", &json!({"size": 14, "leading": 20})).unwrap();
+    s.execute("text.setFormat", &json!({"hScale": 80})).unwrap();
+    check(&s, "given");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    check(&s, "drawn again");
+    let kept = spec(&s, id).label_styles.values.unwrap();
+    s.execute("text.setStyle", &json!({"tracking": 50})).unwrap();
+    let now = spec(&s, id).label_styles.values.unwrap();
+    assert_eq!((now.size, now.leading, now.h_scale), (kept.size, kept.leading, kept.h_scale));
+    assert_ne!(now.tracking, kept.tracking);
+    // The Eyedropper gives a label the size of other type, and the graph keeps it for the labels of that kind.
+    let from = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Large", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let label = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.copyFrom", &json!({"source": from, "ids": [label.0]})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let label = s.doc().unwrap().doc.node(text_id(&s, id, "Axes", "Q2")).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+    let size = t.effective_char_style(&t.first_style()).unwrap().size;
+    assert!((size - 24.0).abs() < 1e-6, "a category label shows {size} pt");
+    // The least type size, which the graph keeps shorter along its axes.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 0.1, "leading": 0.1})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let label = s.doc().unwrap().doc.node(text_id(&s, id, "Axes", "Q2")).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+    let st = t.effective_char_style(&t.first_style()).unwrap();
+    assert!((st.size - 0.1).abs() < 1e-6 && (st.leading.unwrap() - 0.1).abs() < 1e-6, "{} pt on {:?}", st.size, st.leading);
+}
+
+/// The labels of a steeply sheared graph show the least size and leading and the greatest horizontal scale that the
+/// commands give, also when the graph is drawn again: the graph keeps them past those limits along its own axes.
+#[test]
+fn a_steeply_sheared_graphs_labels_keep_the_least_size_and_greatest_horizontal_scale() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 85})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 0.1, "leading": 0.1})).unwrap();
+    s.execute("text.setFormat", &json!({"hScale": 10000})).unwrap();
+    let shown = |s: &Session| {
+        let label = s.doc().unwrap().doc.node(text_id(s, id, "Axes", "Q2")).unwrap().clone();
+        let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+        let st = t.effective_char_style(&t.first_style()).unwrap();
+        [st.size, st.leading.unwrap(), st.h_scale]
+    };
+    let check = |shown: [f64; 3], when: &str| {
+        for (now, given) in shown.into_iter().zip([0.1, 0.1, 10000.0]) {
+            assert!((now - given).abs() < 1e-6 * given, "{when}: a label shows {shown:?}");
+        }
+    };
+    check(shown(&s), "given");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    check(shown(&s), "drawn again");
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(kept.size < 0.01 && kept.h_scale > 100_000.0, "{} pt at {}% along the graph's axes", kept.size, kept.h_scale);
+}
+
+/// The size and horizontal scale that the characters of label `text` of graph `id` show on the page.
+fn shown_type(s: &Session, id: NodeId, text: &str) -> [f64; 2] {
+    let label = s.doc().unwrap().doc.node(text_id(s, id, "Axes", text)).unwrap().clone();
+    let NodeKind::Text(t) = &label.kind else { panic!("{text}: not type") };
+    let st = t.effective_char_style(&t.first_style()).unwrap();
+    [st.size, st.h_scale]
+}
+
+/// A paragraph style picked onto a label of a sheared graph gives it the style's size as the label shows it, slanted with
+/// the graph, and the labels of its kind show that size when the graph is drawn again.
+#[test]
+fn a_picked_paragraph_styles_size_stays_when_a_sheared_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let pick = |s: &mut Session, name: &str, size: f64| {
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": name})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": size}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": name, "id": source})).unwrap();
+        let label = text_id(s, id, "Axes", "4");
+        let picks = json!({"appearance": false, "character": false, "paragraph": true});
+        s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    };
+    // The labels have the size of the first style, so they take the size of the next one.
+    let size = shown_type(&s, id, "4")[0];
+    pick(&mut s, "Small", size);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    pick(&mut s, "Large", 2.0 * size);
+    let picked = shown_type(&s, id, "4")[0];
+    let (large, small) = (2.0 * size * 2f64.sqrt(), size * 2f64.sqrt());
+    assert!((picked - large).abs() < 1e-6, "the picked label shows {picked} pt");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    for (text, expected) in [("4", large), ("0", large), ("Q1", small)] {
+        let shown = shown_type(&s, id, text)[0];
+        assert!((shown - expected).abs() < 1e-6, "{text} shows {shown} pt, not {expected}");
+    }
+}
+
+/// The size and horizontal scale the Eyedropper gives a label of a graph that was scaled, or sheared along the page's
+/// vertical axis, and not drawn again since, are the ones the labels of its kind show when it is drawn again.
+#[test]
+fn a_size_picked_onto_a_transformed_graphs_label_stays_when_drawn_again() {
+    for (command, params) in [
+        ("object.scale", json!({"sx": 200, "sy": 200})),
+        ("object.scale", json!({"sx": 200, "sy": 100})),
+        ("object.shear", json!({"angle": 30, "axis": "vertical"})),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let from = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Large", "size": 24})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        let label = text_id(&s, id, "Axes", "Q1");
+        s.execute("appearance.copyFrom", &json!({"source": from, "ids": [label.0]})).unwrap();
+        let [size, h_scale] = shown_type(&s, id, "Q1");
+        assert!((size - 24.0).abs() < 1e-6, "{command} {params}: the label shows {size} pt");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+        for text in ["Q1", "Q2"] {
+            let [now, now_h] = shown_type(&s, id, text);
+            assert!((now - size).abs() < 1e-6 && (now_h - h_scale).abs() < 1e-6, "{command} {params}: {text} shows {now} pt at {now_h}%");
+        }
+    }
+}
+
+/// The plot of a sheared graph with a column design made of a Repeater that is not clipped stays where it is when the
+/// graph is drawn again.
+#[test]
+fn a_sheared_graph_with_a_repeater_design_stays_in_place_when_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let rect = |s: &mut Session, y: f64, w: f64, h: f64| {
+        s.execute("shape.rectangle", &json!({"x": 600, "y": y, "width": w, "height": h})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (boundary, art) = (rect(&mut s, 600.0, 10.0, 40.0), rect(&mut s, 605.0, 6.0, 30.0));
+    let repeater = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "clipped": false})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [repeater]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Tiles"})).unwrap();
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tiles"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let mut repeaters = 0;
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| repeaters += usize::from(matches!(n.kind, NodeKind::Repeat(_))));
+    assert!(repeaters > 0, "the columns draw the Repeater");
+    let drawn = spec(&s, id).rect;
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,5,4\nQ2,3,2"})).unwrap();
+    let again = spec(&s, id).rect;
+    let edges = |r: craft_geom::Rect| [r.x0, r.y0, r.x1, r.y1];
+    for (a, b) in edges(drawn).iter().zip(edges(again)) {
+        assert!((a - b).abs() < 1e-6, "the plot {drawn:?} became {again:?}");
+    }
+}
+
 /// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
 /// their angle, also after a move, a scale along the graph's own axes and a size change to its labels, and a turn or
 /// reset of its bounding box alone does not change how it is drawn.
 #[test]
 fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
     let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
-    // The anchors of each shape of both series (its columns among them), and its box angle, in paint order.
-    let columns = |s: &Session, id: NodeId| {
-        let doc = &s.doc().unwrap().doc;
-        let g = doc.node(id).unwrap();
-        let mut out = vec![];
-        for index in 0..2 {
-            series(g, index).walk(&mut |n| {
-                if n.children().is_none() {
-                    let corners: Vec<craft_geom::Point> = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
-                    out.push((corners, n.bbox_angle));
-                }
-            });
-        }
-        out
-    };
-    let same = |was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str| {
-        assert_eq!(was.len(), now.len(), "{what}");
-        assert!(!was.is_empty(), "{what}");
-        for ((wp, wa), (np, na)) in was.iter().zip(now) {
-            assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
-            assert_eq!(wp.len(), np.len(), "{what}");
-            for (a, b) in wp.iter().zip(np) {
-                assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
-            }
-        }
-    };
+    let columns = |s: &Session, id: NodeId| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+    let same = assert_same_shapes;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let id = graph(&mut s, "column");

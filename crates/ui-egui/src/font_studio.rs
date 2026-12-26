@@ -32,6 +32,7 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+pub(crate) mod add_art;
 pub(crate) mod auto_kern;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
@@ -2510,7 +2511,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
     let mut measured_width = width;
     let mut measured_rect = fit_rect;
+    let mut dropped_art = None;
     dialog.show(ui, |ui, _| {
+        dropped_art = dropped_art.take().or_else(|| add_art::dropped(ui, st.map(|st| (st.uid, st.reverts))?));
         let body_width = ui.max_rect().width();
         // The tabs and the open settings can take less than the contents need for their wide layout.
         if fit_rect.is_none() {
@@ -2542,7 +2545,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     let asked_install = contents.asked.install;
-    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, .. } = contents.asked;
+    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, add_art, .. } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2606,6 +2609,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             Err(error) => s.fail(error),
         }
     }
+    add_art::asked(app, &mut s, &ctx, add_art, dropped_art.as_deref());
     if open {
         auto_kern::save_result(&mut s, app, &ctx);
     }

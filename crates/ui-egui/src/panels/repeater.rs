@@ -38,7 +38,7 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -107,10 +107,10 @@ const RESIZE_COUNT_TEMPLATE_NOTE: &str = tl_later!("Resizing a Repeater that has
 /// copies stop forming straight bands and the icon shows only the page direction of the mirror
 /// ([`turned_flip_icons`]). The description names the grid rows or columns that the button flips,
 /// wherever Shift X and Shift Y move them, and the page direction of the mirror, which swaps at a
-/// quarter turn too. It adds "tilted with the grid" when the turn the layout applies, read from
-/// the sine and cosine of the angle in radians, is more than a rounding tolerance away from a
-/// multiple of 90 degrees.
+/// quarter turn too. It adds "tilted with the grid" when the turn the layout applies
+/// ([`craft_geom::rotate_deg`]) is more than a rounding tolerance away from a multiple of 90 degrees.
 fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'static str, &'static str) {
+    let angle = applied_turn(angle);
     let turned = nearer_quarter_turn(angle);
     let icon = if staggered {
         let [h, v] = turned_flip_icons(angle);
@@ -139,7 +139,7 @@ fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'st
             tl_later!("Mirror every other grid column top to bottom, tilted with the grid"),
         ),
     };
-    let (sin, cos) = angle.to_radians().sin_cos();
+    let [cos, sin, ..] = craft_geom::rotate_deg(angle).as_coeffs();
     let on_page_axes = sin.abs().min(cos.abs()) <= 1e-9;
     (icon, if on_page_axes { on_axes } else { tilted })
 }
@@ -2038,12 +2038,32 @@ mod tests {
         }
     }
 
-    /// An angle that is a large multiple of 90 degrees can turn the grid off the page's axes once
-    /// the layout converts it to radians. The flip description then says "tilted with the grid".
+    /// The layout turns the grid by a whole number of quarter turns exactly, however large the angle
+    /// is, so the flip description keeps to the page's axes and gives the direction the copies mirror.
+    #[test]
+    fn a_huge_multiple_of_a_quarter_turn_keeps_the_flip_descriptions_on_the_page_axes() {
+        for (angle, expected) in [
+            (90.0 * 2f64.powi(54), "Mirror every other grid row left to right"),
+            (90.0 * (2f64.powi(40) + 1.0), "Mirror every other grid row top to bottom"),
+        ] {
+            let mut panel = panel();
+            panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
+            panel.frame();
+            panel.click("Flip Alternate Rows Horizontally");
+            let (_, left_right, tilted) = page_flip(&panel);
+            assert!(!tilted, "the layout keeps the grid on the page's axes at {angle}°");
+            assert_eq!(left_right, expected.ends_with("left to right"), "the direction the copies mirror at {angle}°");
+            panel.frame();
+            assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected), "at {angle}°");
+        }
+    }
+
+    /// A huge angle that is no multiple of 90 degrees turns the grid off the page's axes. The flip
+    /// description then says "tilted with the grid".
     #[test]
     fn a_huge_angle_that_turns_the_grid_off_the_page_axes_is_described_as_tilted() {
         let mut panel = panel();
-        panel.app().run("object.repeater.options", json!({ "angle": 90.0 * 2f64.powi(54) })).unwrap();
+        panel.app().run("object.repeater.options", json!({ "angle": (90.0 * 2f64.powi(54)).next_up() })).unwrap();
         panel.frame();
         panel.click("Flip Alternate Rows Horizontally");
         let (_, left_right, tilted) = page_flip(&panel);
