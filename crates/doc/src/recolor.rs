@@ -195,7 +195,7 @@ mod tests {
         struct ReplaceBlack;
         impl ColorVisitor for ReplaceBlack {
             fn paint(&mut self, paint: &mut Paint) -> bool {
-                map_paint(paint, |color| self.color(color))
+                map_paint(paint, &|color| ReplaceBlack.color(color))
             }
             fn color(&mut self, color: Color) -> Color {
                 if color == Color::BLACK { Color::WHITE } else { color }
