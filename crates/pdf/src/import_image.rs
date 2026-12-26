@@ -30,7 +30,7 @@ use craft::pdf::syntax::object::{Array, Dict, Name, Number, Object, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::ImageBlob;
-use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc};
+use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc, reserved};
 use vectorcraft_doc::separated::Separated;
 
 use crate::images::{MAX_ICC, valid_icc};
@@ -176,7 +176,7 @@ fn palette_indices(st: &Stream<'_>, width: u32, height: u32, hival: u8) -> Optio
     }
     let row = (width as usize * bits).div_ceil(8);
     let data = decoded.data.get(..row * height as usize)?;
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = reserved(n as usize).ok()?;
     for line in data.chunks_exact(row) {
         for x in 0..width as usize {
             let v = lo + f64::from(sample(line, x, bits)) / max * (hi - lo);
@@ -215,7 +215,7 @@ fn indexed_cmyk(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u3
     let comps = plates.as_ref().map_or(4, Vec::len);
     let (hival, palette) = space.palette(comps).ok_or(UNREAD)?;
     let indices = palette_indices(st, width, height, hival).ok_or(UNREAD)?;
-    let mut inks = Vec::with_capacity(indices.len() * 4);
+    let mut inks = reserved(indices.len() * 4).map_err(|_| UNREAD)?;
     for i in indices {
         let entry = palette.get(usize::from(i) * comps..(usize::from(i) + 1) * comps).ok_or(UNREAD)?;
         match &plates {
@@ -227,7 +227,7 @@ fn indexed_cmyk(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u3
         Some((device, profile)) => profile.as_ref().and_then(cmyk_profile).or_else(|| intent.filter(|_| device).map(<[u8]>::to_vec)),
         None => None,
     };
-    Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
+    Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(icc.as_deref(), None)).map(Some).ok_or(UNREAD)
 }
 
 /// The profile of the image's four-component `ICCBased` color space, when it is a CMYK profile an
@@ -402,7 +402,7 @@ pub(crate) fn cmyk(
                 let tagged = jpeg_with_icc(&jpeg.bytes, icc)
                     .map(|bytes| ImageBlob::new("image/jpeg", bytes))
                     .filter(|b| b.cmyk_icc_profile().as_deref() == Some(icc))
-                    .or_else(|| jpeg.cmyk().and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, Some(icc))));
+                    .or_else(|| jpeg.cmyk().and_then(|i| i.into_cmyk_tiff(Some(icc), None)));
                 if let Some(tagged) = tagged {
                     return Ok(Some(tagged));
                 }
@@ -427,11 +427,13 @@ pub(crate) fn cmyk(
         [v] => v as f32 / 255.0,
         _ => 0.0,
     };
-    let inks = raw
-        .chunks_exact(size * 4)
-        .flat_map(|px| px.chunks_exact(size).zip(ranges).map(|(s, (lo, hi))| ((lo + value(s) * (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8))
-        .collect();
-    Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff_with_icc(&i, icc.as_deref())).map(Some).ok_or(UNREAD)
+    let mut inks = reserved(n as usize * 4).map_err(|_| UNREAD)?;
+    inks.extend(
+        raw.chunks_exact(size * 4).flat_map(|px| {
+            px.chunks_exact(size).zip(ranges).map(|(s, (lo, hi))| ((lo + value(s) * (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8)
+        }),
+    );
+    Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(icc.as_deref(), None)).map(Some).ok_or(UNREAD)
 }
 
 /// An image in a spot ink read as RGB: why.
@@ -623,12 +625,12 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
         [v] => v as f32 / 255.0,
         _ => 0.0,
     };
-    let mut inks = Vec::with_capacity(n as usize * 4);
+    let mut inks = reserved(n as usize * 4).map_err(|_| UNREAD)?;
     for px in raw.chunks_exact(size * comps) {
         let tints = px.chunks_exact(size).zip(&ranges).map(|(s, (lo, hi))| lo + value(s) * (hi - lo));
         inks.extend(plate_inks(tints, &plates));
     }
-    Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff(&i)).map(Some).ok_or(UNREAD)
+    Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)).map(Some).ok_or(UNREAD)
 }
 
 /// One pixel of a DeviceN space of process plates ([`process_plates`]) in CMYK: each colorant's
@@ -651,7 +653,11 @@ pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, he
     if let Some(space) = indexed_space(st, cs) {
         let (hival, palette) = space.palette(1).ok_or(UNREAD_TINTS)?;
         let indices = palette_indices(st, width, height, hival).ok_or(UNREAD_TINTS)?;
-        return indices.iter().map(|i| palette.get(usize::from(*i)).map(|tint| 255 - tint)).collect::<Option<_>>().ok_or(UNREAD_TINTS);
+        let mut out = reserved(indices.len()).map_err(|_| UNREAD_TINTS)?;
+        for i in indices {
+            out.push(255 - palette.get(usize::from(i)).ok_or(UNREAD_TINTS)?);
+        }
+        return Ok(out);
     }
     let d = st.dict();
     let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
@@ -687,7 +693,7 @@ pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, he
     let row = (width as usize * bits).div_ceil(8);
     let data = decoded.data.get(..row * height as usize).ok_or(UNREAD_TINTS)?;
     let max = ((1u32 << bits) - 1) as f32;
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = reserved(n as usize).map_err(|_| UNREAD_TINTS)?;
     for line in data.chunks_exact(row) {
         for x in 0..width as usize {
             let tint = (lo + sample(line, x, bits) as f32 / max * (hi - lo)).clamp(0.0, 1.0);

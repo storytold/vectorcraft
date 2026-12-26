@@ -1,6 +1,6 @@
 //! Marks on the art: what live-effect plug-ins show besides their geometry, the hidden characters of
 //! Show Hidden Characters, Auto Spell Check's waves, Draw Inside's corner arms, Simplify's
-//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
+//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_in`] gathers what one pass shows; [`show`] puts it on the
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
@@ -22,13 +22,12 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
 use vectorcraft_tools::Overlay;
 
-use super::BodyKind;
 use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
@@ -74,13 +73,12 @@ const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
-/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts or the
-/// hyphenation exceptions change.
+/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts, the
+/// hyphenation exceptions or the Language packs change.
 #[derive(Default)]
 pub struct HiddenChars {
-    /// The fonts' generation ([`vectorcraft_text::FontDb::generation`]) and the hyphenation
-    /// exceptions the marks were laid out with.
-    pub(super) inputs: (u64, String),
+    /// The [`vectorcraft_text::layout_inputs`] the marks were laid out with.
+    pub(super) inputs: u64,
     /// Each text object shown, by id: the node it was laid out from and its marks in document space.
     pub(super) marks: HashMap<NodeId, (Arc<Node>, Arc<Vec<PlacedMark>>)>,
 }
@@ -117,9 +115,9 @@ pub struct SpellingMarks {
 /// The visible text objects of a document, depth first in paint order ([`TextNodes`]).
 pub(super) type TextList = Arc<Vec<Arc<Node>>>;
 
-/// The visible text objects of the active document, for (document uid, revision): Show Hidden
+/// The visible text objects of one document, for (document uid, revision): Show Hidden
 /// Characters and Auto Spell Check draw over them every pass ([`crate::CanvasCache::text_nodes`]).
-/// A pass that draws neither drops them ([`marks_of`]).
+/// A pass that draws neither drops them ([`marks_in`]).
 #[derive(Default)]
 pub struct TextNodes {
     pub(super) list: Option<((u64, u64), TextList)>,
@@ -179,16 +177,107 @@ pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
     app.canvas.text_nodes = TextNodes::default();
 }
 
-/// The marks of one canvas pass over `view`. The memos of [`crate::CanvasCache`] are kept while their
-/// gate is on and dropped, with the text nodes they hold, when it is off.
+/// The memos of [`crate::CanvasCache`] that depend on what one window shows, for a window other than the current one
+/// ([`with_memos_of`]): two windows of one document can show different parts of it.
+#[derive(Default)]
+pub(crate) struct WindowMemos {
+    hidden_chars: HiddenChars,
+    spelling: SpellingMarks,
+    selection_marks: Option<super::selection::SelectionMarks>,
+}
+
+impl WindowMemos {
+    /// Exchanges these memos with the ones in `canvas`.
+    fn swap(&mut self, canvas: &mut crate::CanvasCache) {
+        use std::mem::swap;
+        swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
+        swap(&mut self.spelling, &mut canvas.spelling);
+        swap(&mut self.selection_marks, &mut canvas.selection_marks);
+    }
+}
+
+/// The memos of [`crate::CanvasCache`] that every window of one document shares, for a document that a pane shows
+/// while another one is current ([`with_memos_of`]).
+#[derive(Default)]
+pub(crate) struct PaneMemos {
+    text_nodes: TextNodes,
+    slices: Option<crate::SliceCache>,
+    print_tiling: Option<crate::PrintTilingCache>,
+    print_tiling_failed: Option<crate::print::PpdInstant>,
+    print_ppd_watch: crate::print::PpdWatch,
+    selection_bounds: Option<((u64, u64), Option<Rect>)>,
+}
+
+impl PaneMemos {
+    /// Exchanges these memos with the ones in `canvas`.
+    fn swap(&mut self, canvas: &mut crate::CanvasCache) {
+        use std::mem::swap;
+        swap(&mut self.text_nodes, &mut canvas.text_nodes);
+        swap(&mut self.slices, &mut canvas.slices);
+        swap(&mut self.print_tiling, &mut canvas.print_tiling);
+        swap(&mut self.print_tiling_failed, &mut canvas.print_tiling_failed);
+        swap(&mut self.print_ppd_watch, &mut canvas.print_ppd_watch);
+        swap(&mut self.selection_bounds, &mut canvas.selection_bounds);
+    }
+}
+
+/// Runs `draw` with the memos of window `win` and of its document in [`crate::CanvasCache`]. The current window's memos
+/// stay there. Every other window that a pane shows has a set of its own ([`crate::CanvasCache::window_memos`]), another
+/// view of the current document too, and every other document one that its windows share
+/// ([`crate::CanvasCache::pane_memos`]), so that a pane reuses them from one frame to the next. The type of a document
+/// that is not current is laid out with its own composite fonts.
+pub(super) fn with_memos_of(app: &mut VectorcraftApp, win: Win, draw: impl FnOnce(&mut VectorcraftApp)) {
+    if !app.canvas.window_memos.is_empty() {
+        let mut windows = std::mem::take(&mut app.canvas.window_memos);
+        windows.retain(|slot, _| super::panes::shows_pane_of(app, *slot));
+        let current = app.session.active().map(|st| st.uid);
+        app.canvas.pane_memos.retain(|uid, _| Some(*uid) != current && windows.keys().any(|slot| slot.0 == *uid));
+        app.canvas.window_memos = windows;
+    }
+    let pane = super::panes::slot(app, win).filter(|_| crate::doc_windows::current(app) != Some(win));
+    let Some(slot) = pane else { return draw(app) };
+    let mut window = app.canvas.window_memos.remove(&slot).unwrap_or_default();
+    window.swap(&mut app.canvas);
+    match app.session.documents().get(win.0).filter(|_| !super::shows_current(app, win)) {
+        Some(st) => {
+            // The database holds the current document's composite fonts.
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts);
+            let mut document = app.canvas.pane_memos.remove(&slot.0).unwrap_or_default();
+            document.swap(&mut app.canvas);
+            draw(app);
+            document.swap(&mut app.canvas);
+            app.canvas.pane_memos.insert(slot.0, document);
+        }
+        None => draw(app),
+    }
+    window.swap(&mut app.canvas);
+    app.canvas.window_memos.insert(slot, window);
+}
+
+/// [`marks_in`] the current window.
+#[cfg(test)]
 pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
-    let mut m = Marks { plugin: plugin_marks(app), original: original_band(app), ..Marks::default() };
-    let revolve_edit = super::revolve_editing(app);
+    let win = crate::doc_windows::current(app).unwrap_or_default();
+    marks_in(app, view, win)
+}
+
+/// The marks of one canvas pass over `view` in window `win`: those of the window's document. What belongs to the edit
+/// in progress (the plug-ins' overlays, Simplify's original paths and Draw Inside's arms) shows on the current document
+/// alone. The memos of [`crate::CanvasCache`] are kept while their gate is on and dropped, with the text nodes they
+/// hold, when it is off.
+pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Marks {
+    let current = super::shows_current(app, win);
+    let mut m = Marks::default();
+    if current {
+        m.plugin = plugin_marks(app);
+        m.original = original_band(app);
+    }
+    let revolve_edit = current && super::revolve_editing(app);
     let edges = app.ui.view.edges && !revolve_edit;
     let hidden_gate = edges && app.ui.view.hidden_chars;
     let spelling_gate = app.ui.view.auto_spell_check && !revolve_edit;
-    let inside_gate = edges && app.session.draw_mode == vectorcraft_engine::DrawMode::Inside;
-    let tiling_gate = app.session.active().is_some_and(|d| d.print_tiling) || app.session.tool_id() == "printTiling";
+    let inside_gate = current && edges && app.session.draw_mode == vectorcraft_engine::DrawMode::Inside;
+    let tiling_gate = app.session.documents().get(win.0).is_some_and(|d| d.print_tiling) || app.session.tool_id() == "printTiling";
     let slices_gate = !app.session.slices_hidden();
     if !hidden_gate {
         app.canvas.hidden_chars.marks.clear();
@@ -201,14 +290,14 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     }
     let fades = artboards::fades_outside_artboards(app);
     let shows_artboards = artboards::shows_artboards(app);
-    let Some(st) = app.session.active() else {
+    let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
         return m;
     };
     let key = (st.uid, st.revision);
     // Missing-link marks use only the link watcher's last scan.
     m.missing = missing_links(st, view);
-    if fades && let Some(shown) = app.view() {
+    if fades && let Some(shown) = crate::doc_windows::view(app, win) {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
     }
     if shows_artboards {
@@ -260,7 +349,18 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         }
     }
     if slices_gate {
-        let layout = cached(&mut app.canvas.slices, key, || st.doc.slice_layout());
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            vectorcraft_render::effects::plugin_revision(),
+            vectorcraft_text::shared_layout_inputs(),
+            vectorcraft_doc::placed_document::reads_revision(),
+        ];
+        let interaction = st.interaction.is_some();
+        let layout = cached(&mut app.canvas.slices, crate::SliceKey { doc: key, inputs, interaction }, || {
+            // Plug-in effects are measured as the canvas draws them: a deferred one by its input art.
+            let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
+            st.doc.slice_layout_with(|| st.plugin_effects.view(reach))
+        });
         // A single explicit slice needs only one membership check. For multiple slices, index the
         // selection once rather than scanning it separately for each slice (auto slices have no id).
         let selected = layout
@@ -317,17 +417,18 @@ fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
 }
 
 /// Puts the marks of one pass on the canvas body of `space`, over the art and under the tool's
-/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks follow the active
-/// document in every body.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, _kind: BodyKind) {
+/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks are those of window
+/// `win`'s document ([`marks_in`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win) {
     let view = space.view;
     if app.ui.screen_mode == 3 {
         // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
-        let marks = Marks { plugin: plugin_marks(app), ..Marks::default() };
+        let plugin = if super::shows_current(app, win) { plugin_marks(app) } else { Vec::new() };
+        let marks = Marks { plugin, ..Marks::default() };
         ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
         return;
     }
-    let marks = marks_of(app, &view);
+    let marks = marks_in(app, &view, win);
     let rect = ui.max_rect();
     ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
     for (boxes, share) in [(&marks.tile_boxes, 1.0), (&marks.tile_boxes_dim, UNPRINTED_SHARE)] {
@@ -361,6 +462,32 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
     let v = Arc::new(make());
     *slot = Some((key, v.clone()));
     v
+}
+
+/// The brush art and effects that the auto slices of `doc` hold ([`crate::SliceReach`]), measured
+/// again when `doc` or `inputs` changed. During an `interaction` they reach as far past the art as
+/// when last measured for the document `uid`, or not at all.
+fn slice_reach(kept: &mut Option<crate::SliceReach>, uid: u64, doc: &Arc<Document>, inputs: [u64; 4], interaction: bool) -> Option<Rect> {
+    let last = kept.as_ref().filter(|k| k.uid == uid);
+    if let Some(k) = last
+        && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc))
+        && k.inputs == inputs
+    {
+        return k.reach;
+    }
+    let art = doc.art_bounds();
+    if interaction {
+        let (was, reach, art) = last.and_then(|k| Some((k.art?, k.reach?, art?)))?;
+        return Some(Rect::new(
+            reach.x0 + (art.x0 - was.x0),
+            reach.y0 + (art.y0 - was.y0),
+            reach.x1 + (art.x1 - was.x1),
+            reach.y1 + (art.y1 - was.y1),
+        ));
+    }
+    let reach = vectorcraft_render::encode::slice_reach(doc);
+    *kept = Some(crate::SliceReach { uid, doc: Arc::downgrade(doc), inputs, art, reach });
+    reach
 }
 
 /// The text objects in `layers`, depth first in paint order, leaving out hidden objects and what
@@ -406,7 +533,7 @@ fn collect_hidden(texts: &[Arc<Node>], view: &CanvasView, kept: &mut HiddenChars
     let mut last = std::mem::take(&mut kept.marks);
     // The inputs are read before any layout: when fonts load during this pass, the next pass lays
     // all type out again.
-    let inputs = (vectorcraft_text::FontDb::global().generation(), vectorcraft_text::hyphenation_exceptions());
+    let inputs = vectorcraft_text::layout_inputs();
     if kept.inputs != inputs {
         last.clear();
         kept.inputs = inputs;
