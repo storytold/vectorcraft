@@ -2200,7 +2200,13 @@ impl<'a> Writer<'a> {
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object, and so is one that
         // is written with the style of what its applied Pathfinder effects leave.
-        let plain = self.plain_mask_group(&art);
+        let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
+            && Xy::of(&art) == Xy::PLAIN
+            && art.visible
+            && !art.locked
+            && art.name.as_deref().is_none_or(str::is_empty)
+            && art.extras().mask.is_none()
+            && !self.styled.contains_key(&art.id);
         let applied = plain && !self.in_look && self.applied_style(&art).is_some();
         let plain = plain && !applied;
         let members = match art.children() {
@@ -2255,17 +2261,6 @@ impl<'a> Writer<'a> {
         // The dictionary ends with the state before it, except the transparency its art set last.
         (self.state, self.gs, self.clip, self.block_end) = (state, None, clip, usize::MAX);
         true
-    }
-
-    /// Whether `art`, the art of an opacity mask, is a group with nothing of its own to write
-    /// ([`Self::mask`]).
-    fn plain_mask_group(&self, art: &Node) -> bool {
-        matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(art) == Xy::PLAIN
-            && !art.locked
-            && art.name.as_deref().is_none_or(str::is_empty)
-            && art.extras().mask.is_none()
-            && !self.styled.contains_key(&art.id)
     }
 
     /// Warn that art is cut to clipping object `first` when it isn't a path or compound path (a path

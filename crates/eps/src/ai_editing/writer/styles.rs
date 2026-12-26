@@ -1438,24 +1438,20 @@ impl Writer<'_> {
         false
     }
 
-    /// The room that the art of `orig`'s opacity mask takes, at least: an object for each object and
-    /// group in it, and the data of its images, which are embedded there even when they are linked. The
-    /// opacity masks of its objects count too.
+    /// The room that the art of `orig`'s opacity mask takes, at least: that of its images, which are
+    /// embedded there even when they are linked, and of those in the opacity masks of its objects.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
         let (doc, mut room) = (self.doc, ImageRoom::default());
         if let Some(mask) = &orig.extras().mask {
             self.hidden += 1;
             mask.art.walk(&mut |m| {
-                let bytes = match &m.kind {
-                    NodeKind::Image(im) => self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0),
-                    _ => 0,
-                };
-                room = room.plus(ImageRoom { objects: 1, bytes }).plus(self.mask_room(m));
+                if let NodeKind::Image(im) = &m.kind {
+                    let bytes = self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0);
+                    room = room.plus(ImageRoom { objects: 1, bytes });
+                }
+                room = room.plus(self.mask_room(m));
             });
             self.hidden -= 1;
-            // A plain group of several objects, or of none, isn't written itself ([`Self::mask`]).
-            let ungrouped = self.plain_mask_group(&mask.art) && mask.art.children().is_some_and(|c| c.len() != 1);
-            room = room.less(ImageRoom { objects: usize::from(ungrouped), bytes: 0 });
         }
         room
     }
