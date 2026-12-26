@@ -963,14 +963,14 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     Ok(gp)
 }
 
-/// The `aspect` param (a percentage) as a ratio of 0.005 to 327.67, its sign kept: a negative one
-/// mirrors a conic gradient's sweep ([`aspect_for`]).
+/// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
+/// kept: a negative one mirrors a conic gradient's sweep ([`aspect_for`]).
 fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
     p.get("aspect")
         .map(|v| {
             v.as_f64()
                 .filter(|a| a.is_finite())
-                .map(|a| (a.abs() / 100.0).clamp(0.005, 327.67).copysign(a))
+                .map(|a| GradientGeom::clamp_aspect(a / 100.0))
                 .ok_or_else(|| "`aspect` must be a number (%)".to_string())
         })
         .transpose()
