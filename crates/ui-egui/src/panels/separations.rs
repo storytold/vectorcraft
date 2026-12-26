@@ -334,7 +334,7 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             list_row.cells(item.cells()).state(item.row.clone())
         });
     if on && !catalog.complete {
-        Notice::new(Tone::Warn, tl!("A placed file could not be read, so its inks may be missing."))
+        Notice::new(Tone::Warn, tl!("A placed file has not been read in full, so its inks may be missing."))
             .layout(NoticeLayout::Inline)
             .announce(Politeness::Polite)
             .show(ui);
@@ -705,7 +705,7 @@ mod tests {
         if !crate::testing::in_own_process("panels::separations::tests::incomplete_plates_are_announced_only_during_preview") {
             return;
         }
-        const WARNING: &str = "A placed file could not be read, so its inks may be missing.";
+        const WARNING: &str = "A placed file has not been read in full, so its inks may be missing.";
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({})).unwrap();
         app.run("view.separationsPreview", json!({"on": true})).unwrap();

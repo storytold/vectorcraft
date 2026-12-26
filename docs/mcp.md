@@ -2955,7 +2955,9 @@ with an error naming the profile, and nothing changes.
 Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
 `view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
 A spot ink that only a placed file has, or a file placed in it, has a plate of its own in the panel, `view.separationsPreview`,
-`color.plates` and `color.samplePlate`, as in printed separations. An ink that the document also names is one ink, defined by the document's swatch.
+`color.plates` and `color.samplePlate`, as in printed separations. An ink that the document also names is one ink. If the document's swatch of that
+name is a spot color, it defines the ink. If it is a process color, there is no spot plate of that name: art separates the color it holds onto the
+process plates, and an image's own plate of that ink prints there in the swatch's color, as in print.
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
 and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
 The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.

@@ -20,7 +20,7 @@
 //!   colorized images apply each sample's darkness to their source color before mapping plates. An image
 //!   placed from a DCS file shows its own plates, spot plates included ([`plates_shown`]).
 //!   A spot ink that only a placed file has shows on a plate of its own, as printed separations
-//!   write it ([`plates_with_placed`]).
+//!   write it ([`placed_plates`]).
 //! * **Overprint Preview** (and Separations Preview, which implies it): fills and strokes that
 //!   overprint ([`vectorcraft_doc::FillLayer::overprint`], characters' too) are drawn with
 //!   Darken, which approximates their inks printing over the inks below: a zero ink lets the
@@ -74,13 +74,6 @@ pub(crate) fn document_separations(doc: &Document, opts: &RenderOptions) -> Opti
     Some(adjusted)
 }
 
-/// The plates of `doc` with those of the spot inks that only its placed `files` have, as printed
-/// separations list them: an ink that both have, or two files, is one ink, defined by the document's
-/// swatch of that name, else by that of the first file read.
-pub fn plates_with_placed(doc: &Document, files: PlacedFiles) -> Vec<Plate> {
-    placed_plates(doc, files).plates
-}
-
 /// A plate list and the state of the placed files when it was collected.
 pub struct PlacedPlates {
     pub plates: Vec<Plate>,
@@ -107,7 +100,9 @@ fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -
     reads == reads_revision() || (complete && sources.unchanged())
 }
 
-/// The document's plates, including the inks found in its placed files.
+/// The plates of `doc` with those of the spot inks that only its placed `files` have, as printed
+/// separations list them. A name is one ink: the document's swatch of that name defines it, else that
+/// of the first file read. When that swatch is a process color there is no spot plate of the name.
 pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
     let reads = reads_revision();
     if doc.images.is_empty() {
@@ -154,7 +149,7 @@ impl PlacedInks {
 }
 
 /// `doc` as Separations Preview draws it, with the swatches of its placed files after its own
-/// ([`plates_with_placed`]); `None` when they bring none or the preview is off. The files are read as
+/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files are read as
 /// the canvas reads them to draw them.
 pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut Option<PlacedInks>) -> Option<Document> {
     if doc.images.is_empty() || opts.proof.as_ref().is_none_or(|proof| proof.separations.is_none()) {
@@ -212,8 +207,9 @@ impl HostInks {
     }
 
     /// `file`, the document of a placed file, with these swatches and those of its own whose name
-    /// none of these has: a color it links by name takes the ink that name has in the document that
-    /// shows it, as printed separations give it.
+    /// none of these has: a color linked to a name prints on the plate of the spot swatch that the
+    /// document showing the file has under that name. When that swatch is a process color, the color
+    /// separates as it is stored ([`inks`]), as in printed separations.
     pub(crate) fn applied_to(&self, file: &Document) -> Document {
         let own = {
             let held = self.swatches.iter().chain(self.groups.iter().flat_map(|g| &g.swatches));

@@ -528,7 +528,7 @@ fn on_plates(renderer: &mut Renderer, d: &Document, plates: &[&str]) -> [u8; 3] 
 
 /// The names of the plates of `d`, its placed files' included.
 fn plate_names(d: &Document) -> Vec<String> {
-    proof::plates_with_placed(d, proof::PlacedFiles::Read).into_iter().map(|p| p.name).collect()
+    proof::placed_plates(d, proof::PlacedFiles::Read).plates.into_iter().map(|p| p.name).collect()
 }
 
 /// A spot ink that only a placed file has gets a plate of its own and marks no process plate.
@@ -564,8 +564,10 @@ fn a_spot_ink_of_a_file_placed_in_a_placed_file_shows_on_its_own_plate() {
     assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
 }
 
-/// An ink that the document and a placed file both name is one ink, defined by the document. A
-/// picture of the file kept for one document is not shown in another that defines the ink otherwise.
+/// An ink that the document and a placed file both name is one ink. The document's spot swatch of
+/// that name gives it its color; with a process swatch of that name the art separates the color it
+/// holds. A picture of the file kept for one document is not shown in another that defines the ink
+/// otherwise.
 #[test]
 fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
     let _serial = serial();
@@ -573,7 +575,7 @@ fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
     let mut spot = without.clone();
     spot.swatches.push(ink_swatch("Shared Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), true));
     let mut process = without.clone();
-    process.swatches.push(ink_swatch("Shared Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), false));
+    process.swatches.push(ink_swatch("Shared Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), false));
     assert_eq!(plate_names(&spot), ["Cyan", "Magenta", "Yellow", "Black", "Shared Ink"], "one plate for both");
     assert_eq!(plate_names(&process), PROCESS, "the document's process swatch has no plate");
 
@@ -582,7 +584,8 @@ fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
     for pass in 0..2 {
         assert_eq!(on_plates(&mut renderer, &without, &["Magenta"]), [255; 3], "pass {pass}: the file's own spot ink");
         let [r, g, b] = on_plates(&mut renderer, &process, &["Magenta"]);
-        assert!(r < 20 && g < 20 && b < 20, "pass {pass}: the process swatch prints magenta: {r}, {g}, {b}");
+        assert!(r < 20 && g < 20 && b < 20, "pass {pass}: the red the art holds prints magenta: {r}, {g}, {b}");
+        assert_eq!(on_plates(&mut renderer, &process, &["Cyan"]), [255; 3], "pass {pass}: the art holds no cyan");
         let [r, _, b] = on_plates(&mut renderer, &spot, &all);
         assert!(r < 100 && b > 150, "pass {pass}: the document's cyan ink: {r}, {b}");
         let [r, _, b] = on_plates(&mut renderer, &without, &all);
@@ -618,7 +621,8 @@ fn removing_the_placed_file_that_defines_an_ink_redraws_everything() {
 }
 
 /// The spot plate of an image in a placed file marks no process plate, also when an effect on the
-/// placed file draws the image.
+/// placed file draws the image. With a process swatch of its name in the document it prints that
+/// swatch's color on the process plates.
 #[test]
 fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
@@ -653,6 +657,11 @@ fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
         assert_eq!(on_plates(&mut renderer, d, &PROCESS), [255; 3], "{what}: nothing on the process plates");
         let [r, g, b] = on_plates(&mut renderer, d, &["Image Ink"]);
         assert!(r < 20 && g < 20 && b < 20, "{what}: solid ink on its own plate: {r}, {g}, {b}");
+        let mut process = d.clone();
+        process.swatches.push(ink_swatch("Image Ink", Color::cmyk(1.0, 0.0, 0.0, 0.0), false));
+        let [r, g, b] = on_plates(&mut renderer, &process, &["Cyan"]);
+        assert!(r < 20 && g < 20 && b < 20, "{what}: the document's cyan: {r}, {g}, {b}");
+        assert_eq!(on_plates(&mut renderer, &process, &["Magenta"]), [255; 3], "{what}: not the red the image gives");
     }
 }
 
