@@ -80,8 +80,9 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
-    bake_container_appearance, bake_copies_again, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance,
-    bake_whole_appearance, builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
+    bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_placing_symbols,
+    bake_document_without_masks, bake_isolated_document, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art,
+    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
     group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keeping_failed_outlines, keeping_spot_blends, needs_bake,
     needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
     with_copied_anchor_limit, written_anchors,
@@ -107,9 +108,10 @@ pub use group::{
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    bake_clip_appearance, expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted,
-    expand_live_deep_placed, expand_live_for_drawing, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded,
-    expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object, text_outliner,
+    bake_clip_appearance, expand_knockout_blend_mounted, expand_live, expand_live_counted, expand_live_deep, expand_live_deep_for_drawing,
+    expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing, expanded_clipping_live_group, expanded_live_group,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked,
+    outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};

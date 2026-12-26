@@ -250,7 +250,7 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
     let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false, no_masks: false };
     let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
     let separations = set.output.mode == OutputMode::Separations;
     let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };

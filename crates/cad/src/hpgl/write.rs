@@ -249,7 +249,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = outlined.as_ref().unwrap_or(doc);
-    let baked = vectorcraft_effects::bake_document(doc);
+    let baked = vectorcraft_effects::bake_document_without_masks(doc);
     let doc = baked.as_ref().unwrap_or(doc);
     // Each plot's lines in plotter units, with the points a move doesn't change dropped, and its
     // warnings.
@@ -895,7 +895,8 @@ impl<'a> Walk<'a> {
         if self.copies_left.get() == 0 {
             return vec![];
         }
-        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+        let baked = self.doc.baked_placed_art(&placed.key);
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or(&read.art))) {
             return vec![];
         }
         placed.art_in(n, Some(self.doc))
@@ -1099,9 +1100,11 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let art = vectorcraft_effects::expand_live(Some(self.doc), n);
-                let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
-                if self.generated.saturating_add(count) > MAX_GENERATED {
+                let left = MAX_GENERATED - self.generated;
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
+                let ((art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                if count > left {
                     self.generated = MAX_GENERATED;
                     self.warn(LIVE_LEFT_OUT);
                     return;
@@ -1112,8 +1115,7 @@ impl<'a> Walk<'a> {
                 let art = with_outlines(self.doc, &self.brushes, &art).unwrap_or(art);
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
-                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
-                if (!unsure || self.runs.len() > before) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                if undistorted && (!unsure || self.runs.len() > before) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
@@ -1180,7 +1182,8 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![art];
-        let baked = vectorcraft_effects::bake_document(scratch).and_then(|b| b.layers.into_iter().next());
+        // The document's bake has baked the art of the placed files already.
+        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }

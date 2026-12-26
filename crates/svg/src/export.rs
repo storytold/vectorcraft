@@ -97,7 +97,7 @@ fn export_scoped(
     // Hidden layers and objects are written when the options keep them; layers that do not print
     // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
     let hidden = opts.hidden_layers;
-    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, no_masks: opts.profile == Profile::Tiny12 };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let unique = opts.object_ids == ObjectIds::Unique;
