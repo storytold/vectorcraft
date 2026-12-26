@@ -62,7 +62,7 @@ pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))
 }
 
-/// `n` layers of one rectangle whose names are 200 characters long and differ at the end.
+/// `n` layers of one rectangle, each named with 200 characters followed by the layer number.
 pub fn svg_long_names(n: usize) -> Vec<u8> {
     let name = "n".repeat(200);
     svg(&list(n, |i| format!("<g id=\"{name}{i}\"><rect width=\"5\" height=\"5\"/></g>")))
@@ -532,7 +532,7 @@ pub fn hpgl_lines(n: usize) -> Vec<u8> {
     format!("IN;SP1;{}SP0;", list(n, |i| format!("PU{},{};PD{},{};", at(i).0, at(i).1, at(i).0 + 400, at(i).1 + 90))).into_bytes()
 }
 
-/// One line of `n` points.
+/// One line through `n` points that starts and ends at the origin.
 pub fn hpgl_long_line(n: usize) -> Vec<u8> {
     format!("IN;SP1;PU0,0;PD{}0,0;SP0;", list(n, |i| format!("{},{},", at(i).0 * 40, at(i).1 * 40))).into_bytes()
 }

@@ -8,8 +8,9 @@
 //! the [`MOST_BYTES`] limit or a refusal also ends size increases. Each read runs in a process of
 //! its own, which makes the file first and has [`SET_UP`] for that, and is stopped [`STOP`] after
 //! the read starts. The time of the two sizes that count is the best of [`RUNS`] reads; a smaller
-//! size on the way there is read once unless it fails. It is the time the process spent on the
-//! processor, so other programs on the machine change it little. A case fails when
+//! size on the way there is read once unless it fails. On Linux and macOS this is the time the
+//! process spent on the processor, so other programs on the machine change it little. Elsewhere
+//! it is the time on the clock. A case fails when
 //!
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
 //!   left out: in proportion is 4, a square 16. The smaller file counts for at least a tenth of
@@ -99,7 +100,7 @@ impl Case {
 /// One read of a file.
 #[derive(Clone, Debug, PartialEq)]
 struct Read {
-    /// The time on the processor.
+    /// The time on the processor on Linux and macOS, and on the clock elsewhere.
     ms: f64,
     bytes: u64,
     /// The most bytes held at once.
@@ -153,11 +154,14 @@ impl Pair {
 
     /// What the table says after the numbers of a case that passed.
     fn note(&self) -> String {
-        match &self.large.error {
+        let mut note = match &self.large.error {
             Some(e) => format!("  refused at 4×: {e}"),
-            None if self.too_quick() => "  too quick to compare".into(),
             None => String::new(),
+        };
+        if self.too_quick() {
+            note.push_str("  too quick to compare");
         }
+        note
     }
 
     /// Why `case` fails with these reads, if it does.
@@ -193,7 +197,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     let cases = chosen(cases, &args.join(" "))?;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let first = side_by_side(&cases, (cores / 2).clamp(1, MOST_AT_ONCE), &|case| check(case, &mut |parts| read(&exe, case, parts)));
-    let mut failed = 0;
+    let (mut failed, mut quick) = (0, 0);
     println!("{:<46} {:>9} {:>10} {:>10} {:>8} {:>8}", "reader and file", "parts", "ms", "ms at 4×", "growth", "memory");
     for (case, result) in cases.iter().zip(first) {
         let (result, before) = match result {
@@ -201,16 +205,19 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             Err(why) => (check(case, &mut |parts| read(&exe, case, parts)), format!("  failed beside other cases: {why}")),
         };
         match result {
-            Ok(p) => println!(
-                "{:<46} {:>9} {:>10.1} {:>10.1} {:>7.1}× {:>7.1}×{}{before}",
-                case.name,
-                p.parts,
-                p.small.ms,
-                p.large.ms,
-                p.growth(),
-                p.memory(),
-                p.note()
-            ),
+            Ok(p) => {
+                quick += usize::from(p.too_quick());
+                println!(
+                    "{:<46} {:>9} {:>10.1} {:>10.1} {:>7.1}× {:>7.1}×{}{before}",
+                    case.name,
+                    p.parts,
+                    p.small.ms,
+                    p.large.ms,
+                    p.growth(),
+                    p.memory(),
+                    p.note()
+                );
+            }
             Err(why) => {
                 failed += 1;
                 println!("{:<46} FAILED: {why}", case.name);
@@ -220,8 +227,19 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if failed > 0 {
         return Err(format!("{failed} of {} cases failed", cases.len()));
     }
-    println!("OK: no reader of {} cases takes time or memory out of proportion to the file.", cases.len());
+    println!("{}", summary(cases.len(), quick));
     Ok(())
+}
+
+/// The last line when all cases pass.
+fn summary(cases: usize, quick: usize) -> String {
+    if quick == 0 {
+        format!("OK: no reader of {cases} cases takes time or memory out of proportion to the file.")
+    } else {
+        format!(
+            "OK: memory and the times compared grew in proportion to the file. The larger read was too quick to compare times in {quick} of {cases} cases."
+        )
+    }
 }
 
 /// The cases whose name holds `words`; all of them for no words.
@@ -506,8 +524,10 @@ mod tests {
 
     #[test]
     fn a_second_of_steady_cost_does_not_end_the_sizes() {
-        let e = check(&case(), &mut reader(|n| 1000.0 + n * n / 100.0, 3)).unwrap_err();
-        assert!(e.contains("16000 bytes took 1256 ms and 64000 bytes 5096 ms, 16.0 times as long"), "{e}");
+        // At 40 and 160 parts, 156 ms and 636 ms remain. The larger file reaches a second
+        // before subtraction, so the next pair must still be compared.
+        let e = check(&case(), &mut reader(|n| 1000.0 + (n - 1.0) * n.max(160.0) / 40.0, 3)).unwrap_err();
+        assert!(e.contains("16000 bytes took 1636 ms and 64000 bytes 11224 ms, 16.1 times as long"), "{e}");
     }
 
     #[test]
@@ -597,8 +617,19 @@ mod tests {
         let quick = check(&Case { most: 40, ..case() }, &mut reader(|n| n * n / 100.0, 1)).unwrap();
         assert_eq!((quick.large.ms, quick.note().as_str()), (16.0, "  too quick to compare"));
         assert_eq!(check(&case(), &mut reader(|n| n / 100.0, 1)).unwrap().note(), "");
-        let refused = Pair { large: Read { error: Some("too many parts".into()), ..quick.large.clone() }, ..quick };
+        let refused_quick = Pair { large: Read { error: Some("too many parts".into()), ..quick.large }, ..quick };
+        assert_eq!(refused_quick.note(), "  refused at 4×: too many parts  too quick to compare");
+        let refused = Pair { large: Read { ms: FLOOR_MS, ..refused_quick.large }, ..refused_quick };
         assert_eq!(refused.note(), "  refused at 4×: too many parts");
+    }
+
+    #[test]
+    fn the_summary_counts_cases_too_quick_to_compare() {
+        assert_eq!(summary(3, 0), "OK: no reader of 3 cases takes time or memory out of proportion to the file.");
+        assert_eq!(
+            summary(3, 1),
+            "OK: memory and the times compared grew in proportion to the file. The larger read was too quick to compare times in 1 of 3 cases."
+        );
     }
 
     #[test]
