@@ -276,16 +276,16 @@ mod tests {
         st.import_losses = vec!["hidden layers".into()];
         st.other_losses.read(&path("b.svg"), vec!["hidden layers".into()]);
 
-        let real = |name: &str| std::fs::canonicalize(path(name)).unwrap().to_string_lossy().into_owned();
+        let real = |name: &str| std::fs::canonicalize(path(name)).unwrap();
         let lost = LossySource::of(st, &json!({})).unwrap().lost(&path("link.svg")).unwrap();
-        assert_eq!(lost, FileLosses { file: real("a.svg"), losses: vec!["hidden layers".into()] });
+        assert_eq!((Path::new(&lost.file), lost.losses.as_slice()), (real("a.svg").as_path(), &["hidden layers".to_string()][..]));
         let source = LossySource::of(st, &json!({"acknowledgeLoss": [lost.file]})).unwrap();
         assert_eq!(source.lost(&path("link.svg")), None);
         assert_eq!(source.lost(&path("a.svg")), None);
-        assert_eq!(source.lost(&path("b.svg")).map(|lost| lost.file), Some(real("b.svg")));
+        assert_eq!(source.lost(&path("b.svg")).map(|lost| lost.file.into()), Some(real("b.svg")));
         std::fs::remove_file(path("link.svg")).unwrap();
         std::fs::hard_link(path("b.svg"), path("link.svg")).unwrap();
-        assert_eq!(source.lost(&path("link.svg")).map(|lost| lost.file), Some(real("b.svg")));
+        assert_eq!(source.lost(&path("link.svg")).map(|lost| lost.file.into()), Some(real("b.svg")));
         std::fs::remove_file(path("a.svg")).unwrap();
         assert_eq!(source.lost(&path("a.svg")), None, "nothing is left to lose");
     }
