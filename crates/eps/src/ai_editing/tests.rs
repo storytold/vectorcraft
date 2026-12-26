@@ -16190,13 +16190,15 @@ fn art_styles_on_a_large_canvas_come_back_at_their_size() {
     }
 }
 
-/// An image with a shadow, with a Transform and with both, copies included, comes back from a large
-/// canvas as the image at its place with the same effects.
+/// An image with a shadow, with a Transform, with both, copies included, with a Gaussian Blur and
+/// with a Warp comes back from a large canvas as the image at its place with the same effects.
 #[test]
 fn images_on_a_large_canvas_keep_their_effects() {
     let moved = || fx("distort.transform", serde_json::json!({"moveH": 30.0, "moveV": -4.5, "rotate": 30.0, "scaleH": 50.0, "scaleV": 75.0}));
     let copied = || fx("distort.transform", serde_json::json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
-    for effects in [vec![drop_shadow()], vec![moved()], vec![copied(), drop_shadow()]] {
+    let blurred = || fx("blur.gaussian", serde_json::json!({"radius": 6.0}));
+    let bent = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    for effects in [vec![drop_shadow()], vec![moved()], vec![copied(), drop_shadow()], vec![blurred()], vec![bent()]] {
         for large in [false, true] {
             let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
             let what = format!("{ids:?}, large canvas: {large}");
