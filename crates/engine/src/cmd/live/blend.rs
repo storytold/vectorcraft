@@ -5,6 +5,7 @@ use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_render::effects::{settle_object_pieces, take_group_effects};
 
+use super::super::expand::{discard_own_paint, paints_around_effects, paints_effects_under, refuse_painted};
 use super::super::flatten::in_clipping_path;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
@@ -837,9 +838,18 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 
 /// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
 /// Only the outer blends that `pick` holds for are expanded, and their ids, which their groups keep, are returned.
+/// With `discard_paint`, each Blend discards its own unused paint as it becomes a group.
+/// The paint of its keys is available for interpolation. It is an error then when a group's own paint would
+/// lose the effects of what a blend in it holds ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize, pick: impl Fn(&Node) -> bool) -> Result<Vec<NodeId>> {
+pub(crate) fn expand_blends(
+    d: &mut Document,
+    roots: &[NodeId],
+    left: &mut usize,
+    discard_paint: bool,
+    pick: impl Fn(&Node) -> bool,
+) -> Result<Vec<NodeId>> {
     fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
         if is_blend(n) {
             out.push(n.id);
@@ -855,10 +865,11 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
         blend_roots(n, &mut blends);
     }
     blends.retain(|id| d.node(*id).is_some_and(&pick));
+    refuse_painted(discard_paint && !blends.is_empty() && paints_effects_under(d, roots))?;
     live::with_generation_budget(*left, || {
         for &id in &blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
-            expand_blend_tree(&mut n, left)?;
+            expand_blend_tree(&mut n, left, discard_paint)?;
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
@@ -867,9 +878,14 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     })
 }
 
-fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
+fn expand_blend_tree(n: &mut Node, left: &mut usize, discard_paint: bool) -> Result<()> {
     if is_blend(n) {
+        if discard_paint {
+            discard_own_paint(n)?;
+        }
         *n = blend_group(n);
+        // The live objects in the steps become groups too, some before a group around them can paint.
+        refuse_painted(discard_paint && paints_around_effects(n, false))?;
         let made = n.count_with_masks();
         if !live::charge_generated(made) {
             return Err(EngineError::Other(TOO_MANY_BLEND_OBJECTS.into()));
@@ -877,7 +893,7 @@ fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
         *left = left.saturating_sub(made);
     }
     for child in n.children_mut().into_iter().flatten() {
-        expand_blend_tree(Arc::make_mut(child), left)?;
+        expand_blend_tree(Arc::make_mut(child), left, discard_paint)?;
     }
     Ok(())
 }

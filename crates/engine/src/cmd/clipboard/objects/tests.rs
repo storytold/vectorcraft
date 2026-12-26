@@ -1384,8 +1384,7 @@ fn painted_group(id: u64, item: AppearanceItem, members: Vec<Node>) -> Node {
 
 /// Groups with fills or strokes of their own paste as paths: those that they paint, and those of
 /// their members with the letters of type. A group in another does too, and so does one in the art of a
-/// copied symbol instance. A painted group that holds that instance pastes as one image: Object ›
-/// Expand outlines the strokes that the group in the symbol's art would paint around.
+/// copied symbol instance, also when a painted group holds that instance.
 #[test]
 fn groups_with_paint_of_their_own_copy_as_paths() {
     use crate::tests_persp_select::images_and_paths;
@@ -1398,24 +1397,728 @@ fn groups_with_paint_of_their_own_copy_as_paths() {
     let badge = vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(painted_group(10, fill(blue()), vec![outlined])), dynamic: false };
     let instance = || Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
     // The fewest paths each pastes as: one or more for the type, and one for each square and for
-    // each of the shapes that a group paints. None for one image.
+    // each of the shapes that a group paints.
     for (what, node, fewest) in [
-        ("fill", painted_group(9, fill(blue()), vec![text(), small_square(2, 0.0)]), Some(4)),
-        ("stroke", painted_group(9, stroke(), vec![text(), small_square(2, 0.0)]), Some(4)),
-        ("nested", painted_group(9, fill(blue()), vec![small_square(2, 0.0), painted_group(8, stroke(), vec![small_square(4, 20.0)])]), Some(5)),
-        ("in a symbol", instance(), Some(2)),
-        ("in a symbol in a painted group", painted_group(9, fill(blue()), vec![instance(), small_square(2, 20.0)]), None),
+        ("fill", painted_group(9, fill(blue()), vec![text(), small_square(2, 0.0)]), 4),
+        ("stroke", painted_group(9, stroke(), vec![text(), small_square(2, 0.0)]), 4),
+        ("nested", painted_group(9, fill(blue()), vec![small_square(2, 0.0), painted_group(8, stroke(), vec![small_square(4, 20.0)])]), 5),
+        ("in a symbol", instance(), 2),
+        ("in a symbol in a painted group", painted_group(9, fill(blue()), vec![instance(), small_square(2, 20.0)]), 4),
     ] {
         let clip = Clipboard { nodes: vec![node], symbols: vec![badge.clone()], ..Clipboard::default() };
         let (back, report) = round_trip(&clip);
         assert!(report.dropped().contains(&Feature::Other("vectorcraft_container_paint".into())), "{what}: {:?}", report.dropped());
         assert_eq!(back.nodes.len(), 1, "{what}");
         let (images, paths) = images_and_paths(&back.nodes[0]);
-        match fewest {
-            Some(fewest) => assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths"),
-            None => assert_eq!((images, paths), (1, 0), "{what}"),
-        }
+        assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths");
     }
+}
+
+/// A group with a fill of its own that a symbol, blend, Repeat or placed document holds pastes as
+/// paths with what holds it. The fill paints the square in the group at its own size, and not the
+/// outline of the square's stroke, which is 2 points wider.
+#[test]
+fn painted_groups_in_containers_copy_as_paths() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let outlined = |id: u64, x: f64| {
+        let mut square = small_square(id, x);
+        square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+        square
+    };
+    let badge = |id: u64, x: f64| painted_group(id, blue(), vec![outlined(id + 1, x)]);
+    let symbol = Symbol { name: "Badge".into(), art: Arc::new(badge(10, 0.0)), dynamic: false };
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(4), NodeKind::Blend { children: vec![Arc::new(badge(20, 0.0)), Arc::new(badge(30, 60.0))], spec });
+    let repeat = Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(badge(40, 0.0))], 3, Some(40.0))));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, badge(9010, 0.0)).unwrap();
+    let (_dir, placed) = copy_placed_document("clipboard-placed-painted-group", &doc);
+
+    let holding = |n: Node| Clipboard { nodes: vec![Node::group(NodeId(9), vec![Arc::new(n)])], symbols: vec![symbol.clone()], ..Default::default() };
+    // The fewest paths: the outline of the stroke and the fill of each copy.
+    let clips = [("symbol", holding(instance), 2), ("blend", holding(blend), 6), ("Repeat", holding(repeat), 6), ("placed document", placed, 2)];
+    for (what, clip, fewest) in clips {
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths");
+        let mut areas = vec![];
+        back.nodes[0].walk(&mut |c| {
+            if let (Some(path), Some(FillLayer { paint: Paint::Solid { color, .. }, .. })) = (c.path_data(), c.appearance.fill())
+                && color.to_rgb()[2] > 0.3
+            {
+                areas.push(path.to_bezpath().area().abs());
+            }
+        });
+        // Each copy has a square and its fill.
+        assert_eq!(areas.len(), fewest / 2, "{what}: {areas:?}");
+        assert!(areas.iter().all(|a| (a - 100.0).abs() < 1e-3), "{what}: {areas:?}");
+    }
+}
+
+/// A blend or Intertwine with a fill of its own pastes with only its members' paint.
+#[test]
+fn blend_and_intertwine_copy_only_their_members_paint() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![Arc::new(small_square(10, 0.0)), Arc::new(small_square(11, 6.0))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = NodeKind::Blend { children: children.clone(), spec };
+    let intertwine = NodeKind::Intertwine { children };
+    for (what, kind) in [("blend", blend), ("Intertwine", intertwine)] {
+        let mut live = Node::new(NodeId(20), kind);
+        live.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+        let group = Node::group(NodeId(21), vec![Arc::new(live)]);
+        let clip = Clipboard { nodes: vec![group], ..Default::default() };
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let mut filled_paths = 0;
+        back.nodes[0].walk(&mut |n| {
+            if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+                && n.path_data().is_some()
+            {
+                filled_paths += 1;
+                assert!(color.to_rgb()[2] < 0.3, "{what}: the unused blue fill appeared on a path");
+            }
+        });
+        assert!(filled_paths >= 2, "{what}: the members' filled squares are missing");
+    }
+}
+
+/// A Repeat with an unused fill pastes as editable paths with an inert Pathfinder Add or a Transform effect.
+#[test]
+fn a_repeat_with_unused_fill_copies_its_placed_art_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    for (name, effect) in [
+        ("clipboard-repeat-ignored-paint", None),
+        ("clipboard-repeat-ignored-paint-pathfinder", Some(("pathfinder.add", json!({})))),
+        ("clipboard-repeat-ignored-paint-transform", Some(("distort.transform", json!({"moveH": 10})))),
+    ] {
+        let (_dir, mut clip) = copy_placed_document(name, &doc);
+        let spec = RepeatSpec::radial(vec![Arc::new(clip.nodes.pop().unwrap())], 3, Some(40.0));
+        let mut repeat = Node::new(NodeId(9000), NodeKind::Repeat(spec));
+        repeat.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+        if let Some((id, params)) = effect {
+            repeat.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        clip.nodes.push(repeat);
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{name}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths >= 3, "{name}: {images} images, {paths} paths");
+    }
+}
+
+/// A group with a fill and a Transform effect copies clipped Repeater tiles as editable paths.
+#[test]
+fn clipped_repeater_in_painted_group_copies_placed_tiles_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-clipped-repeater-placed-tile", &doc);
+    let tile = clip.nodes.pop().unwrap();
+    let boundary = path(9000, shapes::rectangle(tile.geometric_bounds().unwrap().inflate(5.0, 5.0)), vec![]);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(tile)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let repeat = Node::new(NodeId(9001), NodeKind::Repeat(spec));
+    let mut group = painted_group(9002, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![repeat]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    clip.nodes.push(group);
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert!(images == 0 && paths > 0, "{images} images, {paths} paths");
+}
+
+/// A placed document with a fill of its own, which the canvas does not draw, pastes as its file's art
+/// without that fill.
+#[test]
+fn a_placed_document_copies_only_its_files_paint() {
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-ignored-paint", &doc);
+    clip.nodes[0].appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+
+    let (back, _) = round_trip(&clip);
+
+    assert_eq!(back.nodes.len(), 1);
+    let mut filled_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            filled_paths += 1;
+            assert!(color.to_rgb()[2] < 0.3, "the placed document's blue fill appeared on a path");
+        }
+    });
+    assert!(filled_paths > 0, "the file's filled square is missing");
+}
+
+/// In a blend from a placed document to a blue square, only the square and the step made from it paste
+/// with blue paths.
+#[test]
+fn placed_steps_of_a_blend_copy_only_their_files_paint() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-blend-step-paint", &doc);
+    let placed = clip.nodes.pop().unwrap();
+    let mut square = small_square(9011, 400.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9012), NodeKind::Blend { children: vec![placed.into(), square.into()], spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2, "only the path key and the path step draw blue");
+}
+
+/// The path step of a blend interpolates the placed key's fill and the path key's fill.
+#[test]
+fn a_path_step_keeps_the_placed_keys_fill_in_its_color() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-blend-interpolated-fill", &doc);
+    let mut placed = clip.nodes.pop().unwrap();
+    placed.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let mut square = small_square(9011, 400.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9012), NodeKind::Blend { children: vec![placed.into(), square.into()], spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let mut mixed_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            let [red, _, blue] = color.to_rgb();
+            mixed_paths += usize::from(red > 0.1 && blue > 0.1);
+        }
+    });
+    assert_eq!(mixed_paths, 1, "the path step has both key colors");
+}
+
+/// A painted Blend key pastes as paths without its own fill, including in a symbol's art.
+#[test]
+fn a_painted_blend_key_copies_as_paths_without_its_own_fill() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let mut key = Node::new(NodeId(3), NodeKind::Blend { children, spec: spec.clone() });
+    key.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let children = vec![key.into(), small_square(4, 60.0).into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let art = Arc::new(Node::group(NodeId(6), vec![blend.clone().into()]));
+    let instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: Affine::IDENTITY });
+    let symbols = vec![vectorcraft_doc::Symbol { name: "Blend".into(), art, dynamic: false }];
+
+    for (what, node) in [("blend", blend), ("symbol", Node::group(NodeId(8), vec![instance.into()]))] {
+        let clip = Clipboard { nodes: vec![node], symbols: symbols.clone(), ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths > 0, "{what}: {images} images, {paths} paths");
+        back.nodes[0].walk(&mut |n| {
+            if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+                && n.path_data().is_some()
+            {
+                assert!(color.to_rgb()[0] < 0.99, "{what}: the Blend key's red fill appeared on a path");
+            }
+        });
+    }
+}
+
+/// Only the path key and the path-shaped step paste with the path key's blue fill.
+#[test]
+fn a_generated_blend_step_copies_only_its_members_paint() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = |steps| Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() });
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let key = Node::new(NodeId(3), NodeKind::Blend { children, spec: spec(1) });
+    let mut square = small_square(4, 60.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let children = vec![key.into(), square.into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: spec(2) });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2);
+}
+
+/// Clipboard expansion keeps the image fallback for container paint that an effect can read.
+#[test]
+fn containers_with_strokes_used_by_effects_copy_as_images() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = || Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let outlined = |mut n: Node| {
+        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+        n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        n
+    };
+    let keys = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let key = outlined(Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: spec() }));
+    let keys = vec![key.into(), small_square(4, 60.0).into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: spec() });
+    let mut rotated = Node::group(NodeId(6), vec![blend.into()]);
+    rotated.appearance.effects.push(Effect {
+        id: "threeD.rotate".into(),
+        params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}),
+        visible: true,
+    });
+    let repeat = RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0));
+    let repeat = outlined(Node::new(NodeId(2), NodeKind::Repeat(repeat)));
+
+    let mut plugin_repeat = repeat.clone();
+    for (what, node) in [("Blend key in a rotated group", rotated), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![node], ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+
+    const PLUGIN: &str = "test.clipboard.container.paint";
+    let manifest = vectorcraft_plugins::wat::manifest(PLUGIN, "effect", "{}");
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    plugin_repeat.appearance.items = vec![fill(Paint::solid(Color::BLACK))];
+    plugin_repeat.appearance.effects = vec![Effect { id: vectorcraft_plugins::effect::effect_id(PLUGIN), params: json!({}), visible: true }];
+    let result = crate::cmd::expand::discard_own_paint(&mut plugin_repeat);
+    vectorcraft_plugins::registry::remove(PLUGIN);
+    assert!(result.is_err(), "a live-effect plug-in can read the container's fill");
+}
+
+/// An Intertwine key and a step that copies it paste as paths without the Intertwine's own fill.
+#[test]
+fn a_painted_intertwine_key_copies_as_paths_without_its_own_fill() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 6.0).into()];
+    let mut key = Node::new(NodeId(3), NodeKind::Intertwine { children });
+    key.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let children = vec![small_square(4, 60.0).into(), key.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert!(images == 0 && paths > 0, "{images} images, {paths} paths");
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            assert!(color.to_rgb()[0] < 0.1, "the Intertwine's red fill appeared on a path");
+        }
+    });
+}
+
+/// Only the path key and the path-shaped step draw blue. The other step copies the Intertwine.
+#[test]
+fn an_intertwine_step_ignores_the_fill_it_inherits_from_a_path() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 6.0).into()];
+    let key = Node::new(NodeId(3), NodeKind::Intertwine { children });
+    let mut square = small_square(4, 60.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let children = vec![key.into(), square.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2);
+}
+
+/// A Blend from an Intertwine with an Offset Path of 5 points to a square. The canvas gives the fill of a
+/// group around the Blend the offset shapes of the Intertwine.
+fn blend_of_offset_intertwine(id: u64) -> Node {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(id + 1, 0.0).into(), small_square(id + 2, 6.0).into()];
+    let mut key = Node::new(NodeId(id + 3), NodeKind::Intertwine { children });
+    key.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+    let children = vec![key.into(), small_square(id + 4, 60.0).into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    Node::new(NodeId(id), NodeKind::Blend { children, spec })
+}
+
+/// The fill of a group in a placed document paints the Blend in it before the Blend becomes a group of
+/// its steps, so it has the shapes that the effect of a Blend key makes.
+#[test]
+fn a_placed_groups_fill_paints_the_effects_of_blend_keys() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::tests_persp_select::images_and_paths;
+
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, painted_group(9010, blue, vec![blend_of_offset_intertwine(9020)])).unwrap();
+    let (_dir, clip) = copy_placed_document("clipboard-placed-painted-blend-key-effect", &doc);
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut largest = 0.0_f64;
+    back.nodes[0].walk(&mut |n| {
+        if let (Some(path), Some(FillLayer { paint: Paint::Solid { color, .. }, .. })) = (n.path_data(), n.appearance.fill())
+            && color.to_rgb()[2] > 0.3
+        {
+            largest = largest.max(path.to_bezpath().area().abs());
+        }
+    });
+    // A square is 10 points on a side, and 20 with the offset.
+    assert!(largest > 300.0, "{largest}");
+}
+
+/// A group in a Blend or Repeat gets its paint when the live objects in it are groups. It pastes as an image
+/// when one of those has an effect that the fill of the group has to follow.
+#[test]
+fn groups_that_paint_nested_live_effects_copy_as_images() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let badge = || painted_group(1, blue(), vec![blend_of_offset_intertwine(10)]);
+    let spec = || Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = NodeKind::Blend { children: vec![badge().into(), small_square(2, 200.0).into()], spec: spec() };
+    // Halfway, the step copies the Blend in the hidden second group, and is visible.
+    let mut hidden = badge();
+    hidden.visible = false;
+    let step = NodeKind::Blend { children: vec![painted_group(3, blue(), vec![small_square(4, 200.0)]).into(), hidden.into()], spec: spec() };
+    let repeat = NodeKind::Repeat(RepeatSpec::radial(vec![badge().into()], 3, Some(40.0)));
+    for (what, kind) in [("Blend", blend), ("Blend step", step), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![Node::new(NodeId(100), kind)], ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+}
+
+/// The midpoint is a visible painted group with a placed document from the hidden group key.
+#[test]
+fn a_painted_blend_step_with_a_placed_document_copies_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-hidden-group-placed-blend-step", &doc);
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let visible = painted_group(9012, blue.clone(), vec![small_square(9011, 400.0)]);
+    let mut hidden = painted_group(9013, blue, vec![clip.nodes.pop().unwrap()]);
+    hidden.visible = false;
+    let children = vec![visible.into(), hidden.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9014), NodeKind::Blend { children, spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+/// A group that keeps its own fill until Object › Expand has put a symbol's art in it pastes as one
+/// image: the fill paints nothing for the instance, and would paint that art. A group with a Transform
+/// effect keeps it, and so does one in the art of an instance that takes its color from a Repeater,
+/// which Expand turns into art with the instance in it.
+#[test]
+fn a_group_does_not_paint_the_art_of_an_instance_in_it() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let badge = |id: u64| {
+        let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+        painted_group(id, blue, vec![instance(id + 1, "Square"), small_square(id + 2, 0.0)])
+    };
+    let mut moved = badge(20);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let mut colored = instance(30, "Badge");
+    colored.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(colored)], 3, Some(40.0))));
+    let symbols = vec![
+        Symbol { name: "Square".into(), art: Arc::new(small_square(10, 40.0)), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge(40)), dynamic: false },
+    ];
+    for (what, node) in [("effect", moved), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![node], symbols: symbols.clone(), ..Clipboard::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+}
+
+/// Sampled instances in a clipping path stay linked when a Repeat expands.
+#[test]
+fn sampled_paint_ignores_instances_in_clipping_paths() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut clipped = clip_group(3, instance.clone(), small_square(4, 0.0));
+    clipped.appearance.items.push(blue.clone());
+    let painted = painted_group(3, blue.clone(), vec![instance.clone()]);
+    let repeat = |source| Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0))));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(small_square(4, 0.0)));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let clipped_repeater = painted_group(6, blue, vec![Node::new(NodeId(5), NodeKind::Repeat(spec))]);
+    let square = Symbol { name: "Square".into(), art: Arc::new(small_square(10, 0.0)), dynamic: false };
+
+    for (root, selected, needs_guard) in [
+        (repeat(clipped), 5, false),
+        (repeat(painted.clone()), 5, true),
+        (clip_group(6, repeat(painted), small_square(7, 0.0)), 5, false),
+        (clipped_repeater, 6, false),
+    ] {
+        let clip = Clipboard { nodes: vec![root], symbols: vec![square.clone()], ..Clipboard::default() };
+        assert_eq!(paints_around_samples(&clip.to_document(), &[NodeId(selected)]), needs_guard);
+    }
+}
+
+/// Each branch of overridden symbol art counts toward the sampled paint scan limit.
+#[test]
+fn sampled_paint_limits_overridden_symbol_work() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, level| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.push(SymbolOverride { opacity: Some(0.5), ..Default::default() });
+        n
+    };
+    let mut symbols = vec![Symbol { name: "S0".into(), art: Arc::new(small_square(1, 0.0)), dynamic: true }];
+    for level in 1..=10 {
+        let id = 10 * level;
+        let children = (1..=8).map(|offset| Arc::new(instance(id + offset, level - 1))).collect();
+        let art = Arc::new(Node::group(NodeId(id), children));
+        symbols.push(Symbol { name: format!("S{level}"), art, dynamic: true });
+    }
+    let mut sampled = instance(200, 10);
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let spec = RepeatSpec::radial(vec![Arc::new(sampled)], 3, Some(40.0));
+    let id = NodeId(201);
+    let clip = Clipboard { nodes: vec![Node::new(id, NodeKind::Repeat(spec))], symbols, ..Default::default() };
+
+    assert!(crate::cmd::expand::paints_around_samples(&clip.to_document(), &[id]));
+}
+
+/// The depth of a chain of symbols counts from the Repeat that takes them apart, and not from the
+/// groups around the Repeat.
+#[test]
+fn sampled_paint_counts_depth_from_the_repeat() {
+    use vectorcraft_doc::depth::MAX_DEPTH;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, index: usize| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("Square {index}"), xf: Affine::IDENTITY });
+    let mut art = small_square(100, 0.0);
+    let mut symbols = vec![];
+    for index in (0..12).rev() {
+        symbols.push(Symbol { name: format!("Square {index}"), art: Arc::new(art), dynamic: false });
+        art = instance(101 + index as u64, index);
+    }
+    art.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let spec = RepeatSpec::radial(vec![Arc::new(art)], 3, Some(40.0));
+    let mut root = Node::new(NodeId(200), NodeKind::Repeat(spec));
+    for level in 0..MAX_DEPTH - 10 {
+        root = Node::group(NodeId(201 + level as u64), vec![Arc::new(root)]);
+    }
+    let id = root.id;
+    let clip = Clipboard { nodes: vec![root], symbols, ..Default::default() };
+
+    assert!(!crate::cmd::expand::paints_around_samples(&clip.to_document(), &[id]));
+}
+
+/// A Repeat with a sampled group fill override pastes as an image to preserve the nested symbol's outline.
+#[test]
+fn sampled_instance_group_fill_override_preserves_the_outline() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let mut square = small_square(10, 0.0);
+    square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+    let badge = Node::group(NodeId(20), vec![Arc::new(instance(21, "Outline"))]);
+    let symbols = vec![
+        Symbol { name: "Outline".into(), art: Arc::new(square), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: true },
+    ];
+    let mut plain = instance(30, "Badge");
+    plain.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let mut overridden = plain.clone();
+    overridden.id = NodeId(31);
+    overridden.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let spec = RepeatSpec::radial(vec![Arc::new(plain), Arc::new(overridden)], 3, Some(40.0));
+    let repeat = Node::new(NodeId(32), NodeKind::Repeat(spec));
+    let clip = Clipboard { nodes: vec![repeat], symbols, ..Default::default() };
+
+    assert!(crate::cmd::expand::paints_around_samples(&clip.to_document(), &[NodeId(32)]));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+/// A painted group with an instance in it counts in the art that a Repeater copies. It does not count
+/// as the Repeater's boundary, or as a source of a Template without an area of its name.
+#[test]
+fn sampled_paint_checks_only_the_art_a_repeater_can_copy() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGeometry};
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let group = painted_group(3, fill(Paint::solid(Color::BLACK)), vec![instance]);
+    let mut square = small_square(1, 0.0);
+    square.name = Some("Tile".into());
+    let root = NodeId(5);
+    for (source, boundary, template, painted) in [
+        (vec![square.clone()], group.clone(), false, false),
+        (vec![square.clone(), group.clone()], small_square(4, 0.0), true, false),
+        (vec![square, group], small_square(4, 0.0), false, true),
+    ] {
+        let mut spec = RepeatSpec::repeater(source.into_iter().map(Arc::new).collect(), Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        if template {
+            grid.geometry = RepeaterGeometry::Template;
+            let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        }
+        let symbols = vec![Symbol { name: "Square".into(), art: Arc::new(small_square(10, 0.0)), dynamic: false }];
+        let clip = Clipboard { nodes: vec![Node::new(root, NodeKind::Repeat(spec))], symbols, ..Clipboard::default() };
+        assert_eq!(paints_around_samples(&clip.to_document(), &[root]), painted);
+    }
+}
+
+/// An instance draws its symbol's art also when the root of that art is hidden, so a painted group
+/// there with an instance in it pastes as one image too.
+#[test]
+fn a_sampled_symbol_shows_its_hidden_root_without_filling_nested_symbol_art() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let sampled_instance = |id, symbol: &str| {
+        let mut instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        instance
+    };
+    let mut square = small_square(10, 40.0);
+    square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut badge = painted_group(20, blue, vec![sampled_instance(21, "Square")]);
+    badge.visible = false;
+    let symbols = vec![
+        Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false },
+    ];
+    let repeat = RepeatSpec::radial(vec![Arc::new(sampled_instance(30, "Badge"))], 3, Some(40.0));
+    let clip = Clipboard { nodes: vec![Node::new(NodeId(31), NodeKind::Repeat(repeat))], symbols, ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+    assert_images_show(&back, "sampled symbol with a hidden definition root");
+}
+
+/// The paths that a group in a symbol's art paints count against the room of the copy: with its fill,
+/// the art needs more room to paste as paths than without it.
+#[test]
+fn the_paint_of_a_group_in_a_symbol_uses_the_copy_budget() {
+    use super::budget::SymbolBudget;
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let least_room = |art: Node| {
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        let symbols = vec![vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false }];
+        let clip = Clipboard { symbols, ..Clipboard::default() };
+        let group = Node::group(NodeId(9), vec![Arc::new(instance)]);
+        let as_paths = |room: &u64| {
+            let mut writer = super::write::Writer::new(&clip, usize::MAX);
+            writer.symbols = SymbolBudget::with_room(*room);
+            matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_)))
+        };
+        (0..100_u64).find(as_paths).unwrap()
+    };
+    let plain = least_room(Node::group(NodeId(10), vec![Arc::new(small_square(11, 0.0))]));
+    let painted = least_room(painted_group(10, blue(), vec![small_square(11, 0.0)]));
+    assert!(painted > plain, "{painted} and {plain} objects");
 }
 
 /// A compound shape without a fill, in a group with a fill, becomes its area: the group paints that

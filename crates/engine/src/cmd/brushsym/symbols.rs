@@ -874,7 +874,7 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
 /// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
 /// clipping path, except in an envelope, which bends everything in a clipping path as part of the
 /// region ([`vectorcraft_doc::live::Hooks::clipping`]).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub(crate) struct InstanceClip {
     pub(crate) adds_nothing: bool,
     in_envelope: bool,
@@ -900,10 +900,15 @@ impl InstanceClip {
         if matches!(n.kind, NodeKind::Envelope { .. }) {
             Self { in_envelope: true, ..self }
         } else if n.clips() {
-            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+            self.clipped_child(index)
         } else {
             self
         }
+    }
+
+    /// The place of a child of a clip group.
+    pub(crate) fn clipped_child(self, index: usize) -> Self {
+        Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
     }
 }
 

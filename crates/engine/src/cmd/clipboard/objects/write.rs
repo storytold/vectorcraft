@@ -19,7 +19,7 @@ use vectorcraft_render::effects;
 use super::super::{Clipboard, SymbolOptions};
 use super::budget::{NoRoom, SymbolBudget, paint_weight, weight};
 use super::text;
-use crate::cmd::expand::NOTHING_TO_EXPAND;
+use crate::cmd::expand::{NOTHING_TO_EXPAND, expand_painting};
 use crate::cmd::flatten::{draws_faces, instance_group, with_three_d_art};
 use crate::{EngineError, Session};
 
@@ -836,10 +836,11 @@ impl<'a> Writer<'a> {
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
     /// expanded); `None` when it can't expand, or when the copy has no room for the symbol art in it.
     /// The fills and strokes that groups have of their own, which Expand keeps in an object without
-    /// effects, are art among their members ([`paint_groups`]). The symbol instances that Expand leaves
-    /// are the art they show ([`draw_instances`]). The images of an object that holds a distorted one
-    /// retain their pixels. When there are distorted images, the returned clipboard supplies the
-    /// resources of the document Expand ran in.
+    /// effects, are art among their members ([`paint_groups`]), also in the art that Expand takes out of
+    /// symbol instances, blends, repeats and placed documents ([`expand_painting`]). The symbol
+    /// instances that Expand leaves are the art they show ([`draw_instances`]). The images of an object
+    /// that holds a distorted one retain their pixels. When there are distorted images, the returned
+    /// clipboard supplies the resources of the document Expand ran in.
     fn expanded(&mut self, n: &Node) -> Option<(Vec<Node>, Option<Clipboard>)> {
         self.count_fallback(n, false)?;
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
@@ -852,8 +853,8 @@ impl<'a> Writer<'a> {
         doc.layers = vec![Arc::new(layer)];
         doc.fix_next_id();
         // Before Expand: a group's own fills paint the paths of its members, not the outlines of their
-        // strokes or the art of symbol instances, which Expand puts in their place. Groups that Expand
-        // takes out of symbols, blends, repeats and placed documents keep their fills.
+        // strokes or the art of symbol instances, which Expand puts in their place. The groups that
+        // Expand takes out of symbols, blends, repeats and placed documents get the same (`paint`).
         let room = self.symbols.left();
         let mut n = n.clone();
         let painted = paint_groups(&mut n, &doc, &mut self.symbols);
@@ -869,7 +870,14 @@ impl<'a> Writer<'a> {
         let index = s.add_document(doc, None);
         let out = (|| {
             s.execute("select.set", &json!({ "ids": [n.id.0] })).ok()?;
-            match s.execute("object.expand", &json!({ "fill": false })) {
+            let mut made = 0_u64;
+            let mut paint = |doc: &mut Document, id: NodeId| {
+                let left = self.symbols.left();
+                let out = paint_groups_in(doc, id, &mut self.symbols);
+                made = made.saturating_add(left.saturating_sub(self.symbols.left()));
+                out
+            };
+            match s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint)) {
                 Ok(_) => {}
                 // The fills and strokes of groups were all there was to expand.
                 Err(EngineError::Other(message)) if painted && message == NOTHING_TO_EXPAND => {}
@@ -881,7 +889,7 @@ impl<'a> Writer<'a> {
             if shows || placed || !self.showing.is_empty() {
                 // The instances that Expand leaves count when their art is made.
                 let objects = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(weight(&st.doc, n)));
-                self.symbols.spend(objects.saturating_sub(own)).ok()?;
+                self.symbols.spend(objects.saturating_sub(own).saturating_sub(made)).ok()?;
             }
             // Expand adds the symbols of a placed document, and another one can have others by the
             // same names.
@@ -1162,6 +1170,23 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
         }
     }
     painted
+}
+
+/// [`paint_groups`] on object `id` of `doc`, for [`expand_painting`]. Fails when `symbols` has no room for
+/// the art of one of its groups.
+fn paint_groups_in(doc: &mut Document, id: NodeId, symbols: &mut SymbolBudget) -> crate::Result<()> {
+    let mut n = doc.node(id).ok_or(EngineError::NoNode(id))?.clone();
+    let refusals = symbols.refusals();
+    let painted = paint_groups(&mut n, doc, symbols);
+    if symbols.refusals() > refusals {
+        return Err(EngineError::Other("Copy: no room for the paths that the groups in the art paint".into()));
+    }
+    if painted {
+        // The art has the ids of its groups.
+        effects::fresh_ids(doc, &mut n, &mut std::collections::HashSet::new());
+        *doc.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+    }
+    Ok(())
 }
 
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.

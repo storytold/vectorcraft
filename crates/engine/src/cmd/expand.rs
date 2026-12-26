@@ -20,8 +20,9 @@ use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Scaling, Symbol, TextObject};
 
+use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::effectcmd::{
@@ -120,7 +121,8 @@ pub fn has_expandable(s: &Session) -> bool {
 /// the steps between placed documents are placed as the canvas draws them. Adds the ids of those
 /// groups to `expanded_blends`. The objects of the blends and the copies of placed documents in
 /// all groups in `expanded_blends` are taken from `left` ([`super::live::expand_blends`]). The
-/// limits on fitting the symbols of a file are for all the calls with `passes` together.
+/// limits on fitting the symbols of a file are for all the calls with `passes` together. When
+/// `passes` discards paint, a painted group around a placed document, in the steps too, is an error.
 /// Returns the symbol instances in the blends this call expands, which stay instances as those
 /// of other blends do.
 pub(crate) fn expand_placed_under(
@@ -132,12 +134,13 @@ pub(crate) fn expand_placed_under(
 ) -> Result<HashSet<NodeId>> {
     let is_placed = |n: &Node| matches!(n.kind, NodeKind::PlacedDocument(_));
     let placed_in = |n: &Node| ids_in(n, is_placed);
-    let blends = super::live::expand_blends(d, roots, left, |n| !placed_in(n).is_empty())?;
+    let blends = super::live::expand_blends(d, roots, left, passes.discard_paint, |n| !placed_in(n).is_empty())?;
     expanded_blends.extend(blends.iter().copied());
     if !blends.is_empty() {
         // The next lookup caches the places of all the steps together.
         d.drop_lookup_cache();
     }
+    refuse_painted(passes.discard_paint && paints_around_placed(d, roots))?;
     let in_blends: HashSet<NodeId> = expanded_blends.iter().filter_map(|id| d.node(*id)).flat_map(placed_in).collect();
     let ids: Vec<NodeId> = roots.iter().filter_map(|r| d.node(*r)).flat_map(placed_in).collect();
     super::place::document::expand_all(d, &ids, passes, C, |id, added| {
@@ -424,7 +427,299 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
     }
 }
 
+/// What [`expand_painting`] runs on a selected object of the document that holds a group with fills or
+/// strokes of its own.
+pub(crate) type PaintGroups<'a> = dyn FnMut(&mut Document, NodeId) -> Result<()> + 'a;
+
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    expand_with(s, p, None)
+}
+
+/// Object › Expand that lets `paint` make art of the fills and strokes that groups have of their own.
+/// It runs each time placed documents, symbol instances, Intertwine groups, blends and repeats have
+/// become the art they show, while the members of the groups in that art are still live: those fills
+/// and strokes paint the shapes of the members, and neither the outlines of their strokes nor the art
+/// of symbol instances. Expansion fails if replacing a symbol instance or placed document changes
+/// what a group paints. Blends become steps while their keys are still live. Live objects discard
+/// their own unused paint only when their effects cannot read it.
+pub(crate) fn expand_painting(s: &mut Session, p: &Value, paint: &mut PaintGroups<'_>) -> Result<Value> {
+    expand_with(s, p, Some(paint))
+}
+
+/// Does `n` hold, in groups and layers without effects, one with fills or strokes of its own or a
+/// compound shape? Clipping paths and masks are left out.
+fn holds_group_paint(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && n.appearance.effects.is_empty()
+        && (n.is_compound_shape()
+            || n.appearance.items.iter().any(vectorcraft_render::effects::paints)
+            || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
+}
+
+/// Is `n` a group or layer whose own fills or strokes paint its members? Those of other objects, such
+/// as a Repeat, do not.
+fn paints_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.items.iter().any(vectorcraft_render::effects::paints)
+}
+
+/// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends.
+fn unused_paint_ids(n: &Node, ids: &mut Vec<NodeId>) {
+    if matches!(n.kind, NodeKind::Intertwine { .. } | NodeKind::Repeat(_))
+        && (!n.appearance.items.is_empty() || n.appearance.contents_index.is_some())
+    {
+        ids.push(n.id);
+    }
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        for child in n.children().into_iter().flatten() {
+            unused_paint_ids(child, ids);
+        }
+    }
+}
+
+/// Discard unused paint before conversion to groups. Blends and placed documents discard it
+/// during expansion. Blend keys keep their paint for interpolation.
+fn discard_unused_paint(s: &mut Session, roots: &[NodeId], painting: bool) -> Result<()> {
+    if !painting {
+        return Ok(());
+    }
+    let doc = &s.doc()?.doc;
+    let mut ids = vec![];
+    for n in roots.iter().filter_map(|id| doc.node(*id)) {
+        unused_paint_ids(n, &mut ids);
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    s.edit("Expand", |d, _| {
+        for id in ids {
+            let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+            discard_own_paint(n)?;
+        }
+        Ok(())
+    })
+}
+
+/// Run `paint`, if any, on the selected objects that hold a group for it ([`holds_group_paint`]), and
+/// look again at what the selection holds, `e`.
+fn paint_selected(s: &mut Session, paint: Option<&mut PaintGroups<'_>>, e: &mut Expandable) -> Result<()> {
+    let Some(paint) = paint else { return Ok(()) };
+    let mut roots = selected_roots(s)?;
+    discard_unused_paint(s, &roots, true)?;
+    let doc = &s.doc()?.doc;
+    roots.retain(|id| doc.node(*id).is_some_and(holds_group_paint));
+    if roots.is_empty() {
+        return Ok(());
+    }
+    s.edit("Expand", |d, _| roots.iter().try_for_each(|id| paint(d, *id)))?;
+    *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    Ok(())
+}
+
+/// When there is `paint`, make groups of the steps of every blend in the selection, whose keys are still
+/// live, and run `paint` on the groups in the steps. Adds the ids of the blends to `expanded_blends`, and
+/// takes the objects from `left`, as [`expand_placed_under`] does. Looks again at what the selection holds, `e`.
+fn blends_to_painted_steps(
+    s: &mut Session,
+    paint: Option<&mut PaintGroups<'_>>,
+    e: &mut Expandable,
+    left: &mut usize,
+    expanded_blends: &mut HashSet<NodeId>,
+) -> Result<()> {
+    if paint.is_none() || !e.blends {
+        return Ok(());
+    }
+    let roots = selected_roots(s)?;
+    s.edit("Expand", |d, _| {
+        expanded_blends.extend(super::live::expand_blends(d, &roots, left, true, |_| true)?);
+        Ok(())
+    })?;
+    *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    paint_selected(s, paint, e)
+}
+
+/// Is `spec` a Repeater that clips its copies to its boundary?
+fn is_clipped_repeater(spec: &RepeatSpec) -> bool {
+    matches!(&spec.kind, RepeatKind::Repeater(grid) if grid.clipped)
+}
+
+/// Is an object in `n` that `pick` holds for among the members whose shapes a group's own fills and
+/// strokes paint? `painted`: a group around `n` has some. Clipping boundaries shield their contents
+/// from ancestor paint. Hidden art is skipped.
+fn in_group_paint(n: &Node, painted: bool, pick: &impl Fn(&Node) -> bool) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if pick(n) {
+        return painted;
+    }
+    let painted = (painted || paints_members(n)) && !matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
+    let clips = n.clips();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && !(clips && i > 0), pick))
+}
+
+/// Whether, in or at `n`, a group with fills or strokes of its own paints a live object in which another
+/// live object has an effect that is not a raster one. The group paints what that effect makes while both
+/// are live, and the shapes without it once Expand makes a group of one of them
+/// ([`vectorcraft_render::effects::member_shapes`]). `painted` is as in [`in_group_paint`].
+pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
+    use vectorcraft_doc::live::is_live;
+    fn holds_effect(n: &Node) -> bool {
+        let shapes = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_render::effects::is_raster(&e.id);
+        (is_live(n) && n.appearance.effects.iter().any(shapes)) || n.children().into_iter().flatten().any(|c| holds_effect(c))
+    }
+    if !n.visible {
+        return false;
+    }
+    if painted && is_live(n) {
+        return n.children().into_iter().flatten().any(|c| holds_effect(c));
+    }
+    // A compound shape becomes the area of the same shapes.
+    let painted = painted || paints_members(n) || n.is_compound_shape();
+    let clips = n.clips();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && !(clips && i > 0)))
+}
+
+/// Whether [`paints_around_effects`] holds for one of `roots`.
+pub(super) fn paints_effects_under(d: &Document, roots: &[NodeId]) -> bool {
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| paints_around_effects(n, false))
+}
+
+/// Refuse clipboard expansion when retained fills or strokes would paint different shapes in a group.
+pub(super) fn refuse_painted(painted: bool) -> Result<()> {
+    if painted {
+        return Err(EngineError::Other("Expand: a group's own fill or stroke would paint other shapes".into()));
+    }
+    Ok(())
+}
+
+/// Clears unused paint rows and the contents position. Clipboard expansion falls back to an image
+/// when a retained Outline Stroke can read a stroke row or a live-effect plug-in can read paint rows.
+pub(super) fn discard_own_paint(n: &mut Node) -> Result<()> {
+    if !n.appearance.items.is_empty() {
+        let effects = n.effects_as_group();
+        let outlines_stroke = n.appearance.stroke().is_some() && effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+        let plugin_reads_paint = effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some());
+        refuse_painted(outlines_stroke || plugin_reads_paint)?;
+    }
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+    Ok(())
+}
+
+/// Whether a group under `roots` that still has its own fills or strokes holds a placed document.
+fn paints_around_placed(d: &Document, roots: &[NodeId]) -> bool {
+    let pick = |c: &Node| matches!(c.kind, NodeKind::PlacedDocument(_));
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| in_group_paint(n, false, &pick))
+}
+
+/// Whether a group under `roots` that still has its own fills or strokes holds a symbol instance that
+/// Expand replaces with its art: all of [`super::brushsym::expandable_instances`] but those in `kept`.
+fn paints_around_instances(d: &Document, roots: &[NodeId], kept: &HashSet<NodeId>) -> bool {
+    let ids: HashSet<NodeId> = super::brushsym::expandable_instances(d, roots).into_iter().filter(|id| !kept.contains(id)).collect();
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| in_group_paint(n, false, &|c: &Node| ids.contains(&c.id)))
+}
+
+/// Whether a group that still has its own fills or strokes holds a symbol instance that a Repeat under
+/// `roots` may replace with its art, which it does to give the copies sampled colors. The group can be
+/// in the art of such an instance. Also true when there is too much art to look through.
+pub(super) fn paints_around_samples(d: &Document, roots: &[NodeId]) -> bool {
+    let mut check = SampledPaint { doc: d, checked: HashSet::new(), active: HashSet::new(), left: super::brushsym::MAX_EXPAND_NODES as u64 };
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| {
+        let scope = SampleScope { clip: InstanceClip::of(d, n.id), ..SampleScope::default() };
+        check.in_art(n, n.visible, scope, 0)
+    })
+}
+
+/// Where an object that [`SampledPaint`] looks at is.
+#[derive(Clone, Copy, Default)]
+struct SampleScope {
+    clip: InstanceClip,
+    /// In a group whose own fills or strokes paint it.
+    painted: bool,
+    /// Inside a Repeat, whether one around the object samples colors.
+    repeat: Option<bool>,
+}
+
+/// Tracks the scan budget, checked definitions by clipping context, and the current symbol path.
+struct SampledPaint<'d> {
+    doc: &'d Document,
+    checked: HashSet<(&'d str, InstanceClip)>,
+    active: HashSet<&'d str>,
+    left: u64,
+}
+
+impl<'d> SampledPaint<'d> {
+    /// Take room for `nodes` objects from the budget. Returns whether none is left.
+    fn exhausted_by(&mut self, nodes: u64) -> bool {
+        self.left = self.left.saturating_sub(nodes);
+        self.left == 0
+    }
+
+    /// Whether a group with fills or strokes of its own, in or around `n`, holds an instance that becomes
+    /// its art. `visible`: `n` is drawn. `depth` counts from the outer Repeat and is at most the depth
+    /// that Expand counts, which fails past the same limit.
+    fn in_art(&mut self, n: &Node, visible: bool, scope: SampleScope, depth: usize) -> bool {
+        if self.exhausted_by(1) {
+            return true;
+        }
+        if !visible {
+            return false;
+        }
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return true;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let doc = self.doc;
+                !scope.clip.adds_nothing
+                    && scope.repeat.is_some_and(|samples| super::brushsym::sampling_makes_art(n, samples))
+                    && doc.symbol(symbol).is_some_and(|def| scope.painted || self.in_symbol(def, n, scope.clip, depth + 1))
+            }
+            NodeKind::Repeat(spec) => {
+                let clipped = is_clipped_repeater(spec);
+                let copies = SampleScope {
+                    clip: if clipped { scope.clip.clipped_child(1) } else { scope.clip },
+                    painted: scope.painted && !clipped,
+                    repeat: Some(scope.repeat == Some(true) || spec.samples_colors()),
+                };
+                spec.drawn_art(Some(self.doc)).iter().any(|c| self.in_art(c, c.visible, copies, depth + 1))
+            }
+            _ => {
+                let painted = scope.painted || paints_members(n);
+                let clips = n.clips();
+                let mut members = n.children().into_iter().flatten().enumerate();
+                let child_depth = depth + usize::from(scope.repeat.is_some());
+                members.any(|(i, c)| {
+                    let child = SampleScope { clip: scope.clip.child(n, i), painted: painted && !(clips && i > 0), ..scope };
+                    self.in_art(c, c.visible, child, child_depth)
+                })
+            }
+        }
+    }
+
+    /// Checks the symbol art with a visible root and refuses cycles.
+    fn in_symbol(&mut self, def: &'d Symbol, inst: &Node, clip: InstanceClip, depth: usize) -> bool {
+        let name = def.name.as_str();
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || self.active.contains(name) {
+            return true;
+        }
+        let overrides = !inst.extras().symbol_overrides.is_empty();
+        if !overrides && !self.checked.insert((name, clip)) {
+            return false;
+        }
+        if overrides && self.exhausted_by(def.art.count_with_masks() as u64) {
+            return true;
+        }
+        self.active.insert(name);
+        let art = overrides.then(|| vectorcraft_doc::symbol_overrides::instance_art(&def.art, inst));
+        let scope = SampleScope { clip, painted: false, repeat: Some(true) };
+        let painted = self.in_art(art.as_ref().unwrap_or(def.art.as_ref()), true, scope, depth);
+        self.active.remove(name);
+        painted
+    }
+}
+
+fn expand_with(s: &mut Session, p: &Value, paint: Option<&mut PaintGroups<'_>>) -> Result<Value> {
     with_trim_param(s, p, C, |s| {
         // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
         // document and selection it started from while that interaction is still open, and the
@@ -438,7 +733,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
             // entries carry their own byte costs.
             (h.redo.clone(), std::mem::replace(&mut h.limit, usize::MAX), std::mem::replace(&mut h.byte_budget, usize::MAX))
         });
-        let result = expand_steps(s, p);
+        let result = expand_steps(s, p, paint);
         if let Some(scope) = scope {
             if let Some((redo, limit, byte_budget)) = saved
                 && let Some(st) = s.document_mut(scope.uid)
@@ -469,7 +764,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
+fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'_>>) -> Result<Value> {
     let object = switch_or(p, "object", true, C)?;
     let fill = switch_or(p, "fill", true, C)?;
     let stroke = switch_or(p, "stroke", true, C)?;
@@ -481,6 +776,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // A dimension selected with the art it measures keeps its own lines and label: it is out of the
     // document while the art expands, so no step below reaches it.
     let roots = selected_roots(s)?;
+    discard_unused_paint(s, &roots, paint.is_some())?;
     let mut lifted = vec![];
     if !super::dimension::with_their_art(&before, &roots).is_empty() {
         lifted = s.edit("Expand", |d, _| Ok(super::dimension::lift(d, &roots)))?;
@@ -499,10 +795,11 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // expands below.
     let mut in_blends = HashSet::new();
     let mut expanded_blends = HashSet::new();
-    let mut passes = Passes::default();
+    let mut passes = Passes::new(paint.is_some());
     if object && e.placed {
         let roots = selected_roots(s)?;
         in_blends = s.edit("Expand", |d, _| expand_placed_under(d, &roots, &mut left, &mut expanded_blends, &mut passes))?;
+        paint_selected(s, paint.as_deref_mut(), &mut e)?;
         let (doc, roots) = (&s.doc()?.doc, selected_roots(s)?);
         e = Expandable::of(doc, &roots);
         e.symbols = super::brushsym::expandable_instances(doc, &roots).iter().any(|id| !in_blends.contains(id));
@@ -511,6 +808,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // below, and the instances it holds stay instances.
     if object && e.symbols {
         let roots = selected_roots(s)?;
+        refuse_painted(paint.is_some() && paints_around_instances(&s.doc()?.doc, &roots, &in_blends))?;
         // An edit that expands no instance (too many objects to make) is undone, and the
         // instances stay as they are.
         let mut expanded = None;
@@ -521,36 +819,46 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         });
         if !matches!((&r, expanded), (Err(_), Some(false))) {
             r?;
+            paint_selected(s, paint.as_deref_mut(), &mut e)?;
         }
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
         // The placed documents in the instances' art too.
         if e.placed {
             let roots = selected_roots(s)?;
             s.edit("Expand", |d, _| expand_placed_under(d, &roots, &mut left, &mut expanded_blends, &mut passes))?;
+            paint_selected(s, paint.as_deref_mut(), &mut e)?;
             e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
         }
     }
     // Before the steps below copy what the groups hold, copies whose ids are new too.
     let mut arrivals = vec![Arrivals::placed(&s.doc()?.doc, &selected_roots(s)?, &refused_before)];
+    if object {
+        blends_to_painted_steps(s, paint.as_deref_mut(), &mut e, &mut left, &mut expanded_blends)?;
+    }
     // Intertwine groups before what they hold: their objects, and the copies of the parts drawn
     // over the others, expand below.
     if object && e.intertwines {
         let roots = selected_roots(s)?;
+        refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
         s.edit("Expand", |d, _| super::intertwine::expand_intertwines(d, &roots, &expanded_blends, &mut left).map(|_| ()))?;
     }
     // The other blends, including blends in generated steps. Other art in their steps expands below.
     if object && e.blends {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots, &mut left, |_| true))?;
+        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots, &mut left, paint.is_some(), |_| true))?;
     }
+    paint_selected(s, paint.as_deref_mut(), &mut e)?;
     // Repeats too: their instances are copies of art that expands below.
     let mut linked = if object && e.repeats {
         let roots = selected_roots(s)?;
+        refuse_painted(paint.is_some() && paints_around_samples(&s.doc()?.doc, &roots))?;
+        refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
         arrivals.push(Arrivals::instances_in_repeats(&s.doc()?.doc, &roots));
         s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
     } else {
         Vec::new()
     };
+    paint_selected(s, paint, &mut e)?;
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
