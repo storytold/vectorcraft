@@ -1065,33 +1065,55 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
     doc.descendants().any(|n| n.name == "a:blipFill" || local(n) == Some("numPicBullet"))
 }
 
-/// Can a picture in `body` decide whether a text box is read ([`Drawings::first`])? One in a form of a
-/// drawing can when the text box is in a later form and no form up to the picture's has one: the text
-/// boxes of the first form that has any are placed whatever its pictures are. A picture that fills a
-/// shape doesn't decide ([`Found::settles_boxes`]). What a text box holds is in drawings of its own.
-pub(super) fn decide_text_boxes(body: &El) -> bool {
-    /// Whether `n` holds a picture that isn't a fill, and a text box with WordprocessingML text; None: a
-    /// picture in it decides on such a text box.
-    fn held(n: &El) -> Option<(bool, bool)> {
+/// Can a picture in `body` decide whether a text box ([`Drawings::first`]) or a reference to a note
+/// ([`super::alternate`]) is read? One in a form can when the text box or reference is in a later form
+/// and no form up to the picture's has one: the text boxes of the first form that has any are placed
+/// whatever its pictures are, and a form with a reference is taken whatever they are. A picture that
+/// fills a shape decides on a reference, but not on a text box ([`Found::settles_boxes`]). What a text
+/// box holds is in drawings of its own.
+pub(super) fn decide_references(body: &El) -> bool {
+    #[derive(Clone, Copy, Default)]
+    struct Holds {
+        /// A picture that isn't a fill.
+        picture: bool,
+        fill: bool,
+        /// A text box with WordprocessingML text.
+        text_box: bool,
+        /// A reference to a note, in a run of the text.
+        reference: bool,
+    }
+    /// What `n` holds; None: a picture in it decides on such a text box or reference.
+    fn held(n: &El) -> Option<Holds> {
         // Only what [`Drawings::shape`] reads of a drawing counts.
         let read = match n.name.as_str() {
-            "v:shapetype" => return Some((false, false)),
+            "v:shapetype" => return Some(Holds::default()),
             "w:drawing" => shown_frame(n).and_then(graphic),
             _ => Some(n),
         };
-        let mut all = (matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"), false);
+        let mut all = Holds {
+            picture: matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"),
+            fill: matches!(n.name.as_str(), "a:blipFill" | "v:fill"),
+            ..Holds::default()
+        };
         for c in read.into_iter().flat_map(El::elements) {
-            let (picture, text_box) = held(c)?;
+            let next = held(c)?;
             // The forms are the children, in their order.
-            if n.name == "mc:AlternateContent" && all == (true, false) && text_box {
+            let decides = (all.picture && next.text_box) || ((all.picture || all.fill) && next.reference);
+            if n.name == "mc:AlternateContent" && !all.text_box && !all.reference && decides {
                 return None;
             }
-            all = (all.0 | picture, all.1 | text_box);
+            all = Holds {
+                picture: all.picture || next.picture,
+                fill: all.fill || next.fill,
+                text_box: all.text_box || next.text_box,
+                reference: all.reference || next.reference,
+            };
         }
         match n.name.as_str() {
-            "w:txbxContent" => Some((false, true)),
+            "w:txbxContent" => Some(Holds { text_box: true, ..Holds::default() }),
+            "w:footnoteReference" | "w:endnoteReference" => Some(Holds { reference: true, ..Holds::default() }),
             // Its forms aren't in the order of its children.
-            "w:object" if all == (true, true) => None,
+            "w:object" if all.picture && all.text_box => None,
             _ => Some(all),
         }
     }

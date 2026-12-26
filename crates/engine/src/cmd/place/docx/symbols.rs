@@ -55,6 +55,11 @@ impl<'a> Symbols<'a> {
         Self { package: Some((zip, main, cmd)), ..Self::default() }
     }
 
+    /// The symbols of the same document, with the same font table, with none placed or left out.
+    pub(super) fn unplaced(&self) -> Self {
+        Self { package: self.package, fonts: self.fonts.clone(), unread: self.unread.clone(), ..Self::default() }
+    }
+
     /// Does the font table part give `font` the symbol character set?
     fn marked(&mut self, font: &str) -> bool {
         if let Some((zip, main, cmd)) = self.package.take() {

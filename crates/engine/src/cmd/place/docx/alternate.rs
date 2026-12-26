@@ -144,6 +144,8 @@ impl<'a> Reader<'a> {
         let shown = !self.skipped(&chars);
         let mut forms = forms(n).filter(|form| is_read(form) || (shown && is_drawn(form))).peekable();
         while let Some(form) = forms.next() {
+            // Tells a symbol left out of this form from one before it.
+            self.symbols.left_out = false;
             let read = if shown && is_one_drawing(form) {
                 let rest = std::iter::from_fn(|| forms.next_if(|form| is_one_drawing(form)));
                 let found = self.pictures.read_forms(std::iter::once(form).chain(rest).collect());
@@ -151,6 +153,8 @@ impl<'a> Reader<'a> {
             } else {
                 self.run_content(form, chars)
             };
+            let changed = self.symbols.left_out || self.pictures.left_out != before.0;
+            self.symbols.left_out |= before.1;
             // An empty form after one that can't be read doesn't stand for it.
             if read == Held::Read || held.max(read) == Held::Nothing {
                 return read;
@@ -158,7 +162,7 @@ impl<'a> Reader<'a> {
             held = Held::Unread;
             let left_out = self.left_out();
             self.set_left_out(before);
-            if left_out != before {
+            if changed {
                 first.get_or_insert(left_out);
             }
         }
@@ -283,6 +287,19 @@ mod tests {
         }
         // A value that is no list of prefixes doesn't pass for one that is read.
         assert!(!choice(&format!(r#"Requires="{READ}""#)));
+    }
+
+    /// What is left out when no form is taken is that of the first one, whether a symbol before it has
+    /// been left out or not.
+    #[test]
+    fn the_first_form_that_is_not_read_tells_what_is_left_out() {
+        let forms = r#"<mc:AlternateContent><mc:Choice Requires="sx"><w:sym/></mc:Choice><mc:Fallback><w:pict><v:shape><v:imagedata/></v:shape></w:pict></mc:Fallback></mc:AlternateContent>"#;
+        for before in ["", "<w:sym/>"] {
+            let r = run(&format!("{before}{forms}"));
+            let mut reader = Reader::default();
+            assert_eq!(reader.run_content(&r, Chars::default()), Held::Unread, "{before:?}");
+            assert_eq!((reader.pictures.left_out.iter().sum::<usize>(), reader.symbols.left_out), (0, true), "{before:?}");
+        }
     }
 
     /// Alternate content nested as deep as a part may nest elements is read once at each level: its

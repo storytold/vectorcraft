@@ -1,7 +1,7 @@
 //! The text, symbols and drawings that a placed Word document holds in several forms
 //! (`mc:AlternateContent`): one form of each is placed, once.
 
-use vectorcraft_doc::TextObject;
+use vectorcraft_doc::{Justify, TextObject};
 
 use super::docx_pictures::{ART, BOXES, RED, TRANSITIONAL, boxed, inline, main_part, package, paragraph, place, run, session, words};
 use super::docx_symbols::{LEFT_OUT, item, listed, lists, runs, sym};
@@ -85,6 +85,21 @@ fn run_properties_have_forms() {
     let styles: Vec<_> = t.runs.iter().map(|r| r.style.font_style.as_str()).collect();
     assert_eq!(styles, ["Bold", "Regular"]);
     assert_eq!(runs(&t).get(1), Some(&("a", "Georgia")));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// All the properties of a run or of a paragraph can be in a form.
+#[test]
+fn the_properties_of_a_run_and_of_a_paragraph_have_forms() {
+    let bold = run(&[alternate(&[choice("w16se", "<w:rPr><w:b/></w:rPr>"), fallback("<w:rPr><w:i/></w:rPr>")]), text("a")].concat());
+    let gone = run(&[alternate(&[choice("new", ""), fallback("<w:rPr><w:vanish/></w:rPr>")]), text("b")].concat());
+    let centered = alternate(&[choice("new", ""), fallback(r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#)]);
+    let right = format!("<w:pPr>{}</w:pPr>", alternate(&[choice("w16se", r#"<w:jc w:val="right"/>"#), fallback("")]));
+    let body = [paragraph(&[centered, bold, gone].concat()), paragraph(&[right, words("c")].concat())].concat();
+    let (t, warnings) = placed(&body, &[]);
+    assert_eq!(t.plain_text(), "a\nc");
+    assert_eq!(t.runs.first().map(|r| r.style.font_style.as_str()), Some("Bold"));
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.justify).collect::<Vec<_>>(), [Justify::Center, Justify::Right]);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 

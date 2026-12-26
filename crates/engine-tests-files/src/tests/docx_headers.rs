@@ -323,10 +323,13 @@ fn section_properties_outside_the_main_text_name_no_headers() {
     assert_eq!(placed(&docx), ("Inside\n\nText\nInside\nHead".to_string(), vec![BOXES.to_string(), HEADERS.to_string()]));
 }
 
-/// A section that ends in a form of the document's text has its headers when that form is the one taken.
+/// A section that ends in a form of the document's text has its headers when that form is the one taken,
+/// and so does one whose reference is in the form taken of its properties.
 #[test]
 fn a_section_that_ends_in_the_form_taken_has_its_headers() {
-    let [one, no] = [("h1", "One"), ("h2", "No")].map(|(id, text)| section(&refers("header", "default", id), text));
-    let docx = document(&[alternate(&one, &no), paragraph(&words("Two"))].concat(), "", &[("h1", "Head"), ("h2", "Never")]);
-    assert_eq!(placed(&docx), ("One\nTwo\nHead".to_string(), vec![HEADERS.to_string()]));
+    let [head, never] = ["h1", "h2"].map(|id| refers("header", "default", id));
+    for one in [alternate(&section(&head, "One"), &section(&never, "No")), section(&alternate(&head, &never), "One")] {
+        let docx = document(&[one, paragraph(&words("Two"))].concat(), "", &[("h1", "Head"), ("h2", "Never")]);
+        assert_eq!(placed(&docx), ("One\nTwo\nHead".to_string(), vec![HEADERS.to_string()]));
+    }
 }

@@ -125,7 +125,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     sections.push((child(body, "sectPr"), false));
     // The settings are read when a section has a header or footer for even pages.
     let mut even_pages = false;
-    if sections.iter().filter_map(|(section, _)| *section).flat_map(El::elements).filter_map(slot).any(|slot| slot % PAGES == EVEN) {
+    if sections.iter().filter_map(|(section, _)| *section).flat_map(contents).filter_map(slot).any(|slot| slot % PAGES == EVEN) {
         match room.settings(zip, main, cmd) {
             Ok(settings) => even_pages = settings.even_and_odd,
             Err(why) => out.unread = Some(why),
@@ -142,7 +142,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     let mut second: HashSet<&str> = HashSet::new();
     for (section, deleted) in sections {
         let mut own: [Option<&str>; SLOTS] = [None; SLOTS];
-        for n in section.into_iter().flat_map(El::elements) {
+        for n in section.into_iter().flat_map(contents) {
             let Some(own) = slot(n).and_then(|slot| own.get_mut(slot)) else { continue };
             let id = n.attr("r:id").unwrap_or_default();
             if *own.get_or_insert(id) != id {

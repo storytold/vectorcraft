@@ -52,8 +52,8 @@
 //! - Symbol characters (`w:sym` and `w16se:symEx`, [`symbols`]): each one is its character in the
 //!   font it names.
 //! - Content in several forms (`mc:AlternateContent`, [`alternate`]), among paragraphs, table rows and
-//!   cells, runs, run properties and what a run holds: one form is read. The pictures that fill the
-//!   shapes of a drawing and its text boxes can be in two.
+//!   cells, runs, the properties of paragraphs, sections and runs, and what a run holds: one form is
+//!   read. The pictures that fill the shapes of a drawing and its text boxes can be in two.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
@@ -452,9 +452,10 @@ fn local(n: &El) -> Option<&str> {
     n.name.strip_prefix("w:")
 }
 
-/// `n`'s first WordprocessingML child element named `name`.
+/// `n`'s first WordprocessingML child element named `name`, which can be in the form taken of alternate
+/// content.
 fn child<'a>(n: &'a El, name: &str) -> Option<&'a El> {
-    n.elements().find(|c| local(c) == Some(name))
+    contents(n).find(|c| local(c) == Some(name))
 }
 
 /// `n`'s WordprocessingML attribute `name`.
@@ -1629,7 +1630,7 @@ fn font_name(name: &str) -> String {
 /// The paragraph properties of a `w:pPr` element.
 fn para_props(ppr: &El) -> ParaProps {
     let mut p = ParaProps::default();
-    for n in ppr.elements() {
+    for n in contents(ppr) {
         match local(n) {
             Some("jc") => {
                 p.align = match attr(n, "val") {

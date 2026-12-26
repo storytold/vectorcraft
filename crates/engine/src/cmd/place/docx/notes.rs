@@ -188,10 +188,11 @@ impl<'a> Reader<'a> {
     /// The kinds of notes that `body`, the main text, refers to where it is read: not in hidden or
     /// deleted text or in a field's instructions, for example. The text is read for this in a reader of
     /// its own with these styles, which tell the hidden text, and with these fonts, so that it has no
-    /// more runs of one formatting than the text placed. Pictures are read there only when they can
-    /// decide which form of a drawing is placed, and so which text boxes are, and when the document
-    /// shows no others (`alone`): with those of its theme or its picture bullets, the text placed can
-    /// come to a limit on pictures before this reading does. When they aren't read, a reference in a
+    /// more runs of one formatting than the text placed. The font table tells which symbols can be read,
+    /// and so which form of one is placed. Pictures are read there only when they can decide which text
+    /// boxes or references are, in the forms after theirs, and when the document shows no others
+    /// (`alone`): with those of its theme or its picture bullets, the text placed can come to a limit on
+    /// pictures before this reading does. When they aren't read, a reference in a
     /// form that a picture takes the place of counts too. Every reference counts when a form in a run
     /// holds a field character, since that form tells which text is a field's instructions.
     pub(super) fn refers(&self, body: &'a El, alone: bool) -> Referred {
@@ -199,13 +200,14 @@ impl<'a> Reader<'a> {
         if held == Referred::default() || field_in_form(body) {
             return held;
         }
-        let drawn = alone && pictures::decide_text_boxes(body);
+        let drawn = alone && pictures::decide_references(body);
         let mut text = Reader {
             theme: self.theme.clone(),
             fonts: self.fonts.clone(),
             font_numbers: self.font_numbers.clone(),
             styles: self.styles.clone(),
             pictures: if drawn { self.pictures.unread(body) } else { pictures::Drawings::default() },
+            symbols: self.symbols.unplaced(),
             default_run: self.default_run,
             default_style: self.default_style.clone(),
             default_char_style: self.default_char_style.clone(),
@@ -463,6 +465,28 @@ mod tests {
         }
     }
 
+    /// The font table tells whether a symbol can be read, and so whether the reference in the form after
+    /// it counts.
+    #[test]
+    fn references_after_a_symbol_of_the_font_table_do_not_open_a_notes_part() {
+        let table = format!(r#"<w:fonts xmlns:w="{}"><w:font w:name="Marks"><w:charset w:val="02"/></w:font></w:fonts>"#, W[0]);
+        let zip = zip::store(&[("word/fontTable.xml", &table)]).unwrap();
+        let zip = Archive::open(&zip, MAX_FILES).unwrap();
+        let refers = |font: &str| {
+            let forms = format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w"><w:sym w:font="{font}" w:char="85"/></mc:Choice><mc:Fallback><w:footnoteReference w:id="1"/></mc:Fallback></mc:AlternateContent>"#
+            );
+            let main = format!(
+                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r>{forms}</w:r></w:p></w:body></w:document>"#,
+                W[0]
+            );
+            let reader = Reader { symbols: super::super::symbols::Symbols::new(&zip, "word/document.xml", "test"), ..Reader::default() };
+            reader.refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap(), true)
+        };
+        assert_eq!(refers("Marks"), [false, false]);
+        assert_eq!(refers("Arial"), [true, false]);
+    }
+
     /// The references after the place where reading the text for them comes to a limit count too.
     #[test]
     fn references_past_a_limit_open_their_notes_part() {
@@ -526,16 +550,24 @@ mod tests {
             let reader = Reader { pictures: drawings, ..Reader::default() };
             let doc = parse(&main, "word/document.xml", "test").unwrap();
             let body = child(&doc, "body").unwrap();
-            (reader.refers(body, alone), pictures::decide_text_boxes(body))
+            (reader.refers(body, alone), pictures::decide_references(body))
         };
         let referred = |drawing: &str, image: &[u8]| referred_when(true, drawing, image);
         assert_eq!(referred(&forms(picture, boxed), &image), ([false, false], true));
         assert_eq!(referred(&forms(picture, boxed), b"damaged"), ([true, false], true));
+        // So is one in the run itself.
+        let reference = r#"<w:t>a</w:t><w:endnoteReference w:id="1"/>"#;
+        assert_eq!(referred(&forms(picture, reference), &image), ([false, false], true));
+        assert_eq!(referred(&forms(picture, reference), b"damaged"), ([false, true], true));
+        assert_eq!(referred(&forms(&format!("{picture}{reference}"), reference), &image), ([false, true], false));
         // The pictures of the theme or of picture bullets could keep that picture out.
         assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
         // A picture that fills a shape shows with the text boxes of the next form.
         let filled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:spPr><a:xfrm><a:ext cx="12700" cy="12700"/></a:xfrm><a:blipFill><a:blip r:embed="a"/></a:blipFill></a:spPr></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
         assert_eq!(referred(&forms(filled, boxed), &image), ([true, false], false));
+        // It takes the place of a reference in the run.
+        assert_eq!(referred(&forms(filled, reference), &image), ([false, false], true));
+        assert_eq!(referred(&forms(filled, reference), b"damaged"), ([false, true], true));
         let object = format!(r#"<w:object><v:shape><v:imagedata r:id="a"/></v:shape>{}</w:object>"#, forms(boxed, ""));
         assert_eq!(referred(&object, &image), ([false, false], true));
         assert_eq!(referred(&object, b"damaged"), ([true, false], true));
