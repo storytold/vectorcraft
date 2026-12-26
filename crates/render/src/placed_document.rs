@@ -34,8 +34,10 @@
 //! good when the file can't be found). Placed documents inside a placed document are drawn the
 //! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -140,6 +142,16 @@ static FILE_READS: LazyLock<Mutex<HashMap<(String, String), FileReads>>> = LazyL
 const MOST_READS: u32 = 32;
 /// The most files [`FILE_READS`] tells of: more than a document shows at once.
 const FILE_READS_KEPT: usize = 65_536;
+/// The files that a background job is reading ([`ReadTurn`]).
+static READING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// Signaled, under [`READING`]'s lock, when a file is no longer being read.
+static READ_ENDED: Condvar = Condvar::new();
+/// Each background read of a file that has begun (true) or waits for another to end (tests).
+#[cfg(test)]
+static ARRIVED: Mutex<Vec<(String, bool)>> = Mutex::new(vec![]);
+/// Signaled when [`ARRIVED`] grows.
+#[cfg(test)]
+static ARRIVES: Condvar = Condvar::new();
 /// How many bitmaps and reads of each file were asked for (tests).
 #[cfg(test)]
 static SCHEDULED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
@@ -382,7 +394,8 @@ struct Job {
     object: PlacedDocument,
     blob: ImageBlob,
     step: f64,
-    /// The bitmap clock when the frame that asked for it began ([`Bitmaps::insert`]).
+    /// The bitmap clock when the frame that asked for it began ([`Bitmaps::insert`]). For the read
+    /// of a file, its [`reads_state`] when it was asked for.
     keep: u64,
     /// The scheduler's file-access scope, which the worker runs the job in.
     scope: Option<Scoped>,
@@ -559,13 +572,8 @@ fn render_inside_marked(
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let (full, wanted_file) = match blob.is_proxy() {
-        true if step <= preview_density(object, &blob.bytes) * 1.01 => (None, false),
-        true => (vectorcraft_doc::placed_document::full_bytes(object, blob), true),
-        false => (Some(blob.bytes.clone()), true),
-    };
-    let read = full.and_then(|bytes| vectorcraft_doc::placed_document::read(object, &bytes));
-    let Some(e) = read else {
+    let wanted_file = !blob.is_proxy() || step > preview_density(object, &blob.bytes) * 1.01;
+    let Some(e) = wanted_file.then(|| read_in_turn(object, blob)).flatten() else {
         return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
     };
     draft_sensitive(&object.key, &e);
@@ -615,7 +623,10 @@ fn run(r: &mut Renderer, mut job: Job) {
     let trim = job.key.4;
     let mut body = || {
         if job.key == read_key(&job.object) {
-            if read_file(&job.object, &job.blob, true) {
+            read_file(&job.object, &job.blob, true);
+            // The frame that asked drew without the file, also when something else read it before
+            // this job began.
+            if reads_state(&job.object) != job.keep {
                 made(&job.key.0);
             }
             return finish(&job.key);
@@ -770,6 +781,138 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     full.and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
 }
 
+/// While alive, the only background read of the file of its key.
+struct ReadTurn(String);
+
+impl ReadTurn {
+    /// The turn to read file `key`, once no other background job is reading it.
+    fn wait(key: &str) -> Self {
+        let mut reading = lock(&READING);
+        #[cfg(test)]
+        if reading.contains(key) {
+            arrived(key, false);
+        }
+        while reading.contains(key) {
+            reading = READ_ENDED.wait(reading).unwrap_or_else(PoisonError::into_inner);
+        }
+        reading.insert(key.to_string());
+        Self(key.to_string())
+    }
+}
+
+impl Drop for ReadTurn {
+    fn drop(&mut self) {
+        lock(&READING).remove(&self.0);
+        READ_ENDED.notify_all();
+    }
+}
+
+/// `p`'s file (`blob`) read for a background job, again when only its preview is stored: a bitmap
+/// and an effect that ask for one file at once have it read once, and the later job takes that read.
+/// A job holds one turn at a time, and none while it draws.
+fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
+    let _turn = ReadTurn::wait(&p.key);
+    vectorcraft_doc::placed_document::full_bytes(p, blob).and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
+}
+
+/// Record that a background read of file `key` has begun to load it (`loads`), or waits for another.
+#[cfg(test)]
+pub(crate) fn arrived(key: &str, loads: bool) {
+    lock(&ARRIVED).push((key.to_string(), loads));
+    ARRIVES.notify_all();
+}
+
+/// Wait until `count` background reads of file `key` have [`arrived`].
+#[cfg(test)]
+pub(crate) fn wait_arrived(key: &str, count: usize) {
+    let mut reads = lock(&ARRIVED);
+    while reads.iter().filter(|(k, _)| k == key).count() < count {
+        reads = ARRIVES.wait(reads).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// How many times file `key` was loaded, of the reads that have [`arrived`].
+#[cfg(test)]
+pub(crate) fn loads(key: &str) -> usize {
+    lock(&ARRIVED).iter().filter(|(k, loads)| k == key && *loads).count()
+}
+
+/// Read `p`'s file (`blob`) on this thread as a background job does for an effect ([`read_file`]).
+#[cfg(test)]
+pub(crate) fn read_for_effect(p: &PlacedDocument, blob: &ImageBlob) {
+    read_file(p, blob, true);
+}
+
+thread_local! {
+    /// The number of the draw of a pattern tile on this thread ([`tile_draw`]), and what the tile
+    /// shows without having it read.
+    static UNREAD: RefCell<Option<(u64, Unread)>> = const { RefCell::new(None) };
+}
+
+/// The keys of placed files that a pattern tile shows without having them read, each with whether
+/// it can show the file only while its bytes are at hand too
+/// ([`vectorcraft_doc::placed_document::bytes_read_again`]): one drawn as it is, of which only the
+/// preview is stored. An effect makes art of the file's read alone.
+pub(crate) type Unread = HashMap<String, bool>;
+
+/// Run `draw`, which draws a pattern tile, and list the placed files that it draws from their saved
+/// previews, or leaves out, because they are not read: once one is ([`any_read`]), the tile is out of
+/// date.
+pub(crate) fn with_unread<T>(draw: impl FnOnce() -> T) -> (T, Unread) {
+    /// The list of the tile around this one, put back when dropped, also when the draw panics.
+    struct Outer(Option<(u64, Unread)>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            UNREAD.set(self.0.take());
+        }
+    }
+    static DRAWS: AtomicU64 = AtomicU64::new(1);
+    let outer = Outer(UNREAD.replace(Some((DRAWS.fetch_add(1, Ordering::Relaxed), Unread::new()))));
+    let out = draw();
+    let unread = UNREAD.take().map(|(_, unread)| unread).unwrap_or_default();
+    drop(outer);
+    note_all_unread(&unread);
+    (out, unread)
+}
+
+/// The number of the draw of a pattern tile that this thread is in ([`with_unread`]), a new one each
+/// time a tile is drawn; `None` outside tiles.
+pub(crate) fn tile_draw() -> Option<u64> {
+    UNREAD.with_borrow(|unread| unread.as_ref().map(|(draw, _)| *draw))
+}
+
+/// Is a pattern tile being drawn on this thread ([`with_unread`])?
+fn draws_tile() -> bool {
+    tile_draw().is_some()
+}
+
+/// The tile being drawn on this thread, if any, shows the file of `key` without having it read
+/// ([`Unread`]).
+fn note_unread(key: &str, needs_bytes: bool) {
+    UNREAD.with_borrow_mut(|unread| {
+        if let Some((_, unread)) = unread {
+            *unread.entry(key.to_string()).or_insert(needs_bytes) &= needs_bytes;
+        }
+    });
+}
+
+/// The tile being drawn on this thread, if any, shows a tile that shows `files` without having them
+/// read.
+pub(crate) fn note_all_unread(files: &Unread) {
+    files.iter().for_each(|(key, needs_bytes)| note_unread(key, *needs_bytes));
+}
+
+/// Can the file of `key` be shown now ([`Unread`])?
+fn can_show(key: &str, needs_bytes: bool) -> bool {
+    use vectorcraft_doc::placed_document::{bytes_read_again, read_cached_key};
+    read_cached_key(key).is_some_and(|read| !read.is_preview()) && (!needs_bytes || bytes_read_again(key).is_some())
+}
+
+/// Can one of `files` be shown now, so that a tile drawn without it is out of date?
+pub(crate) fn any_read(files: &Unread) -> bool {
+    files.iter().any(|(key, needs_bytes)| can_show(key, *needs_bytes))
+}
+
 /// What came of reading a file for the art that effects and live objects make of it.
 #[derive(Default)]
 struct FileReads {
@@ -778,6 +921,8 @@ struct FileReads {
     /// The reads of those nested files, or of the saved preview of a file that could not be read,
     /// each gone once it is let go.
     nested: Vec<Weak<ReadDocument>>,
+    /// The keys of those of the files that could not be read.
+    unread: Vec<String>,
     /// How many times it was read in the background, [`MOST_READS`] once it could not be; from then
     /// on, only its saved preview is, as many times again.
     times: u32,
@@ -813,17 +958,38 @@ fn wants_read(p: &PlacedDocument, background: bool) -> bool {
     }
 }
 
+/// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
+/// tile being drawn on this thread ([`note_unread`]), without trying them again.
+fn note_known_unread(p: &PlacedDocument) {
+    if !draws_tile() {
+        return;
+    }
+    let unread = lock(&FILE_READS).get(&unread_key(p)).map(|known| known.unread.clone()).unwrap_or_default();
+    unread.iter().filter(|key| !can_show(key, false)).for_each(|key| note_unread(key, false));
+}
+
+/// What effects and live objects make art of `p` from now: a number that changes once its file, or
+/// one placed in it, is read or let go of.
+fn reads_state(p: &PlacedDocument) -> u64 {
+    let mut h = DefaultHasher::new();
+    let address = |read: Arc<ReadDocument>| Arc::as_ptr(&read) as usize;
+    vectorcraft_doc::placed_document::read_cached(p).map(address).hash(&mut h);
+    if let Some(known) = lock(&FILE_READS).get(&unread_key(p)) {
+        known.nested.iter().for_each(|read| read.upgrade().map(address).hash(&mut h));
+    }
+    h.finish()
+}
+
 /// Read `p`'s file (`blob`), and the files placed in it under the names that art made of `p` shows
 /// them by ([`PlacedDocument::within`]), up to [`MAX_DEPTH`] deep from where this thread draws and at
 /// most [`MAX_PLACED_READS`] of them. A file that can't be read has its saved preview read. With
 /// `background` files are read again where only their previews are stored, as inside another placed
-/// document ([`read_placed`]), and `p`'s is not tried again when it can't be. Whether something was
-/// read that was not before.
-fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) -> bool {
-    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview, reads_revision};
-    let before = reads_revision();
+/// document ([`read_placed`]), one job at a time for each file ([`read_in_turn`]), and `p`'s is not
+/// tried again when it can't be.
+fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview};
     let given_up = background && lock(&FILE_READS).get(&unread_key(p)).is_some_and(|k| k.times >= MOST_READS);
-    let (mut whole, mut nested, mut files) = (None, vec![], 0);
+    let (mut whole, mut nested, mut unread, mut files) = (None, vec![], vec![], 0);
     let mut seen = HashSet::from([p.key.clone()]);
     let mut left = VecDeque::from([(p.clone(), blob.clone(), depth())]);
     // Those in pattern tiles are read after all others.
@@ -834,18 +1000,20 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) -> bool {
         let outer = q.key == p.key;
         // Used last, it stays read when there is no room for all the files placed in it.
         let _ = read_of_file(p);
-        let bytes = if (outer && given_up) || (!outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS)) {
+        let file = if (outer && given_up) || (!outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS)) {
             None
-        } else if background || depth() > 0 {
-            full_bytes(&q, &blob)
+        } else if background {
+            read_in_turn(&q, &blob)
         } else {
-            let bytes = full_bytes_cached(&q, &blob);
-            left_out |= bytes.is_none();
-            bytes
+            let bytes = if depth() > 0 { full_bytes(&q, &blob) } else { full_bytes_cached(&q, &blob) };
+            left_out |= depth() == 0 && bytes.is_none();
+            bytes.and_then(|bytes| read(&q, &bytes))
         };
         files += usize::from(!outer);
-        let Some(file) = bytes.and_then(|bytes| read(&q, &bytes)).or_else(|| read_of_file(&q)) else {
+        let Some(file) = file.or_else(|| read_of_file(&q)) else {
+            note_unread(&q.key, false);
             nested.extend(read_saved_preview(&q, &blob).map(|read| Arc::downgrade(&read)));
+            unread.push(q.key);
             continue;
         };
         if !file.doc.images.is_empty() {
@@ -881,9 +1049,8 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) -> bool {
             true => MOST_READS,
             false => k.times,
         };
-        (k.whole, k.nested) = (whole.unwrap_or_default(), nested);
+        (k.whole, k.nested, k.unread) = (whole.unwrap_or_default(), nested, unread);
     }
-    reads_revision() != before
 }
 
 /// Read the files that effects and live objects in `art` make art of ([`read_file`]), where `art` is
@@ -934,8 +1101,12 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
 fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<PlacedDocument> {
     let mut unread: Vec<PlacedDocument> = vec![];
     any_placed_document(symbols, n, &mut |p| {
-        if !unread.iter().any(|u| u.key == p.key) && !symbols.document().prepared_placement(&p.key) && wants_read(p, background) {
-            unread.push(p.clone());
+        if !unread.iter().any(|u| u.key == p.key) && !symbols.document().prepared_placement(&p.key) {
+            if wants_read(p, background) {
+                unread.push(p.clone());
+            } else {
+                note_known_unread(p);
+            }
         }
         false
     });
@@ -959,8 +1130,15 @@ fn placed_art(
     depth: usize,
     read_again: impl FnOnce() -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>>,
 ) -> Option<ExactPlacedArt> {
+    // Found before the file is tried: one read from here on makes a tile drawn without it out of date.
+    // One that could be shown already is not tried again and again.
+    let needs_bytes = blob.is_proxy();
+    let unread = draws_tile() && !can_show(&p.key, needs_bytes);
     if let Some(read) = read_placed_at_depth(p, blob, depth).or_else(read_again) {
         return Some(ExactPlacedArt::Document { read, saved_preview: false });
+    }
+    if unread {
+        note_unread(&p.key, needs_bytes);
     }
     if blob.is_proxy() {
         p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
@@ -1211,13 +1389,15 @@ impl Renderer {
         }
         for p in unread {
             let key = read_key(&p);
+            // Found first: a file that something else reads from here on is told of.
+            let keep = reads_state(&p);
             // A read that ended since it was found unread is not asked for again.
             if lock(&PENDING).contains(&key) || lock(&FAILED).contains(&key) || !wants_read(&p, true) {
                 continue;
             }
             let Some(blob) = f.doc.images.get(&p.key).cloned() else { continue };
             let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
-            schedule(Job { key, object: p, blob, step: 0.0, keep: 0, scope, cms });
+            schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
         }
     }
 

@@ -692,10 +692,15 @@ pub fn full_bytes_cached(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec
     if !blob.is_proxy() {
         return Some(blob.bytes.clone());
     }
+    bytes_read_again(&p.key)
+}
+
+/// The bytes read again already of the file of `key`, of which only the preview is stored.
+pub fn bytes_read_again(key: &str) -> Option<Arc<Vec<u8>>> {
     let allowed = |path: &str| READ_CHECK.get().is_none_or(|ok| ok(path));
     // Copy the candidates, newest first, so the filesystem checks run without the lock.
     let candidates: Vec<(String, Arc<Vec<u8>>)> =
-        full().iter().rev().filter(|(k, _, _)| *k == p.key).map(|(_, path, b)| (path.clone(), b.clone())).collect();
+        full().iter().rev().filter(|(k, _, _)| k == key).map(|(_, path, b)| (path.clone(), b.clone())).collect();
     candidates.into_iter().find(|(path, _)| allowed(path)).map(|(_, b)| b)
 }
 
@@ -712,6 +717,7 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     while total > FULL_BYTES && c.len() > 1 {
         total = total.saturating_sub(c.remove(0).2.len());
     }
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
 
@@ -1185,12 +1191,10 @@ struct Cache {
 
 static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
 
-/// How many times a read has been kept in the cache or let go from it ([`reads_revision`]).
+/// The revision of the placed-file caches ([`reads_revision`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes whenever a file or preview read is kept in the cache or let go from it,
-/// so that [`read_cached`] and [`PlacedDocument::art`] can give art they did not give before: what
-/// is measured from placed documents' art is measured again once it changes.
+/// A number that changes when the caches gain or lose full file bytes or a parsed file or preview.
 pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1385,7 +1389,7 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 }
 
 /// [`read_cached`] for the placed document of `key`.
-fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
+pub fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;

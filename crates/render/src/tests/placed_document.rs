@@ -299,12 +299,18 @@ static GATE_OPENED: std::sync::Condvar = std::sync::Condvar::new();
 /// The thread drawing while the gate is shut: it never waits (a file read there is drawn exactly).
 static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 
+/// The bytes of a file whose loads are counted ([`placed_document::loads`]).
+const ONE_READ: &[u8] = b"counted reads";
+
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
 /// `blue_page`).
 fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let here = std::thread::current().id();
     let holder = *GATE_HOLDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if bytes == ONE_READ {
+        placed_document::arrived(&p.key, true);
+    }
     if holder != Some(here) {
         let mut shut = GATE_SHUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *shut {
@@ -1092,6 +1098,107 @@ fn a_pattern_tile_shows_a_placed_file_with_an_effect() {
         Node::path(NodeId(60), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), look)
     });
     assert_eq!(render(&d, true).pixel(60, 30), [0, 0, 255, 255]);
+}
+
+/// A pattern tile that showed the saved preview of a file is drawn again once the file is read, with
+/// an effect or without, also where the tile of another pattern shows that tile or the object filled
+/// with it is blurred.
+#[test]
+fn a_pattern_tile_that_showed_a_preview_shows_the_file_once_it_is_read() {
+    let _serial = serial();
+    let (layout, bytes) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let red = craft_image_codecs::Image::from_raw(1, 1, layout, bytes, vec![255, 0, 0, 255]).expect("a 1×1 image");
+    let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    for (effect, nested, blurred) in
+        [(true, false, false), (false, false, false), (true, true, false), (false, true, false), (true, false, true), (false, false, true)]
+    {
+        let what = format!("effect {effect}, in another tile {nested}, blurred {blurred}");
+        let key = format!("tile-preview-{effect}-{nested}-{blurred}");
+        let mut placed = None;
+        let mut d = remade(doc_with(&key, b"bad tile source"), |d, _| {
+            let node = placed_node(51, &key, 40.0, 20.0, Affine::IDENTITY);
+            if let NodeKind::PlacedDocument(p) = &node.kind {
+                placed = Some(p.clone());
+            }
+            let card = if effect { reshaped(Arc::new(node), "effect") } else { node };
+            let mut tile = |name: &str, art: Node| {
+                let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![Arc::new(art)]);
+                def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+                d.patterns.push(def);
+            };
+            let filled = |id: u64, pattern: &str, area: Rect| {
+                let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(pattern), Paint::None, 0.0);
+                Node::path(NodeId(id), shapes::rectangle(area), look)
+            };
+            tile("Cards", card);
+            if nested {
+                tile("Outer", filled(61, "Cards", Rect::new(0.0, 0.0, 40.0, 20.0)));
+            }
+            let mut shown = filled(60, if nested { "Outer" } else { "Cards" }, Rect::new(10.0, 10.0, 90.0, 50.0));
+            if blurred {
+                let params = serde_json::json!({"radius": 0.1});
+                shown.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params, visible: true });
+            }
+            shown
+        });
+        let mut blob = d.images.get(key.as_str()).unwrap().clone();
+        blob.proxy = Some(Arc::new(png.to_vec()));
+        d.images.insert(key.as_str().into(), blob.clone());
+        // One renderer, which keeps the blurred raster.
+        let mut r = Renderer::new();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+        for _ in 0..2 {
+            assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(60, 30), [255, 0, 0, 255], "{what}: the preview shows");
+        }
+        let placed = placed.expect("the placed document");
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), blue_page(&placed, b"blue").expect("the file"));
+        assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(60, 30), [0, 0, 255, 255], "{what}: the file's art shows");
+    }
+}
+
+/// The screen is told to draw a file again when the file was read after an effect asked for it and
+/// before a worker began on it.
+#[test]
+fn a_file_read_before_its_job_begins_is_drawn_again() {
+    let _serial = serial();
+    let key = "read-meanwhile";
+    let d = remade(doc(key), |_, placed| reshaped(placed, "effect"));
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let gate = shut_gate();
+    // There are at most four workers, which take jobs in order: the gate holds each at one of these.
+    for i in 0..4 {
+        render(&doc(&format!("read-meanwhile-first-{i}")), true);
+    }
+    let generation = placed_document::generation();
+    render(&d, true);
+    assert!(placed_document::pending_for(key), "the effect asks for the file");
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read(p, &bytes).is_some(), "something else reads it"));
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(generation, placed_document::generation()).expect("known");
+    assert!(made.contains(key), "{made:?}");
+}
+
+/// A bitmap and an effect that ask for one file at the same time have it loaded once.
+#[test]
+fn a_bitmap_and_an_effect_load_a_file_once() {
+    let _serial = serial();
+    let key = "loaded-once";
+    let d = doc_with(key, ONE_READ);
+    let blob = d.images.get(key).unwrap().clone();
+    let mut placed = None;
+    d.visit_placed(|_, p| placed = Some(p.clone()));
+    let placed = placed.expect("the placed document");
+    std::thread::scope(|threads| {
+        let gate = shut_gate();
+        threads.spawn(|| assert!(placed_document::bitmap(&placed, &blob, 1.0, false).is_some(), "the bitmap is made"));
+        threads.spawn(|| placed_document::read_for_effect(&placed, &blob));
+        // Each is loading the file, or waits for the other to.
+        placed_document::wait_arrived(key, 2);
+        drop(gate);
+    });
+    assert_eq!(placed_document::loads(key), 1);
+    assert!(vectorcraft_doc::placed_document::read_cached(&placed).is_some());
 }
 
 /// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its

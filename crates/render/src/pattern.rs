@@ -128,6 +128,9 @@ struct TileEntry {
     art: Vec<Arc<Node>>,
     /// `None` for art that shows only itself.
     deps: Option<Deps>,
+    /// The placed files that the tile shows without having them read
+    /// ([`crate::placed_document::with_unread`]): it is drawn again once one is read.
+    unread: crate::placed_document::Unread,
     /// The color settings the tile was drawn through, held weakly as [`Deps`] holds its values.
     cms: Weak<Cms>,
     params: (Rect, TileType, Overlap),
@@ -843,6 +846,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
             && e.nesting.serves(depth)
             && e.deps.as_ref().is_none_or(|d| d.current(doc))
+            && !crate::placed_document::any_read(&e.unread)
             && !e.failed.has_more_room()
     };
     // The band pixels of a kept tile, whether or not the pass has room for them.
@@ -881,6 +885,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 .map(|e| (e, live.map_or_else(|| e.band_pixels.clone(), |live| e.band_pixels.standing_for(&live))))
                 .filter(|(e, band_pixels)| if e.band_work_fallback { charged.holds(band_pixels) } else { charged.admits(band_pixels) })
                 .map(|(e, band_pixels)| {
+                    // A tile that shows this one shows its files.
+                    crate::placed_document::note_all_unread(&e.unread);
                     (
                         e.pixmap.clone(),
                         e.sx,
@@ -979,12 +985,15 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             });
             let charged =
                 rasterize_bands.then(|| other.as_ref().map_or_else(|| r.band_pixels.clone(), |other| r.band_pixels.tile_start(tile_id, other)));
-            let (((pm, image_left_out, editor_marks, fallbacks, band_pixels, repeats), nesting), lobe_fallback) = with_lobe_fallback(|| {
-                with_nesting(|| {
-                    note_levels(1);
-                    with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged))
-                })
-            });
+            let ((((pm, image_left_out, editor_marks, fallbacks, band_pixels, repeats), nesting), lobe_fallback), unread) =
+                crate::placed_document::with_unread(|| {
+                    with_lobe_fallback(|| {
+                        with_nesting(|| {
+                            note_levels(1);
+                            with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged))
+                        })
+                    })
+                });
             keep_marks(editor_marks);
             r.stats.contour_fallbacks += fallbacks;
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
@@ -1013,11 +1022,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     *has_fallbacks = true;
                 }
                 let tiles = &mut c.tiles[ink.index()];
-                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + w as usize * h as usize * 4);
+                let listed: usize = unread.keys().map(|key| size_of::<(String, bool)>() + key.len()).sum();
+                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + listed + w as usize * h as usize * 4);
                 let entry = TileEntry {
                     brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
                     deps,
+                    unread,
                     cms: Arc::downgrade(&cms),
                     params,
                     sx,
