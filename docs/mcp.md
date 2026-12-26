@@ -3622,7 +3622,9 @@ or a view state that is off), print state and lock, nested as sublayers the way 
 (layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
 hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
 around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
-that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
+that the art of hidden layers was left out. A clip round art of layers that show or print differently becomes a clip
+group on each layer. A transparency group stays one object: it goes to the layer of the art in it that prints, its art
+that is off is a hidden object there, and the import warns about both. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
