@@ -1119,6 +1119,88 @@ fn a_fill_and_a_stroke_of_their_own_are_masked_and_blended_one_after_the_other()
     assert_eq!(blends(&roundtrip(&d)), [(Multiply, vec![Normal; 2])]);
 }
 
+/// Graphics states with a fill opacity and a stroke opacity: /Both 50% and 50%, /Differ 25% and 50%,
+/// /Fill 50% and 100%, /Stroke 100% and 50%.
+const TWO_OPACITIES: &str =
+    "/ExtGState << /Both << /ca 0.5 /CA 0.5 >> /Differ << /ca 0.25 /CA 0.5 >> /Fill << /ca 0.5 /CA 1 >> /Stroke << /ca 1 /CA 0.5 >> >>";
+
+/// A square to paint: its fill is red, and its stroke is blue and 10 pt wide.
+const RED_AND_BLUE: &str = "1 0 0 rg 0 0 1 RG 10 w 40 40 20 20 re";
+
+/// The opacities in percent of the painted objects of `d`: of the object, and of its fills and strokes.
+fn opacities(d: &Document) -> Vec<(i32, Vec<i32>)> {
+    let percent = |o: f32| (o * 100.0).round() as i32;
+    let of = |n: &Node| (percent(n.opacity), n.appearance.items.iter().map(|i| percent(i.opacity())).collect());
+    objects(d).iter().filter(|n| !n.appearance.items.is_empty()).map(of).collect()
+}
+
+/// Asserts the colors of `d` at the height of 50 pt, each at its x.
+fn assert_colors(d: &Document, colors: &[(u32, [u8; 3])], case: &str) {
+    let drawn = vectorcraft_testkit::raster::render_artboard(d);
+    for &(x, want) in colors {
+        let found = drawn.over_white(x, 50);
+        assert!(found.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4), "{case} at {x}: {found:?} for {want:?}");
+    }
+}
+
+/// The operator that fills and strokes a path is a knockout group (ISO 32000-1, 11.7.4.4), so a see-through
+/// stroke of it replaces the fill, also after PDF export. With one opacity for both that is the object's.
+/// With two, a see-through stroke is an object of its own in a knockout group. A stroke by an operator of
+/// its own shows the fill below it.
+#[test]
+fn a_see_through_stroke_replaces_the_fill_of_its_operator() {
+    let (red, blue, half_red, half_blue) = ([255, 0, 0], [0, 0, 255], [255, 128, 128], [128, 128, 255]);
+    let own = "1 0 0 rg 40 40 20 20 re f 0 0 1 RG 10 w 40 40 20 20 re S";
+    let one = format!("{RED_AND_BLUE} B");
+    // The colors at x = 37 and 43, where the stroke is outside and inside the square, and in its middle.
+    for (ops, want, groups, colors) in [
+        (format!("/Both gs {one}"), vec![(50, vec![100, 100])], vec![], [half_blue, half_blue, half_red]),
+        (format!("/Differ gs {one}"), vec![(25, vec![100]), (50, vec![100])], vec![2], [half_blue, half_blue, [255, 191, 191]]),
+        (format!("/Fill gs {one}"), vec![(100, vec![50, 100])], vec![], [blue, blue, half_red]),
+        (format!("/Stroke gs {one}"), vec![(100, vec![100]), (50, vec![100])], vec![2], [half_blue, half_blue, red]),
+        (one, vec![(100, vec![100, 100])], vec![], [blue, blue, red]),
+        (format!("/Both gs {own}"), vec![(100, vec![50, 50])], vec![], [half_blue, [128, 64, 191], half_red]),
+    ] {
+        let d = open(&one_page(&ops, TWO_OPACITIES, &[]));
+        assert_eq!(opacities(&d), want, "{ops}");
+        assert_eq!(knockout_groups(&d), groups, "{ops}");
+        let colors: Vec<(u32, [u8; 3])> = [37, 43, 50].into_iter().zip(colors).collect();
+        assert_colors(&d, &colors, &ops);
+        let again = roundtrip(&d);
+        assert_eq!(opacities(&again).len(), want.len(), "{ops}, exported");
+        assert_colors(&again, &colors, &format!("{ops}, exported"));
+    }
+}
+
+/// The see-through stroke of an operator replaces its fill in a form, in the cell of a pattern and in a
+/// type 3 glyph. In a knockout group an opaque stroke over a see-through fill is an object of its own:
+/// both replace all of the art below them.
+#[test]
+fn a_see_through_stroke_replaces_the_fill_of_its_operator_in_nested_art() {
+    let (half_red, half_blue) = ([255, 128, 128], [128, 128, 255]);
+    let x = first_extra(1);
+    let form = |group: &str, art: &str| {
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {group} /Resources << {TWO_OPACITIES} >>");
+        open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&stream(&dict, art)]))
+    };
+    let d = form("", &format!("/Both gs {RED_AND_BLUE} B"));
+    assert_eq!(opacities(&d), [(50, vec![100, 100])]);
+    assert_colors(&d, &[(37, half_blue), (43, half_blue), (50, half_red)], "a form");
+
+    let d = form("/Group << /S /Transparency /K true >>", &format!("0 1 0 rg 0 0 100 100 re f /Fill gs {RED_AND_BLUE} B"));
+    assert_eq!(opacities(&d), [(100, vec![100]), (50, vec![100]), (100, vec![100])]);
+    assert_colors(&d, &[(20, [0, 255, 0]), (37, [0, 0, 255]), (43, [0, 0, 255]), (50, half_red)], "a knockout group");
+
+    // The square of the cell is from 46 to 54 on the page, and its stroke is from 44 to 48.
+    let cell = "/Half gs 1 0 0 rg 0 0 1 RG 4 w 6 6 8 8 re B";
+    let d = open(&pattern_page("/Pattern cs /P0 scn 40 40 20 20 re f", 20, &[cell]));
+    assert_colors(&d, &[(45, half_blue), (46, half_blue), (50, half_red)], "a pattern");
+
+    // The square of the glyph is from 28 to 60 on the page, and its stroke is from 24 to 32.
+    let d = type3_glyph("/Multiply", "/Half gs 1 0 0 rg 0 0 1 RG 200 w 200 200 800 800 re B");
+    assert_colors(&d, &[(25, half_blue), (30, half_blue), (45, half_red)], "a type 3 glyph");
+}
+
 /// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
 /// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
 #[test]
@@ -1239,7 +1321,8 @@ fn type3_glyph(state: &str, art: &str) -> Document {
     let half = stream(&format!("{form} /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>"), "/Half gs 0 0 100 100 re f");
     let glyph = stream("", &format!("1000 0 d0 {art}"));
     let font = format!(
-        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << >> /CharProcs << /A {} 0 R >> \
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+         /Resources << /ExtGState << /Half << /ca 0.5 /CA 0.5 >> >> >> /CharProcs << /A {} 0 R >> \
          /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [1000] >>",
         g + 2
     );

@@ -237,6 +237,11 @@ impl OpenGroups {
         self.groups.last().is_some_and(|(knockout, _)| *knockout)
     }
 
+    /// Is the innermost group a knockout group in another one?
+    pub(super) fn draws_elements_inside(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout && *inside)
+    }
+
     /// Is one of the groups a knockout group?
     pub(super) fn in_knockout(&self) -> bool {
         self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)

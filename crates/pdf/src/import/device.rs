@@ -80,6 +80,29 @@ fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: boo
     fill.appearance.items.push(AppearanceItem::Stroke(st));
 }
 
+/// Can `st`, which replaces the fill of `fill` where they overlap, be a stroke of that object? In one
+/// object the fill shows through a see-through stroke. The object takes the shared opacity if the two
+/// values match within `1e-6`, directly or after rounding either one to 8 bits. Colors use 8-bit opacity,
+/// while patterns and gradients keep the written value. Zero matches only zero. An opaque stroke hides
+/// the fill, but over other art of a knockout group (`inside`) the opacity of the fill alone would lessen
+/// what the object replaces. The reader does not report `/AIS`, which makes the opacities part of the shape.
+fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, inside: bool) -> bool {
+    let Some(f) = fill.appearance.fill_mut() else { return false };
+    let round = |opacity: f32| (opacity * 255.0).round() / 255.0;
+    let same_opacity = if f.opacity == 0.0 || st.opacity == 0.0 {
+        f.opacity == st.opacity
+    } else {
+        (f.opacity - st.opacity).abs() <= 1e-6 || (f.opacity - round(st.opacity)).abs() <= 1e-6 || (round(f.opacity) - st.opacity).abs() <= 1e-6
+    };
+    if !same_opacity {
+        return st.opacity >= 0.999 && !inside;
+    }
+    let opacity = f.opacity;
+    (f.opacity, st.opacity) = (1.0, 1.0);
+    fill.opacity *= opacity;
+    true
+}
+
 impl Builder<'_> {
     /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
     /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
@@ -347,6 +370,7 @@ impl<'a> Device<'a> for Builder<'_> {
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
+                let inside = self.open_groups.draws_elements_inside();
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none());
                 if let Some(outline) = outline {
@@ -362,8 +386,12 @@ impl<'a> Device<'a> for Builder<'_> {
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
-                // of the same outline) becomes one object: a path with a fill and a live stroke.
-                if let Some(last) = filled.filter(|_| !apart) {
+                // of the same outline) becomes one object: a path with a fill and a live stroke. In a
+                // knockout group, which `B` is (ISO 32000-1, 11.7.4.4), the stroke replaces the fill, and
+                // one that cannot in one object stays an object of its own.
+                if let Some(last) = filled.filter(|_| !apart)
+                    && (!in_knockout || takes_replacing_stroke(last, &mut st, inside))
+                {
                     stroke_filled(last, pd, st, rows);
                     self.warn_shared_mask();
                     return;
