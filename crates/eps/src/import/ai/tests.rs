@@ -20505,7 +20505,7 @@ fn a_pattern_fill_in_brush_art_turns_over_with_the_art() {
     }
 }
 
-use read::{GRAPH_PLAIN, GRAPH_UNENDED};
+use read::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED};
 use vectorcraft_doc::{GraphKind, TickLength};
 
 /// Editing data in the legacy format (version 7 specification, chapter 2): `%AI5_FileFormat 2.0`,
@@ -21375,9 +21375,13 @@ fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
 }
 
 fn one_live_graph_with_header(text: &str, header: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    one_live_graph_with_notes(text, header, &[])
+}
+
+fn one_live_graph_with_notes(text: &str, header: &str, notes: &[&str]) -> Box<vectorcraft_doc::GraphSpec> {
     let file = stream7(&layer7("Graph", text)).replacen("%%EndComments", &format!("{header}%%EndComments"), 1);
     let r = read(file.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
-    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    assert_eq!(r.warnings, notes, "{text}");
     let (graphs, tagged) = live_graphs(&r.doc);
     assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
     graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
@@ -21643,7 +21647,8 @@ fn a_series_in_its_default_color_takes_the_paint_of_its_customizations() {
         ("a pattern", format!("{red}%_(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", apply("1 1", 2)), &stroked),
         ("a color with a long name", format!("{red}%_0 1 0 0 ({long}) 0 x\n{}", apply("1 1", 2)), &stroked),
     ] {
-        let g = one_live_graph(&plain_columns(&customs));
+        let notes: &[_] = if what == "a pattern" { &[GRAPH_PATTERN_UNREAD] } else { &[] };
+        let g = one_live_graph_with_notes(&plain_columns(&customs), "", notes);
         assert_eq!(g.series_paints[0], *want, "{what}");
         assert_eq!(g.series_paints[1], drawn, "{what}: its art isn't in the default color");
     }

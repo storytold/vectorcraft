@@ -105,7 +105,7 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out of the editing data for other apps";
+pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients among them, are left out of the graph's records in the editing data for other apps, where the drawn art keeps those it shows";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -196,6 +196,8 @@ fn blend_code(b: BlendMode) -> u8 {
 /// ([`Writer::graph_end`]).
 struct LiveGraph {
     records: crate::ai_graph::Records,
+    /// The patterns that paint the series' drawn marks.
+    patterns: Vec<Paint>,
     /// The definitions its designs still need, each with its design's name, and the objects they count as.
     definitions: Vec<(String, String)>,
     objects: usize,
@@ -1692,7 +1694,10 @@ impl<'a> Writer<'a> {
             self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
         let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&kept))?;
+        let writable = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.pattern_writable(pattern));
+        let patterns: Vec<Paint> = crate::ai_graph::series_patterns(n).into_iter().filter(writable).collect();
+        let form = crate::ai_graph::EditingForm { kept_instances: kept, gradient_strokes: self.version.holds(16), patterns };
+        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&form))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
             self.designs.give_back(&records);
             return None;
@@ -1708,16 +1713,11 @@ impl<'a> Writer<'a> {
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
         });
-        records.paint_series(|p, stroke| {
-            let body = std::mem::take(&mut self.body);
-            self.color(p, stroke);
-            std::mem::replace(&mut self.body, body)
-        });
         let Some((definitions, objects)) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;
         };
-        Some(LiveGraph { records, definitions, objects, outlined })
+        Some(LiveGraph { records, patterns: form.patterns, definitions, objects, outlined })
     }
 
     /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are
@@ -1775,15 +1775,22 @@ impl<'a> Writer<'a> {
     /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
     /// from `charged`, ends: its records go before the art and `%_GS` after it, and its designs are
     /// defined. When art in it was left out ([`Self::take_objects`]), type in it was outlined while the
-    /// records give the style of its labels, or the definitions have no room beside the art, its `Go`
-    /// lines are taken out and it stays its art, with a warning, bound to no graph variable. The
-    /// definitions are charged after the art, so none of it is left out to make room for them.
+    /// records give the style of its labels, a series pattern is unavailable to the reader, or
+    /// the graph designs have no room beside the art, its `Go` lines are taken out and it stays its
+    /// art, with a warning, bound to no graph variable. The art defines its patterns as it draws them.
+    /// Graph designs are charged after the art.
     fn graph_end(&mut self, id: NodeId, graph: LiveGraph, start: usize, charged: Charges) {
-        let LiveGraph { records, definitions, objects, outlined } = graph;
+        let LiveGraph { mut records, patterns, definitions, objects, outlined } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
         let room = self.objects.saturating_add(objects) <= self.max_objects;
         let labeled = outlined.is_none_or(|before| self.outlined == before);
-        if self.body.len() > start && !self.left_out_since(charged) && room && labeled {
+        let series_painted = patterns.iter().all(|p| matches!(p, Paint::Pattern { pattern, xf } if self.graph_pattern_placed(pattern, *xf)));
+        if self.body.len() > start && !self.left_out_since(charged) && room && labeled && series_painted {
+            records.paint_series(|p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            });
             let before = self.charges();
             self.objects += objects;
             self.keep_since(before);
@@ -1792,6 +1799,9 @@ impl<'a> Writer<'a> {
             self.line(crate::ai_graph::END);
             if records.paint_left_out {
                 self.warn(SERIES_PAINT);
+            }
+            if records.gradient_anchoring_changes {
+                self.warn(crate::ai_graph::SERIES_GRADIENT_ANCHORING);
             }
             return;
         }

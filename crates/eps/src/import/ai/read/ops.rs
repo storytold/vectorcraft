@@ -613,27 +613,13 @@ impl<'a> Reader<'a> {
         } else {
             self.gs.stroke_for = SetFor::Next;
         }
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.paint(v));
-        let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
+        let space = self.space();
+        let patterns = FilePatterns { tiles: &self.pattern_tiles, v7: &self.v7_patterns, shown: &self.global_names, space };
+        let Some((name, p)) = patterns.paint(vals, &mut self.names) else {
             self.unread_pattern(w);
             return;
         };
-        let mut matrix = vals.iter().rev().find_map(|v| if let V::Arr(a) = v { paint::affine(&Self::nums(a)) } else { None });
-        if name.as_ref().is_some_and(|n| self.v7_patterns.contains(n)) {
-            let controls: Vec<f64> =
-                vals.iter().skip_while(|v| !matches!(v, V::Str(_))).skip(1).take_while(|v| !matches!(v, V::Arr(_))).filter_map(V::num).collect();
-            let Some(controls) = pattern_controls(&controls) else {
-                self.unread_pattern(w);
-                return;
-            };
-            matrix = Some(matrix.unwrap_or(Affine::IDENTITY) * controls);
-        }
-        let Some(xf) = pattern_xf(self.space(), matrix, tile) else {
-            self.unread_pattern(w);
-            return;
-        };
-        let p = Paint::Pattern { pattern: name.as_deref().map(|n| self.global_names.get(Global::Pattern, n).to_string()).unwrap_or_default(), xf };
-        self.painted_patterns.extend(name);
+        self.painted_patterns.insert(name);
         if w == "p" {
             self.pending_unread_fill = false;
             self.gs.fill = p;
@@ -1389,6 +1375,34 @@ pub(super) fn swatch_xf(matrix: Affine, tile: Rect) -> Affine {
         return matrix;
     }
     pattern_xf(tile_xf(Affine::IDENTITY, None, tile), Some(matrix), tile).unwrap_or(Affine::IDENTITY)
+}
+
+/// What the operators `p` and `P` paint with: the patterns the file defines.
+pub(super) struct FilePatterns<'a> {
+    /// The tiles of the patterns read, by their names in the file.
+    pub(super) tiles: &'a HashMap<String, Rect>,
+    /// The names of those defined in the version 7 form.
+    pub(super) v7: &'a HashSet<String>,
+    pub(super) shown: &'a ShownNames,
+    /// Art space → the document.
+    pub(super) space: Affine,
+}
+
+impl FilePatterns<'_> {
+    /// The paint `(name) x y scaleX scaleY angle reflect axis shear shearAxis [matrix]` sets, with the pattern's name in the
+    /// file, read by `names`. `None` when the pattern wasn't read or doesn't place ([`style_pattern`]).
+    pub(super) fn paint(&self, vals: &[V], names: &mut obj::Names) -> Option<(String, Paint)> {
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
+        let finite = |n: &[f64; 6]| paint::affine(n).is_some();
+        let matrix = |v: &V| match v {
+            V::Arr(a) => <[f64; 6]>::try_from(Reader::nums(a)).ok().filter(finite),
+            _ => None,
+        };
+        let controls = vals.iter().skip_while(|v| !matches!(v, V::Str(_))).skip(1).take_while(|v| !matches!(v, V::Arr(_)));
+        let controls: Vec<f64> = controls.filter_map(V::num).collect();
+        let paint = style_pattern(&name, vals.iter().rev().find_map(matrix), &controls, self.tiles, self.v7, self.shown, self.space)?;
+        Some((name, paint))
+    }
 }
 
 /// A style's pattern (`StyleItem::Pattern`): the file's pattern `name` placed by `matrix` (its

@@ -874,6 +874,19 @@ impl Writer<'_> {
         true
     }
 
+    /// Whether a graph series can read its pattern at `xf`. Definitions used by art come first,
+    /// with any dependencies before the patterns that use them. Graph designs and palette-only
+    /// patterns follow ([`Self::definitions`]).
+    pub(super) fn graph_pattern_placed(&self, name: &str, xf: Affine) -> bool {
+        self.patterns
+            .list
+            .iter()
+            .filter(|p| p.used)
+            .take(crate::import::MAX_PATTERNS)
+            .find(|p| p.name == name)
+            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.height)))
+    }
+
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
     /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name
     /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
