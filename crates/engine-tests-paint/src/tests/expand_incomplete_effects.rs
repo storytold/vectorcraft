@@ -1104,19 +1104,18 @@ fn rasterize_with_a_clipping_mask_allows_an_incomplete_effect_of_a_clear_opacity
 }
 
 /// On a page that is a knockout group, an object at 0% opacity removes the art below it, so its effect
-/// counts.
+/// counts. It removes nothing when its knockout shape follows its opacity.
 #[test]
 fn rasterize_refuses_an_incomplete_effect_of_clear_art_on_a_knockout_page() {
     let mut s = session();
     let (shown, clear) = (rect(&mut s, 20), rect(&mut s, 30));
     add_effect(&mut s, clear, missing_plugin());
     edit(&mut s, clear, |n| n.opacity = 0.0);
-    s.edit("Set up", |d, _| {
-        d.page_knockout = true;
-        Ok(())
-    })
-    .unwrap();
-    refuses(&mut s, RASTERIZE, json!({"ids": [shown.0, clear.0], "ppi": 72}), RASTERIZE_ERROR, "knockout page");
+    page_knockout(&mut s);
+    let params = json!({"ids": [shown.0, clear.0], "ppi": 72});
+    refuses(&mut s, RASTERIZE, params.clone(), RASTERIZE_ERROR, "knockout page");
+    edit(&mut s, clear, |n| n.knockout_shape = true);
+    s.execute(RASTERIZE, &params).unwrap();
 }
 
 /// A clipping path clips by the shapes its fills' effects give, also where a fill paints nothing.

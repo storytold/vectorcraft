@@ -1225,8 +1225,9 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false)) {
         return image;
     }
-    // In a page knockout group, art at 0% opacity still removes the art below it.
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || doc.page_knockout).cloned().collect();
+    // In a page knockout group, art at 0% opacity still removes the art below it, unless its knockout
+    // shape follows its opacity.
+    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || (doc.page_knockout && !n.knockout_shape)).cloned().collect();
     for n in &mut shown {
         // The image draws a hidden object too, so its effects count.
         n.visible = true;
