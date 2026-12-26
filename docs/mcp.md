@@ -6669,7 +6669,8 @@ through `$`:
   and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
   text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
-  through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
+  through edits made through the story's ranges, and through `duplicate`, `move`, `changeCaseTo`, `app.cut()` and
+  `app.paste()` on the text of one of its frames. It throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
 - A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
