@@ -705,6 +705,22 @@ impl Styles {
         self.index.candidates(n).into_iter().filter(|i| picked(*i)).filter_map(|i| self.rules.get(i)).any(|r| r.selector.matches(n))
     }
 
+    /// The numbers of the rules that `picked` picks by number and that match `n`. `steps` counts as in
+    /// [`Styles::matched_bytes`]; `None` once it passes `most`.
+    pub(super) fn matching(&self, n: XNode, picked: impl Fn(usize) -> bool, steps: &mut u64, most: u64) -> Option<Vec<usize>> {
+        let mut found = vec![];
+        for (i, r) in self.index.candidates(n).into_iter().filter_map(|i| Some((i, self.rules.get(i)?))) {
+            *steps = steps.saturating_add(1);
+            if picked(i) && r.selector.matches_within(n, steps, most) {
+                found.push(i);
+            }
+            if *steps > most {
+                return None;
+            }
+        }
+        Some(found)
+    }
+
     /// The bytes the declarations of the rules that match `n` take, names and values, each with
     /// `per_declaration` more: at least what [`Styles::declared`] keeps of them for `n`. Nothing
     /// is kept. `steps` counts the rules and compounds tested; `None` once it passes `most`.

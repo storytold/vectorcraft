@@ -292,25 +292,72 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
         assert_eq!(drawn("", &group).0, "red", "{style}");
     }
     // So it is in a document without variables, set in a `style` attribute or a style sheet: the square
-    // is 24 units wide.
-    for (sheet, style) in [("", "font:initial"), ("", "font-size:1px;font:Initial"), ("rect{font-size:1px}#a{font:initial}", "")] {
+    // is 24 units wide. An important one takes no notice of the important sizes of other elements, nor of one
+    // that it overrides.
+    let sheets = [
+        ("", "font:initial"),
+        ("", "font-size:1px;font:Initial"),
+        ("rect{font-size:1px}#a{font:initial}", ""),
+        (".unused{font-size:5px!important}", "font:initial!important"),
+        (".unused{font-size:5px!important}#a{font:initial!important}", "font-size:1px"),
+        ("g{font-size:1px!important}rect{font:initial!important}", ""),
+        ("rect{font:initial!important}#a{font:initial!important}", ""),
+        // Where sizes of the element or of others differ, the one that wins is still read.
+        ("rect{font:initial!important}.unused,g{font:inherit!important}g{font-size:1px!important}", ""),
+        ("rect{font:inherit!important}#a{font:initial!important}", ""),
+        ("rect{font:inherit!important}", "font:initial!important"),
+        ("", "font:inherit!important;font:initial!important"),
+        // A keyword after an important size overrides it, in the same block or another.
+        ("", "font-size:5px!important;font:initial!important"),
+        ("rect{font-size:5px!important;font:initial!important}", ""),
+        ("rect{font-size:5px!important}rect{font:initial!important}", ""),
+        ("#a{font:initial!important}rect{font-size:5px!important}", ""),
+        ("rect{font-size:5px!important}", "font:initial!important"),
+        // A size that isn't important doesn't override one of several that are.
+        ("", "font:inherit!important;font:initial!important;font-size:1px"),
+        ("rect{font:inherit!important}#a{font:initial!important}", "font-size:1px"),
+        ("rect{font:initial!important}.unused,g{font:inherit!important}g{font-size:1px!important}", "font-size:1px"),
+    ];
+    for (sheet, style) in sheets {
         let group = format!(r#"<g style="font-size:1px"><rect id="a" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
         assert_eq!(drawn(sheet, &group), ("red", vec![]), "{sheet} {style}");
         let past = group.replace("<rect", r#"<rect x="-4" y="-4""#);
         assert_eq!(drawn(sheet, &past).0, "nothing", "{sheet} {style}");
     }
     // The inherited size, 20 units, counts once: a square 40 units wide.
-    for size in ["2em", "2em!important"] {
+    let important = "font:initial!important;font:inherit!important";
+    for (size, style) in [("2em", "font-size:1px;font:inherit"), ("2em!important", "font-size:1px;font:inherit"), ("2em", important)] {
         let square = |at: i32| {
-            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="font-size:1px;font:inherit"/>"#);
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="{style}"/>"#);
             drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:{size}">{rect}</g></g>"#))
         };
-        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size}");
+        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size} {style}");
+    }
+    // So it does from a rule that usvg doesn't read, alone or beside an element with two important sizes.
+    for other in ["", r#"<rect class="c"/>"#] {
+        let square = |at: i32| {
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red"/>"#);
+            let body = format!(r#"{other}<g style="font-size:10px"><g style="font-size:2em">{rect}</g></g>"#);
+            drawn("rect:not(.b){font:inherit!important}.c{font:initial!important}", &body).0
+        };
+        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{other}");
     }
     // It leaves a size from a rule that only usvg matches, and an important one that overrides it.
-    for rules in ["*{font:inherit}rect:first-child{font-size:20px}", "rect{font:initial!important}rect{font-size:20px!important}"] {
-        let square = |at: i32| drawn(rules, &format!(r#"<g><rect x="{at}" y="{at}" width="2em" height="2em" fill="red"/></g>"#)).0;
-        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{rules}");
+    let cases = [
+        ("*{font:inherit}rect:first-child{font-size:20px}", ""),
+        ("rect{font:initial!important}rect{font-size:20px!important}", ""),
+        ("#a{font-size:20px!important}rect{font:initial!important}", ""),
+        ("*{font:initial!important}rect:first-child{font-size:20px!important}", ""),
+        ("rect{font:initial!important}", "font-size:20px!important"),
+        ("", "font:initial!important;font-size:20px!important"),
+        // usvg doesn't read the first size.
+        ("rect:not(.b){font-size:5px!important}#a{font:initial!important}#a{font-size:20px!important}", ""),
+        ("rect{font:5px/1.5 serif!important}#a{font:initial!important}#a{font-size:20px!important}", ""),
+    ];
+    for (rules, style) in cases {
+        let rect = |at: i32| format!(r#"<g><rect id="a" x="{at}" y="{at}" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
+        let square = |at: i32| drawn(rules, &rect(at)).0;
+        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{rules} {style}");
     }
     // usvg stops at the line height.
     let group = format!(r#"<g style="fill:red">{RECT}/></g>"#);
