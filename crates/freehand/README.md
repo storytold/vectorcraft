@@ -270,7 +270,9 @@ segments of the two objects it goes between, and the work of giving two paths th
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. A shape in a line of text is built once for each character style and spends the same
-budgets as other art, and each place it stands in spends text budget. The files of placed images share 256 MiB when they are joined from their pieces, or the
+budgets as other art. Each place it stands in spends text budget and counts its art against an
+allowance as large as the segment limit. Shapes past that allowance are left out with a warning.
+The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
 kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory

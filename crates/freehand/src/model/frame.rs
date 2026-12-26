@@ -40,12 +40,13 @@ impl Frame {
 }
 
 /// Whether `line` has all of the text `story`: one paragraph, with nothing past the end of the box.
+/// The stored length can include the paragraph end.
 fn shows(raw: &RawFile, line: &LineRec, story: u32) -> bool {
     let Some(Rec::Story { paras }) = raw.get(story) else { return false };
     let [para] = paras.as_slice() else { return false };
     let Some(Rec::Paragraph(para)) = raw.get(*para) else { return false };
     let len = usize::from(line.len);
-    line.start == 0 && raw.text(para.block).encode_utf16().take(len + 1).count() <= len
+    line.start == 0 && (len.saturating_sub(1)..=len).contains(&raw.text(para.block).encode_utf16().take(len + 1).count())
 }
 
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod tests {
         let shown = |start, len, story| shows(&raw, &LineRec { place: [0.0; 3], start, len }, story);
         assert!(shown(0, 5, 3) && shown(0, 4, 3));
         assert!(!shown(0, 3, 3), "the last character is past the end of the box");
+        assert!(!shown(0, 6, 3) && !shown(0, u16::MAX, 3), "the line extends past the paragraph end");
         assert!(!shown(1, 5, 3), "text before the line");
         assert!(!shown(0, 20, 4), "two paragraphs");
         assert!(!shown(0, 5, 1), "no story");

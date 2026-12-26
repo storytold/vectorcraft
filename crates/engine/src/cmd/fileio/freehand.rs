@@ -2,9 +2,11 @@
 //! placed images from `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is
 //! never written back.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hasher as _};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
@@ -49,35 +51,34 @@ struct Builder {
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
     arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
-    /// The symbols of shapes in lines of text by the address of the shape, `None` for one that was left
-    /// out. Each entry holds its shape, so no other shape can take the address.
-    shapes: HashMap<usize, (Arc<fh::TextShape>, Option<(String, Rect)>)>,
-    /// Addresses in `shapes` by the [`Print`] of the shape.
-    shape_prints: HashMap<u64, Vec<usize>>,
+    /// Art in lines of text by the address of the shape, `None` for unusable art.
+    /// Each entry holds its shape, so no other shape can take the address.
+    shapes: HashMap<usize, (Arc<fh::TextShape>, Option<Rc<ShapeArt>>)>,
+    /// One address in `shapes` per [`Print`].
+    shape_prints: HashMap<u64, usize>,
 }
 
-/// A hash of the size and the first art of a shape: shapes that are the same have the same print.
-/// It takes in at most [`Print::READ`] bytes of the shape's debug text.
-struct Print {
-    hash: DefaultHasher,
-    left: usize,
+struct ShapeArt {
+    node: Arc<Node>,
+    bounds: Rect,
+    /// The symbol's name, set when the first run that can use the art adds the symbol.
+    symbol: OnceCell<String>,
 }
+
+/// Hashes the full debug text of a shape, with image files represented by size and address.
+struct Print(DefaultHasher);
 
 impl Print {
-    const READ: usize = 1 << 14;
-
     fn of(shape: &fh::TextShape) -> u64 {
-        let mut print = Self { hash: DefaultHasher::new(), left: Self::READ };
-        // An error means that the shape has more art than is read.
-        let _ = write!(print, "{:?} {:?} {:?}", shape.width, shape.height, shape.items);
-        print.hash.finish()
+        let mut print = Self(DefaultHasher::new());
+        let _ = write!(print, "{shape:?}");
+        print.0.finish()
     }
 }
 
 impl std::fmt::Write for Print {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.left = self.left.checked_sub(text.len()).ok_or(std::fmt::Error)?;
-        self.hash.write(text.as_bytes());
+        self.0.write(text.as_bytes());
         Ok(())
     }
 }
@@ -414,14 +415,10 @@ impl Builder {
     /// at the size and with the room that the type size gives it.
     fn shape_run(&mut self, run: &fh::TextRun, shape: &Arc<fh::TextShape>) -> Option<TextRun> {
         let mut style = style_of(run);
-        let Some((symbol, bounds)) = self.shape_symbol(shape) else {
+        let Some((art, bounds)) = self.shape_symbol(shape, &style) else {
             self.warn("shapes in a line of text that could not be drawn were left out");
             return None;
         };
-        let mut art = InlineArt::new(symbol);
-        art.scale = bounds.height() / shape.height;
-        art.bounds = Some(bounds);
-        seat(&mut art, &style);
         // The text moves on by the space before the art, the art's own width and the tracking.
         let em = 1000.0 / shape.height;
         let before = bounds.x0 * em;
@@ -438,33 +435,44 @@ impl Builder {
         Some(TextRun::inline(art, style))
     }
 
-    /// The name of the symbol that draws `shape`, and the symbol's bounds. `None` when it is left out.
-    /// Shapes that are the same share a symbol.
-    fn shape_symbol(&mut self, shape: &Arc<fh::TextShape>) -> Option<(String, Rect)> {
-        /// How many shapes of one print a new one is compared with.
-        const COMPARED: usize = 8;
+    /// Seat the shape in the run and register its symbol when the placement fits.
+    fn shape_symbol(&mut self, shape: &Arc<fh::TextShape>, style: &CharStyle) -> Option<(InlineArt, Rect)> {
+        let drawn = self.shape_art(shape)?;
+        let bounds = drawn.bounds;
+        let mut art = InlineArt { scale: bounds.height() / shape.height, bounds: Some(bounds), ..InlineArt::new(String::new()) };
+        seat(&mut art, style);
+        if art.safe_shift() != art.baseline_shift {
+            return None;
+        }
+        art.symbol = drawn
+            .symbol
+            .get_or_init(|| {
+                let name = format!("Text shape {}", self.doc.symbols.len() + 1);
+                self.doc.symbols.push(Symbol { name: name.clone(), art: drawn.node.clone(), dynamic: false });
+                name
+            })
+            .clone();
+        Some((art, bounds))
+    }
+
+    /// Find or build the art of a shape. Shapes with the same print and art share it.
+    fn shape_art(&mut self, shape: &Arc<fh::TextShape>) -> Option<Rc<ShapeArt>> {
         let address = Arc::as_ptr(shape) as usize;
         if let Some((_, made)) = self.shapes.get(&address) {
             return made.clone();
         }
         let print = Print::of(shape);
-        let alike = self.shape_prints.get(&print).and_then(|others| {
-            let same = others.iter().filter_map(|other| self.shapes.get(other)).find(|(other, _)| other == shape);
-            same.map(|(_, made)| made.clone())
-        });
-        let made = alike.unwrap_or_else(|| {
-            let others = self.shape_prints.entry(print).or_default();
-            if others.len() < COMPARED {
-                others.push(address);
-            }
-            self.draw_shape(shape)
-        });
+        let other = *self.shape_prints.entry(print).or_insert(address);
+        let made = match self.shapes.get(&other) {
+            Some((other, made)) if other == shape => made.clone(),
+            _ => self.draw_shape(shape).map(Rc::new),
+        };
         self.shapes.insert(address, (Arc::clone(shape), made.clone()));
         made
     }
 
-    /// Add `shape` to the document as a symbol, unless it draws nothing or is too large for its text.
-    fn draw_shape(&mut self, shape: &fh::TextShape) -> Option<(String, Rect)> {
+    /// Build the symbol art if it draws something and fits the scale limit.
+    fn draw_shape(&mut self, shape: &fh::TextShape) -> Option<ShapeArt> {
         let mut nodes: Vec<_> = shape.items.iter().filter_map(|item| self.item(item)).collect();
         if unblend_deep(&mut nodes, 1) {
             self.warn(UNBLENDED);
@@ -480,9 +488,7 @@ impl Builder {
             return None;
         }
         let bounds = art.visual_bounds().filter(|b| b.is_finite() && b.height() > 1e-9 && b.height() / shape.height <= INLINE_MAX_SCALE)?;
-        let name = format!("Text shape {}", self.doc.symbols.len() + 1);
-        self.doc.symbols.push(Symbol { name: name.clone(), art, dynamic: false });
-        Some((name, bounds))
+        Some(ShapeArt { node: art, bounds, symbol: OnceCell::new() })
     }
 }
 
@@ -778,11 +784,62 @@ mod tests {
                 let subpaths = vec![fh::Subpath { start: [0.0, 0.0], cubics, closed: true }];
                 let path = FhPath { subpaths, even_odd: false, fill: fill.clone(), stroke: None };
                 let shape = Arc::new(fh::TextShape { items: vec![Item::Path(path)], width: 30.0, height: 20.0 });
-                names.push(builder.shape_symbol(&shape).unwrap().0);
+                names.push(builder.shape_symbol(&shape, &CharStyle::default()).unwrap().0.symbol);
             }
         }
         assert_eq!(made[0], made[1]);
         assert_eq!(builder.doc.symbols.len(), 20);
+    }
+
+    fn inline_square(bottom: f64) -> FhPath {
+        let top = bottom - 10.0;
+        let cubics = [[10.0, top], [10.0, bottom], [0.0, bottom]].map(|p| [p; 3]).to_vec();
+        FhPath {
+            subpaths: vec![fh::Subpath { start: [0.0, top], cubics, closed: true }],
+            even_odd: false,
+            fill: Fill::Solid(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }),
+            stroke: None,
+        }
+    }
+
+    #[test]
+    fn a_shape_past_the_baseline_shift_limit_leaves_no_symbol() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let shape = Arc::new(fh::TextShape { items: vec![Item::Path(inline_square(-99_995.0))], width: 10.0, height: 20.0 });
+        let mut run =
+            fh::TextRun { text: "\u{FFFC}".into(), font: String::new(), size: 21.0, color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, shape: None };
+        assert!(builder.shape_run(&run, &shape).is_none());
+        assert!(builder.doc.symbols.is_empty());
+        assert_eq!(builder.warnings, ["shapes in a line of text that could not be drawn were left out"]);
+
+        run.size = 20.0;
+        let art = builder.shape_run(&run, &shape).unwrap().inline.unwrap();
+        assert_eq!(art.safe_shift(), art.baseline_shift);
+        assert_eq!(builder.doc.symbols.len(), 1);
+        assert_eq!(art.symbol, builder.doc.symbols[0].name);
+    }
+
+    #[test]
+    fn a_shape_in_boxed_text_stands_on_the_second_baseline() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let shape = Arc::new(fh::TextShape { items: vec![Item::Path(inline_square(0.0))], width: 12.0, height: 20.0 });
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let run = |text: &str, shape| fh::TextRun { text: text.into(), font: String::new(), size: 20.0, color: black, shape };
+        let (width, height) = (100.0, 80.0);
+        let runs = vec![run("a\n", None), run("\u{FFFC}", Some(shape)), run("b", None)];
+        let text = fh::Text { x: 0.0, y: 0.0, width, height, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None };
+        let node = builder.text(&text).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("{node:?}") };
+        let TextKind::Area { frame } = &text.kind else { panic!("{text:?}") };
+        assert_eq!(frame.bounds(), Some(Rect::new(0.0, 0.0, width, height)));
+
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+        let [art] = laid.inlines.as_slice() else { panic!("{}", laid.inlines.len()) };
+        let first = laid.glyphs.iter().find(|g| g.run == 0 && g.byte == 0).unwrap();
+        let second = laid.glyphs.iter().find(|g| g.run == 2).unwrap();
+        assert_eq!((first.line, second.line), (0, 1));
+        assert!((art.bounds.y1 - second.origin.y).abs() < 1e-6);
+        assert!(art.bounds.y1 > first.origin.y);
     }
 
     fn encoded(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {

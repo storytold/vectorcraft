@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{Builder, Item, Matrix, Rec, TextRun, has_drawable, prop_num, prop_ref};
+use super::{Builder, Item, Matrix, Rec, TextRun, has_drawable, path_step_size, prop_num, prop_ref, step_size};
 use crate::Error;
 
 /// The character FreeHand stores where a shape stands. No font has a letter here: the letters of
@@ -24,6 +24,7 @@ const UPRIGHT: Matrix = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
 
 const UNREADABLE: &str = "shapes in a line of text that are missing, empty or damaged were left out";
 const HOLDS_TEXT: &str = "shapes in a line of text that hold text of their own were left out";
+const TOO_MUCH_ART: &str = "shapes in a line of text past the safety limit were left out";
 
 /// Shapes that stand in a line of text like a letter, at the size they were drawn. Points are
 /// y-down. The baseline runs along y = 0, and the shapes start at x = 0. In a run of size `s` they
@@ -38,8 +39,8 @@ pub struct TextShape {
     pub height: f64,
 }
 
-/// Why a shape was left out, or the shape. Runs of one character style share it.
-pub(super) type Made = Result<Arc<TextShape>, &'static str>;
+/// Why a shape was left out, or the shape and its art size. Runs of one character style share it.
+pub(super) type Made = Result<(Arc<TextShape>, usize), &'static str>;
 
 impl Builder<'_> {
     /// Add `text` in one font, size and color to `out`, each [`MARK`] in it as a run of its own with
@@ -53,7 +54,11 @@ impl Builder<'_> {
                     return Ok(false);
                 }
                 match self.text_shape(style)? {
-                    Ok(shape) => out.push(TextRun { text: SHAPE_TEXT.into(), shape: Some(shape), ..plain.clone() }),
+                    Ok((shape, size)) if size <= self.shape_art => {
+                        self.shape_art -= size;
+                        out.push(TextRun { text: SHAPE_TEXT.into(), shape: Some(shape), ..plain.clone() });
+                    }
+                    Ok(_) => self.note(TOO_MUCH_ART),
                     Err(why) => self.note(why),
                 }
             }
@@ -97,11 +102,31 @@ impl Builder<'_> {
         Ok(if self.shape_text {
             Err(HOLDS_TEXT)
         } else if has_drawable(&items) {
-            Ok(Arc::new(TextShape { items, width, height }))
+            let size = step_size(&items, &items).unwrap_or_else(|| shape_size(&items)).max(1);
+            Ok((Arc::new(TextShape { items, width, height }), size))
         } else {
             Err(UNREADABLE)
         })
     }
+}
+
+/// Count art that includes items outside the blend step measure.
+fn shape_size(items: &[Item]) -> usize {
+    items.iter().fold(items.len(), |sum, item| {
+        let size = match item {
+            Item::Group(children) => shape_size(children),
+            Item::ClipGroup { clip, children } => path_step_size(clip, clip).saturating_add(shape_size(children)),
+            Item::Blend { ends, steps } => {
+                let [first, last] = ends.as_ref();
+                let ends_size = shape_size(&ends[..]);
+                let step = step_size(std::slice::from_ref(first), std::slice::from_ref(last)).unwrap_or(ends_size);
+                ends_size.saturating_add(step.saturating_mul(*steps as usize))
+            }
+            Item::Path(path) | Item::Compound(path) => path_step_size(path, path),
+            Item::Image(_) | Item::Text(_) => 0,
+        };
+        sum.saturating_add(size)
+    })
 }
 
 /// Add the line breaks `breaks` at the end of `runs`.
@@ -167,7 +192,7 @@ mod tests {
     #[test]
     fn line_breaks_stand_next_to_shapes_and_one_style_builds_its_shape_once() {
         let file = story();
-        let limits = Limits { max_geometry: 3, ..Limits::default() };
+        let limits = Limits { max_geometry: 20, ..Limits::default() };
         let mut builder = Builder::new(&file, &limits);
         let runs = builder.runs(9, 0).unwrap();
         assert_eq!(texts(&runs), ["\n", "\u{FFFC}", "\n", "\u{FFFC}"]);
@@ -177,6 +202,17 @@ mod tests {
         assert_eq!((first.width, first.height), (11.0, 13.0));
         let sizes: Vec<_> = runs.iter().map(|run| run.size).collect();
         assert_eq!(sizes, [26.0; 4]);
+    }
+
+    #[test]
+    fn each_mark_spends_the_shape_art_budget() {
+        let file = story();
+        let limits = Limits { max_geometry: 10, ..Limits::default() };
+        let mut builder = Builder::new(&file, &limits);
+        let runs = builder.runs(9, 0).unwrap();
+        assert_eq!(texts(&runs), ["\n", "\u{FFFC}", "\n"]);
+        assert!(runs[1].shape.is_some());
+        assert_eq!(builder.notes.get(TOO_MUCH_ART), Some(&1));
     }
 
     #[test]

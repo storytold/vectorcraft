@@ -7,6 +7,7 @@ mod inline;
 pub use inline::TextShape;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
@@ -115,7 +116,7 @@ pub struct Text {
 
 /// A placed image whose file is stored in the drawing. The picture fills the parallelogram that
 /// starts at `origin`, its top-left corner, and has the sides `right` and `down`, in y-down points.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Image {
     pub origin: [f64; 2],
     pub right: [f64; 2],
@@ -126,6 +127,18 @@ pub struct Image {
     /// The image file as it was placed, in its own format. This crate does not decode it. Every
     /// instance of one stored file shares the same bytes.
     pub file: Arc<Vec<u8>>,
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("origin", &self.origin)
+            .field("right", &self.right)
+            .field("down", &self.down)
+            .field("color", &self.color)
+            .field("file", &(self.file.len(), Arc::as_ptr(&self.file)))
+            .finish()
+    }
 }
 
 /// One object on a layer, back to front within its parent.
@@ -239,6 +252,8 @@ struct Builder<'a> {
     steps: usize,
     /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
     step_art: usize,
+    /// Art still allowed in shapes in text, counted for each mark. Starts at `Limits::max_geometry`.
+    shape_art: usize,
     /// Blends read so far, with or without their steps. A blend whose objects add to it holds
     /// another one.
     blends: usize,
@@ -298,6 +313,7 @@ impl<'a> Builder<'a> {
             arrow_geometry: limits.max_geometry,
             steps: MAX_STEPS,
             step_art: limits.max_geometry,
+            shape_art: limits.max_geometry,
             blends: 0,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
@@ -992,7 +1008,7 @@ impl<'a> Builder<'a> {
             };
             // Earlier empty paragraphs have no run to carry their separators.
             // Their newline bytes were already charged at the start of the loop.
-            if first_visible && i > 0 {
+            if first_visible && i > 0 && !out.is_empty() {
                 inline::start_with(&mut out, &"\n".repeat(i));
             }
             if !complete {
