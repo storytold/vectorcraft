@@ -24040,8 +24040,9 @@ of a thread goes into the symbol, the copy of the last frame keeps the text it h
 With the Selection tool, a single selected point or area type object shows the type widget: a small circle beside
 the middle of its bounding box's right side, hollow on point type and filled on area type. Double-clicking it runs
 `type.convertToAreaType` (point type gets a frame around its text, which keeps its place and doesn't rewrap) or
-`type.convertToPointType` (soft line wraps become line breaks), the same commands as the Type menu's Convert To Area
-Type and Convert To Point Type. Either keeps the text and its styles and is one undo step; `ids` picks the objects
+`type.convertToPointType` (soft line wraps become line breaks, and the hyphens of hyphenated words
+become text), the same commands as the Type menu's Convert To Area Type and Convert To Point Type. Either keeps
+the text and its styles and is one undo step; `ids` picks the objects
 (default: the selection). A frame of threaded text that `type.convertToPointType` converts leaves its thread with the
 text it holds, and the story flows through the other frames without that text; a thread left with one frame is no
 longer a thread. Area type with Dynamic Text (Block) on becomes point type with Dynamic Text off, at the sizes Block
@@ -28447,7 +28448,8 @@ lands where it was drawn.
 - `addon.cleanup.breakText {by?, ids?}` turns each horizontal point or area type object into point type objects, one
   per line (`by: "lines"`, the default), paragraph (`"paragraphs"`), word (`"words"`) or glyph (`"glyphs"`; a ligature
   stays one piece). Spaces between the pieces go. A paragraph keeps its lines: where the layout wrapped one, the piece
-  has a forced line break. Justified lines close up, and a paragraph broken out whole keeps its bullet (not its
+  has a forced line break. The hyphen of a word hyphenated at a line's end becomes text, except with `"glyphs"`.
+  Justified lines close up, and a paragraph broken out whole keeps its bullet (not its
   number; the other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are and are
   listed in `skipped`. The pattern tiles and placed gradients of the characters stay where they were, here and in
   `addon.cleanup.splitText`.

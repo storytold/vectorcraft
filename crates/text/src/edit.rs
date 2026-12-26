@@ -225,6 +225,15 @@ pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: i
     }
 }
 
+/// Take Insert Aki, Tsume, tracking and manual kerning off the hyphen at `at`, written where layout drew
+/// one: the drawn one has none of them. Automatic kerning stays automatic.
+pub fn clear_hyphen_spacing(runs: &mut Vec<TextRun>, at: usize) {
+    restyle_range(runs, at, at + 1, |s| {
+        (s.aki_left, s.aki_right, s.tsume, s.tracking) = (0.0, 0.0, 0.0, 0.0);
+        s.kerning = s.kerning.map(|_| 0.0);
+    });
+}
+
 /// Styled copy of `start..end` (for copy/cut with formatting).
 pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
     let mut out = vec![];

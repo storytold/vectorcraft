@@ -536,6 +536,15 @@ fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
 }
 
 impl TextLayout {
+    /// Whether a line ending at byte `end` of the plain text breaks a word there with a hyphen
+    /// that layout draws: it is not in the text, so its glyph covers no bytes.
+    pub fn hyphenated_at(&self, end: usize) -> bool {
+        self.lines.iter().any(|l| {
+            l.end == end
+                && l.start < end
+                && self.glyphs.get(l.glyph_start..l.glyph_end).is_some_and(|gs| gs.iter().any(|g| g.len == 0 && g.byte == end))
+        })
+    }
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
         let at = self.markers.partition_point(|m| m.glyphs.end <= i);
