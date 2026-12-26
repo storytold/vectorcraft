@@ -159,11 +159,13 @@ pub(super) fn traced(item: &AppearanceItem, shape: &Profile) -> Option<Arc<Node>
     let mut item = item.clone();
     match &mut item {
         AppearanceItem::Fill(f) => {
-            (f.opacity, f.blend, f.visible, f.overprint) = (1.0, BlendMode::Normal, true, false);
+            (f.opacity, f.blend, f.visible) = (1.0, BlendMode::Normal, true);
+            (f.overprint, f.darkened) = (false, false);
             f.effects.clear();
         }
         AppearanceItem::Stroke(s) => {
-            (s.opacity, s.blend, s.visible, s.overprint) = (1.0, BlendMode::Normal, true, false);
+            (s.opacity, s.blend, s.visible) = (1.0, BlendMode::Normal, true);
+            (s.overprint, s.darkened) = (false, false);
             s.effects.clear();
             s.brush = None;
         }

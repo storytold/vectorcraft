@@ -1019,6 +1019,7 @@ fn screen_dialog(kind: Option<&str>) -> bool {
         kind,
         Some(
             super::save_for_web::KIND
+                | super::save_for_web::output_settings::KIND
                 | "pngOptions"
                 | "gifOptions"
                 | "png8Options"

@@ -10,6 +10,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+pub(crate) use vectorcraft_ui_dialogs::lengths::{general_lengths, lengths, unit_kind};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -17,9 +18,6 @@ use crate::doc_windows::Win;
 
 #[cfg(test)]
 mod tests;
-
-/// Pixels per inch that sizes a `Pixels` length: a pixel is a point.
-const PIXELS_PER_INCH: f64 = 72.0;
 
 /// The units a right click on the rulers offers, in the order of the document's units.
 const UNITS: [UnitKind; Unit::ALL.len()] = [
@@ -35,24 +33,6 @@ const UNITS: [UnitKind; Unit::ALL.len()] = [
     UnitKind::Feet,
 ];
 
-/// The framework's unit kind of a document unit.
-pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
-    match unit {
-        Unit::Points => UnitKind::Points,
-        Unit::Picas => UnitKind::Picas,
-        Unit::Inches => UnitKind::Inches,
-        Unit::Millimeters => UnitKind::Millimetres,
-        Unit::Centimeters => UnitKind::Centimetres,
-        Unit::Pixels => UnitKind::Pixels,
-        Unit::FeetInches => UnitKind::FeetInches,
-        Unit::Feet => UnitKind::Feet,
-        Unit::Yards => UnitKind::Yards,
-        Unit::Meters => UnitKind::Metres,
-        Unit::Q => UnitKind::Q,
-        Unit::Ha => UnitKind::Ha,
-    }
-}
-
 /// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
@@ -66,19 +46,6 @@ pub(crate) fn length_decimals(kind: UnitKind) -> usize {
 /// The units the rulers' menu lists.
 pub(crate) fn units() -> &'static [UnitKind] {
     &UNITS
-}
-
-/// Lengths stored in points and shown in `unit`, a bare number read as Numbers Without Units Are Points says.
-pub(crate) fn lengths(app: &VectorcraftApp, unit: Unit) -> LengthUnits {
-    crate::fields::bare_points(
-        LengthUnits::new(UnitKind::Points, unit_kind(unit), PIXELS_PER_INCH),
-        app.session.prefs.numbers_without_units_are_points,
-    )
-}
-
-/// The document's General unit as the lengths its fields show.
-pub(crate) fn general_lengths(app: &VectorcraftApp) -> LengthUnits {
-    lengths(app, app.session.general_unit())
 }
 
 /// The Units ▸ Type unit as the lengths type fields show.

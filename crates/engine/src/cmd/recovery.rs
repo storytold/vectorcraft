@@ -2307,6 +2307,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds_after_font_load(&mut doc, fonts.is_some()));
     warnings.extend(font_notes);
+    warnings.extend(links.warnings.iter().cloned());
     let index = s.add_document(doc, meta.path.clone());
     let st = s.doc_mut()?;
     st.recovered = true;
@@ -2416,7 +2417,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Recovered Documents",
             [],
             None,
-            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command), warnings}; under automation read roots, path is null when the original file is outside them. When cancellation stops a batch after at least one copy opens, the engine result includes those copies and cancelled: true. An MCP request canceled by the client receives no reply. A copy stays in this app's area until saved or closed. A copyOnly source is never moved or deleted",
+            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command), warnings}; under automation read roots, path is null when the original file is outside them. Inks of a linked file that are converted to RGB, such as those of a CMYK image with transparency, go through the CMYK profile the file embeds when it is usable, else through the restored document's CMYK space, with the black point compensation of Color Settings both times (the profile of a JPEG 2000 file is used without it). When cancellation stops a batch after at least one copy opens, the engine result includes those copies and cancelled: true. An MCP request canceled by the client receives no reply. A copy stays in this app's area until saved or closed. A copyOnly source is never moved or deleted",
             has_store,
             restore
         ),

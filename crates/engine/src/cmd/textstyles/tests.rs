@@ -1,5 +1,6 @@
 use super::*;
 
+mod follow_normal;
 mod paragraph_characters;
 
 include!("../../tests/support/cmd/textstyles/tests.rs");

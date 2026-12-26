@@ -51,7 +51,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -238,6 +238,8 @@ impl Target {
     }
 }
 
+/// The selected freeform point, or the stop shown as selected ([`vectorcraft_engine::Session::shown_stop`]): while a
+/// preview moves the selected stop to another index, the stop the Color and Gradient panels show and edit.
 fn selected(app: &VectorcraftApp) -> Option<Target> {
     let Paint::Gradient(g) = active_paint(app) else { return None };
     if edits_points(app, &g) {
@@ -246,7 +248,7 @@ fn selected(app: &VectorcraftApp) -> Option<Target> {
         let point = f.points[i];
         return Some(Target::Point(g, point, i));
     }
-    let i = app.session.selected_stop().filter(|i| *i < g.gradient.stops.len())?;
+    let i = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len())?;
     Some(Target::Stop(g, i))
 }
 
@@ -819,11 +821,57 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
     });
 }
 
-/// Opens the popover on the selected stop (a freeform gradient's selected point) of the active gradient, the stop
-/// at `index` when it is not the selected one. Nothing opens without a window or a stop to edit.
+/// Selects the stop at `index` as shown when the popover opens. A preview that shows a stop choice or belongs to a held
+/// ramp drag is kept first as its own undo step. The new selection takes precedence over the drag's pending selection.
+/// A preview that a tool drag began or joined stays open and shows this stop until the popover makes an edit, which
+/// keeps the preview and the edit as one undo step.
+/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were.
+fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
+    let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
+    let previewed = interaction(app).filter(|_| app.session.previews_stop() || crate::panels::gradient::ramp_owns_open_preview(app));
+    if let Some(previewed) = previewed {
+        let gestures: Vec<_> = app.edit_previews.keys().copied().collect();
+        crate::edits::settle_other_preview(app, None);
+        // Still open: the preview of an edit without a gesture, one that another edit wrote to after its gesture, or one
+        // whose commit failed.
+        if interaction(app) == Some(previewed) && !app.session.interaction_joined_by_tool() {
+            app.session.commit_interaction().map_err(|e| e.to_string())?;
+            // The gestures that wrote to it apply no more values, and a Location gesture among them no longer selects
+            // the stop it moved.
+            app.settled_previews.extend(gestures);
+            retire_ended_location_scrub(app);
+            app.sync_views();
+        }
+    }
+    let previewing = app.session.previews_stop();
+    if previewed.is_some() || app.session.selected_stop() != Some(index) || app.session.shown_stop() != Some(index) {
+        select_stop(app, Some(index));
+    }
+    if previewing {
+        // Selecting ended the open preview's choice of a stop. Showing this stop there keeps the popover's edits, which
+        // name it by its index in the preview, on top of what the preview moved.
+        app.session.preview_stop(Some(index));
+    }
+    Ok(())
+}
+
+/// Opens the popover on the stop at `index` of the active gradient, which it selects, or on a freeform gradient's
+/// selected point. Nothing opens without a window or a stop to edit, or when a preview of the stops could not be kept,
+/// whose error the status line shows.
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };
+    if let Paint::Gradient(g) = active_paint(app)
+        && !edits_points(app, &g)
+    {
+        if index >= g.gradient.stops.len() {
+            return;
+        }
+        if let Err(e) = select_shown(app, index) {
+            app.status(e);
+            return;
+        }
+    }
     // Panel controls report local points, while the dialog host draws in the main window's points.
     let host = WindowHost::of(&ctx);
     let source = host.current();
@@ -836,13 +884,6 @@ pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     } else {
         anchor
     };
-    if let Paint::Gradient(g) = active_paint(app)
-        && !edits_points(app, &g)
-        && app.session.selected_stop() != Some(index)
-    {
-        // An index past the last stop selects nothing, and `selected` then finds nothing to edit.
-        app.run("gradient.selectStop", json!({ "index": index })).ok();
-    }
     let Some(target) = selected(app) else { return };
     let Some(key) = TargetKey::of(app, &target) else { return };
     let Ok(edited) = app.session.gradient_edit_paints(!key.fill) else { return };
@@ -897,7 +938,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         apply(app, &target, &filed.fields);
     }
     if filed.fields.location.is_some() && !owner.key.point {
-        let Some(index) = app.session.selected_stop() else {
+        let Some(index) = app.session.shown_stop() else {
             dialogs.with(|host| host.cancel_by_id(ctx, id));
             return;
         };
@@ -1049,7 +1090,7 @@ mod tests {
     use std::rc::Rc;
     use vectorcraft_color::{GradientKind, GradientStop};
 
-    use craft::color_ui::ui::PanelTarget;
+    use craft::color_ui::ui::{ColorPickerDialog, PanelTarget};
     use craft::ui::runtime::access::Role;
     use craft::ui::testing::Fixture;
     use craft::ui::testing::focus::AccessActionKind;
@@ -2721,6 +2762,185 @@ mod tests {
         assert!(super::super::color_picker::open_picker(&app).is_some(), "the full Color Picker opens");
     }
 
+    /// The app while an edit's open preview has moved the selected green stop, stop 1, past its blue neighbor to
+    /// index 2 and shows it there.
+    fn app_previewing_a_moved_stop() -> VectorcraftApp {
+        let mut app = app();
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 0.7, "color": "#0000ff"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.run("paint.editGradient", json!({"stops": stops})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.begin_interaction("Gradient").unwrap();
+        preview_the_moved_stop(&mut app);
+        app
+    }
+
+    /// Previews the green stop past its blue neighbor in the open interaction and shows it at index 2.
+    fn preview_the_moved_stop(app: &mut VectorcraftApp) {
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.7, "color": "#0000ff"}, {"offset": 0.8, "color": "#00ff00"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+        assert!(app.session.preview_stop(Some(2)));
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(1), Some(2)), "the preview shows the moved stop");
+    }
+
+    /// Each stop of the active gradient as its color, opacity and location in percent.
+    fn listed(app: &VectorcraftApp) -> Vec<(String, f32, f32)> {
+        let Paint::Gradient(g) = active_paint(app) else { panic!("a gradient fill") };
+        g.gradient.stops.iter().map(|s| (s.color.to_hex(), s.opacity, (s.offset * 100.0).round())).collect()
+    }
+
+    fn listed_as(stops: [(&str, f32, f32); 4]) -> Vec<(String, f32, f32)> {
+        stops.map(|(color, opacity, location)| (color.to_owned(), opacity, location)).to_vec()
+    }
+
+    /// Files `picked`, chosen in the popover's Color view over `before`, and applies it.
+    fn pick_color(app: &mut VectorcraftApp, before: &str, picked: &str) {
+        let ctx = ctx(app);
+        let color = |hex| PickedColor::rgb(Srgba::from_hex(hex).unwrap());
+        let (before, picked) = (color(before), color(picked));
+        ctx.run_ui(Default::default(), |ui| {
+            let mut state = ColorPanelState::default();
+            let mut output = ColorPanel::new(Bind::bound(&mut state), [before.color; 2]).show(ui);
+            output.edits.push((PanelTarget::Foreground, EditEvent::commit(GestureId::new(1), Mixed::Same(before), picked)));
+            app.dialogs().unwrap().with(|host| {
+                host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels = vec![output];
+            });
+        })
+        .textures_delta
+        .clear();
+        host::pump(app, &ctx);
+    }
+
+    /// Opened on the stop a preview shows past its neighbor, the popover keeps the preview as an undo step of its own
+    /// and edits that stop, staying open on it.
+    #[test]
+    fn the_popover_edits_the_stop_a_preview_moved_past_its_neighbor() {
+        let mut app = app_previewing_a_moved_stop();
+        let ctx = ctx(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 2, opener());
+        assert!(is_open(&app));
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(2), Some(2)), "the moved stop is the selected one");
+        assert!(!app.session.in_interaction(), "opening the popover ends the preview");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the preview is one undo step");
+
+        file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+        host::pump(&mut app, &ctx);
+        let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#00ff00", 0.25, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(faded), "the moved green stop takes the opacity");
+        assert!(is_open(&app), "the popover stays on the stop it edited");
+
+        pick_color(&mut app, "#00ff00", "#ff0000");
+        let red = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#ff0000", 0.25, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(red), "the moved stop takes the color");
+        assert_eq!(app.session.selected_stop(), Some(2));
+        assert!(is_open(&app));
+
+        file_fields(&app, PopoverFields { location: Some(60.0), ..Default::default() });
+        host::pump(&mut app, &ctx);
+        let back = [("#ffffff", 1.0, 0.0), ("#ff0000", 0.25, 60.0), ("#0000ff", 1.0, 70.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(back), "the moved stop goes back past its neighbor");
+        assert_eq!(app.session.selected_stop(), Some(1));
+        assert!(is_open(&app));
+    }
+
+    /// The Gradient panel's Color chip opens the popover on the stop a preview moved, and an edit there keeps the move.
+    #[test]
+    fn the_panel_color_chip_keeps_the_move_a_preview_shows() {
+        let mut panel = gradient_panel(app_previewing_a_moved_stop());
+        panel.click("Edit the stop");
+        assert!(is_open(&panel.app()));
+        file_fields(&panel.app(), PopoverFields { opacity: Some(25.0), ..Default::default() });
+        panel.frame();
+        let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#00ff00", 0.25, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&panel.app()), listed_as(faded), "the moved green stop takes the opacity");
+    }
+
+    /// Opened on another stop than the shown one, the popover selects it, so the panels show the stop it edits. Its
+    /// edit keeps what the preview moved.
+    #[test]
+    fn opening_the_popover_on_another_stop_than_the_shown_one_selects_it() {
+        let mut app = app_previewing_a_moved_stop();
+        open_at(&mut app, 1, opener());
+        assert!(is_open(&app));
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(1), Some(1)), "the panels show the popover's stop");
+        let ctx = ctx(&app);
+        file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+        host::pump(&mut app, &ctx);
+        let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 0.25, 70.0), ("#00ff00", 1.0, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(faded), "the blue stop takes the opacity and the green stop stays moved");
+        assert_eq!(app.session.selected_stop(), Some(1));
+    }
+
+    /// Asked for a stop past the gradient's last one, the popover stays closed and the open preview goes on.
+    #[test]
+    fn the_popover_stays_closed_for_a_stop_the_gradient_does_not_have() {
+        let mut app = app_previewing_a_moved_stop();
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 4, opener());
+        assert!(!is_open(&app));
+        assert!(app.session.in_interaction(), "the preview stays open");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "nothing is kept as an undo step");
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(1), Some(2)), "the preview still shows the moved stop");
+    }
+
+    /// Opening the popover does not end a preview that a tool drag has joined: the drag keeps it, and the popover opens
+    /// on the stop it shows. An edit there goes to that stop, and keeps the preview's move and itself as one undo step.
+    #[test]
+    fn opening_the_popover_leaves_a_preview_a_tool_drag_joined_open() {
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+
+        let mut app = app_previewing_a_moved_stop();
+        let view = ViewInfo::default();
+        app.session.select_tool("selection", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 120.0), view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Drag, 165.0, 125.0), view).unwrap();
+        preview_the_moved_stop(&mut app);
+        assert!(app.session.interaction_joined_by_tool(), "the tool drag joins the preview");
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, 2, opener());
+        assert!(is_open(&app));
+        assert!(app.session.interaction_joined_by_tool(), "the drag's preview stays open");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "opening the popover adds no undo step");
+        assert_eq!((app.session.selected_stop(), app.session.shown_stop()), (Some(2), Some(2)), "the shown stop is the selected one");
+
+        let ctx = ctx(&app);
+        file_fields(&app, PopoverFields { opacity: Some(25.0), ..Default::default() });
+        host::pump(&mut app, &ctx);
+        let faded = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#00ff00", 0.25, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(faded), "the moved green stop takes the opacity");
+        assert!(!app.session.in_interaction(), "the edit ends the preview, whose next change would replace it");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the move and the edit are one undo step");
+    }
+
+    /// The Color Picker opened from the popover starts at the color of the stop a preview moved, and its OK recolors
+    /// that stop.
+    #[test]
+    fn the_popover_color_picker_recolors_the_stop_a_preview_moved() {
+        let mut app = app_previewing_a_moved_stop();
+        let ctx = ctx(&app);
+        open_at(&mut app, 2, opener());
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.color_picker = true;
+        });
+        host::pump(&mut app, &ctx);
+        let id = super::super::color_picker::open_picker(&app).expect("the Color Picker opens");
+        let fields = app.dialogs().unwrap().with(|host| host.get_by_id::<ColorPickerDialog>(id).and_then(StackDialog::json_fields));
+        let green = Srgba::from(c32(&Color::rgb8(0, 255, 0))).to_hex();
+        assert_eq!(fields.expect("the Color Picker's fields")["color"], green, "it starts at the moved stop's color");
+        app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, "color", json!("#ff0000"))).unwrap();
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        host::pump(&mut app, &ctx);
+        let red = [("#ffffff", 1.0, 0.0), ("#0000ff", 1.0, 70.0), ("#ff0000", 1.0, 80.0), ("#000000", 1.0, 100.0)];
+        assert_eq!(listed(&app), listed_as(red), "OK recolors the moved stop");
+    }
+
     /// The Gradient panel with the dialog host over `app`, drawn and pumped each frame as the window does.
     fn gradient_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         crate::tests::panel_harness::Panel::new(app, |app, ui| {
@@ -2728,6 +2948,93 @@ mod tests {
             app.dialogs().unwrap().with(|host| host.run(ui));
             host::pump(app, ui.ctx());
         })
+    }
+
+    /// Opened from the Color chip while a drag on the panel's slider holds the stop, the popover keeps that stop when
+    /// the drag ends past the stop's neighbor.
+    #[test]
+    fn the_popover_keeps_its_stop_when_a_held_slider_drag_ends_past_the_neighbor() {
+        let mut app = app();
+        let start = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#00ff00"}, {"offset": 0.6, "color": "#0000ff"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.run("paint.editGradient", json!({"stops": start})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut panel = gradient_panel(app);
+        panel.frame();
+        let from = panel.rect("Color stop 2 of 4").center();
+        let span = panel.rect("Color stop 3 of 4").center().x - from.x;
+        panel.drag_hold_between(from, from + vec2(span * 0.5, 0.0));
+        assert!(panel.app().session.in_interaction(), "the drag previews the stop short of its neighbor");
+        panel.access_role("Edit the stop", craft::ui::contract::Role::COLOR_WELL, AccessActionKind::Click);
+        assert!(is_open(&panel.app()), "the chip opens the popover during the drag");
+        let kept = stops(&panel.app());
+
+        panel.frame_with(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
+        assert!(panel.app().ui.gradient_panel.ramp.is_some(), "the drag is still held");
+        panel.release();
+        assert!(panel.app().ui.gradient_panel.ramp.is_none(), "the drag has ended");
+        assert_eq!(stops(&panel.app()), kept, "the ended drag moves no stop");
+        assert_eq!(panel.app().session.selected_stop(), Some(1), "the popover's stop stays selected");
+        assert!(is_open(&panel.app()), "the popover stays open");
+    }
+
+    /// Opened on the neighbor a held slider drag has passed, the popover keeps that stop when the drag ends.
+    #[test]
+    fn the_popover_keeps_the_neighbor_selected_when_a_held_slider_drag_ends() {
+        let mut app = app();
+        let start = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#00ff00"}, {"offset": 0.6, "color": "#0000ff"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.run("paint.editGradient", json!({"stops": start})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut panel = gradient_panel(app);
+        panel.frame();
+        let from = panel.rect("Color stop 2 of 4").center();
+        let span = panel.rect("Color stop 3 of 4").center().x - from.x;
+        panel.drag_hold_between(from, from + vec2(span * 1.5, 0.0));
+        assert_eq!(panel.app().session.shown_stop(), Some(2), "the preview moved the stop past its neighbor");
+        let kept = stops(&panel.app());
+
+        open_at(&mut panel.app(), 1, opener());
+        panel.frame();
+        panel.release();
+        assert!(is_open(&panel.app()), "the popover stays open on the neighbor");
+        assert_eq!(panel.app().session.selected_stop(), Some(1));
+        assert_eq!(stops(&panel.app()), kept, "the previewed stops are kept");
+    }
+
+    /// Opened on a stop while a drag on a midpoint diamond is held, the popover keeps the preview and ends the drag's
+    /// changes. Pressing the diamond selected it in place of the stop, and the popover's stop is selected again.
+    #[test]
+    fn the_popover_keeps_the_midpoint_preview_when_a_held_diamond_drag_ends() {
+        let mut panel = gradient_panel(app());
+        panel.frame();
+        let from = panel.rect("Midpoint 1").center();
+        let span = panel.rect("Color stop 2 of 3").center().x - panel.rect("Color stop 1 of 3").center().x;
+        let before = stops(&panel.app());
+        panel.drag_hold_between(from, from + vec2(span * 0.15, 0.0));
+        assert_eq!(panel.app().session.selected_stop(), None, "pressing the diamond clears the selected stop");
+        assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0), "pressing the diamond selects it");
+        assert!(panel.app().session.in_interaction(), "the midpoint preview is open");
+        let Paint::Gradient(shown) = active_paint(&panel.app()) else { panic!("a gradient is shown") };
+        let kept = shown.gradient.stops.clone();
+        assert_ne!(kept[0].midpoint, before[0].midpoint, "the drag moved the diamond");
+
+        // The panel shows no Color chip while a diamond is selected, so the popover opens on the stop directly.
+        open_at(&mut panel.app(), 1, opener());
+        panel.frame();
+        assert!(is_open(&panel.app()), "the popover opens during the drag");
+        assert!(!panel.app().session.in_interaction(), "opening ends the midpoint preview");
+        assert_eq!(stops(&panel.app()), kept, "opening keeps the midpoint preview");
+        panel.frame_with(vec![egui::Event::PointerMoved(from + vec2(span * 0.3, 0.0))]);
+        panel.release();
+        assert!(is_open(&panel.app()), "the popover stays open");
+        assert_eq!(panel.app().session.selected_stop(), Some(1), "the ended drag leaves the popover's stop selected");
+        assert_eq!(panel.app().session.selected_gradient_midpoint(), None, "the ended drag does not select its diamond again");
+        assert_eq!(stops(&panel.app()), kept, "the ended drag leaves the stops and midpoints as shown at opening");
     }
 
     /// Double-clicking a stop on the panel's slider opens the popover, and it stays open: the press that opens it

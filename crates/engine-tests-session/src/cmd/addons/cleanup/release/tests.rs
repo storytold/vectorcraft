@@ -58,6 +58,31 @@ fn releasing_separated_paint_keeps_it_out_of_clipping_bounds() {
     }
 }
 
+/// Separated clipping paint in a group nested in another one stays out of the layer's effect bounds,
+/// whichever of the two is released.
+#[test]
+fn releasing_nested_separated_paint_keeps_it_out_of_clipping_bounds() {
+    for release_outer in [false, true] {
+        let mut s = session();
+        let contents = rect(&mut s, 10.0, 10.0);
+        let mask = rect(&mut s, 15.0, 15.0);
+        let clip = clip_group(&mut s, &[contents, mask]);
+        let paint = [rect(&mut s, 0.0, 0.0), rect(&mut s, 30.0, 30.0)];
+        let inner = group(&mut s, &paint);
+        let other = rect(&mut s, 60.0, 60.0);
+        let outer = group(&mut s, &[inner, other]);
+        let holder = s.doc().unwrap().doc.layers[0].id;
+        change(&mut s, holder, |n| {
+            n.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint: vec![inner] }));
+        });
+
+        let root = if release_outer { outer } else { inner };
+        s.execute(C, &json!({"ids": [root.0], "groups": true, "clipGroups": false, "compoundPaths": false})).unwrap();
+        assert!(node(&s, inner).is_none());
+        assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, paint, "outer {release_outer}");
+    }
+}
+
 fn counts(r: &Value) -> (u64, u64, u64) {
     (r["groups"].as_u64().unwrap(), r["clipGroups"].as_u64().unwrap(), r["compoundPaths"].as_u64().unwrap())
 }

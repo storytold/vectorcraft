@@ -185,10 +185,7 @@ pub(super) mod test_support {
 
     use crate::VectorcraftApp;
 
-    /// An empty app with a window.
-    pub fn app() -> VectorcraftApp {
-        crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-    }
+    include!("../tests/support/dialogs/text_import/test_support.rs");
 
     fn ctx(app: &VectorcraftApp) -> egui::Context {
         app.ui_ctx.clone().expect("the test app has a window")

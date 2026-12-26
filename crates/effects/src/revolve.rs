@@ -833,11 +833,10 @@ fn shading_paint(g: vectorcraft_three_d::ShadeGradient, color: impl Fn(f64) -> C
     Paint::Gradient(Box::new(paint))
 }
 
+/// `item`'s paint, its opacity and the blend it knocks out with: a revolved surface does not
+/// overprint.
 fn paint_of(item: &AppearanceItem) -> (Paint, f32, vectorcraft_doc::color::BlendMode) {
-    match item {
-        AppearanceItem::Fill(f) => (f.paint.clone(), f.opacity, f.blend),
-        AppearanceItem::Stroke(s) => (s.paint.clone(), s.opacity, s.blend),
-    }
+    (item.paint().clone(), item.opacity(), item.knockout_blend())
 }
 
 /// Evaluated art keeps the source's identity and transparency. Each item's opacity belongs

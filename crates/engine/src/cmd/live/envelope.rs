@@ -258,7 +258,8 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 /// ([`take_group_effects`]). The art of a Repeater holds its boundary, which the Repeater does not
 /// draw, so the effect is always left off there. `from` is still in the document. Without effects to
 /// carry, a single object without transparency of its own takes the rest, else a new group around the
-/// art does.
+/// art does. With a visible 3D effect the group's Knockout Group is Off, as the solids of a live
+/// object never knock each other out ([`vectorcraft_render::effects::builds_solid`]).
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
     let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
@@ -287,6 +288,9 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
         if matches!(&from.kind, NodeKind::Repeat(spec) if spec.boundary().is_some()) {
             g.appearance.effects.retain(vectorcraft_doc::Effect::goes_on_art);
         }
+    }
+    if vectorcraft_render::effects::builds_solid(from) {
+        g.knockout = vectorcraft_doc::Knockout::Off;
     }
     vec![g]
 }

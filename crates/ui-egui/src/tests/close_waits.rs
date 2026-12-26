@@ -504,7 +504,7 @@ fn a_control_clients_close_keeps_a_quit_that_a_replace_question_holds() {
     rect(&mut app);
     let other = app.session.active().unwrap().uid;
     let export = move |app: &mut VectorcraftApp| {
-        ask_replace_files(app, saving, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+        ask_replace_files(app, saving, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
         Ok(json!({}))
     };
     background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
@@ -527,7 +527,7 @@ fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
     let (mut app, _) = app(Gate::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let doc = app.session.active().unwrap().uid;
-    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
     app.ui.answering_control = true;
     assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": REPLACE_FILES}));
     assert!(uids(&app).contains(&doc));

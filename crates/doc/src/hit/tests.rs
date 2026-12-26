@@ -386,14 +386,19 @@ fn half_clipped(d: &mut Document) -> (Node, Node) {
 
 /// A stand-in for the engine's [`ClipRegion`]: with an effect named `test.move` in the clipping
 /// path, its first shape moved 100 pt right; with one named `test.empty`, no region left to clip
-/// by; without either, no geometry effect.
+/// by; with one named `test.refused`, none because its art is past the generation budget; without
+/// any of these, no geometry effect.
 fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    let (mut moves, mut empty) = (false, false);
+    let (mut moves, mut empty, mut refused) = (false, false, false);
     clip.walk(&mut |n| {
         moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move");
         empty |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.empty");
+        refused |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.refused");
     });
-    if empty {
+    if refused {
+        crate::live::with_generation_budget(0, || crate::live::charge_generated(1));
+    }
+    if empty || refused {
         return Some(None);
     }
     if !moves {
@@ -447,6 +452,33 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
     let scoped = HitOptions { scope: Some(group), ..Default::default() };
     assert!(!allowed(&d, moved, scoped));
     assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
+}
+
+/// A clipping path that is a blend, itself or in a group, takes its region from the registered
+/// [`ClipRegion`] when a key of the blend has an effect.
+#[test]
+fn effects_in_a_live_clipping_path_reshape_the_region_hits_use() {
+    set_clip_region(moved_clip_region);
+    for (in_group, effect) in [(false, true), (true, true), (false, false)] {
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let (mut mask, art) = half_clipped(&mut d);
+        let art_id = art.id;
+        if effect {
+            mask.appearance.effects.push(test_move());
+        }
+        let other = Node { id: d.alloc_id(), ..mask.clone() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(mask), Arc::new(other)], spec: Default::default() };
+        let mut clip = Node::new(d.alloc_id(), blend);
+        if in_group {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+        let allowed = |x| ancestor_clips_contain(&d, art_id, Point::new(x, 50.0), HitOptions::default());
+        assert_eq!((allowed(50.0), allowed(150.0)), (!effect, effect), "in a group: {in_group}, effect: {effect}");
+    }
 }
 
 #[test]
@@ -682,6 +714,84 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert_eq!(hit_test(&d, p, HitOptions::default()).map(|h| h.leaf), Some(art_id));
     assert_eq!(objects_at(&d, p, HitOptions::default(), None).first(), Some(&art_id));
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
+}
+
+/// The kept region and box of a clipping path whose art is past the generation budget count as a
+/// refusal each time they are given, without evaluating the art again; those of a region that is
+/// empty do not.
+#[test]
+fn a_kept_region_that_was_refused_counts_as_a_refusal() {
+    set_clip_region(moved_clip_region);
+    let refusals = crate::live::generation_refusals;
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    for (effect, refused) in [("test.refused", 1), ("test.empty", 0)] {
+        let mut d = Document::new(300.0, 200.0);
+        let (mut mask, _) = half_clipped(&mut d);
+        mask.appearance.effects.push(crate::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+        let first = evaluated();
+        for ask in 0..3 {
+            let before = refusals();
+            assert_eq!(reshaped_clip_box(&mask), None);
+            assert_eq!(refusals() - before, refused, "the box, {effect}, {ask}");
+            let before = refusals();
+            assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+            assert_eq!(refusals() - before, refused, "the region, {effect}, {ask}");
+        }
+        assert_eq!(evaluated(), first + 1, "{effect}");
+    }
+}
+
+/// The region and box of a clipping path that were refused inside another evaluation, whose budget
+/// can be spent on other art, are kept only until it ends, also when a placement limit runs inside it.
+#[test]
+fn a_region_refused_inside_another_evaluation_is_evaluated_again() {
+    set_clip_region(moved_clip_region);
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let mut d = Document::new(300.0, 200.0);
+    let (mut mask, _) = half_clipped(&mut d);
+    mask.appearance.effects.push(crate::Effect { id: "test.refused".into(), params: serde_json::json!({}), visible: true });
+    let first = evaluated();
+    for evaluation in 1..3 {
+        crate::live::with_generation_budget(0, || {
+            for _ in 0..3 {
+                assert_eq!(reshaped_clip_box(&mask), None);
+                assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+                assert!(crate::live::with_placement_work(&mut 1, || ((), 0)).is_some());
+            }
+        });
+        assert_eq!(evaluated(), first + evaluation, "once in evaluation {evaluation}");
+    }
+    assert_eq!(reshaped_clip_box(&mask), None);
+    assert_eq!(evaluated(), first + 3, "the region refused inside another evaluation was kept");
+    crate::live::with_generation_budget(0, || assert!(clip_region(&mask).is_some_and(|r| r.is_none())));
+    assert_eq!(evaluated(), first + 3, "the region refused on its own is kept");
+}
+
+/// A region refused inside another evaluation is evaluated again once the budget of that evaluation
+/// gets back what was taken from it, as the art may fit then.
+#[test]
+fn a_refused_region_is_evaluated_again_once_the_budget_is_restored() {
+    use crate::live::{generation_left, restore_generation, undoing_failed_work, with_generation_budget};
+
+    set_clip_region(moved_clip_region);
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let mut d = Document::new(300.0, 200.0);
+    let (mut mask, _) = half_clipped(&mut d);
+    mask.appearance.effects.push(crate::Effect { id: "test.refused".into(), params: serde_json::json!({}), visible: true });
+    let first = evaluated();
+    with_generation_budget(0, || {
+        let asked = || {
+            assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+            evaluated() - first
+        };
+        assert_eq!((asked(), asked()), (1, 1), "kept while the budget runs");
+        restore_generation(generation_left());
+        assert_eq!((asked(), asked()), (2, 2), "after the generated objects were given back");
+        assert_eq!(undoing_failed_work(|| Err::<(), ()>(())), Err(()));
+        assert_eq!((asked(), asked()), (3, 3), "after a failed attempt was undone");
+        assert_eq!(undoing_failed_work(|| Ok::<(), ()>(())), Ok(()));
+        assert_eq!(asked(), 3, "an attempt that worked gives nothing back");
+    });
 }
 
 /// The region of a clipping path with live effects, which is kept, has all the copies of a Repeat

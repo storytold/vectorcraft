@@ -35,6 +35,9 @@ pub(crate) struct Refs {
     pub points: PointStyle,
     /// The upper-case names of the blocks the drawing defines, by the handle of their record.
     pub blocks: HashMap<u64, String>,
+    /// The records of the blocks the drawing defines that `blocks` leaves out for a name longer than
+    /// [`MAX_NAME`], by handle.
+    pub long_blocks: HashSet<u64>,
     /// The upper-case names of the text styles, by handle.
     pub styles: HashMap<u64, String>,
     /// The upper-case names of the linetypes, by handle.
@@ -52,8 +55,15 @@ pub(crate) struct Refs {
     mlines: Vec<MLineStyle>,
     mline_handles: HashMap<u64, usize>,
     mline_names: HashMap<String, usize>,
+    /// The handles and upper-case names of the multiline styles left out for a linetype name longer
+    /// than [`MAX_NAME`].
+    long_mline_handles: HashSet<u64>,
+    long_mline_names: HashSet<String>,
     /// The widths of the multiline texts of leaders that don't store them, by the text's handle.
     text_widths: HashMap<u64, TextWidth>,
+    /// The layers of the multiline texts that leaders point to and that aren't invisible or blank,
+    /// by the text's handle.
+    leader_texts: HashMap<u64, String>,
 }
 
 /// The width of a multiline text, in drawing units.
@@ -122,6 +132,24 @@ fn text_widths(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> H
         .collect()
 }
 
+/// The layers of the multiline texts that the leaders of `doc` point to and that aren't invisible or
+/// blank, by the text's handle.
+fn leader_texts(doc: &model::Document<'_>) -> HashMap<u64, String> {
+    let entities = || doc.entities.iter().chain(doc.blocks.iter().flat_map(|b| &b.entities));
+    let wanted: HashSet<u64> = entities().filter(|e| e.kind == "LEADER").filter_map(|e| e.groups().handle(340)).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    entities()
+        .filter(|e| e.kind == "MTEXT")
+        .filter_map(|e| {
+            let handle = e.record().handle().filter(|h| wanted.contains(h))?;
+            let c = model::Common::read(e.tags);
+            (c.visible && mtext(&model::MText::read(e.tags), e.tags).is_some()).then_some((handle, c.layer))
+        })
+        .collect()
+}
+
 /// How the drawing shows its points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PointStyle {
@@ -152,7 +180,7 @@ impl PointStyle {
 pub(crate) enum Attribute {
     /// It shows nothing.
     Hidden,
-    /// It is constant: the block (upper case) shows its text.
+    /// It is constant: the block (upper case) shows its text, which can be blank.
     Constant(Rc<str>, Constant),
     /// Each insert has its own text.
     Value(Box<AttributeDef>),
@@ -259,12 +287,24 @@ fn upper(name: &str) -> Option<String> {
 impl Refs {
     /// The lookups of `doc`, whose text styles have the font families `styles` (by upper-case name).
     pub fn read(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> Self {
-        let mut refs =
-            Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), text_widths: text_widths(doc, styles), ..Refs::default() };
+        let mut refs = Refs {
+            regions: craft_dxf::acis::binary_data(doc),
+            points: points(doc),
+            text_widths: text_widths(doc, styles),
+            leader_texts: leader_texts(doc),
+            ..Refs::default()
+        };
         let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
+        let long_defined: HashSet<String> = doc.blocks.iter().filter(|b| b.name.len() > MAX_NAME).map(|b| b.name.to_uppercase()).collect();
         for (handle, name) in doc.block_names() {
+            let Some(name) = upper(name) else {
+                if long_defined.contains(&name.to_uppercase()) {
+                    refs.long_blocks.insert(handle);
+                }
+                continue;
+            };
             // The block of the arrowhead "none" is empty: a file may name it without defining it.
-            if let Some(name) = upper(name).filter(|n| n == NO_ARROW || defined.contains(n)) {
+            if name == NO_ARROW || defined.contains(&name) {
                 refs.blocks.insert(handle, name);
             }
         }
@@ -285,8 +325,12 @@ impl Refs {
             }
             refs.dims.insert(style.name.to_uppercase(), dim);
         }
-        let named = |s: &MLineStyle| s.elements.iter().all(|e| e.linetype.len() <= MAX_NAME);
-        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read) {
+            if style.elements.iter().any(|e| e.linetype.len() > MAX_NAME) {
+                refs.long_mline_handles.extend(style.handle);
+                refs.long_mline_names.extend(upper(&style.name));
+                continue;
+            }
             for e in &mut style.elements {
                 e.linetype = e.linetype.trim().to_uppercase();
             }
@@ -302,10 +346,22 @@ impl Refs {
             let mut constants: HashMap<_, ConstantLayers> = HashMap::new();
             let mut valued = HashSet::new();
             for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
-                let tag = model::Attrib::read("ATTDEF", e.tags).tag.to_uppercase();
+                let a = model::Attrib::read("ATTDEF", e.tags);
+                let tag = a.tag.to_uppercase();
                 let place = e.record().handle().zip(name.clone());
-                if let Some((t, multiline)) = constant_attribute(e).filter(|(t, _)| text_in_range(t)) {
-                    let constant = Constant { layer: model::Common::read(e.tags).layer, text: t.text };
+                let layer = model::Common::read(e.tags).layer;
+                let shown = constant_attribute(e);
+                if a.flags & 2 != 0 && shown.is_none() {
+                    // It shows nothing, whatever text an insert gives it.
+                    if let Some((handle, block)) = place {
+                        let blank = Constant { layer, text: String::new() };
+                        let visible = attribute_definition(e).is_some();
+                        refs.attributes.insert(handle, if visible { Attribute::Constant(block, blank) } else { Attribute::Hidden });
+                    }
+                    continue;
+                }
+                if let Some((t, multiline)) = shown.filter(|(t, _)| text_in_range(t)) {
+                    let constant = Constant { layer, text: t.text };
                     if let Some((handle, block)) = place {
                         refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
                     }
@@ -340,11 +396,22 @@ impl Refs {
         self.text_widths.get(&handle).map(TextWidth::get).filter(|w| is_width(*w))
     }
 
+    /// The layer of the multiline text `handle` that a leader points to; `None` when the drawing has
+    /// no such text, or it is invisible or blank.
+    pub fn leader_text_layer(&self, handle: u64) -> Option<&str> {
+        self.leader_texts.get(&handle).map(String::as_str)
+    }
+
     /// The style of a multiline: the one its handle names, else the one of its name.
     pub fn mline(&self, m: &model::MLine) -> Option<&MLineStyle> {
         let by_handle = m.style_handle.and_then(|h| self.mline_handles.get(&h));
         let at = by_handle.or_else(|| self.mline_names.get(&m.style.trim().to_uppercase()))?;
         self.mlines.get(*at)
+    }
+
+    /// Whether the drawing has the style of a multiline, left out for a linetype name that is too long.
+    pub fn has_long_mline(&self, m: &model::MLine) -> bool {
+        m.style_handle.is_some_and(|h| self.long_mline_handles.contains(&h)) || self.long_mline_names.contains(&m.style.trim().to_uppercase())
     }
 }
 

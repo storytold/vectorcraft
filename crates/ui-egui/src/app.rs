@@ -82,6 +82,7 @@ impl VectorcraftApp {
         session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
+        super::dialogs::install_catalogs();
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
@@ -209,7 +210,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
-                typed_first_text: false,
+                typed_first_text: None,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -651,7 +652,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            self.canvas.typed_first_text = false;
+            self.canvas.typed_first_text = None;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);

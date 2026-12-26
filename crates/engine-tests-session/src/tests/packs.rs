@@ -265,13 +265,13 @@ fn hyphenation_needs_a_pack_only_where_the_pack_gives_it() {
         assert!(!spelling_only.hyphenates(), "{tag}: a pack without patterns");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&spelling_only)), "{tag}: a pack without patterns");
     }
-    for tag in ["sv", "ca", "uk"] {
+    for tag in ["sv", "ca", "hu"] {
         assert!(pack(tag).hyphenates(), "{tag}: its patterns are read");
         assert!(packs::needs_pack_to_hyphenate(tag, Some(&pack(tag))), "{tag}");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&Pack { hyphenation: false, ..pack(tag) })), "{tag}: a pack without patterns");
         assert!(!packs::needs_pack_to_hyphenate(tag, None), "{tag}: no index yet");
     }
-    for (tag, read) in [("hi", false), ("nl", false), ("fr", false), ("kok", false), ("bg", true), ("tr", true), ("ru", true)] {
+    for (tag, read) in [("hi", false), ("nl", false), ("fr", false), ("uk", false), ("kok", false), ("bg", true), ("tr", true), ("ru", true)] {
         assert_eq!(pack(tag).hyphenates(), read, "{tag}: whether its patterns are read");
         assert!(!packs::needs_pack_to_hyphenate(tag, None), "{tag}: no index yet");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&pack(tag))), "{tag}");

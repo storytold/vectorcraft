@@ -342,7 +342,7 @@ impl Drop for InRepeater {
 }
 
 /// Whether `n` is a Repeater that applies its boundary's effects to its copies.
-fn is_distorted_repeater(n: &Node) -> bool {
+pub(crate) fn is_distorted_repeater(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
 }
 
@@ -703,12 +703,17 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     Some(bake_node(d, &m).unwrap_or(m))
 }
 
+/// Whether the export charges a new expansion to the shared Repeater allowance.
+pub(crate) fn can_charge_repeaters() -> bool {
+    !IN_REPEATER.with(std::cell::Cell::get) && !UNWRITTEN.with(std::cell::Cell::get)
+}
+
 /// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
 /// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
 /// then stays as it is, which fails an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). In a bake that places no symbols, one that is hidden or in a hidden
 /// object takes nothing from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
-fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+pub(crate) fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let hidden = PLACING.with(|p| p.borrow().is_none())
@@ -1323,7 +1328,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
     let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
-    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
+    if is_distorted_repeater(n) && can_charge_repeaters() {
         FACES.set(faces);
         return charged_to_repeaters(|| bake_object(d, n));
     }
@@ -1549,27 +1554,14 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     }
     let ch = m.children().cloned().unwrap_or_default();
     // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
-    // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
-    // the pieces it is made of then get ids of their own. The symbol instances in it stay as
-    // they are.
+    // compound path's paths before the compound path's own ([`bake_clip`]). The symbol instances in
+    // it stay as they are.
     let clip = usize::from(n.clips());
     let baked: Vec<Arc<Node>> = ch
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let baked = if i < clip {
-                with_clipping_path(true, || {
-                    let applied = baked_with_lobes(|| {
-                        let a = crate::clip::with_clip_effects_applied(c)?;
-                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                        Some(a)
-                    });
-                    applied.or_else(|| one_deeper(|| bake_node(d, c)))
-                })
-            } else {
-                one_deeper(|| bake_node(d, c))
-            };
+            let baked = if i < clip { with_clipping_path(true, || baked_with_lobes(|| bake_clip(d, c))) } else { one_deeper(|| bake_node(d, c)) };
             baked.map_or_else(|| c.clone(), Arc::new)
         })
         .collect();
@@ -1698,6 +1690,25 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
+/// Clipping path `c` of a clip group, one level below it, baked with the geometry effects in it
+/// applied first as the canvas clips by it ([`crate::clip::clip_for_bake`]); the pieces it is then
+/// made of get ids of their own. A clip with such effects that depends on a distorted Repeater is
+/// charged once for all of this, as the applied clip can still hold the Repeater. Without them each
+/// Repeater in it is charged for itself, so one that is refused leaves the others baked. `None` when
+/// nothing changes it or the Repeater allowance refuses it.
+fn bake_clip(d: &mut Document, c: &Node) -> Option<Node> {
+    if !crate::clip::clip_bakes_geometry(c) {
+        return one_deeper(|| bake_node(d, c));
+    }
+    let mut bake = || {
+        let Some(a) = crate::clip::clip_for_bake(c) else { return one_deeper(|| bake_node(d, c)) };
+        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+        fresh_ids(d, &mut a, &mut HashSet::new());
+        Some(a)
+    };
+    if can_charge_repeaters() && crate::clip::clips_by_distorted_repeater(c) { charged_to_repeaters(bake) } else { bake() }
+}
+
 /// Clip group or clipping layer `n` whose clipping path draws art that is not part of the region it
 /// clips to ([`crate::clip::clip_draws_art`]), with a clipping path of that region alone and what
 /// the clipping path paints as art, its effects still live ([`crate::reshape::separate_clip`]).
@@ -1779,9 +1790,8 @@ fn clip_paints_copies(clip: &Node) -> bool {
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
 /// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`crate::clip::with_clip_effects_applied`]), and one that draws art outside
-/// its region is separated from that art ([`region_and_paint`]). The symbol instances in a clipping
-/// path stay as they are.
+/// canvas clips by it ([`bake_clip`]), and one that draws art outside its region is separated from
+/// that art ([`region_and_paint`]). The symbol instances in a clipping path stay as they are.
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
     if let Some(separated) = region_and_paint(d, &m) {
         m = separated;
@@ -1794,9 +1804,9 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let c = (i < clip).then(|| crate::clip::with_clip_effects_applied(&c)).flatten().unwrap_or_else(|| Arc::unwrap_or_clone(c));
             let clipping = baking_clipping_path() || (clips && i == 0);
-            let mut c = with_clipping_path(clipping, || one_deeper(|| bake_node(d, &c))).unwrap_or(c);
+            let baked = with_clipping_path(clipping, || if i < clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) });
+            let mut c = baked.unwrap_or_else(|| Arc::unwrap_or_clone(c));
             fresh_ids(d, &mut c, &mut seen);
             Arc::new(c)
         })
@@ -2353,10 +2363,12 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object.
+/// its shadows and outer glows show through it, and would not through the object. They stay on one
+/// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
+        && !item.darkened()
     {
         let fx = crate::raster_effects(item.effects());
         if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
@@ -2563,6 +2575,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                         let fill = FillLayer {
                             source_inks: st.source_inks.clone(),
                             overprint: st.overprint,
+                            darkened: st.darkened,
                             opacity: st.opacity,
                             blend: st.blend,
                             effects,

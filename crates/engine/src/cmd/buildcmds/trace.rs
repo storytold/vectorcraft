@@ -1017,11 +1017,10 @@ struct CmykSource {
     /// Loaded-profile revision, so reloading a profile invalidates otherwise equal settings.
     profiles_generation: u64,
     /// The image object shows its inks through the CMYK profile its file embeds
-    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]), in an RGB document.
     embedded: bool,
-    /// The document is CMYK and the trace is in Color mode. When `shown_cms` selects the
-    /// document's CMYK profile, each traced color can keep the image's own closest shown inks
-    /// ([`nearest_inks`]).
+    /// The document is CMYK and the trace is in Color mode: each traced color can keep the image's
+    /// own closest shown inks ([`nearest_inks`]).
     keep_inks: bool,
 }
 
@@ -1033,7 +1032,10 @@ fn cmyk_canvas_size(blob: &ImageBlob) -> bool {
 impl CmykSource {
     /// An image's CMYK trace settings, shared by tracing and Ignore Color sampling.
     fn new(d: &Document, node: &Node, blob: &ImageBlob, keep_inks: bool) -> Self {
-        Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d))
+        let mut source = Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d));
+        // The canvas shows every image's inks through a CMYK document's own profile.
+        source.embedded = source.embedded && d.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+        source
     }
 
     /// Capture the profile revision before resolving a transform, so a replacement during
@@ -2751,9 +2753,10 @@ mod cmyk_tests {
         assert_eq!(source.key(Numbers::Decoded, &white), None);
     }
 
-    /// A sampled source region is omitted with either the document or embedded CMYK profile.
+    /// A sampled source region is omitted with either the document's CMYK profile, in a CMYK
+    /// document, or the embedded one, in an RGB document.
     fn ignored_sample(embedded: bool) {
-        let mut s = session(true);
+        let mut s = session(!embedded);
         let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
         let inks = three_inks().cmyk().unwrap();
         let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
@@ -2939,7 +2942,7 @@ mod cmyk_tests {
         }
         for embedded in [false, true] {
             SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
-            let mut s = session(true);
+            let mut s = session(!embedded);
             let inks = three_inks().cmyk().unwrap();
             let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
             let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap(), 40, 20);
@@ -3131,7 +3134,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         for handed_in in [false, true] {
-            let mut s = session(true);
+            let mut s = session(false);
             let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
             // Through the document's settings, as the keys are made, whatever another test makes active.
             let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
@@ -3604,7 +3607,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         // A mid-tone blue well inside the gamut, so the decoy below round-trips accurately.
         let ink = [128, 64, 0, 0];
-        let mut s = session(true);
+        let mut s = session(false);
         // The embedded profile differs from the document's, which the keys made with
         // [`Color::to_rgba8`] go through.
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();

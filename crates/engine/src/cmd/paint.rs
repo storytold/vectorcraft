@@ -1270,7 +1270,11 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
         return Err(bad(cmd, "objectOnly needs ids or id and cannot be combined with defaultsOnly"));
     }
     let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.pending_paint.clone());
+    let steps = s.weight_steps_mut().map(|steps| *steps);
     let result = run(s);
+    if let (Some(steps), Some(now)) = (steps, s.weight_steps_mut()) {
+        *now = steps;
+    }
     (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors, s.pending_paint) = kept;
     if result.is_ok() {
         s.note_defaults_only();
@@ -2447,9 +2451,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             patterns: std::mem::take(&mut s.paint.patterns),
             fill: Paint::None,
             stroke: black,
-            stroke_width: LIVE_PAINT_DEFAULT_WEIGHT,
             ..Default::default()
         };
+        s.choose_new_art_weight(LIVE_PAINT_DEFAULT_WEIGHT);
     } else {
         super::newart::reset(s);
     }

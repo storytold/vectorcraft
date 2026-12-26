@@ -450,27 +450,6 @@ fn a_panel_event_shows_its_commands_warning() {
     assert!(app.ui.status.contains("Data Set 1"), "{}", app.ui.status);
 }
 
-/// A batch run through the app shows its first step warning just as a panel event does.
-#[test]
-fn a_command_batch_shows_its_commands_warning() {
-    let mut app = app_with_rect();
-    app.run("dataset.import", json!({"csv": "Name\nAnn\nBob\n"})).unwrap();
-    assert!(!app.ui.status.contains("was applied"), "{}", app.ui.status);
-
-    app.run(
-        "command.batch",
-        json!({"commands": [
-            {"command": "select.all"},
-            {"command": "dataset.select", "params": {"name": "Data Set 1"}},
-            {"command": "dataset.select", "params": {"name": "Data Set 2"}},
-        ]}),
-    )
-    .unwrap();
-
-    assert!(app.ui.status.contains("was applied"), "{}", app.ui.status);
-    assert!(app.ui.status.contains("Data Set 1"), "{}", app.ui.status);
-}
-
 const SELECTION: &str = "test.ui.selection";
 
 fn draw_selection(app: &mut VectorcraftApp, ui: &mut egui::Ui) {

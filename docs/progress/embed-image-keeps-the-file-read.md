@@ -1,0 +1,1 @@
+Embed Image reads the file of a linked image that shows its saved preview. When that file is a CMYK one with transparency, and another program replaces it while the CMYK color settings change, Embed Image now embeds the image it read first, with the colors that image had and a note about them. It embedded the replacement before.

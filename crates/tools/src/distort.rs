@@ -20,7 +20,7 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -83,13 +83,71 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
     }
 }
 
-/// The geometric bounds of `n` for an edit in perspective: its symbol instances are measured by their
-/// art from `symbols`, or as [`Node::geometric_bounds`] measures them when the projection of one puts
-/// part of its art behind the viewer.
+/// The geometric bounds of `n` for an edit in perspective: each symbol instance in it is measured by
+/// its art from `symbols`, or as [`Node::geometric_bounds`] measures it when its projection puts part
+/// of its art behind the viewer.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    let mut behind = false;
-    n.walk(&mut |c| behind |= matches!(c.kind, NodeKind::SymbolInstance { .. }) && c.projected_corners(symbols).is_none());
-    if behind { n.geometric_bounds() } else { n.geometric_bounds_with(symbols) }
+    bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
+}
+
+/// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
+/// maps part of its art beyond the horizon.
+fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Option<Rect> {
+    let is_past = |c: &Node| {
+        matches!(c.kind, NodeKind::SymbolInstance { .. })
+            && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
+    };
+    bounds_without_art(n, symbols, &is_past)
+}
+
+/// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
+/// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
+fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let mut any = false;
+    n.walk(&mut |c| any |= left_out(c));
+    if !any {
+        return n.geometric_bounds_with(symbols);
+    }
+    // An instance of a symbol the document does not have is measured as `Node::geometric_bounds`
+    // measures every instance.
+    let mut missing = String::from("?");
+    while symbols.symbol(&missing).is_some() {
+        missing.push('?');
+    }
+    let mut n = n.clone();
+    leave_out_art(&mut n, left_out, &missing, symbols.document());
+    n.geometric_bounds_with(symbols)
+}
+
+/// Whether `n` is a symbol instance whose projection puts part of its art behind the viewer.
+fn is_behind(n: &Node, symbols: &SymbolBoxes) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some() && n.projected_corners(symbols).is_none()
+}
+
+/// Makes the symbol instances in `n` that `left_out` holds for instances of the symbol `missing`. They
+/// keep the name that a Repeater's template in `doc` finds them by, an instance of a symbol's variant
+/// the symbol's.
+fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, doc: &Document) {
+    if left_out(n) {
+        n.name = vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)).map(str::to_string);
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            *symbol = missing.into();
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        leave_out_art(Arc::make_mut(c), left_out, missing, doc);
+    }
+}
+
+/// Visits `n` and its descendants as [`Node::walk`] does, without the content of envelopes. An
+/// envelope draws its content squeezed into its own shape, away from where the content is stored.
+fn walk_outside_envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
+    f(n);
+    if !matches!(n.kind, NodeKind::Envelope { .. }) {
+        for c in n.children().into_iter().flatten() {
+            walk_outside_envelopes(c, f);
+        }
+    }
 }
 
 /// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
@@ -155,9 +213,9 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// [`collect_points`] with symbol instances measured by their symbols' art when `symbols` is given:
 /// the four corners of the box each instance is drawn in ([`Node::projected_corners`]), or the
 /// corners [`collect_points`] gives when the instance's projection puts part of that box behind the
-/// viewer.
+/// viewer. The content of an envelope then gives no points, only the corners of the envelope's box.
 pub fn collect_points_with(n: &Node, symbols: Option<&SymbolBoxes>, out: &mut Vec<Point>) {
-    n.walk(&mut |c| match &c.kind {
+    let mut collect = |c: &Node| match &c.kind {
         NodeKind::Path { path, .. } => {
             for sp in &path.subpaths {
                 for a in &sp.anchors {
@@ -173,12 +231,21 @@ pub fn collect_points_with(n: &Node, symbols: Option<&SymbolBoxes>, out: &mut Ve
                 out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
             }
         }
+        NodeKind::Envelope { .. } => {
+            if let Some(b) = c.geometric_bounds() {
+                out.extend([(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
+            }
+        }
         _ => {
             if let Some(b) = bounds_in(c, symbols) {
                 out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
             }
         }
-    });
+    };
+    match symbols {
+        Some(_) => walk_outside_envelopes(n, &mut collect),
+        None => n.walk(&mut collect),
+    }
 }
 
 /// Selection blue used by the distortion tool overlays.
@@ -221,6 +288,49 @@ mod tests {
             assert_eq!(create(id).map(|t| t.id()), Some(id));
         }
         assert!(create("pen").is_none());
+    }
+
+    /// Only the instance whose art is behind the viewer is measured as the 20 pt square. The instance
+    /// beside it in a group is measured by its art.
+    #[test]
+    fn an_instance_behind_the_viewer_leaves_the_measure_of_the_others() {
+        use vectorcraft_doc::Symbol;
+        let mut d = Document::new(800.0, 600.0);
+        // The symbol "?" has the name the measurement would give an instance without art.
+        for (name, art) in [("Long", Rect::new(-10.0, -10.0, 300.0, 10.0)), ("?", Rect::new(40.0, 50.0, 80.0, 90.0))] {
+            let art = Node::path(d.alloc_id(), shapes::rectangle(art), Appearance::default_art());
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let [mut behind, beside] =
+            ["Long", "?"].map(|symbol| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+        // Points right of x = 100 are behind the viewer.
+        let h = Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]).unwrap();
+        assert!(project_node(&mut behind, &h));
+        let symbols = d.symbol_boxes();
+        assert!(behind.projected_corners(&symbols).is_none());
+        let square = behind.geometric_bounds().unwrap();
+        assert_eq!(bounds_in_perspective(&behind, &symbols), Some(square));
+        let want = square.union(Rect::new(40.0, 50.0, 80.0, 90.0));
+        let group = Node::group(vectorcraft_doc::NodeId(900), vec![Arc::new(behind), Arc::new(beside)]);
+        assert_eq!(bounds_in_perspective(&group, &symbols), Some(want));
+        let nested = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(group)]);
+        assert_eq!(bounds_in_perspective(&nested, &symbols), Some(want));
+    }
+
+    /// An unnamed instance of a symbol's variant that is measured without its art keeps the name of the
+    /// symbol, which a Repeater's template finds it by.
+    #[test]
+    fn an_instance_of_a_variant_left_out_keeps_the_name_of_its_symbol() {
+        use vectorcraft_doc::{SYMBOL_VARIANTS, Symbol};
+        let mut d = Document::new(800.0, 600.0);
+        for name in ["Base", "Changed"] {
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        }
+        d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({"Changed": {"of": "Base", "swaps": []}}));
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+        leave_out_art(&mut n, &|_| true, "?", &d);
+        assert_eq!(n.name.as_deref(), Some("Base"));
     }
 
     #[test]

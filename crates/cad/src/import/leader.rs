@@ -18,15 +18,22 @@ use super::refs::{Attribute, NO_ARROW, Refs, stored_width};
 
 const SHORT_LEADERS: &str = "leaders without two different points are left out";
 const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
+const LEADER_BOXES: &str = "boxes around the text of leaders are left out";
+const ARROW_BLOCKS: &str = "leaders whose arrowhead block is missing come in with a filled arrow";
+const LONG_ARROW_BLOCKS: &str = "leaders whose arrowhead block has a name longer than 1,024 bytes come in with a filled arrow";
 const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
+const LONG_LEADER_BLOCKS: &str = "multileaders whose block has a name longer than 1,024 bytes come in without it";
 const LEADER_ATTRIBS: &str = "attributes of multileaders that their block doesn't define are left out";
 const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attributes of their block are left out: the block's own text shows";
 const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
 const TEXT_FRAMES: &str = "frames around multileader text are left out";
 const TEXT_UNDERLINES: &str = "lines under multileader text are left out";
 const MANY_LEADER_ATTRIBS: &str = "the blocks of multileaders are limited to 100,000 attributes in all";
+// The limits of `MLeader::read`.
+const MANY_LEADER_POINTS: &str = "multileaders are limited to 256 leaders, 4,096 lines and 100,000 points each";
+const MANY_LEADER_VALUES: &str = "multileaders are limited to 4,096 attribute values each";
 
 /// The most attributes the blocks of all the multileaders of a file have together: each copies its
 /// definition.
@@ -40,20 +47,24 @@ const LINE_TO_TIP: [&str; 5] = ["_ARCHTICK", "_OBLIQUE", "_DOTSMALL", "_SMALL", 
 /// What a leader's lines end in.
 enum Head {
     None,
-    /// The closed filled arrow.
-    Filled,
+    /// The closed filled arrow. `instead`: the warning to give when it is drawn instead of a block
+    /// that the drawing does not define or whose name is too long.
+    Filled {
+        instead: Option<&'static str>,
+    },
     /// A block (upper case) with its tip at the origin, pointing along x, one unit long.
     Block(String),
 }
 
 impl Head {
-    /// The arrowhead of block record `handle`: the filled arrow when none is named, or the
-    /// drawing does not define it.
+    /// The arrowhead of block record `handle`: the filled arrow when none is named, or `refs` does
+    /// not have it.
     fn new(refs: &Refs, handle: Option<u64>) -> Self {
-        match handle.and_then(|h| refs.blocks.get(&h)) {
+        let Some(handle) = handle else { return Self::Filled { instead: None } };
+        match refs.blocks.get(&handle) {
             Some(name) if name == NO_ARROW => Self::None,
             Some(name) => Self::Block(name.clone()),
-            None => Self::Filled,
+            None => Self::Filled { instead: Some(if refs.long_blocks.contains(&handle) { LONG_ARROW_BLOCKS } else { ARROW_BLOCKS }) },
         }
     }
 
@@ -61,7 +72,7 @@ impl Head {
     fn covers_line(&self) -> bool {
         match self {
             Self::None => false,
-            Self::Filled => true,
+            Self::Filled { .. } => true,
             Self::Block(name) => !LINE_TO_TIP.contains(&name.as_str()),
         }
     }
@@ -95,7 +106,7 @@ impl Lead {
             let place = Affine::translate(tip.to_vec2()) * Affine::rotate((-back).atan2()) * Affine::scale(self.size);
             match self.head {
                 Head::None => {}
-                Head::Filled => {
+                Head::Filled { .. } => {
                     let corners = [(0.0, 0.0), (-1.0, ARROW_WIDTH / 2.0), (-1.0, -ARROW_WIDTH / 2.0)];
                     self.filled.extend(polygon(&corners.map(|c| place * Point::from(c))));
                 }
@@ -119,6 +130,12 @@ impl Lead {
             line(&mut self.lines, &pts, false);
         }
         true
+    }
+
+    /// The warning to give when a filled arrow is drawn instead of a block.
+    fn missed_block(&self) -> Option<&'static str> {
+        let Head::Filled { instead } = self.head else { return None };
+        instead.filter(|_| !self.filled.elements().is_empty())
     }
 
     /// The lines, in `linetype` when that names one, then the arrowheads.
@@ -163,6 +180,15 @@ impl Converter {
             dim.set(name, tag);
         }
         let pts: Vec<Point> = l.vertices.iter().map(|p| point(*p)).collect();
+        // A gap below 0 asks for a box around the text, wherever that sits. A block's text on a hidden
+        // layer is never drawn, so it has no box.
+        if l.annotation_type == 0
+            && dim.gap.is_some_and(|gap| gap < 0.0)
+            && let Some(layer) = l.annotation.and_then(|h| refs.leader_text_layer(h))
+            && (!self.in_block || self.shows_in_block(layer))
+        {
+            self.warn(LEADER_BOXES);
+        }
         let mut hook = None;
         // The hook line under (or over) the text, which the file does not store.
         let g = e.groups();
@@ -189,6 +215,9 @@ impl Converter {
         if !lead.add(pts, hook) {
             self.warn(SHORT_LEADERS);
         }
+        if let Some(w) = lead.missed_block() {
+            self.warn(w);
+        }
         lead.items(&line_props(own, dim.color, dim.lineweight), dim.linetype.and_then(|h| refs.linetypes.get(&h)))
     }
 
@@ -207,6 +236,10 @@ impl Converter {
             if more.breaks {
                 self.warn(LEADER_BREAKS);
             }
+            // A leader or line past the limits takes its points with it.
+            if more.points > m.roots.iter().flat_map(|r| &r.lines).map(Vec::len).sum::<usize>() {
+                self.warn(MANY_LEADER_POINTS);
+            }
             let size = m.context_arrow_size.or(m.arrow_size).unwrap_or(0.0);
             let mut lead = Lead::new(Head::new(&refs, more.arrow), size, kind == 2);
             for root in &m.roots {
@@ -215,6 +248,9 @@ impl Converter {
                         self.warn(SHORT_LEADERS);
                     }
                 }
+            }
+            if let Some(w) = lead.missed_block() {
+                self.warn(w);
             }
             out = lead.items(&line_props(own, more.line_color, more.lineweight), more.linetype.and_then(|h| refs.linetypes.get(&h)));
         }
@@ -259,9 +295,10 @@ impl Converter {
 
     /// The block of multileader `m`, with the text of its attributes.
     fn leader_block(&mut self, m: &MLeader, more: &More, refs: &Refs, own: &Props) -> Option<Item> {
-        let block = m.context_block.or(m.block).and_then(|h| refs.blocks.get(&h));
+        let record = m.context_block.or(m.block);
+        let block = record.and_then(|h| refs.blocks.get(&h));
         let (Some(block), Some(at)) = (block, m.block_location.or(m.base).map(point)) else {
-            self.warn(LEADER_BLOCKS);
+            self.warn(if record.is_some_and(|h| refs.long_blocks.contains(&h)) { LONG_LEADER_BLOCKS } else { LEADER_BLOCKS });
             return None;
         };
         let [sx, sy, _] = m.context_block_scale.or(m.block_scale).unwrap_or([1.0; 3]);
@@ -270,6 +307,9 @@ impl Converter {
         }
         let turn = m.context_block_rotation.or(m.block_rotation).unwrap_or(0.0);
         let cell = Affine::translate(at.to_vec2()) * Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
+        if more.values > m.attribs.len() {
+            self.warn(MANY_LEADER_VALUES);
+        }
         let mut attribs = vec![];
         let mut seen = HashSet::new();
         for (handle, value) in &m.attribs {
@@ -313,6 +353,9 @@ impl Converter {
 /// The points of each line of `root`, from its arrowhead to the content. `straight` lines end in
 /// the dogleg, drawn once: from the landing towards the content. Where it is not drawn, the lines
 /// run to its far end instead of the landing.
+///
+/// A group 291 of 0 on the entity turns the dogleg off (`DogLegged`, <https://help.autodesk.com/cloudhelp/2015/ENU/AutoCAD-ActiveX/files/GUID-D178C870-993B-4A19-8906-9A0CAFF3373E.htm>).
+/// Group 290 does not.
 fn root_lines(m: &MLeader, root: &LeaderRoot, straight: bool) -> impl Iterator<Item = Vec<Point>> {
     let along = root.direction.map_or(Vec2::ZERO, |d| point(d).to_vec2());
     let length = along.hypot();
@@ -360,6 +403,12 @@ struct More {
     line_looks: bool,
     /// Group 345, one for each group 94 (the index of a line): the arrowheads of single lines.
     line_arrows: Vec<Option<u64>>,
+    /// How many points the lines have in the file: `MLeader` keeps up to its limits.
+    points: usize,
+    /// How many attribute values (group 302) the file has, each after its definition (group 330).
+    values: usize,
+    /// A definition waits for its value.
+    defined: bool,
 }
 
 /// The part of a MULTILEADER a group belongs to: the parts use the same codes.
@@ -377,8 +426,11 @@ impl More {
         let mut m =
             More { line_color: by_block, text_color: by_block, block_color: by_block, lineweight: model::Lineweight::ByBlock, ..More::default() };
         let opens = |t: &Tag, s: &str| t.str_ref().is_some_and(|v| v.trim_start().starts_with(s));
+        // As `MLeader::read`: after the `AcDbMLeader` marker or, without one, the last marker.
+        let marker = |t: &Tag| t.code == 100 && t.str_ref().is_some_and(|s| s.trim() == "AcDbMLeader");
+        let start = tags.iter().position(marker).or_else(|| tags.iter().rposition(|t| t.code == 100)).map_or(0, |i| i + 1);
         let mut part = Part::Entity;
-        for t in tags.iter().take_while(|t| t.code < 1000) {
+        for t in tags.iter().skip(start) {
             part = match (part, t.code) {
                 (Part::Entity, 300) if opens(t, "CONTEXT_DATA") => Part::Context,
                 (Part::Context, 302) if opens(t, "LEADER") => Part::Leader,
@@ -399,6 +451,8 @@ impl More {
     fn take(&mut self, part: Part, code: i32, t: &Tag) {
         match (part, code) {
             (Part::Entity, 91) => self.line_color = raw_color(t.i64()),
+            (Part::Entity, 330) => self.defined = model::parse_handle(&t.str()).is_some_and(|h| h != 0),
+            (Part::Entity, 302) => self.values += usize::from(std::mem::take(&mut self.defined)),
             (Part::Entity, 171) => self.lineweight = model::Lineweight::from_dxf(t.i64()),
             (Part::Entity, 292) => self.frame = t.i64() != 0,
             (Part::Entity, 341) => self.linetype = model::parse_handle(&t.str()),
@@ -408,6 +462,7 @@ impl More {
             (Part::Context, 90) => self.text_color = raw_color(t.i64()),
             (Part::Context, 93) => self.block_color = raw_color(t.i64()),
             (Part::Context, 304) => self.text = t.str(),
+            (Part::Line, 10) => self.points += 1,
             (Part::Line, 93) => self.line_looks |= t.i64() != 0,
             (Part::Line, 11) | (Part::Leader, 12) => self.breaks = true,
             _ => {}

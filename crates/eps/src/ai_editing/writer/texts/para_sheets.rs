@@ -5,11 +5,11 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{HyphenationOptions, JustificationOptions, Kinsoku, ParaStyle, TabStop, TextStyleDef};
 
 use super::sheets::{Attributes, Sheets, copy, overlaid, resource};
-use super::{MAX_LENGTH, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
+use super::{MAX_LENGTH, MOJIKUMI, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
 use crate::import::{MAX_PARA_STYLE_TABS, NORMAL_PARA_STYLE};
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi and built-in Mojikumi set, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or past the size the editing data has for styles are left out of the editing data for other apps";
 
 /// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
 const ATTRIBUTES: u32 = 5;
@@ -123,12 +123,12 @@ fn attributes(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> Attributes {
 
 /// The attributes that `features` leaves out of a paragraph or style ([`TextDoc::para_features`]), at
 /// the values paragraphs without their keys have: the default justification options (7, 17 to 19) and
-/// hyphenation options (10 to 15) and no tab stops (30).
+/// hyphenation options (10 to 15), no Mojikumi set (28) and no tab stops (30).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
     justification_entries(&JustificationOptions::default())
         .into_iter()
         .chain(hyphenation_entries(&HyphenationOptions::default(), 1.0))
-        .chain([tab_entry(&[], 1.0)])
+        .chain([(MOJIKUMI, V::Name("nil")), tab_entry(&[], 1.0)])
         .filter(|(k, _)| !features.iter().any(|(f, _)| f == k))
         .collect()
 }
@@ -151,6 +151,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         24 => &["burasagari"],
         25 => &["kinsoku_type"],
         27 => &["kinsoku", "kinsoku_set"],
+        MOJIKUMI => &["mojikumi", "mojikumi_set"],
         TABS => &["tabs"],
         RIGHT_TO_LEFT => &["direction"],
         _ => return true,

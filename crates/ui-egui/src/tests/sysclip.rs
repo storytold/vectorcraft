@@ -12,11 +12,13 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{AICB, BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
 use crate::{Services, VectorcraftApp, background};
+
+include!("../tests/support/tests/sysclip.rs");
 
 /// The fake clipboard's contents: what the app wrote, or what "another app" copied.
 #[derive(Default)]
@@ -374,10 +376,6 @@ pub(super) fn copy_during_next_write(board: &Arc<Mutex<Board>>, mime: &'static s
     b.race_with_our_formats = our_formats;
 }
 
-pub(super) fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
-    app.run(id, p).unwrap_or_else(|e| panic!("{id}: {e}"))
-}
-
 pub(super) fn copy_rect(app: &mut VectorcraftApp) {
     let id = run(app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20}))["id"].clone();
     run(app, "paint.setFill", json!({"color": "#ff0000"}));
@@ -412,11 +410,6 @@ pub(super) fn written(board: &Arc<Mutex<Board>>) -> Vec<&'static str> {
 pub(super) fn pasted(app: &VectorcraftApp) -> Vec<Node> {
     let st = app.session.active().unwrap();
     st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().clone()).collect()
-}
-
-/// The objects on the first layer (its ruler guides left out).
-pub(super) fn count(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count()
 }
 
 /// An egui `PasteImage` from the host is the signal to read the rich system clipboard: it must
@@ -508,24 +501,9 @@ pub(crate) fn blue_png() -> Vec<u8> {
     png
 }
 
-/// One headless frame of the app delivering `events` (its tick, then its pass: shortcuts too, from
-/// the second frame on), then the commands the frame fired, which the window runs before its next
-/// frame; in the test's one context (in a new one the app starts its fonts over).
-pub(super) fn frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::FullOutput {
-    thread_local! {
-        static CTX: egui::Context = crate::testing::ui_context();
-    }
-    let ctx = CTX.with(Clone::clone);
-    crate::testing::app_frame(app, &ctx, egui::RawInput { events, ..Default::default() })
-}
-
 /// The paste egui sends for a clipboard with a picture and no text.
 fn picture_paste() -> egui::Event {
     egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE)))
-}
-
-fn key(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
-    egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
 }
 
 /// [`app`] with the background worker of a host that writes from any thread, as the desktop app's.
@@ -713,11 +691,13 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     let mut limits = ClipboardLimits::DEFAULT;
     limits.app_bytes = 64;
     let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
+    // The registered path format also observes this limit on Windows.
     let notes = Arc::default();
-    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &notes), &notes);
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, cfg!(windows), &notes), &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
-    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
+    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, AICB, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
     assert_eq!(held, [SVG, PNG, TEXT]);
+    assert_eq!(cb.has(&[EMF]), cfg!(windows));
 
     let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)], &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
@@ -915,7 +895,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, AICB, EMF, PNG, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -931,8 +911,8 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
 }
 
-/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and comes first of the
-/// formats other apps read when both preferences are off, for Copy and for Cut.
+/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and follows the
+/// legacy paths when both preferences are off, for Copy and for Cut.
 #[test]
 fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
     let (mut app, board) = app();
@@ -940,12 +920,12 @@ fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
     run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
     copy_rect(&mut app);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, EMF, PNG, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, AICB, EMF, PNG, TEXT]);
     run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
     run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
     run(&mut app, "edit.cut", json!({}));
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, EMF, PNG]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, AICB, EMF, PNG]);
 }
 
 /// The metafile of art it can't show as it looks (50% opacity, a blending mode, an opacity mask)
@@ -986,6 +966,64 @@ fn a_metafile_that_changes_the_look_comes_after_the_picture() {
             }
         }
     }
+}
+
+/// Both writes carry editable paths on a Windows host, even with SVG and PDF off.
+/// The fake board never opens the system clipboard.
+#[test]
+fn ai3_copy_and_cut_publish_the_same_rectangle_alongside_other_formats() {
+    crate::sysclip::register_formats();
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    app.session.prefs.copy_as_svg = false;
+    app.session.prefs.copy_as_pdf = false;
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    let data = || board.lock().unwrap().flavours.iter().find(|f| f.mime == AICB).unwrap().data.clone();
+    let copied = data();
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, AICB, EMF, PNG]);
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(writes(&board), 2);
+    assert_eq!(data(), copied);
+    copy_elsewhere(&board, vec![(AICB, copied)]);
+    run(&mut app, "edit.paste", json!({}));
+    let pasted = pasted(&app);
+    assert_eq!(pasted.len(), 1);
+    let node = &pasted[0];
+    assert!(node.path_data().unwrap().subpaths[0].closed);
+    let b = node.geometric_bounds().unwrap();
+    assert!((b.width() - 40.0).abs() < 0.01 && (b.height() - 20.0).abs() < 0.01);
+}
+
+/// A stroke wider than the diameter of its circle loses its inner lobe when
+/// trimming is on. The deferred encoder must see the choice at Copy time.
+#[test]
+fn ai3_clipboard_checks_the_actual_stroke_and_keeps_the_copy_time_trim_setting() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_render::effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+
+    let circle = shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
+    let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    assert!(loses_inner_lobe(&circle.to_bezpath(), appearance.stroke().unwrap()));
+    let mut clip = InternalClipboard::default();
+    clip.nodes.push(Node::path(NodeId(1), circle, appearance));
+    let mut clip = Arc::new(clip);
+    let rendered = |clip: &Arc<InternalClipboard>, copy_trim, worker_trim| {
+        let parts = with_trim_inner_lobes(copy_trim, || crate::sysclip::copy_parts(clip, false, false, true, &Arc::default()));
+        with_trim_inner_lobes(worker_trim, || {
+            parts.into_iter().find_map(|part| match part {
+                CopyPart::Later { mime, render } if mime == AICB => render(),
+                _ => None,
+            })
+        })
+    };
+    assert!(rendered(&clip, true, false).is_none(), "a trimmed curve is not offered");
+    assert!(rendered(&clip, false, true).is_some(), "an earlier copy still carries the untrimmed curve");
+    Arc::make_mut(&mut clip).nodes[0].appearance.stroke_mut().unwrap().width = 1.0;
+    assert!(rendered(&clip, true, true).is_some(), "a thin stroke has no lobe to trim");
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
@@ -2193,23 +2231,6 @@ fn keyboard_paste_of_a_bitmap_without_a_paste_event() {
     copy_elsewhere(&board, vec![(TEXT, b"words".to_vec())]);
     frame(&mut app, vec![egui::Event::Paste("words".into())]);
     assert_eq!(count(&app), 2);
-}
-
-/// An app on a host that reads its clipboard only inside a paste event (the web).
-fn web_app() -> VectorcraftApp {
-    let clipboard = EventClipboard::new(|| 0, |_| Ok(0));
-    VectorcraftApp::new(Session::new(), Services { clipboard: Some(Box::new(clipboard)), ..Default::default() })
-}
-
-#[test]
-fn on_the_web_plain_text_is_still_not_pasted() {
-    // The web: SVG text through the paste event only (see shortcuts' copy_and_paste_events_use_the_system_clipboard).
-    let mut app = web_app();
-    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![key(egui::Key::V, false, egui::Modifiers::COMMAND)]);
-    frame(&mut app, vec![egui::Event::Paste("hello".into())]);
-    assert_eq!(count(&app), 0);
 }
 
 #[test]

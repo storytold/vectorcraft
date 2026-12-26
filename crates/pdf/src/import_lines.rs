@@ -388,14 +388,16 @@ fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, Li
 
 /// `n` as a line that can be part of a longer type object: horizontal point type, with what its
 /// line told, its characters and appearance items painted in plain colors or unpainted (a
-/// gradient or pattern is placed in each line's own space).
+/// gradient or pattern is placed in each line's own space). The strokes over another line
+/// ([`LineFacts::over`]) are no line of a longer object.
 fn line<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let point = matches!(t.kind, TextKind::Point) && !t.vertical && n.extras().mask.is_none() && !t.runs.is_empty();
     let plain = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
     (point && t.runs.iter().all(|r| plain(&r.style.fill) && plain(&r.style.stroke)) && n.appearance.items.iter().all(|i| plain(i.paint())))
         .then_some(())?;
-    Some((t, lines.get(&n.id)?))
+    let facts = lines.get(&n.id)?;
+    facts.over.is_none().then_some((t, facts))
 }
 
 /// What lines of one type object share: where they start, their middle or where they end. In the

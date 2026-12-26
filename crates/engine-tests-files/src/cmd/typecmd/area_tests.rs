@@ -3023,6 +3023,37 @@ fn area_options_set_a_gutter_between_rows_of_its_own() {
     assert_eq!(area(&s).row_gutter, None);
 }
 
+/// Lengths past the limit, as scaled type can have, stay when another option is set. One given for
+/// several frames goes to each of them when one has it already; any other is capped on them all.
+#[test]
+fn area_options_keep_lengths_past_the_limit_that_a_frame_has() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let lengths = |s: &Session, id: NodeId| match s.doc().unwrap().doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => [t.area.gutter, t.area.row_gutter.unwrap_or(t.area.gutter), t.area.inset, t.area.first_baseline_min],
+        _ => panic!("not text"),
+    };
+    let sizes = [[12_000.0, 11_000.0, 13_000.0, 14_000.0], [12_500.0, 11_500.0, 13_500.0, 14_500.0]];
+    let ids = [10.0, 200.0].map(|x| {
+        let made = s.execute("text.create", &json!({"x": x, "y": 10, "text": "A", "area": {"width": 100, "height": 100}})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    });
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (id, [gutter, rows, inset, min]) in ids.into_iter().zip(sizes) {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+        (t.area.gutter, t.area.row_gutter, t.area.inset, t.area.first_baseline_min) = (gutter, Some(rows), inset, min);
+    }
+    let both = ids.map(|id| id.0);
+    s.execute("text.areaOptions", &json!({"ids": both, "verticalAlign": "center"})).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), sizes);
+    let [gutter, rows, inset, min] = sizes[0];
+    let first = json!({"ids": both, "gutter": gutter, "rowGutter": rows, "inset": inset, "firstBaselineMin": min});
+    s.execute("text.areaOptions", &first).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), [sizes[0]; 2]);
+    s.execute("text.areaOptions", &json!({"ids": both, "gutter": 10_500, "rowGutter": 10_600, "inset": 10_700, "firstBaselineMin": 10_800})).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), [[10_000.0; 4]; 2]);
+}
+
 /// #3759: an option given for several area types goes onto each one's own options: the others
 /// stay as each had them, not copied from the first.
 #[test]

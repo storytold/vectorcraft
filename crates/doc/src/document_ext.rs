@@ -555,10 +555,13 @@ impl Document {
     /// areas, in the layers, symbol definitions, graph designs, pattern swatches (the one being
     /// edited included), opacity masks and the brushes kept as foreign data. Colors, transforms,
     /// opacity, live shapes' own sizes, meshes and type (its frames and paths included) are left
-    /// as they are.
+    /// as they are. The art of a symbol whose natural size ([`Self::symbol_natural_xf`]) is larger
+    /// than the square its art is kept in gets the extra places that keep an instance of that size
+    /// within `decimals` places.
     pub fn round_geometry(&mut self, decimals: u8) {
-        let scale = 10f64.powi(i32::from(decimals));
-        let round = |v: f64| {
+        let decimals = i32::from(decimals);
+        let round = |v: f64, decimals: i32| {
+            let scale = 10f64.powi(decimals);
             let r = (v * scale).round() / scale;
             if !r.is_finite() {
                 v
@@ -569,14 +572,14 @@ impl Document {
                 r
             }
         };
-        let round_path = |path: &mut craft_geom::PathData| {
-            for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
-                for p in [&mut a.p, &mut a.h_in, &mut a.h_out] {
-                    *p = Point::new(round(p.x), round(p.y));
+        let fix = |n: &mut Node, decimals: i32| {
+            let round_path = |path: &mut craft_geom::PathData| {
+                for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
+                    for p in [&mut a.p, &mut a.h_in, &mut a.h_out] {
+                        *p = Point::new(round(p.x, decimals), round(p.y, decimals));
+                    }
                 }
-            }
-        };
-        let mut fix = |n: &mut Node| {
+            };
             match &mut n.kind {
                 NodeKind::Path { path, live, .. } => {
                     round_path(path);
@@ -603,20 +606,29 @@ impl Document {
                 }
             }
         };
+        let symbol_decimals: Vec<i32> = self
+            .symbols
+            .iter()
+            .map(|s| {
+                let [w, _, _, h, ..] = self.symbol_natural_xf(&s.name).as_coeffs();
+                decimals + w.max(h).max(1.0).log10().ceil() as i32
+            })
+            .collect();
         let roots = self
             .layers
             .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
-            placed_document::each_mut(Arc::make_mut(root), &mut fix);
+            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()))
+            .map(|root| (root, decimals))
+            .chain(self.symbols.iter_mut().map(|s| &mut s.art).zip(symbol_decimals));
+        for (root, decimals) in roots {
+            placed_document::each_mut(Arc::make_mut(root), &mut |n| fix(n, decimals));
         }
         if self.unknown.contains_key("brushes")
             && let Some(brushes) = self.unknown.get_mut("brushes")
         {
-            round_json_paths(brushes, &round);
+            round_json_paths(brushes, &|v| round(v, decimals));
         }
     }
 

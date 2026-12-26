@@ -64,12 +64,19 @@ fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged
         ("assets.export3D", json!({})),
         ("assets.export3D", json!({"zip": true})),
         ("document.exportForWeb", json!({"format": "png24", "output": "html"})),
+        // The last file is the copy of the page's background.
+        ("document.exportForWeb", json!({"format": "png24", "output": "html", "outputSettings": {"imagesFolder": "art"}})),
         ("css.export", json!({"scope": "all", "rasterize": true})),
     ];
     for (id, mut p) in cases {
         let dir = TempDir::new("lossy-exports");
         let out = dir.join("out");
         std::fs::create_dir(&out).unwrap();
+        if let Some(settings) = p.get_mut("outputSettings") {
+            let background = dir.join("behind.gif");
+            std::fs::write(&background, b"the background").unwrap();
+            settings["backgroundImage"] = json!(background.to_string_lossy());
+        }
         match id {
             "document.exportForWeb" => p["path"] = json!(out.join("page.html").to_string_lossy()),
             "css.export" => p["path"] = json!(out.join("page.css").to_string_lossy()),

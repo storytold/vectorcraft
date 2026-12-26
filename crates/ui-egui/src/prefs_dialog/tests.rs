@@ -5,11 +5,7 @@ use craft::ui::patterns::preferences::{PageSpec, PreferencesModel};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::prefscmds::PREF_SPECS;
 
-use crate::theme::Brightness;
-
-fn app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()))
-}
+include!("../tests/support/prefs_dialog/tests.rs");
 
 /// One headless pass of the open window.
 fn frame(a: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -120,27 +116,6 @@ fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
 }
 
 #[test]
-fn imported_rows_follow_a_later_external_reset() {
-    let mut a = app();
-    open(&mut a, Some("General"));
-    let data = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 7}}).to_string();
-    a.run("prefs.import", json!({"data": data})).unwrap();
-    a.run("prefs.reset", json!({"category": "General"})).unwrap();
-    confirm(&mut a).unwrap();
-    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
-}
-
-#[test]
-fn a_command_changed_delay_survives_opening_time_normalization() {
-    let mut a = app();
-    a.session.prefs.key_hold_delay = 5.0;
-    open(&mut a, Some("General"));
-    a.run("prefs.set", json!({"key": "keyHoldDelay", "value": 0.6})).unwrap();
-    confirm(&mut a).unwrap();
-    assert_eq!(a.session.prefs.key_hold_delay, 0.6);
-}
-
-#[test]
 fn an_external_reset_keeps_rows_edited_in_preferences() {
     let mut a = app();
     open(&mut a, Some("General"));
@@ -151,6 +126,37 @@ fn an_external_reset_keeps_rows_edited_in_preferences() {
     confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs.keyboard_increment, 9.0);
     assert_eq!(a.ui.view.smart_guides, smart);
+}
+
+/// A command that turns a preference on or off changes its row in an open Preferences window. A row edited in the window
+/// keeps the edit, and OK saves it.
+#[test]
+fn a_toggle_command_changes_its_row_in_the_open_window() {
+    for (id, key) in [
+        ("ui.gradient.contourType", "showContourGradient"),
+        ("ui.align.outsideEdgeButtons", "alignOutsideEdges"),
+        ("ui.align.pushTogetherButtons", "alignPushTogether"),
+        ("type.eastAsianOptions", "showEastAsianOptions"),
+        ("type.indicOptions", "showIndicOptions"),
+        ("view.preciseCursors", "usePreciseCursors"),
+        ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+    ] {
+        let mut a = app();
+        open(&mut a, None);
+        assert_eq!(field(&a, key), json!(false), "{id}: off by default");
+        for on in [true, false] {
+            assert_eq!(a.run(id, json!({})), Ok(json!(on)), "{id}");
+            assert_eq!(field(&a, key), json!(on), "{id}: the open window shows the new value");
+            assert_eq!(a.ui.engine_prefs[key], json!(on), "{id}: saved with the UI state");
+        }
+        set_field(&mut a, key, json!(true)).unwrap();
+        for on in [true, false] {
+            assert_eq!(a.run(id, json!({})), Ok(json!(on)), "{id}");
+            assert_eq!(field(&a, key), json!(true), "{id}: the edited row keeps its value");
+        }
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{id}: OK saves the edit");
+    }
 }
 
 #[test]
@@ -273,28 +279,6 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     }
 }
 
-/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
-/// that saved Modern keeps it, and a value this version does not know draws Classic.
-#[test]
-fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
-    use crate::theme::{Scheme, root_theme};
-    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
-    let fresh = app();
-    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
-    let restored = |saved: Value| {
-        let mut a = app();
-        a.ui.engine_prefs = saved;
-        restore(&mut a);
-        a
-    };
-    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
-    let modern = restored(json!({"uiColorScheme": "modern"}));
-    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
-    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
-    let unknown = restored(json!({"uiColorScheme": "sepia"}));
-    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
-}
-
 #[test]
 fn interface_contrast_updates_focus_tokens_and_round_trips_through_preferences() {
     use craft::theme::{ColorToken, Contrast, contrast_ratio, non_text_contrast_min};
@@ -381,24 +365,6 @@ fn high_interface_contrast_keeps_the_paper_and_artboard_export() {
     assert!(a.session.active().unwrap().doc.setup.simulate_paper);
     assert_eq!(a.session.active().unwrap().doc.setup.paper(), paper);
     assert_eq!(export(&mut a), before);
-}
-
-/// A Render Threads change made after the preferences were applied restarts the canvas renderer at
-/// the next push.
-#[test]
-fn a_render_threads_change_restarts_the_renderer_at_the_next_push() {
-    let mut app = app();
-    let ctx = crate::testing::ui_context();
-    apply_runtime(&mut app, &ctx);
-    app.canvas.worker_started = true;
-    // The automatic count as an explicit value: the process-wide count other tests read stays the same.
-    // `VECTORCRAFT_RENDER_THREADS` can give more than the 64 the preference accepts.
-    let threads = vectorcraft_render::default_threads().min(64);
-    app.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
-    apply_runtime(&mut app, &ctx);
-    let restarted = !app.canvas.worker_started;
-    app.run("prefs.set", json!({"key": "renderThreads", "value": -1})).unwrap();
-    assert!(restarted, "the canvas renderer kept its old thread count");
 }
 
 /// The built row of `key` on any page.
@@ -727,19 +693,6 @@ fn dialog_ok_with_invalid_value_keeps_dialog_and_prefs() {
     assert_eq!(a.session.prefs, Prefs::default());
 }
 
-#[test]
-fn prefs_persist_through_ui_state() {
-    // PLAN: the `AppSettings` round trip (shell-w8 `settings::from_app`) has no signature in the bundle; the UI state is the saved form here.
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "gridlineEvery", "value": 50})).unwrap();
-    snapshot(&mut a);
-    let saved = serde_json::to_vec(&a.ui).unwrap();
-    let mut b = app();
-    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
-    restore(&mut b);
-    assert_eq!(b.session.prefs.gridline_every, 50.0);
-}
-
 /// Guides & Grid › Lock Guides by Default: applied by OK, saved with the UI state and read back as
 /// locked guides. A file without the key leaves guides unlocked.
 #[test]
@@ -881,21 +834,6 @@ fn a_reset_of_another_page_keeps_a_general_units_edit() {
     }
 }
 
-/// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
-fn ui_rows(a: &VectorcraftApp) -> (bool, bool, bool) {
-    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar)
-}
-
-fn set_ui_rows(a: &mut VectorcraftApp, rows: (bool, bool, bool)) {
-    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar) = rows;
-}
-
-/// The Contextual Task Bar workspace `name` was left with.
-fn left_task_bar(a: &VectorcraftApp, name: &str) -> bool {
-    let id = &crate::workspaces::find(&a.ui, name).expect("a workspace").id;
-    a.ui.workspaces.edited.get(id).expect("left").task_bar
-}
-
 /// Reset Preferences returns every UI-only row (Smart Guides, Snap to Grid, Enable Contextual Task Bar) to its
 /// default in the draft, the value a new app shows. OK applies them; Cancel keeps the values in use.
 #[test]
@@ -951,32 +889,6 @@ fn a_page_reset_resets_the_ui_only_row_of_the_page() {
     reset_page(&mut a, "File Handling");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
-}
-
-/// `prefs.reset` (the Command Palette's Reset Preferences) also returns the UI-only rows to their defaults, as a
-/// batch step too; with a category, only that category's rows; with an unknown or malformed category, none.
-#[test]
-fn prefs_reset_resets_the_ui_only_rows_of_its_category() {
-    let default = ui_rows(&app());
-    let changed = (!default.0, !default.1, !default.2);
-    let mut a = app();
-    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    set_ui_rows(&mut a, changed);
-    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
-    for bad in [json!("Nowhere"), json!(["General"]), json!(5)] {
-        assert!(a.run("prefs.reset", json!({"category": bad})).is_err(), "{bad}");
-        assert_eq!(ui_rows(&a), changed, "{bad}: an unknown or malformed category resets nothing");
-        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{bad}: the preferences are kept");
-    }
-    a.run("prefs.reset", json!({"category": "general"})).unwrap();
-    assert_eq!(ui_rows(&a), (changed.0, changed.1, default.2), "General: Enable Contextual Task Bar only");
-    a.run("command.batch", json!({"commands": [{"command": "prefs.reset", "params": {"category": "Guides & Grid"}}]})).unwrap();
-    assert_eq!(ui_rows(&a), (changed.0, default.1, default.2), "Guides & Grid, as a batch step: Snap to Grid only");
-    a.run("prefs.reset", json!({"category": "Smart Guides"})).unwrap();
-    assert_eq!(ui_rows(&a), default, "Smart Guides: Smart Guides");
-    set_ui_rows(&mut a, changed);
-    a.run("prefs.reset", json!({})).unwrap();
-    assert_eq!(ui_rows(&a), default, "every category");
 }
 
 /// A `prefs.reset` run while Preferences is open shows the reset values in the draft, for the categories it reset,
@@ -1274,15 +1186,6 @@ fn ok_after_a_workspace_switch_keeps_each_workspaces_task_bar() {
     assert!(left_task_bar(&a, crate::workspaces::ESSENTIALS), "Essentials keeps its bar on");
 }
 
-#[test]
-fn old_pref_files_keep_their_brightness() {
-    let mut a = app();
-    a.ui.brightness = Brightness::Light;
-    a.ui.engine_prefs = Value::Null;
-    restore(&mut a);
-    assert_eq!(a.session.prefs.ui_brightness, "light");
-}
-
 /// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
 /// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
 #[test]
@@ -1516,18 +1419,6 @@ fn workspace_picas_enable_the_bare_points_preference() {
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(true));
         crate::workspaces::set_units(&mut a, &json!({measure: null})).unwrap();
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(false));
-    }
-}
-
-/// 0.5.0 saved `powerSaving` for everyone (its default): it reads as Automatic, while the
-/// choices this version offers are kept (#502).
-#[test]
-fn a_graphics_processor_this_version_does_not_offer_reads_as_automatic() {
-    for (saved, read) in [("powerSaving", "automatic"), ("turbo", "automatic"), ("lowPower", "lowPower"), ("highPerformance", "highPerformance")] {
-        let mut a = app();
-        a.ui.engine_prefs = json!({"gpuPreference": saved});
-        restore(&mut a);
-        assert_eq!(a.session.prefs.gpu_preference, read, "{saved}");
     }
 }
 
@@ -1827,38 +1718,6 @@ fn browser_import_refuses_bad_contents_without_losing_draft_edits() {
         assert!(!a.ui.status.is_empty(), "the invalid picked file reports an error");
         assert_ne!(a.ui.status, "Preferences imported.");
     }
-}
-
-/// An import that turns Enable Touch Workspace on or off switches the workspace on a touch screen,
-/// as OK in Preferences does.
-#[test]
-fn prefs_import_of_touch_workspace_switches_the_workspace() {
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
-    a.touch_screen = true;
-    crate::workspaces::switch(&mut a, "Typography").unwrap();
-    let file = |on: bool| json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"touchWorkspace": on}}).to_string();
-    a.run("prefs.import", json!({ "data": file(true) })).unwrap();
-    assert!(crate::workspaces::is_current(&a.ui, crate::workspaces::TOUCH));
-    a.run("prefs.import", json!({ "data": file(false) })).unwrap();
-    assert!(crate::workspaces::is_current(&a.ui, "Typography"));
-}
-
-/// A `prefs.reset` run straight on the session, then a touch screen that switches to Touch: the workspace left keeps
-/// the reset value.
-#[test]
-fn a_pending_prefs_reset_applies_before_a_touch_switch() {
-    use crate::workspaces::{TOUCH, is_current, switch, sync_touch_workspace};
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
-    switch(&mut a, "Essentials Classic").unwrap();
-    a.ui.task_bar = true;
-    a.session.execute("prefs.reset", &json!({})).unwrap();
-    assert!(a.session.prefs.touch_workspace, "the reset turns Enable Touch Workspace on");
-    sync_touch_workspace(&mut a, true);
-    assert!(is_current(&a.ui, TOUCH));
-    assert!(a.ui.task_bar, "Touch keeps its own task bar");
-    assert!(!left_task_bar(&a, "Essentials Classic"), "the workspace left keeps the reset value");
 }
 
 /// A folder that no folder can be created in, or that is not there, is refused on OK with the
@@ -2590,6 +2449,147 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     }
     pass(&mut a, vec![]);
     assert!(on(&a), "the person's click");
+}
+
+/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
+/// space in its name, or where `setup` found no command.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
+    let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None)
+        .with_connect_agents(true)
+        .with_setup(setup);
+    let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a
+}
+
+/// Whether the settled window says something that starts with `line`, on screen or to a screen reader.
+#[cfg(not(target_arch = "wasm32"))]
+fn says(a: &mut VectorcraftApp, line: &str) -> bool {
+    let tree = settled_tree(a);
+    names(&tree).iter().chain(&painted_texts(a)).any(|text| text.starts_with(line))
+}
+
+/// AI Integrations shows the setup command, and its buttons put the command or the JSON on the system clipboard and say
+/// so, without changing a preference.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_copy_the_command_and_the_json() {
+    use egui::accesskit::Role;
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let (_, copy_command) = the_control(&mut a, "Copy Setup Command", Role::Button);
+    let tree = settled_tree(&mut a);
+    let shown = tree.nodes.iter().find(|(_, n)| n.label() == Some("Setup Command")).and_then(|(_, n)| n.value()).unwrap_or_default();
+    assert!(shown.starts_with("claude mcp add ") && shown.contains("Vector Craft"), "{shown}");
+
+    click_at(&mut a, copy_command);
+    assert_eq!(a.system_clipboard_text().as_deref(), Some(shown));
+    assert!(says(&mut a, "Setup command copied."));
+
+    let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
+    click_at(&mut a, copy_json);
+    let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
+    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    assert!(says(&mut a, "JSON configuration copied."));
+
+    let w = a.prefs.as_ref().unwrap();
+    assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+/// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
+    use egui::accesskit::Role;
+    let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
+    let mut a = with_agent_setup(refusing, None);
+    let (_, copy) = the_control(&mut a, "Copy Setup Command", Role::Button);
+    click_at(&mut a, copy);
+    assert!(says(&mut a, "Couldn't copy to the system clipboard: "));
+    assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"));
+
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    settled_tree(&mut a);
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let control = json!({"control": {"name": "Copy Setup Command", "role": "Button"}});
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", control);
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    settled_tree(&mut a);
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert_eq!(a.system_clipboard_text(), None);
+}
+
+/// Where the command-line tool is missing, the page says so and has nothing to copy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_install_without_the_tool_offers_no_setup_command() {
+    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli));
+    let tree = settled_tree(&mut a);
+    assert!(names(&tree).iter().all(|name| !name.starts_with("Copy Setup") && !name.starts_with("Copy JSON")));
+    assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
+}
+
+/// In a window too short for AI Integrations, the line that says what a copy did scrolls into view, also after a copy
+/// the clipboard refuses, and the page stays where it is scrolled to afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
+    use crate::tests::panel_harness::Panel;
+    // The whole line, and not only a part of it at the edge of the page.
+    let seen = |p: &Panel, line: &str| {
+        let texts = p.texts();
+        let runs = texts.iter().filter(|(text, _)| text.starts_with(line)).flat_map(|(text, _)| p.painted_runs(text));
+        runs.into_iter().any(|(rect, clip, _)| clip.expand(0.5).contains_rect(rect))
+    };
+    let settle = |p: &mut Panel| {
+        for _ in 0..20 {
+            p.advance(0.05);
+            p.frame();
+        }
+    };
+    let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
+    for (services, line) in
+        [(crate::tests_sysclip::fake_clipboard_services(), "Setup command copied."), (refusing, "Couldn't copy to the system clipboard: ")]
+    {
+        let mut panel = Panel::new(with_agent_setup(services, None), |app, ui| app.ui(ui));
+        panel.exact_window(egui::vec2(560.0, 480.0));
+        settle(&mut panel);
+        panel.reveal("Copy Setup Command");
+        settle(&mut panel);
+        panel.click("Copy Setup Command");
+        settle(&mut panel);
+        assert!(seen(&panel, line), "{line} is in view after the copy: {:?}", panel.texts());
+
+        let button = panel.rect("Copy Setup Command");
+        for _ in 0..6 {
+            panel.scroll_at(button.center(), 400.0);
+        }
+        settle(&mut panel);
+        assert!(!seen(&panel, line), "the page scrolls away from {line} again");
+    }
+}
+
+/// The setup command is a section of its own: it is further from the settings above it than from its own text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_is_set_apart_from_the_settings() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None), |app, ui| app.ui(ui));
+    panel.exact_window(egui::vec2(1100.0, 800.0));
+    panel.frame();
+    panel.frame();
+    let texts = panel.texts();
+    let line = |start: &str| texts.iter().find(|(text, _)| text.starts_with(start)).map(|(_, rect)| *rect).expect("the section shows its text");
+    let (port, heading) = (panel.rect_role("Control Port", Role::SPIN_BUTTON), line("Connect an AI App"));
+    let below = line("Run the setup command in a terminal").top() - heading.bottom();
+    assert!(heading.top() - port.bottom() > below + 1.0, "the heading {heading:?} under the port {port:?}, {below} above its text");
 }
 
 /// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own

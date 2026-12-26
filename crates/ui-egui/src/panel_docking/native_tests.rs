@@ -52,6 +52,9 @@ struct Window {
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
+    /// The same texts by their layout rects, each with the clip it was painted in: a text cut off by a scroll area
+    /// reaches past its clip.
+    clipped_texts: Vec<(String, Rect, Rect)>,
     /// The named nodes of the last access tree it gave, with their roles and their rects in the window. Their order
     /// follows their ids, which differ between builds: [`Harness::control`] finds one whatever the order.
     nodes: Vec<(Role, String, Rect)>,
@@ -142,6 +145,7 @@ impl Host {
                 focus_requests: 0,
                 frames: 0,
                 texts: Vec::new(),
+                clipped_texts: Vec::new(),
                 nodes: Vec::new(),
             });
             let viewports = host.infos();
@@ -190,6 +194,13 @@ impl Host {
             .into_iter()
             .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
             .collect();
+        let clipped = crate::tests_labels::painted_shapes(&full.shapes)
+            .into_iter()
+            .filter_map(|(shape, transform, clip)| match shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+                _ => None,
+            })
+            .collect();
         let nodes = full.platform_output.accesskit_update.as_ref().map_or_else(Vec::new, |update| {
             let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
             update.nodes.iter().filter_map(|(_, node)| Some((node.role(), node.label()?.to_string(), rect(node.bounds()?)))).collect()
@@ -197,6 +208,7 @@ impl Host {
         let mut host = host.borrow_mut();
         if let Some(window) = host.windows.get_mut(&id) {
             window.texts = shown;
+            window.clipped_texts = clipped;
             if !nodes.is_empty() {
                 window.nodes = nodes;
             }
@@ -1407,6 +1419,57 @@ fn delete_after_a_row_click_in_a_native_appearance_window_removes_the_row() {
 
 /// The text of the selected label.
 const LABEL: &str = "234 pt";
+
+/// Image Trace's OS window opens at its default height and grows once, down from the same corner, where the heading of
+/// its Advanced section needs more: in German, with the settings of Color mode. A later pass leaves it there.
+#[test]
+fn a_new_image_trace_window_grows_to_its_advanced_heading() {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    place_and_trace(&mut h);
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+    let viewport = h.float("imageTrace");
+    h.frames(3);
+    let shown = h.host.borrow().windows[&viewport].rect;
+    let start = floating_size("imageTrace");
+    assert_eq!((shown.min, shown.width()), (ORIGIN + vec2(200.0, 200.0), start.x));
+    assert!(shown.height() > start.y, "{shown:?} is taller than {start:?}");
+    h.frames(3);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, shown);
+    // The heading as it is painted: the accessibility bounds of a cut off control end at the scroll area, whose clip ends
+    // above the panel's footer.
+    let advanced = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let painted = h.host.borrow().windows[&viewport].clipped_texts.iter().find(|(text, ..)| text == advanced).cloned();
+    let (_, heading, clip) = painted.expect("the heading is painted");
+    assert!(clip.expand(0.5).contains_rect(heading), "{heading:?} is cut off at {clip:?}");
+    let window = floating_window(layout_of(&h.app.ui), "imageTrace").unwrap();
+    assert!((window.rect.height() - shown.height()).abs() < 1.0, "the layout records the new height: {:?}", window.rect);
+}
+
+/// A new OS window given a placement by a layout action opens at the placement's size and keeps it, at a height of its
+/// own and at the default height, where the same panel without a placement grows.
+#[test]
+fn a_new_os_float_given_a_placement_does_not_grow() {
+    let panel = "imageTrace";
+    let start = floating_size(panel);
+    for size in [vec2(start.x, 300.0), start] {
+        let mut h = Harness::new();
+        h.app.session.prefs.interface_language = "de".into();
+        place_and_trace(&mut h);
+        h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        let at = ORIGIN + vec2(200.0, 100.0);
+        let mut placement = Placement::new(size.into(), 1.0);
+        placement.normal.pos = at.into();
+        placement.position_px = Some([at.x as i32, at.y as i32]);
+        h.app.run("window.panel.layout", json!({"action": Action::set_native(panel.to_owned(), Some(placement))})).unwrap();
+        h.frames(5);
+        let viewport = h.viewport(panel);
+        assert_eq!(h.host.borrow().windows[&viewport].rect.size(), size, "the OS window keeps the placement's size");
+        let native = floating_window(layout_of(&h.app.ui), panel).unwrap().native.clone().expect("the placement stays recorded");
+        assert_eq!(egui::Vec2::from(native.normal.size), size);
+    }
+}
 
 /// Image Trace's eye button pressed and held in a floating panel's OS window: the canvas in the
 /// main window renders with the selected traced object listed for its source image (its frame

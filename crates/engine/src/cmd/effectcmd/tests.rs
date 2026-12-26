@@ -530,6 +530,236 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     assert!(!target_holds(pieces));
 }
 
+/// An enclosing geometry effect, Pathfinder effect or compound shape bakes the contributing sources
+/// of a live clipping object. The last two also take the art that a nested clip group clips.
+#[test]
+fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut source = Node::path(NodeId(101), shape(), Appearance::default_art());
+    source.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+    let mut blend = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(source.clone()), other], spec: Box::default() });
+    let geometry = Effect { id: "path.offsetPath".into(), params: json!({}), visible: true };
+    let d = Document::new(100.0, 100.0);
+    let holds = |n: &Node| super::clip_holds_plugin_effect(&d, n, &mut Default::default(), &Default::default());
+    let overlap = |blend: &Node| {
+        let nested = Node::group(NodeId(104), vec![Arc::new(blend.clone())]);
+        let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+        let mut mask = Node::group(NodeId(105), vec![Arc::new(nested), member]);
+        mask.extras_mut().clip_intersect = true;
+        mask
+    };
+
+    let mut mask = overlap(&blend);
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(geometry.clone());
+    assert!(holds(&mask));
+    mask.appearance.effects[1].visible = false;
+    assert!(!holds(&mask));
+
+    // The effect can also be on a clip group whose clipping path is the overlap.
+    let art = Arc::new(Node::path(NodeId(108), shape(), Appearance::default_art()));
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
+
+    // A Pathfinder effect and a compound shape bake what their visible operands draw.
+    let clipped = |art: &Node| {
+        let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
+        Node::new(NodeId(110), NodeKind::Group { children: vec![clip, Arc::new(art.clone())], clip: true })
+    };
+    let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
+    for compound in [false, true] {
+        let operation = |operand: &Node| {
+            let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+            let mut n = Node::group(NodeId(105), vec![Arc::new(operand.clone()), member]);
+            if compound {
+                n.extras_mut().compound_shape = true;
+            } else {
+                n.appearance.effects.push(subtract.clone());
+            }
+            n
+        };
+        assert!(holds(&operation(&blend)), "compound shape {compound}: a blend");
+        assert!(holds(&operation(&clipped(&source))), "compound shape {compound}: clipped art");
+        assert!(holds(&operation(&clipped(&blend))), "compound shape {compound}: a clipped blend");
+        let mut hidden = blend.clone();
+        hidden.visible = false;
+        assert!(!holds(&operation(&hidden)), "compound shape {compound}: a hidden blend");
+        assert!(!holds(&operation(&clipped(&hidden))), "compound shape {compound}: a hidden clipped blend");
+        // An operation in the source of a live object that a geometry effect bakes.
+        let children = vec![Arc::new(operation(&clipped(&source))), Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()))];
+        let mut outer_blend = Node::new(NodeId(111), NodeKind::Blend { children, spec: Box::default() });
+        assert!(!holds(&outer_blend), "compound shape {compound}: an operation in a blend");
+        outer_blend.appearance.effects.push(geometry.clone());
+        assert!(holds(&outer_blend), "compound shape {compound}: an operation in a blend with Offset Path");
+    }
+    let mut off = Node::group(NodeId(105), vec![Arc::new(blend.clone())]);
+    off.appearance.effects.push(Effect { visible: false, ..subtract.clone() });
+    assert!(!holds(&off));
+    // The fill of a compound shape that a Pathfinder effect takes keeps its effects on the result.
+    let mut filled = Node::group(NodeId(112), vec![Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()))]);
+    filled.extras_mut().compound_shape = true;
+    filled.appearance = Appearance::default_art().into();
+    filled.appearance.items[0].effects_mut().extend(source.appearance.effects.clone());
+    let mut taken = Node::group(NodeId(105), vec![Arc::new(filled)]);
+    assert!(!holds(&taken));
+    taken.appearance.effects.push(subtract);
+    assert!(holds(&taken));
+
+    // A live object's own geometry effect also bakes its source region.
+    blend.appearance.effects.push(geometry.clone());
+    assert!(holds(&blend));
+
+    // The steps from a guide are paths with its effects. A guide in a repeat stays a guide.
+    let mut guide = source.clone();
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("expected a path") };
+    *is_guide = true;
+    let steps = |key: Node| {
+        let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+        let mut n = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(key), other], spec: Box::default() });
+        n.appearance.effects.push(geometry.clone());
+        n
+    };
+    assert!(holds(&steps(guide.clone())), "a guide that is a key of a blend");
+    assert!(holds(&steps(Node::group(NodeId(113), vec![Arc::new(guide.clone())]))), "a guide in a key of a blend");
+    let unpaired = Node::new(NodeId(115), NodeKind::Group { children: vec![Arc::new(guide.clone())], clip: true });
+    assert!(holds(&steps(unpaired)), "a guide in a key that does not pair with the other");
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(guide)], 60.0, 60.0));
+    let mut repeat = Node::new(NodeId(114), repeat);
+    assert!(!holds(&steps(repeat.clone())), "a guide in a repeat in a blend");
+    repeat.appearance.effects.push(geometry.clone());
+    assert!(!holds(&repeat), "a guide in a repeat");
+
+    // The shapes that a Shaper group keeps are not in the region. The art made from them is.
+    let shaper = |kept: &Node, made: &Node| {
+        let kept = Node::group(NodeId(116), vec![Arc::new(kept.clone())]);
+        let mut n = Node::group(NodeId(117), vec![Arc::new(kept), Arc::new(made.clone())]);
+        n.extras_mut().shaper = Some(Box::default());
+        n
+    };
+    let plain = Node::path(NodeId(107), shape(), Appearance::default_art());
+    let nested = |n: Node| Node::group(NodeId(118), vec![Arc::new(n)]);
+    assert!(!holds(&steps(shaper(&source, &plain))), "shapes that a Shaper group in a blend keeps");
+    assert!(!holds(&steps(nested(shaper(&source, &plain)))), "shapes that a Shaper group in a key keeps");
+    assert!(holds(&steps(shaper(&plain, &source))), "the art of a Shaper group in a blend");
+    // The fill of a group that a geometry effect reshapes covers the kept shapes as well.
+    let mut filled = nested(shaper(&source, &plain));
+    filled.appearance = Appearance::default_art().into();
+    assert!(!holds(&steps(filled.clone())), "kept shapes in a group with a fill");
+    filled.appearance.effects.push(geometry.clone());
+    assert!(holds(&steps(filled)), "kept shapes under the fill of a group with Offset Path");
+    // The hidden source image of an Image Trace object is not in the region either.
+    let image = vectorcraft_doc::ImageObject {
+        key: "source".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(119), NodeKind::Image(Box::new(image)));
+    image.visible = false;
+    image.appearance.effects.clone_from(&source.appearance.effects);
+    let traced = |image: Node, made: &Node| {
+        let mut n = Node::group(NodeId(120), vec![Arc::new(image), Arc::new(made.clone())]);
+        n.extras_mut().trace = Some(Box::new(json!({})));
+        n
+    };
+    assert!(!holds(&steps(traced(image.clone(), &plain))), "the source image of an Image Trace object in a blend");
+    assert!(holds(&steps(traced(image, &source))), "the art of an Image Trace object in a blend");
+}
+
+/// A hidden plug-in effect in a live clipping path stops Expand Appearance only when the region it
+/// bakes takes it: the copies of a repeat keep the visibility of its source, the steps of a blend can
+/// show a hidden key, and a hidden clipping path, contour or Repeater boundary shapes the region.
+#[test]
+fn safe_mode_preflight_checks_hidden_sources_that_shape_a_live_mask() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+    let path = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+    let geometry = Effect { id: "path.offsetPath".into(), params: json!({}), visible: true };
+    let shown = path(101);
+    let mut source = path(102);
+    source.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let hidden = Node { visible: false, ..source.clone() };
+    let d = Document::new(100.0, 100.0);
+    let holds = |kind: NodeKind| {
+        let mut n = Node::new(NodeId(103), kind);
+        n.appearance.effects.push(geometry.clone());
+        super::clip_holds_plugin_effect(&d, &n, &mut Default::default(), &Default::default())
+    };
+    let repeat = |source: &Node| NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source.clone())], 60.0, 60.0));
+    assert!(holds(repeat(&source)), "the source of a repeat");
+    assert!(!holds(repeat(&hidden)), "a hidden source of a repeat");
+    assert!(!holds(repeat(&Node::new(NodeId(104), repeat(&hidden)))), "a hidden source of a repeat in a repeat");
+    let keys = vec![Arc::new(hidden.clone()), Arc::new(shown.clone())];
+    assert!(holds(NodeKind::Blend { children: keys.clone(), spec: Box::default() }), "a hidden key of a blend");
+    let only = vec![Arc::new(hidden.clone())];
+    assert!(!holds(NodeKind::Blend { children: only, spec: Box::default() }), "the hidden key of a blend without steps");
+
+    // The effects of a repeat in an envelope apply to a group of its copies, whose box takes in hidden ones.
+    let envelope = |content: Node| NodeKind::Envelope {
+        content: vec![Arc::new(content)],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::NEW,
+        fidelity: 50.0,
+        editing: false,
+    };
+    let mut repeated = Node::new(NodeId(104), repeat(&hidden));
+    assert!(!holds(envelope(repeated.clone())), "a hidden source of a repeat in an envelope");
+    repeated.appearance.effects.push(geometry.clone());
+    assert!(holds(envelope(repeated.clone())), "a hidden source of a repeat with Offset Path in an envelope");
+    assert!(!holds(repeat(&repeated)), "a hidden source of a repeat with Offset Path in a repeat");
+
+    let clipped = |clip: &Node| {
+        let children = vec![Arc::new(clip.clone()), Arc::new(shown.clone())];
+        Node::new(NodeId(105), NodeKind::Group { children, clip: true })
+    };
+    assert!(holds(repeat(&clipped(&hidden))), "a hidden clipping path in a repeat");
+    let compound = Node::new(NodeId(106), NodeKind::Compound { children: keys.clone(), rule: Default::default() });
+    assert!(holds(repeat(&compound)), "a hidden contour in a repeat");
+    // A Pathfinder operation leaves out the hidden members of what it takes.
+    for (operand, taken, case) in [
+        (clipped(&hidden), false, "a hidden clipping path"),
+        (compound, false, "a hidden contour"),
+        (clipped(&source), true, "a visible clipping path"),
+    ] {
+        let mut operation = Node::group(NodeId(108), vec![Arc::new(operand), Arc::new(shown.clone())]);
+        operation.appearance.effects.push(Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true });
+        assert_eq!(holds(repeat(&operation)), taken, "{case} in an operand of Subtract in a repeat");
+    }
+    let group = Node { visible: false, ..Node::group(NodeId(107), keys) };
+    assert!(!holds(repeat(&clipped(&group))), "a hidden member of a hidden clipping path in a repeat");
+
+    let repeater = |distorted: bool, art: &Node, boundary: &Node| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(art.clone())], Arc::new(boundary.clone()));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = distorted.then(|| Box::new(BoundaryDistortion { outline: None, effects: vec![geometry.clone()] }));
+        NodeKind::Repeat(spec)
+    };
+    assert!(holds(repeater(false, &shown, &hidden)), "the hidden boundary of a Repeater");
+    assert!(!holds(repeater(false, &hidden, &shown)), "a hidden source of a Repeater");
+    assert!(holds(repeater(true, &hidden, &shown)), "a hidden source of a distorted Repeater");
+
+    // The copies of a distorted Repeater take the effects that are stored with it alone.
+    for distorted in [false, true] {
+        let mut kind = repeater(true, &shown, &shown);
+        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: source.appearance.effects.clone() }));
+        assert_eq!(holds(kind), distorted, "a stored plug-in effect of a Repeater, distorted {distorted}");
+    }
+}
+
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.
 #[test]
 fn type_path_review_expansion_budget_preserves_seeded_frame() {

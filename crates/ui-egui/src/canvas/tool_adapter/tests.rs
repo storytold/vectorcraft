@@ -320,6 +320,39 @@ fn the_canvas_gives_the_paintbrush_the_number_keys_with_a_bristle_brush() {
     }
 }
 
+/// With the perspective grid shown, the number keys choose its planes also with the tools that take `[` and `]`. The
+/// Paintbrush's `]` steps the stroke weight beside them, and in Presentation Mode it leaves the weight alone.
+#[test]
+fn the_canvas_gives_the_bracket_tools_the_plane_keys_too() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("perspective.grid.preset", serde_json::json!({"kind": 2})).unwrap();
+    app.run("stroke.set", serde_json::json!({"weight": 3})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let tap = |app: &mut VectorcraftApp, key| {
+        let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(app, &ctx, vec![press(true), press(false)]);
+        frame(app, &ctx, vec![]);
+    };
+    for tool in ["paintbrush", "blobBrush", "eraser"] {
+        app.select_tool(tool);
+        frame(&mut app, &ctx, vec![]);
+        for (key, plane) in [(egui::Key::Num3, "right"), (egui::Key::Num2, "ground")] {
+            tap(&mut app, key);
+            let grid = app.run("perspective.grid.get", serde_json::json!({})).unwrap();
+            assert_eq!(grid["grid"]["plane"], plane, "{tool} {key:?}");
+        }
+    }
+    app.select_tool("paintbrush");
+    for (screen_mode, weight) in [(0, 4.0), (3, 4.0), (0, 5.0)] {
+        app.ui.screen_mode = screen_mode;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("]".into())]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.paint.stroke_width, weight, "screen mode {screen_mode}");
+    }
+}
+
 /// A plain number key pressed before Cmd in the same frame still sets the opacity.
 #[test]
 fn a_number_key_pressed_just_before_cmd_is_not_lost() {

@@ -31,13 +31,15 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::color_mask::ColorMask;
-use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
+use vectorcraft_doc::links::{Align, LinkGiven, PROXY_SIZE, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
-    Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
+    Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
+pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
@@ -65,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -83,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Relink",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, and, when preserve is given, one naming the distorted images it was not applied to)}",
+            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
             has_doc,
             relink
         ),
@@ -119,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -146,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement} (the images read, and the placement of the first); else one undo step → {ids, placement}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step → {ids, placement}",
             has_doc,
             placement_options
         ),
@@ -186,6 +188,9 @@ struct Group {
     copies: Vec<NodeId>,
     /// Placed documents: what they show.
     document: Option<Shown>,
+    /// Images: whether the first object showing it shows its inks through the CMYK profile the file
+    /// embeds ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    own_profile: bool,
     /// An image placed from a DCS file: the plate files of their own its plates were read from.
     plate_files: Vec<vectorcraft_doc::separated::PlateFile>,
     /// The stored relative paths of the group's objects other than `link`'s, each once: objects
@@ -278,7 +283,7 @@ fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Op
     let mut index: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
     // Looked up for every linked node: a set, not the list (which may repeat an id many times).
     let wanted: Option<std::collections::HashSet<NodeId>> = ids.map(|ids| ids.iter().copied().collect());
-    let mut add = |link: &LinkInfo, key: &str, document: Option<Shown>, id: Option<NodeId>, copy: bool| {
+    let mut add = |n: &Node, (link, key, document): (&LinkInfo, &str, Option<Shown>), id: Option<NodeId>, copy: bool| {
         let i = *index.entry((link.path.clone(), key.to_string(), document.is_some())).or_insert_with(|| {
             let plate_files = match document {
                 None => d.images.get(key).map(ImageBlob::plate_files).unwrap_or_default(),
@@ -290,6 +295,7 @@ fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Op
                 ids: vec![],
                 copies: vec![],
                 document,
+                own_profile: n.extras().embedded_profile,
                 plate_files,
                 other_relatives: vec![],
                 relatives_seen: Default::default(),
@@ -310,7 +316,7 @@ fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Op
     };
     let mut seen = std::collections::HashSet::new();
     d.visit_stored_where(include, |n, place| {
-        let Some((l, key, document)) = linked(n) else { return };
+        let Some(of) = linked(n) else { return };
         let copy = d.is_variant_art(place.root);
         if copy && ids.is_some() {
             return;
@@ -318,9 +324,9 @@ fn groups_where(d: &Document, ids: Option<&[NodeId]>, include: impl Fn(&Node, Op
         // Id 0 names no object.
         let first = n.id.0 != 0 && seen.insert(n.id);
         if first && wanted.as_ref().is_none_or(|ids| ids.contains(&n.id)) {
-            add(l, key, document, Some(n.id), copy);
+            add(n, of, Some(n.id), copy);
         } else if ids.is_none() {
-            add(l, key, document, None, copy);
+            add(n, of, None, copy);
         }
     });
     out
@@ -1727,55 +1733,22 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 
 /// Keep `full` (a file's pixels) as image `key` of `d`, unless pixels are there already; a
 /// preview there is kept, and a linked image gets the one `full` carries ([`readable`] makes it
-/// when the file is read). A linked image's preview keeps the file's clipping path
-/// ([`fileio::preview_with_clip`]), a preview kept from a document saved without it included.
-/// Nothing is decoded here.
+/// when the file is read). A linked CMYK image's takes the place of the one there, whose inks can
+/// have shown through another profile ([`ShownInks`]). A linked image's preview keeps the file's
+/// clipping path ([`fileio::preview_with_clip`]), a preview kept from a document saved without it
+/// included. Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
     let old = d.images.get(key);
-    let kept_preview = old.is_some_and(|b| b.proxy.is_some());
+    let kept = old.and_then(|b| b.proxy.clone()).filter(|_| made.is_none() || !shows_inks(&full));
+    let kept_preview = kept.is_some();
+    let proxy = kept.or(made);
     let blob = match old {
-        Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
-        old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
+        Some(b) if !b.is_proxy() => ImageBlob { proxy, ..b.clone() },
+        _ => ImageBlob { proxy, ..full },
     };
     let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
-}
-
-/// Whether `bytes` are a PNG, JPEG, GIF or WebP file, the formats [`fileio::raster_image`] keeps
-/// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
-/// or preview it keeps the same way.
-pub(crate) fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || fileio::is_pcraft(bytes)
-}
-
-/// `blob`, an image [`fileio::raster_image`] read from a file, ready to keep. When `unread` (the
-/// file is one [`kept_unread`] names), its pixels are decoded once to check that they can be read,
-/// and a `linked` image's preview is made from that decode ([`ImageBlob::checked_with_proxy`]);
-/// otherwise a `linked` image gets its preview ([`ImageBlob::with_proxy`]). The preview keeps the
-/// clipping path the image keeps ([`fileio::preview_with_clip`]). An error when the pixels can't
-/// be read.
-pub(crate) fn readable(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return Ok(if linked { fileio::preview_with_clip(blob.with_proxy()) } else { blob });
-    }
-    blob.checked_with_proxy(linked).map(fileio::preview_with_clip).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))
-}
-
-/// [`readable`], and the pixels it decoded are kept in the image store the renderers share
-/// ([`vectorcraft_render::keep_decoded_image`]), so the first frame that draws the image finds
-/// them there and does not decode the file again.
-pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return readable(blob, unread, linked);
-    }
-    let (blob, pixels) = blob.checked_with_pixels(linked).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))?;
-    let blob = fileio::preview_with_clip(blob);
-    if let Some(pixels) = pixels {
-        vectorcraft_render::keep_decoded_image(&blob, pixels);
-    }
-    Ok(blob)
 }
 
 /// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
@@ -1788,13 +1761,58 @@ pub(crate) fn keep_pixels(blob: &ImageBlob) {
     }
 }
 
-/// The linked image file `bytes` (read from `path`, when there is one), read with its preview: a
-/// DCS file's plates, else its image ([`super::place::dcs::raster`]); an error when its pixels
-/// can't be read ([`readable`]). A PNG or TIFF that Unembed wrote from a PSD or PSB file's image
-/// is read with the clipping path it keeps ([`fileio::raster_image`]).
-fn linked_image(bytes: &[u8], path: Option<&str>) -> Result<RasterImage> {
+/// Whether the image of `blob` shows inks through a CMYK profile: a CMYK image other than a DCS
+/// file's plates.
+fn shows_inks(blob: &ImageBlob) -> bool {
+    blob.is_cmyk() && !blob.is_separated()
+}
+
+/// How a document shows the inks of a CMYK image: with its color settings, through the CMYK profile
+/// the image embeds or the document's.
+pub(crate) struct ShownInks {
+    through: Arc<Cms>,
+    /// Through the profile the image embeds, when that one can be used.
+    own: bool,
+}
+
+impl ShownInks {
+    /// As an image that `policies` take into a document shows them.
+    pub(crate) fn taken_in(policies: &fileio::ImagePolicies) -> Self {
+        Self { through: policies.color_settings().clone(), own: policies.own_profiles() }
+    }
+
+    /// As an image object of `d` shows them, `own` its choice
+    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    fn in_document(d: &Document, own: bool) -> Self {
+        Self { through: super::colormgmt::doc_cms(d), own: own && d.color_mode != ColorMode::Cmyk }
+    }
+
+    /// `blob`, a linked image, with a preview in the colors its inks show in; making it also checks
+    /// that the pixels can be read. Unchanged when it isn't a CMYK image, is no larger than a preview
+    /// or its inks can't be read; [`readable`] then checks it and makes its preview.
+    pub(crate) fn preview(&self, blob: ImageBlob) -> ImageBlob {
+        if !shows_inks(&blob) || blob.header_size().is_none_or(|(w, h)| w.max(h) <= PROXY_SIZE) {
+            return blob;
+        }
+        match cms::with_active(Arc::clone(&self.through), || vectorcraft_render::cmyk_rgba(&blob, self.own)) {
+            Some(shown) => blob.with_shown_proxy(shown),
+            None => blob,
+        }
+    }
+}
+
+/// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
+/// image ([`super::place::dcs::raster`]); an error when its pixels can't be read ([`readable`]). With
+/// `inks`, it has its preview, a CMYK image's in the colors they show ([`ShownInks::preview`]); an
+/// image read to be embedded needs none. A PNG or TIFF that Unembed wrote from a PSD or PSB file's
+/// image is read with the clipping path it keeps ([`fileio::raster_image`]).
+fn linked_image(bytes: &[u8], path: Option<&str>, inks: Option<&ShownInks>) -> Result<RasterImage> {
     let mut img = super::place::dcs::raster(bytes, path)?;
-    img.blob = readable(img.blob, kept_unread(bytes), true)?;
+    if let Some(inks) = inks {
+        img.blob = inks.preview(img.blob);
+    }
+    let unread = img.blob.proxy.is_none() && kept_unread(bytes);
+    img.blob = readable(img.blob, unread, inks.is_some())?;
     Ok(img)
 }
 
@@ -1841,21 +1859,23 @@ fn rename_link_image((mut link, mut img): FileRead) -> Result<FileRead> {
 /// The file read for a link: the link to it and its image.
 type FileRead = (LinkInfo, RasterImage);
 
-/// The images read in one operation, by the path of the file and its content hash: groups whose
-/// image keys differ but whose file is the same share one decoded image (and its encoded bytes)
-/// instead of each keeping a copy.
-type ImageReads = BTreeMap<String, (String, RasterImage)>;
+/// The images read in one operation, by the path of the file, its content hash and the profile its
+/// inks show through in the preview ([`ShownInks::own`], `None` without a preview made so): groups
+/// whose image keys differ but whose file is the same share one decoded image (and its encoded
+/// bytes) instead of each keeping a copy.
+type ImageReads = BTreeMap<(String, Option<bool>), (String, RasterImage)>;
 
 /// The file at `f` read for a link like `base` (its image decoded, or the one `reads` holds for
-/// the same file content).
-fn read_image(f: &mut Found, base: &LinkInfo, reads: &mut ImageReads) -> Result<FileRead> {
+/// the same file content), its preview made as `inks` shows it ([`linked_image`]).
+fn read_image(f: &mut Found, base: &LinkInfo, inks: Option<&ShownInks>, reads: &mut ImageReads) -> Result<FileRead> {
     let bytes = f.read()?;
     let hash = hash_bytes(&bytes);
-    let img = match reads.get(&f.path) {
+    let read_as = (f.path.clone(), inks.map(|inks| inks.own));
+    let img = match reads.get(&read_as) {
         Some((h, img)) if *h == hash => img.clone(),
         _ => {
-            let img = linked_image(&bytes, Some(&f.path))?;
-            reads.insert(f.path.clone(), (hash.clone(), img.clone()));
+            let img = linked_image(&bytes, Some(&f.path), inks)?;
+            reads.insert(read_as, (hash.clone(), img.clone()));
             img
         }
     };
@@ -1879,9 +1899,11 @@ impl Read {
     }
 }
 
-/// The file at `f` read for group `g`: its image, or the artboard or page `g` shows.
-fn read_for(f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
-    let Some((bounding, page_box)) = g.document else { return read_image(f, &g.link, reads).map(Read::Image) };
+/// The file at `f` read for group `g` of `d`: its image, or the artboard or page `g` shows.
+fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
+    let Some((bounding, page_box)) = g.document else {
+        return read_image(f, &g.link, Some(&ShownInks::in_document(d, g.own_profile)), reads).map(Read::Image);
+    };
     let bytes = f.read()?;
     let page = g.link.page.unwrap_or(1);
     let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
@@ -1906,6 +1928,12 @@ fn shows(n: &Node, (path, key): (&str, &str), document: bool) -> bool {
         NodeKind::PlacedDocument(p) => document && p.key == key && p.link.path == path,
         _ => false,
     }
+}
+
+/// Does `n`, an object outside the layer tree, take the image installed for `nested`, the ids there
+/// ([`nested_ids`]), and for the objects that show link `also` (its path and content key)?
+fn picks_nested_image(n: &Node, nested: &std::collections::HashSet<NodeId>, also: Option<(&str, &str)>) -> bool {
+    matches!(n.kind, NodeKind::Image(_)) && (nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, false)))
 }
 
 /// The clipping path of `clip`: its room as a rectangle in its frame.
@@ -2430,15 +2458,56 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 
 /// Replace image `id` with the raster at `path`, keeping the object's bounds (what an image
 /// variable does on `dataset.select`). The file is linked; a missing or unreadable path is an
-/// error so the dataset application can skip that binding.
-pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<()> {
+/// error so the dataset application can skip that binding. `notes` gets the file whose embedded
+/// CMYK profile can't be used ([`fileio::ImagePolicies::choose_shown_profile`]).
+pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>, notes: &mut ProfileNotes) -> Result<()> {
     // A path stored in the document (a data set's value) is followed as its other stored paths
     // are: on this computer or the document's own share only, so choosing a data set can't make
     // the app connect to another computer.
     let path = fileio::document_path(path, doc_path).map_err(|r| EngineError::Other(format!("the image `{path}` isn't followed: {r}")))?;
     let bytes = read_file(&path)?;
-    let read = (link_info(&path, &bytes), linked_image(&bytes, Some(&path))?);
-    install(d, &[id], read, Some(Preserve::Bounds), None)
+    let policies = fileio::ImagePolicies::of(d);
+    let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies)))?;
+    let note = policies.choose_shown_profile(&mut img);
+    install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)?;
+    if let Some(note) = note {
+        notes.add(&path, note);
+    }
+    Ok(())
+}
+
+/// The image files a command read whose embedded CMYK profile can't be used, each once, with the
+/// note that says so ([`fileio::ImagePolicies::choose_shown_profile`]).
+#[derive(Default)]
+pub(crate) struct ProfileNotes {
+    /// Each file's path and note.
+    notes: Vec<(String, String)>,
+    files: fileio::KnownFiles,
+}
+
+impl ProfileNotes {
+    /// Add the file at `path` with its `note`, unless it is there already, also through another
+    /// spelling of its path or another name of the file (a symbolic or hard link).
+    fn add(&mut self, path: &str, note: String) {
+        if !self.notes.iter().any(|(known, _)| known == path) && !self.files.contains(path.as_ref()) {
+            self.files.add(path);
+            self.notes.push((path.to_owned(), note));
+        }
+    }
+
+    /// The warnings for a reply: each file's name and its note. Files of one name in different
+    /// folders are named by their paths, as far as a reply may show them ([`fileio::shown_path`]).
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut named: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, _) in &self.notes {
+            *named.entry(fileio::file_name(path)).or_default() += 1;
+        }
+        let shown = |path: &str| {
+            let name = fileio::file_name(path);
+            if named.get(&name).is_some_and(|files| *files > 1) { fileio::shown_path(path).into_owned() } else { name }
+        };
+        self.notes.iter().map(|(path, note)| format!("{}: {note}", shown(path))).collect()
+    }
 }
 
 /// The browser's Replace Image uses embedded bytes and the same Fit installer as a path-based replacement.
@@ -2490,8 +2559,17 @@ fn refill_distorted(
         }
         (im.key, im.width, im.height, im.link) = (img.key.clone(), img.width, img.height, link.cloned());
     }
+    show_as_read(n, img);
     let file = img.clip.clone().or_else(|| file_clip(&img.blob)).and_then(|(path, rule)| Some((warped(&path, &n.image_map()?)?, rule)));
     placed_clip_to(old.as_ref(), None, file, held)
+}
+
+/// Image object `n`, which shows `img` now, shows its inks through the profile Color Settings'
+/// CMYK policy chose for `img`; without a choice, as it did.
+fn show_as_read(n: &mut Node, img: &RasterImage) {
+    if let Some(own) = img.embedded_profile {
+        fileio::set_shown_profile(n, own);
+    }
 }
 
 /// `path` with its anchors and handles mapped through `map` as a distort maps a path's points
@@ -2549,7 +2627,7 @@ fn install_with(
     let mut clips = vec![];
     let nested = nested_ids(d, ids);
     if also.is_some() || !nested.is_empty() {
-        let pick = |n: &Node| matches!(n.kind, NodeKind::Image(_)) && (nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, false)));
+        let pick = |n: &Node| picks_nested_image(n, &nested, also);
         // The resolution of each content the images picked show, and the clipping path its file
         // drew it through, looked up once each.
         let mut old: BTreeMap<String, ((f64, f64), Option<FileClip>)> = BTreeMap::new();
@@ -2582,6 +2660,7 @@ fn install_with(
                 let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
+                show_as_read(&mut n, &img);
             }
             (n, clip)
         };
@@ -2613,6 +2692,7 @@ fn install_with(
             && let NodeKind::Image(im) = &mut n.kind
         {
             (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
+            show_as_read(n, &img);
         }
     }
     // A DCS file's spot plates print on spot swatches of their inks.
@@ -3053,6 +3133,8 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
+    /// Warnings about the files updated.
+    pub warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -3127,10 +3209,11 @@ pub(crate) fn resolve_in_own_colors(d: &mut Document, base: LinkBase, update: bo
 /// [`resolve`] in the art `d` stores.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
     let mut out = Resolved::default();
-    // The image (with its preview) and hash of each file read for a preview here, by path: images
-    // of other keys linking to the same file share them, rather than each reading, decoding and
-    // keeping a copy of its own.
-    let mut read_images: BTreeMap<String, (ImageBlob, String)> = BTreeMap::new();
+    let mut profile_notes = ProfileNotes::default();
+    // The image (with its preview) and hash of each file read for a preview here, by path and by
+    // whether its inks show through its own profile: images of other keys linking to the same file
+    // share them, rather than each reading, decoding and keeping a copy of its own.
+    let mut read_images: BTreeMap<(String, bool), (ImageBlob, String)> = BTreeMap::new();
     // (the path as it was, the content shown, a placed document?, the link now) of each file found
     // away from its path or read again.
     let mut moved: Vec<(String, String, bool, LinkInfo)> = vec![];
@@ -3153,10 +3236,15 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads)
-                    .and_then(Read::with_plate_names)
-                    .and_then(|read| install_read(d, &g.ids, read, force, Some(&g)))
-                {
+                match read_for(d, &mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names).and_then(|read| {
+                    let note = if unread { None } else { refreshed_profile_note(d, &g, &read) };
+                    let note = note.map(|(path, note)| (path.to_owned(), note));
+                    install_read(d, &g.ids, read, force, Some(&g))?;
+                    if let Some((path, note)) = note {
+                        profile_notes.add(&path, note);
+                    }
+                    Ok(())
+                }) {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -3165,7 +3253,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Modified, _) => out.modified.extend(row),
             // A placed document keeps its file's bytes: only lost ones are read again.
             (Status::Ok, Some(mut f)) if g.document.is_some() => {
-                let read = if stale(d, &g) { Some(read_for(&mut f, &g, "document.open", &mut image_reads)) } else { None };
+                let read = if stale(d, &g) { Some(read_for(d, &mut f, &g, "document.open", &mut image_reads)) } else { None };
                 match read {
                     Some(Ok(read)) => {
                         if install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)).is_err() {
@@ -3190,7 +3278,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // A DCS file is read in full even with the proxy: its plates print and separate on
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
-                if let Some((blob, hash)) = read_images.get(&f.path).filter(|_| preview && !eps_preview).cloned() {
+                let read_as = (f.path.clone(), g.own_profile);
+                if let Some((blob, hash)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
@@ -3206,12 +3295,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // Read when the images show the preview, or when the file's details changed.
                 let bytes = if (preview && !eps_preview) || f.bytes.is_some() { f.read().ok() } else { None };
                 if preview && !eps_preview {
-                    let Some((b, img)) = bytes.as_deref().and_then(|b| Some((b, linked_image(b, Some(&f.path)).ok()?))) else {
+                    let inks = ShownInks::in_document(d, g.own_profile);
+                    let Some((b, img)) = bytes.as_deref().and_then(|b| Some((b, linked_image(b, Some(&f.path), Some(&inks)).ok()?))) else {
                         out.missing.extend(row);
                         continue;
                     };
                     let blob = img.blob;
-                    read_images.insert(f.path.clone(), (blob.clone(), hash_bytes(b)));
+                    read_images.insert(read_as, (blob.clone(), hash_bytes(b)));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
@@ -3219,7 +3309,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     store_image(d, &g.key, blob, true);
                 } else if let Some(b) = d.images.get(&g.key).filter(|b| b.proxy.is_none()) {
                     // Linked before links kept a preview.
-                    let b = fileio::preview_with_clip(b.clone().with_proxy());
+                    let b = ShownInks::in_document(d, g.own_profile).preview(b.clone());
+                    let b = fileio::preview_with_clip(b.with_proxy());
                     d.images.insert(g.key.clone(), b);
                 }
                 // Found away from its path, or read again: the link follows.
@@ -3259,6 +3350,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     }
     // Color masks of images whose files were read again are made for the new pixels.
     super::refresh_color_masks(None, d);
+    out.warnings = profile_notes.warnings();
     out
 }
 
@@ -3574,6 +3666,37 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     update_where(s, ids_param(p, "ids", "links.update")?, None)
 }
 
+/// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
+/// Those are the group's objects and the ones outside the layer tree that show the same content
+/// ([`install_with`]).
+fn refreshed_image_uses_own_profile(d: &Document, g: &Group) -> bool {
+    if g.ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().embedded_profile)) {
+        return true;
+    }
+    let nested = nested_ids(d, &g.ids);
+    let also = Some((g.link.path.as_str(), g.key.as_str()));
+    let mut own = false;
+    d.visit_stored(|n, place| {
+        own |= !place.in_layers() && n.extras().embedded_profile && picks_nested_image(n, &nested, also);
+    });
+    own
+}
+
+/// The path and the note of the file `read` again for group `g`, when an image of an RGB document
+/// shows its inks through that file's CMYK profile and the profile can't convert. The images keep
+/// that choice.
+fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option<(&'a str, String)> {
+    if d.color_mode != ColorMode::Cmyk
+        && let Read::Image((link, img)) = read
+        && let Some(note) = fileio::unusable_profile_note(img)
+        && refreshed_image_uses_own_profile(d, g)
+    {
+        Some((link.path.as_str(), note))
+    } else {
+        None
+    }
+}
+
 /// Update Links in the active document of `s` for objects `ids` (default: the linked files that
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
@@ -3582,6 +3705,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
     let mut warnings = vec![];
+    let mut profile_notes = ProfileNotes::default();
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     for g in groups(&st.doc, ids.as_deref()).into_iter().filter(|g| path.is_none_or(|p| g.document.is_some() && g.link.path == p)) {
@@ -3591,7 +3715,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
             // Unchanged and showing the file: nothing to read unless asked for.
             (Status::Ok, Some(_)) if !asked && !stale(&st.doc, &g) => {}
             // Unreadable as an image (or a document) counts as missing.
-            (_, Some(mut f)) => match read_for(&mut f, &g, "links.update", &mut image_reads) {
+            (_, Some(mut f)) => match read_for(&st.doc, &mut f, &g, "links.update", &mut image_reads) {
                 Ok(read) => match read.with_plate_names() {
                     Ok(read) => reads.push((g, read)),
                     Err(e) => warnings.push(e.to_string()),
@@ -3609,12 +3733,18 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
         s.edit("Update Links", |d, _| {
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
-                reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g)))?;
+                for (g, read) in reads {
+                    if let Some((path, note)) = refreshed_profile_note(d, &g, &read) {
+                        profile_notes.add(path, note);
+                    }
+                    install_read(d, &g.ids, read, None, Some(&g))?;
+                }
                 note_given(d, before, |_, _| true);
                 Ok(())
             })
         })?;
     }
+    warnings.extend(profile_notes.warnings());
     clear_markers(s, &updated)?;
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
@@ -3843,7 +3973,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None, None) => return Err(bad(C, "give path (a file) or folder")),
     }
-    // Every file is read and checked before any is copied.
+    // Every file is read and checked before any is copied. A linked image keeps its file's pixels;
+    // the CMYK policy says which profile its inks show through.
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let mut profile_notes = ProfileNotes::default();
     let mut checked = vec![];
     for (ids, path) in files {
         let bytes = read_file(&path)?;
@@ -3869,7 +4002,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let img = if images.is_empty() {
             None
         } else {
-            Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+            let mut img = linked_image(&bytes, Some(&path), Some(&ShownInks::taken_in(&policies))).map_err(|e| {
                 if matches!(e, EngineError::Cancelled) {
                     return e;
                 }
@@ -3878,7 +4011,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                     s.image_only.set(Some(false));
                 }
                 bad(C, format!("{path}: {e}"))
-            })?)
+            })?;
+            if let Some(note) = policies.choose_shown_profile(&mut img) {
+                profile_notes.add(&path, note);
+            }
+            Some(img)
         };
         // A copy beside the document would point at plate files it can't find there.
         if copy_to.is_some() && img.as_ref().is_some_and(|img| !img.blob.plate_files().is_empty()) {
@@ -3924,6 +4061,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     drop(doc);
     let mut warnings = spot_swatch_notes(&s.doc()?.doc, reads.iter().map(|(_, read)| read));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    warnings.extend(profile_notes.warnings());
     warnings.extend(unpreserved);
     if !reads.is_empty() {
         s.edit("Relink", |d, _| {
@@ -4642,16 +4780,17 @@ impl ReadAhead {
     }
 
     /// The file as [`read_ahead`] (`again`) reads it now, when inks of its image become other colors in
-    /// the color settings of `policies`. One that can't be read again keeps the colors it has
-    /// ([`fileio::InkColors::kept`]).
+    /// the color settings of `policies`. One that can't be read again, or whose content changed since,
+    /// keeps the image and the colors it has ([`fileio::InkColors::kept`]).
     fn for_policies(self, policies: &fileio::ImagePolicies, again: impl FnOnce() -> Option<Self>) -> Self {
         if self.follows(policies) {
             return self;
         }
         let now = policies.color_settings();
         let changed = self.inks.as_ref().is_some_and(|inks| inks.changed(now));
-        let read = if changed { again() } else { None };
-        read.unwrap_or_else(|| Self { inks: self.inks.map(|inks| inks.kept(now)), read: self.read })
+        let again = if changed { again() } else { None };
+        let same_content = again.filter(|again| again.read.0.hash == self.read.0.hash);
+        same_content.unwrap_or_else(|| Self { inks: self.inks.map(|inks| inks.kept(now)), read: self.read })
     }
 }
 
@@ -4668,7 +4807,7 @@ struct AheadReads {
 /// read, or its reading was canceled.
 fn read_ahead(g: &Group, base: LinkBase, policies: &fileio::ImagePolicies, reads: &mut AheadReads) -> Option<ReadAhead> {
     let (Status::Ok | Status::Modified, Some(mut f)) = probe(g, base) else { return None };
-    let (read, inks) = fileio::with_ink_colors(policies.color_settings(), || read_image(&mut f, &g.link, &mut reads.images));
+    let (read, inks) = fileio::with_ink_colors(policies.color_settings(), || read_image(&mut f, &g.link, None, &mut reads.images));
     let read = read.ok()?;
     // A file that several groups show is decoded for the first of them only, unless it changes between
     // two of them.
@@ -4711,9 +4850,9 @@ impl EmbedRead {
     /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
     /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among
     /// `earlier_files` is read again only when inks of its image became RGB in color settings that give
-    /// them other colors than the document's; it keeps the colors it has when it can't be read again. An
-    /// image among `earlier`, made for the same policies, is not converted again. Whatever else those two
-    /// hold is dropped.
+    /// them other colors than the document's; it keeps the image and the colors it has when it can't be
+    /// read again or its content changed since. An image among `earlier`, made for the same policies, is
+    /// not converted again. Whatever else those two hold is dropped.
     fn make(
         links: EmbedLinks,
         policies: fileio::ImagePolicies,
@@ -4841,7 +4980,17 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
     let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
     let ppi = fileio::ppi::resolution(&blob.bytes);
-    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false })
+    Some(RasterImage {
+        key: g.key.clone(),
+        blob: blob.clone(),
+        width: im.width,
+        height: im.height,
+        ppi,
+        clip,
+        note: None,
+        icc_left_out: false,
+        embedded_profile: None,
+    })
 }
 
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4871,6 +5020,9 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         None => policies.embedded(img),
     };
     let (mut recolored, mut warnings) = (BTreeMap::new(), Vec::<String>::new());
+    // The note of a CMYK image that keeps its pixels is about the profile its file embeds: each file is
+    // named. The notes of the images the document holds, by key, name every file they are from.
+    let (mut profile_notes, mut profile_note_of) = (ProfileNotes::default(), BTreeMap::<String, String>::new());
     // The colors the color masks of those images hide, in the numbers of their new pixels.
     let mut hidden = vec![];
     let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
@@ -4887,9 +5039,17 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             if !recolored.contains_key(&g.key)
                 && let Some(shown) = shown_image(&st.doc, &doc, &g)
             {
+                let cmyk = shows_inks(&shown.blob);
                 let (made, note) = take_in(shown)?;
-                warnings.extend(note.filter(|note| !warnings.contains(note)));
+                if cmyk && made.key == g.key {
+                    profile_note_of.extend(note.map(|note| (g.key.clone(), note)));
+                } else {
+                    warnings.extend(note.filter(|note| !warnings.contains(note)));
+                }
                 recolored.insert(g.key.clone(), made);
+            }
+            if let Some(note) = profile_note_of.get(&g.key) {
+                profile_notes.add(&g.link.path, note.clone());
             }
             // An image that keeps its own pixels keeps the colors its mask hides.
             if recolored.get(&g.key).is_some_and(|made| made.key != g.key)
@@ -4909,7 +5069,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 ahead.read
             }),
             None => match probe(&g, LinkBase::of(st)) {
-                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, None, &mut image_reads).ok(),
                 _ => None,
             },
         };
@@ -4925,25 +5085,34 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let (own_key, own) = (img.key.clone(), img.blob.clone());
         let (img, note) = take_in(img)?;
-        warnings.extend(note.filter(|note| !warnings.contains(note)));
+        if shows_inks(&own) && img.key == own_key {
+            if let Some(note) = note {
+                profile_notes.add(&link.path, note);
+            }
+        } else {
+            warnings.extend(note.filter(|note| !warnings.contains(note)));
+        }
         if img.key != own_key {
             hidden.extend(hides(&g.ids, &own));
         }
         done.extend(&g.ids);
-        reads.push((g.ids, (link, img)));
+        reads.push((g.ids, img));
     }
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
-                for (ids, read) in reads {
-                    install(d, &ids, read, Some(Preserve::Bounds), None)?;
+                for (ids, img) in reads {
+                    install_with(d, &ids, None, img, Some(Preserve::Bounds), None, false)?;
                 }
                 for id in &done {
-                    if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
+                    if let Some(n) = d.stored_node_mut(*id)
+                        && let NodeKind::Image(im) = &mut n.kind
+                    {
                         im.link = None;
                         if let Some(img) = recolored.get(&im.key) {
                             im.key.clone_from(&img.key);
+                            show_as_read(n, img);
                         }
                     }
                 }
@@ -4963,6 +5132,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     done.extend(documents);
+    warnings.extend(profile_notes.warnings());
     let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -5120,7 +5290,8 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let path = absolute_path(&with_unembed_extension(path, &ext));
     // Read before writing: pixels that can't be read leave no file behind.
-    let img = linked_image(&bytes, Some(&path))?;
+    let inks = ShownInks::in_document(&st.doc, n.extras().embedded_profile);
+    let img = linked_image(&bytes, Some(&path), Some(&inks))?;
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
@@ -5179,7 +5350,7 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
             continue;
         }
         let blob = st.doc.images.get(&im.key).filter(|b| !b.is_proxy()).ok_or_else(|| bad(C, "the image's pixels aren't in the document"))?;
-        embedded.push((id, n.display_name(), blob));
+        embedded.push((id, n.display_name(), blob, ShownInks::in_document(&st.doc, n.extras().embedded_profile)));
     }
     match (embedded.is_empty(), skipped.first()) {
         (true, Some(id)) => return Err(bad(C, format!("image {} is linked already", id.0))),
@@ -5192,13 +5363,13 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     // read leave no file behind.
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
-    let wrote = embedded.iter().try_for_each(|(id, name, blob)| {
+    let wrote = embedded.iter().try_for_each(|(id, name, blob, inks)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
         // Its own format, or PNG: both keep the numbers and the profile.
         let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
-        let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()))?;
+        let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()), Some(inks))?;
         let path = write_numbered(&dir, &name, &bytes)?;
         written.push(path.clone());
         reads.push((*id, (link_info(&path, &bytes), img)));
@@ -5507,8 +5678,9 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = with_brush_art(&st.doc);
     let ids =
         ids_param(p, "ids", C)?.unwrap_or_else(|| st.selection.objects.iter().copied().filter(|id| placement_of(&doc, *id).is_some()).collect());
-    if let Some(id) = ids.iter().find(|id| placement_of(&doc, **id).is_none()) {
-        return Err(bad(C, format!("object {} is not an image or a linked file", id.0)));
+    let mut placements = Vec::with_capacity(ids.len());
+    for id in &ids {
+        placements.push(placement_of(&doc, *id).ok_or_else(|| bad(C, format!("object {} is not an image or a linked file", id.0)))?);
     }
     if ids.is_empty() {
         return Err(bad(C, "select the images, or pass ids"));
@@ -5526,10 +5698,20 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(C, "clip must be true or false"))?),
     };
-    let first = ids.first().and_then(|id| placement_of(&doc, *id)).unwrap_or_default();
+    let first = placements.first().copied().unwrap_or_default();
     drop(doc);
     if preserve.is_none() && align.is_none() && clip.is_none() {
-        return Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(first) }));
+        let mut r = json!({ "ids": ids_json(&ids), "placement": placement_json(first) });
+        let options = [
+            ("preserve", placements.iter().any(|o| o.preserve != first.preserve)),
+            ("align", placements.iter().any(|o| o.align != first.align)),
+            ("clip", placements.iter().any(|o| o.clip != first.clip)),
+        ];
+        let mixed: Vec<&str> = options.into_iter().filter(|(_, differs)| *differs).map(|(name, _)| name).collect();
+        if !mixed.is_empty() {
+            r["mixed"] = json!(mixed);
+        }
+        return Ok(r);
     }
     let set = |o: &mut PlacementOptions| {
         o.preserve = preserve.unwrap_or(o.preserve);
@@ -5984,7 +6166,7 @@ mod tests {
         let path = dir.file("pic.png");
         write(&path, &png(40, 20, RED));
         let (mut reads, base) = (ImageReads::new(), LinkInfo::new(path.clone()));
-        let mut read = || read_image(&mut found_at(path.clone()).unwrap(), &base, &mut reads).unwrap().1;
+        let mut read = || read_image(&mut found_at(path.clone()).unwrap(), &base, None, &mut reads).unwrap().1;
         let (a, b) = (read(), read());
         assert!(Arc::ptr_eq(&a.blob.bytes, &b.blob.bytes), "one retained copy of the bytes");
         // A changed file is decoded again.
@@ -6018,6 +6200,59 @@ mod tests {
         assert!(has_inks(&inks), "the image of the first read");
         assert!(!has_inks(&png(4, 4, RED)), "a file without inks");
         assert!(has_inks(&inks), "decoded again");
+    }
+
+    /// A file read ahead of an embed is read again for other color settings only while it holds the
+    /// content that was read: when another program has replaced it since, the embed keeps the image it
+    /// read, with the colors that image had and the note about them.
+    #[test]
+    fn an_embed_keeps_the_file_it_read_when_the_file_is_replaced_before_its_inks_change_color() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK};
+        use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+        let dir = Folder::new("ink-colors-replaced");
+        let path = dir.file("pic.tif");
+        let inks = |width: u32, height: u32| {
+            let data = [0u8, 128, 0, 200, 128].repeat((width * height) as usize);
+            let image = Image { width, height, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+            tiff(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap()
+        };
+        let policies =
+            |cmyk: &str| fileio::ImagePolicies::with(Arc::new(Cms::new(&ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+        let first = inks(4, 4);
+        write(&path, &first);
+        let d = linked_under_old_key(&dir, &[("pic.tif", &first)]);
+        let shown = || EmbedShown { images: vec![], files: groups(&d, None), path: None, links_from: None };
+        // Whether the note is given, and the size and the content of the image embedded.
+        let embedded = |read: &EmbedRead| {
+            let ahead = read.files.values().next().unwrap().as_ref().unwrap();
+            let (link, img) = &ahead.read;
+            let noted = ahead.inks.as_ref().and_then(fileio::InkColors::note).is_some();
+            (noted, (img.width, img.height), link.hash.clone(), img.blob.bytes.clone())
+        };
+        let ahead = || EmbedRead::make(EmbedLinks(vec![]), policies(GENERIC_CMYK), shown(), FileReads::new(), MadeImages::new()).unwrap();
+        let read = ahead();
+        let before = embedded(&read);
+        let device = policies(DEVICE_CMYK);
+        assert!(!read.follows(&device), "the inks have other colors there");
+
+        // A file with inks, and one without.
+        for other in [inks(2, 8), png(40, 20, RED)] {
+            write(&path, &first);
+            let read = ahead();
+            write(&path, &other);
+            let read = read.with_shown(policies(DEVICE_CMYK), shown()).unwrap();
+            assert!(read.files.values().flatten().all(|ahead| ahead.follows(&device)), "not tried again");
+            let (noted, size, hash, bytes) = embedded(&read);
+            assert!(noted, "the image keeps its old colors, and the note tells it");
+            assert_eq!((size, hash), (before.1, before.2.clone()), "the file that was read");
+            assert!(bytes == before.3, "the pixels that were read");
+        }
+
+        write(&path, &first);
+        let read = ahead().with_shown(policies(DEVICE_CMYK), shown()).unwrap();
+        let (noted, size, _, bytes) = embedded(&read);
+        assert_eq!((noted, size), (false, before.1), "the same file is read again");
+        assert!(bytes != before.3, "with the colors of its inks there");
     }
 
     #[test]

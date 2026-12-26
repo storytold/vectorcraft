@@ -1,6 +1,6 @@
 //! Questions and messages on the dialog host: a question answered with OK or Cancel, where OK runs
 //! a command ([`ask`]); a message with a Close button ([`tell`]); the question whether a save or
-//! export may replace files ([`ask_replace_files`]); the Type tool's missing-fonts question
+//! export may replace files ([`ask_replace_files_noting`]); the Type tool's missing-fonts question
 //! ([`ask_missing_font_edit`]); File › Revert's question, answered with Revert or Cancel
 //! ([`ask_revert`]). Both texts are shown as given: callers translate their template
 //! before filling in a name, so the name is never translated.
@@ -22,7 +22,7 @@ pub const KIND: &str = "confirm";
 /// The key of a message with a Close button only ([`tell`]).
 pub const MESSAGE: &str = "message";
 
-/// The key of the question about replacing files ([`ask_replace_files`]), and what the reply of a save or export
+/// The key of the question about replacing files ([`ask_replace_files_noting`]), and what the reply of a save or export
 /// says is pending while it asks.
 pub const REPLACE_FILES: &str = "replaceFiles";
 
@@ -30,66 +30,7 @@ pub const REPLACE_FILES: &str = "replaceFiles";
 /// aren't available ([`ask_missing_font_edit`]).
 pub const MISSING_FONT_EDIT: &str = vectorcraft_tools::text::MISSING_FONT_EDIT;
 
-/// Writes the `StackDialog` impl of a wrapper around `$inner` that forwards everything to it and
-/// answers `$key` as its id and key. `StandardPrompt` derives its id from the kind of question and
-/// the host keeps results per type, so each family of questions is a type of its own: taking one
-/// family's answer never takes another's.
-macro_rules! wrapped_dialog {
-    ($wrapper:ident, $inner:ty, $key:expr) => {
-        impl ::craft::ui::dialog::StackDialog for $wrapper {
-            type Result = <$inner as ::craft::ui::dialog::StackDialog>::Result;
-
-            fn id(&self) -> ::craft::ui::dialog::DialogId {
-                ::craft::ui::dialog::dialog_id($key)
-            }
-
-            fn instance(&self) -> Option<::craft::ui::dialog::DialogId> {
-                <$inner as ::craft::ui::dialog::StackDialog>::instance(&self.0)
-            }
-
-            fn key(&self) -> Option<&str> {
-                Some($key)
-            }
-
-            fn show(
-                &mut self,
-                ui: &mut ::egui::Ui,
-                stack: &::craft::ui::dialog::DialogStack,
-            ) -> Option<::craft::ui::dialog::DialogResult<Self::Result>> {
-                <$inner as ::craft::ui::dialog::StackDialog>::show(&mut self.0, ui, stack)
-            }
-
-            fn confirm(&mut self, ctx: &::egui::Context) -> Option<Self::Result> {
-                <$inner as ::craft::ui::dialog::StackDialog>::confirm(&mut self.0, ctx)
-            }
-
-            fn held_state(&self) -> Option<::craft::ui::dialog::HeldOk> {
-                <$inner as ::craft::ui::dialog::StackDialog>::held_state(&self.0)
-            }
-
-            fn json_fields(&self) -> Option<::serde_json::Value> {
-                <$inner as ::craft::ui::dialog::StackDialog>::json_fields(&self.0)
-            }
-
-            fn set_json_field(&mut self, ctx: &::egui::Context, field: &str, value: ::serde_json::Value) -> Result<(), String> {
-                <$inner as ::craft::ui::dialog::StackDialog>::set_json_field(&mut self.0, ctx, field, value)
-            }
-
-            fn cancelled(&mut self, ctx: &::egui::Context) {
-                <$inner as ::craft::ui::dialog::StackDialog>::cancelled(&mut self.0, ctx)
-            }
-
-            fn preview_color(&mut self, key: &str, color: Option<::craft::theme::Srgba>) {
-                <$inner as ::craft::ui::dialog::StackDialog>::preview_color(&mut self.0, key, color)
-            }
-
-            fn drawn_colors(&mut self, drawn: Option<::craft::ui::dialog::DrawnColors>) {
-                <$inner as ::craft::ui::dialog::StackDialog>::drawn_colors(&mut self.0, drawn)
-            }
-        }
-    };
-}
-pub(crate) use wrapped_dialog;
+pub(crate) use vectorcraft_ui_dialogs::confirm::wrapped_dialog;
 
 /// A confirmation, with what its OK or Revert runs. The two kinds are one dialog type, so a question of either kind
 /// replaces an open one of the other.
@@ -202,7 +143,7 @@ wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 pub(crate) struct ReplaceFilesPrompt(StandardPrompt);
 wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES);
 
-/// The tag of the question whether a save or export may replace files ([`ask_replace_files`]).
+/// The tag of the question whether a save or export may replace files ([`ask_replace_files_noting`]).
 pub(crate) struct ReplaceFiles {
     /// The uid of the document that asked.
     pub(crate) doc: u64,
@@ -353,21 +294,30 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
     }
 }
 
+/// [`ask_replace_files_noting`], whose OK runs `command` with `params` ([`run_again`]).
+#[cfg(test)]
+pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, command: &str, params: Value) {
+    ask_replace_files_noting(app, doc, files, allowed, note, run_again(command, params));
+}
+
+/// Runs the save or export `command` with `params`, and opens a PDF saved with View PDF after Saving.
+pub(crate) fn run_again(command: &str, params: Value) -> Then {
+    let command = command.to_string();
+    let view = params["options"]["viewAfterSaving"] == true;
+    Box::new(move |app: &mut VectorcraftApp| {
+        let r = app.run(&command, params)?;
+        if view {
+            crate::io::save::view_written(app, &r);
+        }
+        Ok(r)
+    })
+}
+
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
-/// linked image). OK runs `command` with `params` again on that document, now replacing those
-/// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
-    let command = command.to_string();
-    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
-}
-
-/// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
-pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
-    ask_replace_files_noting(app, doc, files, allowed, "", then);
-}
-
-/// A late collision can follow completed output files. Explain what Cancel still skips.
+/// linked image). OK runs `then` on that document, now replacing those files and `allowed` (those an
+/// earlier OK allowed); Cancel writes nothing.
+/// A late collision can follow completed output files: `note` explains what Cancel still skips.
 pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;

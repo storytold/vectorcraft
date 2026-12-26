@@ -46,6 +46,30 @@ fn ruler_guides_copy_and_paste_into_another_document() {
     assert_eq!(guides(&s).iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(), [(true, 125.0)]);
 }
 
+/// A paste at a point moves the guides with the objects it centers there; guides alone stay where
+/// they were.
+#[test]
+fn guides_follow_the_objects_a_paste_centers_on_a_point() {
+    for with_object in [true, false] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": 120}));
+        if with_object {
+            let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+            run(&mut s, "select.set", json!({"ids": [rect]}));
+        }
+        run(&mut s, "guide.select", json!({"indexes": [0], "toggle": true}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        run(&mut s, "edit.paste", json!({"center": [220, 150]}));
+        let at = guides(&s);
+        assert_eq!(at.len(), 1);
+        // The object's center was at 20, 100 pt left of the guide.
+        let expected = if with_object { 320.0 } else { 120.0 };
+        assert!((at[0].1 - expected).abs() < 1e-6, "with an object: {with_object}, {at:?}");
+    }
+}
+
 #[test]
 fn guides_paste_in_place_onto_another_artboard_and_cut_removes_them() {
     let mut s = Session::new();

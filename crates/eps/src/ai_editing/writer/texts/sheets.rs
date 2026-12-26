@@ -100,6 +100,11 @@ impl Sheets {
         self.sheets.iter().flat_map(|s| s.own.iter().map(|(_, v)| v))
     }
 
+    /// The values of attribute `key` that the sheets write.
+    pub(super) fn written(&self, key: u32) -> impl Iterator<Item = &V> {
+        self.sheets.iter().flat_map(move |s| s.own.iter().filter(move |(k, _)| *k == key).map(|(_, v)| v))
+    }
+
     /// The sheets as resources of the text document, their attributes in key `attributes` and, with
     /// `based_on`, the sheet they are based on in that key.
     pub(super) fn resources(&self, attributes: u32, based_on: Option<u32>) -> Vec<V> {

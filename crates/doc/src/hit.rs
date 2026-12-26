@@ -3143,7 +3143,8 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 }
 
 /// Does contributing clipping geometry have a visible effect of its own or on a fill or stroke?
-/// Hidden group members and the artwork of nested clip groups do not contribute.
+/// Hidden group members and the artwork of nested clip groups do not contribute. A live object
+/// counts when the art it evaluates to can hold one ([`Node::live_clip_has_effects`]).
 fn has_effects(clip: &Node) -> bool {
     any_clipping(clip, has_own_effects)
 }
@@ -3161,6 +3162,7 @@ fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
                 nodes.extend(children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible).map(|c| c.as_ref()));
             }
             NodeKind::Compound { children, .. } => nodes.extend(children.iter().map(|c| c.as_ref())),
+            _ if crate::live::is_live(n) && n.live_clip_has_effects(&|c| c.is_compound_shape() || has_own_effects(c)) => return true,
             _ => {}
         }
     }
@@ -3194,13 +3196,31 @@ fn has_own_effects(n: &Node) -> bool {
 }
 
 /// A clipping path's region evaluated by [`clip_region`] on this thread: the clipping path and the
-/// [`LiveInputs`] as they were, the region (`None` without geometry effects) and the number of its
+/// [`LiveInputs`] as they were, the region (`None` without geometry effects), the refusal when its
+/// art was too large to evaluate whole ([`crate::live::generation_refusals`]) and the number of its
 /// path elements.
 struct EvaluatedClip {
     clip: Node,
     inputs: u64,
     region: Option<Rc<Option<(BezPath, FillRule)>>>,
+    refused: Option<Refused>,
     size: usize,
+}
+
+/// The budget of the evaluation around a refused one ([`crate::live::budget_running`]), `None` when
+/// the art was refused on its own.
+#[derive(Clone, Copy)]
+struct Refused(Option<(u64, u64)>);
+
+impl Refused {
+    fn now() -> Self {
+        Self(crate::live::budget_running())
+    }
+
+    /// Would the art be refused again now?
+    fn holds(self) -> bool {
+        self.0.is_none() || self.0 == crate::live::budget_running()
+    }
 }
 
 /// How many regions [`clip_region`] keeps on each thread: every click and every hover over a clip
@@ -3221,7 +3241,9 @@ thread_local! {
 /// The region clipping path `clip` clips to with its live geometry effects applied, or with its
 /// members' overlap measured ([`Node::clips_by_overlap`]) ([`set_clip_region`]), or `None` when it
 /// has neither or nothing is registered; its plain parts ([`clip_plain_parts`]) are the region
-/// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since.
+/// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since. One kept
+/// from an evaluation that was refused some art counts as a refusal each time it is given. One refused
+/// inside another evaluation is given again only there, as the art may fit once that evaluation ends.
 fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let f = CLIP_REGION.get()?;
     if !needs_region(clip) {
@@ -3231,21 +3253,29 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let kept = CLIPS.with_borrow_mut(|kept| {
         let i = kept.iter().position(|e| e.inputs == inputs && e.clip == *clip)?;
         let e = kept.remove(i);
-        let region = e.region.clone();
+        if !e.refused.is_none_or(Refused::holds) {
+            return None;
+        }
+        let found = (e.region.clone(), e.refused.is_some());
         kept.insert(0, e);
-        Some(region)
+        Some(found)
     });
-    if let Some(region) = kept {
+    if let Some((region, refused)) = kept {
+        if refused {
+            crate::live::note_generation_refusal();
+        }
         return region;
     }
     #[cfg(test)]
     CLIPS_EVALUATED.with(|c| c.set(c.get() + 1));
+    let refusals = crate::live::generation_refusals();
     // The region is kept, so it is whole also where the room for copies is limited.
     let region = crate::live::without_copy_room(|| f(clip)).map(Rc::new);
+    let refused = crate::live::generation_refusals() != refusals;
     let elements = region.as_deref().and_then(Option::as_ref).map_or(0, |(bp, _)| bp.elements().len());
     let size = elements.saturating_add(art_size(std::slice::from_ref(clip)));
     if size <= LIVE_KEPT_SIZE {
-        let e = EvaluatedClip { clip: clip.clone(), inputs, region: region.clone(), size };
+        let e = EvaluatedClip { clip: clip.clone(), inputs, region: region.clone(), refused: refused.then(Refused::now), size };
         CLIPS.with_borrow_mut(|kept| {
             kept.insert(0, e);
             kept.truncate(CLIPS_KEPT);
@@ -3260,11 +3290,13 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
 }
 
 /// The box of a clipping path's region found by [`reshaped_clip_box`]: the clipping path and the
-/// [`LiveInputs`] as they were, the box and the [`art_size`] of the clipping path.
+/// [`LiveInputs`] as they were, the box, the refusal when the region's art was too large to evaluate
+/// whole and the [`art_size`] of the clipping path.
 struct ClipBox {
     clip: Node,
     inputs: u64,
     rect: Option<Rect>,
+    refused: Option<Refused>,
     size: usize,
 }
 
@@ -3282,7 +3314,8 @@ thread_local! {
 /// overlap measured ([`clip_region`]), `None` when it has neither or no region. The box is kept
 /// until `clip` or the [`LiveInputs`] change. When the boxes kept are full, a new box replaces as
 /// many others as it needs room for, so the pointer moving over more clip groups than fit still
-/// finds most of their boxes.
+/// finds most of their boxes. The box of a refused region counts as a refusal each time, as in
+/// [`clip_region`].
 pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     use craft_geom::kurbo::Shape;
     CLIP_REGION.get()?;
@@ -3290,11 +3323,19 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
         return None;
     }
     let inputs = live_inputs();
-    let kept = CLIP_BOXES.with_borrow(|(boxes, _)| boxes.get(&clip.id).filter(|b| b.inputs == inputs && b.clip == *clip).map(|b| b.rect));
-    if let Some(rect) = kept {
+    let kept = CLIP_BOXES.with_borrow(|(boxes, _)| {
+        let b = boxes.get(&clip.id).filter(|b| b.inputs == inputs && b.refused.is_none_or(Refused::holds) && b.clip == *clip)?;
+        Some((b.rect, b.refused.is_some()))
+    });
+    if let Some((rect, refused)) = kept {
+        if refused {
+            crate::live::note_generation_refusal();
+        }
         return rect;
     }
+    let refusals = crate::live::generation_refusals();
     let rect = clip_region(clip).and_then(|r| r.as_ref().as_ref().filter(|(bp, _)| !bp.elements().is_empty()).map(|(bp, _)| bp.bounding_box()));
+    let refused = crate::live::generation_refusals() != refusals;
     let size = art_size(std::slice::from_ref(clip));
     if size <= LIVE_KEPT_SIZE {
         CLIP_BOXES.with_borrow_mut(|(boxes, total)| {
@@ -3307,7 +3348,7 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
                     *total = total.saturating_sub(old.size);
                 }
             }
-            boxes.insert(clip.id, ClipBox { clip: clip.clone(), inputs, rect, size });
+            boxes.insert(clip.id, ClipBox { clip: clip.clone(), inputs, rect, refused: refused.then(Refused::now), size });
             *total = total.saturating_add(size);
         });
     }
