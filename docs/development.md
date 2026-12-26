@@ -428,7 +428,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
 
 ### Adding a cursor
 
-The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot, or `marked(Crosshair, ...)` with the tool's icon or a simpler mark for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
+The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot (`drawn`: a 48-unit box, one unit per point, the white edge and the black shape as the file has them), or `beside(Crosshair, ...)` with an SVG of the mark alone for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
 
 ## Vendor names gate
 

@@ -1009,6 +1009,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     // Off: the pointer of each tool whose own pointer the preference replaces.
     let own = [
         ("pen", Cursor::Pen),
+        ("quickPen", Cursor::QuickPen),
         ("addAnchor", Cursor::PenAdd),
         ("deleteAnchor", Cursor::PenDelete),
         ("anchorPoint", Cursor::AnchorPoint),
@@ -1108,6 +1109,7 @@ fn precise_cursors_replace_every_pen_state() {
     use vectorcraft_tools::Cursor;
     for c in [
         Cursor::Pen,
+        Cursor::QuickPen,
         Cursor::PenDrawing,
         Cursor::PenAdd,
         Cursor::PenDelete,
