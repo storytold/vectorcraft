@@ -17626,6 +17626,12 @@ Reset Rotate View is the command `view.rotateReset`:
 the angle the selected objects share (`selectionRotation` in `document.inspect`, 0 when their angles differ), so their
 bounding box is square to the window. It returns `{angle}`, and with nothing selected it returns "nothing selected".
 
+`view.printSize` and `view.resetConstrainAngle` change two preferences from the app's window. Both take no parameters
+(`{}`) and return an error when one is given. `view.printSize`, the Print Size at 100% row of the Zoom Presets menu,
+turns `displayPrintSize` on or off and returns the new state as `true` or `false`. `view.resetConstrainAngle`, the angle
+button of the status bar, sets `constrainAngle` to 0 and returns `null`; at 0 it changes nothing. Without a window, use
+`prefs.set {key: "displayPrintSize", value: true}` or `false`, and `prefs.set {key: "constrainAngle", value: 0}`.
+
 `view.statusBarShow` (desktop app, the Show menu that a click on the status bar's info field opens) chooses what that
 field shows, with `show` set to one of these values:
 
