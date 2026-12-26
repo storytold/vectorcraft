@@ -3053,8 +3053,8 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
             drawn_instance_art_reach(symbols, n, place) * symbols.placed_stretch(symbol, *xf) * corners
         }
         NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|c| drawn_type_reach_in(symbols, c, place)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
+            // Copies that enlarge a source with 9-slice guides are measured as large as they are drawn.
+            r.reach_of_copies(symbols, |c| drawn_type_reach_in(symbols, c, place)) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
             let mut stroked = false;
@@ -5450,6 +5450,34 @@ mod tests {
         let estimate = drawn_type_reach(&symbols, &blend);
         assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
         assert!(estimate >= steps, "{estimate} without the steps, {steps} with them");
+    }
+
+    /// The drawn spikes of type in the enlarged copies of a symbol instance count as far as the 9-slice
+    /// guides of the symbol stretch them there, which is more than the copies are enlarged.
+    #[test]
+    fn a_repeater_keeps_room_for_the_spikes_that_guides_stretch_in_its_copies() {
+        use vectorcraft_color::{Color, Paint};
+        // The first use of the wedge adds its font.
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let mut doc = Document::new(400.0, 400.0);
+        let style =
+            vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let wedge = vectorcraft_text::test_fonts::wedge_type(craft_geom::Point::new(40.0, 100.0), style).unwrap();
+        let wedge = Node::new(NodeId(1), NodeKind::Text(Box::new(wedge)));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(wedge) });
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.clipped, grid.content) = (false, 300.0);
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let plain = drawn_type_reach(&doc.symbol_boxes(), &repeat);
+        doc.set_symbol_nine_slice("Wedge", Some(Default::default()));
+        let symbols = doc.symbol_boxes();
+        let stretch = symbols.placed_stretch("Wedge", Affine::scale(3.0));
+        assert!(plain > 0.0 && stretch > 3.5, "setup: {plain} {stretch}");
+        let guided = drawn_type_reach(&symbols, &repeat);
+        assert!((guided - plain * stretch / 3.0).abs() < 1e-6 * guided, "{guided} is {stretch} / 3 times {plain}");
     }
 
     /// The reach kept for a symbol's art does not depend on what the measure around the first
