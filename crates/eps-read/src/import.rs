@@ -49,6 +49,7 @@ mod obj;
 mod predefined_cmap;
 mod preview;
 mod shading;
+mod symbol;
 mod text;
 mod type1;
 mod type42;
@@ -130,7 +131,7 @@ pub use ai::{
     type_as_read, type_paint_limit, warp_number, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
+pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
 pub use ate::{
@@ -142,7 +143,7 @@ pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};

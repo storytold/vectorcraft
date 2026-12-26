@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for, unread_links};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -387,8 +387,21 @@ pub(crate) struct Source {
     pub warnings: Vec<String>,
     /// The colour mode the file's art was read in (a PDF page painted mostly in CMYK reads in CMYK).
     pub color_mode: ColorMode,
+    /// The receiving color settings when reading the placed file resolved PSD spot channels.
+    pub spot_psd_settings: Option<cms::ColorSettings>,
+    /// Resolved ICC identities, which can change independently of the profile names.
+    spot_psd_profile_ids: (Option<u64>, Option<u64>),
     /// [`DocumentArt::editing_data`].
     pub editing_data: bool,
+}
+
+impl Source {
+    /// Whether reading the file with the color settings `active` gives its PSD spot channels the
+    /// same process equivalents.
+    fn same_spot_settings(&self, active: &cms::Cms) -> bool {
+        let same = |settings: &cms::ColorSettings| settings == active.settings() && self.spot_psd_profile_ids == active.resolved_profile_ids();
+        self.spot_psd_settings.as_ref().is_none_or(same)
+    }
 }
 
 /// The VectorCraft document `name` (`bytes`, from `path` when there is one) read for showing
@@ -447,18 +460,21 @@ fn read_source(
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
+    let active = cms::active();
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
     // needs the same path, nothing is shared with or from a confined (automation) caller, and a
-    // script's command and the person share nothing either (`Remembered::scope`).
+    // script's command and the person share nothing either (`Remembered::scope`). Spot PSDs also
+    // depend on the receiving color settings.
     let confined = crate::file_access::current().is_some();
     let scope = ScopeHandle::capture_now();
-    let kept = if confined { None } else { lock_memo().iter().find(|m| m.is_of(&key, path, &scope)).cloned() };
+    let found = |m: &&Remembered| m.is_of(&key, path, &scope) && m.source.same_spot_settings(&active);
+    let kept = if confined { None } else { lock_memo().iter().find(found).cloned() };
     // The same bytes, which the documents that place the file go on sharing.
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
     // Inks read under other color settings show other colors: the file is read again.
     if let Some(Remembered { mut source, inks, .. }) = kept
-        && inks.as_ref().is_none_or(|inks| !inks.changed(&vectorcraft_color::cms::active()))
+        && inks.as_ref().is_none_or(|inks| !inks.changed(&active))
     {
         // The copy given is kept instead, so the pages that share it go on sharing.
         if let Some(b) = shared {
@@ -477,16 +493,22 @@ fn read_source(
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
             let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
             let (doc, art) = doc.read_with_open_fills_hidden(art);
-            Ok((doc, art, a.frame, a.warnings, a.editing_data))
+            Ok((doc, art, a.frame, a.warnings, a.editing_data, spots))
         });
-        let (doc, art, frame, mut warnings, editing_data) = art?;
+        let (doc, art, frame, mut warnings, editing_data, spots) = art?;
+        let spot_psd_settings = spots.then(|| active.settings().clone());
+        let spot_psd_profile_ids = spot_psd_settings.as_ref().map_or((None, None), |_| active.resolved_profile_ids());
+        // Two placements of the same bytes can hold different PSD process values and swatches.
+        let encoded = spot_psd_settings.as_ref().and_then(|settings| serde_json::to_vec(&(settings, spot_psd_profile_ids)).ok());
+        let placed_key = encoded.map_or_else(|| key.clone(), |encoded| format!("{key}-{}", hash_bytes(&encoded)));
         let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
         let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
         let shown = PlacedDocument {
             link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
-            key: key.clone(),
+            key: placed_key.clone(),
             bounding,
             page_box,
             width: frame.width(),
@@ -507,7 +529,8 @@ fn read_source(
             warnings.push(NO_PREVIEW_INKS.into());
         }
         vectorcraft_doc::cancel::check()?;
-        Ok((Source { blob, key, page_box, frame, warnings, color_mode, editing_data }, unread))
+        let source = Source { blob, key: placed_key, page_box, frame, warnings, color_mode, spot_psd_settings, spot_psd_profile_ids, editing_data };
+        Ok((source, unread))
     });
     if let Some(inks) = &inks {
         note_inks(inks);
@@ -521,11 +544,11 @@ fn read_source(
     if !confined && !lacks_preview && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
-        m.retain(|m| !m.is_of(&s.key, path, &scope));
+        m.retain(|m| m.source.key != s.key || !m.is_of(&key, path, &scope));
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), scope, inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), key, scope, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -548,6 +571,9 @@ const MEMO_SIZE: usize = 32;
 struct Remembered {
     /// Where the file is: its links are found from there.
     path: Option<String>,
+    /// The key of the file and what is shown of it ([`document_key`]). That of `source` can also
+    /// name the color settings.
+    key: String,
     /// What the caller that placed it may read: its linked files were read, or not, by that.
     scope: ScopeHandle,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
@@ -559,12 +585,12 @@ struct Remembered {
 
 impl Remembered {
     fn is_of(&self, key: &str, path: Option<&str>, scope: &ScopeHandle) -> bool {
-        self.source.key == key && self.path.as_deref() == path && self.scope.same_reads(scope)
+        self.key == key && self.path.as_deref() == path && self.scope.same_reads(scope)
     }
 }
 
 /// Files read lately for placing, at most one read of each key and path for callers that may read the
-/// same files.
+/// same files, and for a file with a spot PSD one for each color settings.
 static MEMO: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
 
 fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {

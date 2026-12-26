@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset, and type with inline graphics, a Character Rotation (other than 180°) or Optical kerning take the vertical scale into their sizes and keep any uneven stretch in the affine. Whole-point advances (Fractional Widths off, System Layout) keep the width they are drawn at. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -235,7 +235,7 @@ fn system_layout(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else {
                 continue;
             };
-            t.system_layout = on;
+            t.set_whole_widths(on, t.fractional_widths);
             refresh_bounds(t);
             changed = true;
         }
@@ -262,7 +262,7 @@ fn fractional_widths(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::NoNode(*id));
             };
             if t.fractional_widths != on {
-                t.fractional_widths = on;
+                t.set_whole_widths(t.system_layout, on);
                 refresh_bounds(t);
                 changed = true;
             }
@@ -554,14 +554,32 @@ pub(crate) fn export_overflow_warning(ids: &[NodeId]) -> Option<String> {
     overflow_note(ids, "isn't drawn in the export")
 }
 
-/// [`overflow_warning`], saying that the text past the end of the frames `left_out`.
-fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
+/// The warning of an export that crops to artboards about `ids`, type whose glyphs run over the
+/// edge of an artboard it is drawn on (#3784): the part past the edge isn't drawn. It names the
+/// first 20 ids and counts the rest; `None` when `ids` is empty.
+pub(crate) fn export_edge_warning(ids: &[NodeId]) -> Option<String> {
+    let list = id_list(ids);
+    match ids {
+        [] => None,
+        [_] => Some(format!("1 text object runs over the edge of its artboard: the part past the edge isn't drawn in the export (id {list})")),
+        _ => Some(format!(
+            "{} text objects run over the edges of their artboards: the parts past the edges aren't drawn in the export (ids {list})",
+            ids.len()
+        )),
+    }
+}
+
+/// The first 20 of `ids`, with a count of the rest.
+fn id_list(ids: &[NodeId]) -> String {
     const NAMED: usize = 20;
     let (named, rest) = ids.split_at(ids.len().min(NAMED));
-    let mut list = named.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
-    if !rest.is_empty() {
-        list = format!("{list} and {} more", rest.len());
-    }
+    let list = named.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+    if rest.is_empty() { list } else { format!("{list} and {} more", rest.len()) }
+}
+
+/// [`overflow_warning`], saying that the text past the end of the frames `left_out`.
+fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
+    let list = id_list(ids);
     match ids {
         [] => None,
         [_] => Some(format!("1 text object doesn't fit its frame: the text past the end of the frame {left_out} (id {list})")),

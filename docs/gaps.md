@@ -240,6 +240,8 @@ and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock wit
 
 - **Done (#7918):** The gradient stop editor’s Color tab offers the Color panel’s five color modes without Shift-clicking the spectrum, sharing its saved mode, conversions and tint unlinking. Mode selection keeps the editor open, with the menu taking Escape first. Evidence: `crates/ui-egui/tests/gradient_stop_color_mode_menu.rs`. Broader G1 scope and estimates unchanged.
 
+- **Done (#6618):** with Double Click To Isolate enabled, the Selection tool enters isolation on a live blend from a key or intermediate step. Entry and selection preserve an existing curved spine. Key movement and Undo/Redo are covered for the default straight spine; source movement after Replace Spine was fixed separately in #6809. Broader G1 estimates unchanged.
+
 - **#7237, request 3 only:** Space during an ordinary path's Direct Selection direction-handle drag moves the owning anchor and both handles, including while Direct Selection is lent from the Pen; releasing Space resumes handle adjustment and the Pen can continue the same path. The separate handle-hover label request remains open. See the Direct Selection checklist and validation evidence in [ui-parity.md](ui-parity.md) and [target-app-parity.md](target-app-parity.md#evidence-what-ships-today-by-area). Scores and estimates unchanged.
 
 macOS cursor delivery (#2292) is narrowed to a native host adapter using the existing artwork and aligned 1×/2× representations. Headless tests cover visible fallbacks, preparation and ownership; native focus/menu/handback timing, mixed displays, Spotlight and full-screen Spaces remain open validation work (see [hardware parity](hardware-parity.md)). This does not close the interaction-fidelity gap or change its score/estimate.
@@ -1117,6 +1119,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   4 bytes a coordinate): the canvas draws it above the artwork where it draws the effect, and nothing exports, prints
   or hit-tests it. It is cached with the effect's result, and the canvas shows the frame's from that cache, never
   running a plug-in for it. ABI, render and headless canvas regressions.
+- **Done:** an exporter may ask for a heavy budget too (`"budget": "heavy"`: 100 G instructions plus 4,000 per byte of
+  the document's JSON, which leaves out the image data kept beside it, in an export's 300 s), for machine files that take far more work than drawing the document (#8353).
+  Installing it asks the user first, as for a heavy filter. It gets the budget wherever the export runs: on the
+  export's worker with Cancel, or at once (the web, Background Export off), where it holds the window until it finishes
+  or the 300 s clock stops it. ABI, engine and UI regressions.
 - **Estimate:** 20–45 h for the APIs; the ecosystem itself isn't agent work.
 
 ## G18 Generative AI features

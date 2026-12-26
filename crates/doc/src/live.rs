@@ -84,6 +84,7 @@ pub(crate) use expand::{
     TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
     max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
+pub(crate) use expand::{blend_step_room, max_outset_reshaped};
 pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;

@@ -56,7 +56,7 @@ pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
 /// Appearance needs room for the row label beside its swatch and stroke weight, including the spaces between them.
 pub(crate) const APPEARANCE_MIN_WIDTH: f32 = 232.0;
 /// The panels that show rows of a list above a footer of buttons.
-pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
+pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "actionStudio", "variables"];
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;

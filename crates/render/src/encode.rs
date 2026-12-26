@@ -315,7 +315,8 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
-    fx::sharing_live_brushes(|| drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l))))
+    let layers = || drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)));
+    crate::brush_fx::without_points(|| fx::sharing_live_brushes(layers))
 }
 
 /// [`art_bounds_as_held`] without the brush art of the objects in live objects and symbols either:
@@ -493,7 +494,11 @@ impl crate::Renderer {
     }
 }
 
-fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+fn art_bounds_on_with(doc: &Document, rect: Rect, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    crate::brush_fx::without_points(|| art_on(doc, rect, renderer))
+}
+
+fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
     let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;

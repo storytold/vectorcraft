@@ -819,6 +819,51 @@ fn a_brushed_paths_brush_art_keeps_its_artboard_printed_and_framed() {
     assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err());
 }
 
+/// A star with a 1 pt stroke painted by an Art brush 4 pt tall, whose points turn by 144°: brush art
+/// runs to a point about 6 pt past each. The page is the size of that art, not of the room left for
+/// art along corners, and an artboard that only the room reaches is blank.
+#[test]
+fn a_brushed_star_prints_at_the_size_of_its_art() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+
+    let points: Vec<_> = (0..10)
+        .map(|i| {
+            let (sin, cos) = (f64::from(i) * 36.0 - 90.0).to_radians().sin_cos();
+            let r = if i % 2 == 0 { 100.0 } else { 38.2 };
+            craft_geom::Point::new(230.0 + r * cos, 150.0 + r * sin)
+        })
+        .collect();
+    let mut ap = Appearance::basic(Paint::None, rgb(1.0, 0.0, 0.0), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Bar".into());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+    let star = Node::path(vectorcraft_doc::NodeId(0), path, ap);
+    let plain = star.geometric_bounds().unwrap();
+    let art = Appearance::basic(rgb(0.0, 0.0, 0.0), Paint::None, 0.0);
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 4.0)), art);
+    let brush = Brush { name: "Bar".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+    for what in ["path", "group", "symbol instance"] {
+        let mut d = doc(100.0, 100.0, &[]);
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
+        let mut n = match what {
+            "path" => star.clone(),
+            "group" => Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(star.clone())]),
+            _ => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: Arc::new(star.clone()) });
+                Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })
+            }
+        };
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let t = preview(&d, &settings(json!({"artboards": "ignore"}))).unwrap().sheets[0].trim;
+        let (w, h) = (t[2] - t[0], t[3] - t[1]);
+        assert!(w > plain.width() + 6.0 && h > plain.height() + 4.0, "{what}: the points are on the page: {t:?}");
+        assert!(w < plain.width() + 20.0 && h < plain.height() + 20.0, "{what}: the page is close to the art: {t:?}");
+        // The star starts 35 pt to the right of the artboard.
+        assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err(), "{what}: the artboard is blank");
+    }
+}
+
 #[test]
 fn symbol_art_effects_print_where_they_draw() {
     // A red square and the symbol's blue square, each moved 100 pt right by a Transform effect,
@@ -2165,6 +2210,62 @@ fn a_missing_pattern_in_an_opacity_mask_stays_gray_on_separations() {
 }
 
 #[test]
+fn a_spot_psd_masks_by_composite_luminance_on_a_printed_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let s = Separated::new(1, 1, vec![InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![255] }]).unwrap();
+    d.images.insert("spot".into(), vectorcraft_doc::ImageBlob::psd_separated_tiff(&s, None, None, None).unwrap());
+    let image = |id, x| {
+        Node::new(
+            id,
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "spot".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::translate((x, 10.0)) * craft_geom::Affine::scale(20.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )
+    };
+    let l = d.layers[0].id;
+    let art = image(d.alloc_id(), 10.0);
+    d.insert(Some(l), 0, art).unwrap();
+    let mask = vectorcraft_doc::OpacityMask::new(image(d.alloc_id(), 40.0), true);
+    let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)), Appearance::basic(varnish, Paint::None, 0.0))
+        .with_mask(Some(Box::new(mask)));
+    d.insert(Some(l), 1, art).unwrap();
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let set = json!({
+        "placement": {"origin": "topLeft"}, "autoRotate": false,
+        "output": {"mode": "separations", "inks": inks}
+    });
+    let printed = job(&d, set);
+    assert_eq!(printed.pages, 1);
+    let back = import(&printed.bytes).unwrap();
+    let plate = render_region(&back, back.artboards[0].rect, 1.0);
+    assert_eq!(plate.over_white(20, 20), [0; 3], "the PSD's varnish plate prints");
+    assert_eq!(plate.over_white(50, 20), [0; 3], "the same PSD used as a white mask reveals the art");
+    assert_eq!(plate.over_white(75, 20), [255; 3], "the paper is white outside the art");
+}
+
+#[test]
+fn rgb_mask_art_does_not_count_as_rgb_ink_in_print_separations() {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let r = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let shape = |id, color| Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let mask = vectorcraft_doc::OpacityMask::new(shape(d.alloc_id(), Color::rgb(0.2, 0.4, 0.8)), true);
+    let art = shape(d.alloc_id(), Color::cmyk(0.0, 0.0, 0.0, 1.0)).with_mask(Some(Box::new(mask)));
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    let printed = job(&d, json!({"output": {"mode": "separations"}}));
+    assert!(printed.warnings.iter().all(|w| !w.contains("rich blacks")), "{:?}", printed.warnings);
+}
+
+#[test]
 fn an_image_in_an_opacity_mask_masks_alike_on_every_plate() {
     check_image_in_opacity_mask(false);
     check_image_in_opacity_mask(true);
@@ -2415,6 +2516,23 @@ fn for_a_printer_paper_wide_in_portrait_stays_as_it_is() {
     let p = pages(&print(&d, &opts).unwrap().bytes).remove(0);
     assert_eq!(p.0, (288.0, 144.0));
     assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 144.0, 144.0)), "{:?}", p.1);
+}
+
+#[test]
+fn for_a_printer_a_tall_artboard_turns_onto_wide_paper() {
+    // A 2 × 4 in artboard on a 4 × 2 in label, turned by Auto-Rotate or by Landscape, its top 60 pt red.
+    let d = doc(144.0, 288.0, &[(Rect::new(0.0, 0.0, 144.0, 60.0), rgb(1.0, 0.0, 0.0))]);
+    for turn in [json!({"autoRotate": true}), json!({"autoRotate": false, "orientation": "landscape"})] {
+        let mut v = json!({"media": "custom", "width": 288, "height": 144, "placement": {"origin": "topLeft"}});
+        v.as_object_mut().unwrap().extend(turn.as_object().unwrap().clone());
+        let opts = PrintOptions { settings: settings(v.clone()), uncompressed: true, for_printer: true, ..Default::default() };
+        let p = pages(&print(&d, &opts).unwrap().bytes).remove(0);
+        assert_eq!(p.0, (288.0, 144.0), "{turn}");
+        // The art's top is at the paper's left edge.
+        assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 60.0, 144.0)), "{turn}: {:?}", p.1);
+        // Saved to a file, the page stays tall.
+        assert_eq!(pages(&job(&d, v).bytes)[0].0, (144.0, 288.0), "{turn}");
+    }
 }
 
 #[test]

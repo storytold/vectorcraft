@@ -254,6 +254,10 @@ pub struct DocState {
     /// Check Spelling's Ignore All: the words (as craft-proof keys them, lower case) a spelling
     /// check of this document skips. Kept while the document is open: not saved, not undoable.
     pub spelling_ignored: std::collections::BTreeSet<String>,
+    /// The document's Action Studio list: the commands recorded as they run, with the panel's
+    /// groups and locks. Stored in an `Arc` so cloning `DocState` for batch rollback is O(1).
+    /// Kept while the document is open: not saved, not undoable.
+    pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
@@ -730,6 +734,7 @@ impl DocState {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
+        let action_studio = Arc::new(vectorcraft_doc::ActionStudio::default());
         let transparency_grid = std::mem::take(&mut doc.transparency_grid);
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
@@ -786,6 +791,7 @@ impl DocState {
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
+            action_studio,
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,

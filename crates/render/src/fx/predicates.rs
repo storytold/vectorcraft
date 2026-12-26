@@ -184,6 +184,7 @@ fn object_fx(n: &Node, containers: bool) -> bool {
         || effects::has_transform_art(n)
         || (containers && effects::has_container_appearance(n))
         || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
         || effects::addons::halftone::has_halftone(n)
         || effects::has_adjustment(n)
         || effects::has_revolve(n)
@@ -191,9 +192,10 @@ fn object_fx(n: &Node, containers: bool) -> bool {
 }
 
 /// Is the art of `n` the outlines of type where its glyphs are, made for the raster effects on its
-/// own fills and strokes ([`outlined_for_rows`])? Crop Marks and Vector Halftone make other art.
+/// own fills and strokes ([`outlined_for_rows`])? Crop Marks, Vector Bevel and Vector Halftone make
+/// other art.
 pub(crate) fn draws_type_rows(n: &Node) -> bool {
-    outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::addons::halftone::has_halftone(n)
+    outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::has_vector_bevel(n) && !effects::addons::halftone::has_halftone(n)
 }
 
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
@@ -251,6 +253,7 @@ pub(super) fn reads_outside(n: &Node) -> bool {
             || effects::has_revolve(c)
             || effects::has_solid(c)
             || effects::has_adjustment(c)
+            || effects::has_vector_bevel(c)
             || effects::addons::halftone::has_halftone(c)
             || effects::has_painted_plugin_effect(c)
             || c.extras().mask.as_ref().is_some_and(|m| reads_outside(&m.art))

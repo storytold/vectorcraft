@@ -186,6 +186,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.removeInstalledFont",
     "script.run",
     "command.batch",
+    "actionStudio.play",
     "document.find",
     "symbol.selectInstances",
     "view.guides.lock",

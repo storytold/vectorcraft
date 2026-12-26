@@ -16,6 +16,7 @@ pub use art_bounds::KeptArtBounds;
 pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
+pub mod brush_room;
 pub mod cancel;
 pub mod canvas;
 pub mod clipnest;
@@ -59,8 +60,10 @@ pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
 pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub mod action_studio;
 pub mod links;
 pub mod live;
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
 pub mod marks;
 mod mem;
@@ -177,8 +180,8 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop,
-    TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign,
+    TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,

@@ -95,7 +95,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "showSelectionCountInControlBar",
-        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses.",
+        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
     ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
@@ -162,6 +162,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardsPanelSelectsTool",
         "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
     ),
+    ("actionStudioAutoRecord", "Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused."),
     // Type
     (
         "typeSizeIncrement",
@@ -495,6 +496,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
@@ -552,6 +554,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "On the desktop, exports to files and packages are written in the background while you keep editing; off, you wait for them.",
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
+    (
+        "warnTypeOverArtboardEdge",
+        "An export that crops to its artboards or pages warns about type whose letters run over an edge, naming the objects, as the part past the edge isn't drawn; off, type isn't checked against the edges.",
+    ),
     (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",

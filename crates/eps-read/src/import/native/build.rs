@@ -6,6 +6,7 @@ use super::mask_type::{
     MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type, take_tile_type,
     tile_slots, tile_type_made, tile_type_size, tiles_show_type,
 };
+use super::page_pictures::take_page_pictures;
 use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
@@ -936,6 +937,8 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
+            let documents = placed_pages.iter().map(|p| p.id).chain(placed_eps.iter().map(|p| p.id)).collect();
+            take_page_pictures(&mut doc, &frame, &mut placed_elsewhere, &documents, &mut notes);
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             restyled.extend(instance_boxes(&doc, &restyled_instances));
             view.restyled(&restyled, frame.rect);
@@ -1782,7 +1785,7 @@ fn inside(art: Rect, bounds: Rect) -> bool {
 }
 
 /// Pick the page holding the most of a box. The first page wins a tie.
-fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
+pub(super) fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
     let mut best = (0, 0.0);
     for (i, page) in pages.iter().enumerate() {
         let area = page.intersect(bounds).area().max(0.0);

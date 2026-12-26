@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -130,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unembed",
             [],
             None,
-            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp. Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. One undo step → {id, path}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
+            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp (a CMYK image keeps its inks in a TIFF and has the colors the canvas shows in the other formats). Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. One undo step → {id, path}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
             has_doc,
             unembed
         ),
@@ -1387,6 +1387,11 @@ fn use_raster_sources(
         if let Some(own) = own_source {
             link.path.clone_from(&own.path);
             link.relative.clone_from(&own.relative);
+            // A link whose file was never read takes the details of the read that gave its pixels.
+            if source.unread && own.path == source.link.path {
+                link.hash.clone_from(&source.link.hash);
+                (link.size, link.modified) = (source.link.size, source.link.modified);
+            }
         } else if !keeps_href && (source.unread || different_path) {
             link.path.clone_from(&source.link.path);
             link.relative.clone_from(&source.link.relative);
@@ -1731,6 +1736,7 @@ fn is_unread_key(key: &str, link: &LinkInfo, preview: &[u8]) -> bool {
     unread_preview_key(link, preview).is_some_and(|preview_key| {
         let hash = hash_bytes(preview);
         matches_image_key(key, &preview_key)
+            || matches_image_key(key, &vectorcraft_eps::page_picture_key(&preview_key))
             // A path that a computer of another system did not know, and this one does.
             || matches_image_key(key, &dropped_path_key(&hash, &link.path))
             // The file beside the drawing, in place of one at a path that this system does not know.
@@ -1886,6 +1892,8 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
         return Ok(None);
     }
     let mut separated = blob.separated().map(|ink| (*ink).clone()).ok_or("could not read image plates")?;
+    let equivalents =
+        separated.spots().filter_map(|p| Some((names.get(&p.name).unwrap_or(&p.name).clone(), separated.psd_equivalent(&p.name)?))).collect();
     for plate in &mut separated.plates {
         if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str())
             && let Some(name) = names.get(&plate.name)
@@ -1893,10 +1901,17 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
             plate.name.clone_from(name);
         }
     }
-    let separated = Separated::new(separated.width, separated.height, separated.plates).ok_or("image plate names cannot be stored")?;
-    let mut renamed =
-        ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
-            .ok_or("could not store image plates")?;
+    let separated = Separated::new(separated.width, separated.height, separated.plates)
+        .ok_or("image plate names cannot be stored")?
+        .with_psd_equivalents(equivalents);
+    let ppi = fileio::ppi::resolution(&blob.bytes);
+    let clip = blob.separated_clip();
+    let mut renamed = if blob.is_psd_separated() {
+        ImageBlob::psd_separated_tiff(&separated, ppi, clip.as_ref(), blob.cmyk_icc_profile().as_deref())
+    } else {
+        ImageBlob::separated_tiff_clipped(&separated, ppi, &blob.plate_files(), clip.as_ref())
+    }
+    .ok_or("could not store image plates")?;
     renamed.proxy = blob.proxy.clone();
     Ok(Some(fileio::preview_with_dcs_key(renamed)))
 }
@@ -2013,10 +2028,13 @@ type FileClip = (PathData, FillRule);
 /// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
 /// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
+    if let Some(path) = fileio::image_clip(blob) {
+        return Some((path, FillRule::EvenOdd));
+    }
     if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
-    fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))
+    None
 }
 
 /// What happens to the clip of an object a link update remakes.
@@ -3220,27 +3238,41 @@ impl Resolved {
     }
 }
 
-/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// What an import's linked artwork still displays in place of its files.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImportPreviews {
+    /// The importer's no-preview placeholder.
+    pub placeholder: bool,
+    /// A preview saved in the file.
+    pub preview: bool,
+    /// The picture the file's page has.
+    pub page_picture: bool,
+}
+
+/// What the linked artwork of `d`, just imported, still displays in place of its files.
 /// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
-pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
-    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+pub(crate) fn linked_import_previews(d: &Document) -> ImportPreviews {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else {
+        return ImportPreviews { placeholder: true, preview: true, page_picture: true };
+    };
     let view = with_brush_art(d);
-    let mut shows_placeholder = false;
-    let mut shows_preview = false;
+    let mut shows = ImportPreviews::default();
     view.visit_stored(|n, _| {
-        if !(shows_placeholder && shows_preview)
+        if !(shows.placeholder && shows.preview && shows.page_picture)
             && let Some((_, key, placed)) = linked(n)
             && let Some(blob) = view.images.get(key)
             && blob.is_proxy()
         {
-            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
-                shows_placeholder = true;
+            if placed.is_none() && vectorcraft_eps::is_page_picture(key) {
+                shows.page_picture = true;
+            } else if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows.placeholder = true;
             } else {
-                shows_preview = true;
+                shows.preview = true;
             }
         }
     });
-    (shows_placeholder, shows_preview)
+    shows
 }
 
 /// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,
@@ -3324,7 +3356,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 match read.and_then(|read| {
                     let profile = if unread { None } else { refreshed_profile_note(d, &g, &read) };
                     let profile = profile.map(|(path, note)| (path.to_owned(), note));
-                    let notes = no_preview_notes(&read);
+                    let mut notes = spot_swatch_notes(d, std::iter::once(&read));
+                    notes.extend(file_notes(std::iter::once(&read)));
                     install_read(d, &g.ids, read, force, Some(&g))?;
                     if let Some((path, note)) = profile {
                         profile_notes.add(&path, note);
@@ -3392,6 +3425,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
+                    add_image_note(&mut out.warnings, &g.link, &img);
                     let blob = img.blob;
                     read_images.insert(read_as, (blob.clone(), hash_bytes(b)));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
@@ -3895,17 +3929,24 @@ fn no_preview_notes(read: &Read) -> Vec<String> {
 fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
-        let notes: Vec<String> = match read {
-            Read::Image((link, img)) => img.note.iter().map(|note| named_note(link, note)).collect(),
-            Read::Document(..) => no_preview_notes(read),
-        };
-        for note in notes {
+        if let Read::Image((link, img)) = read {
+            add_image_note(&mut out, link, img);
+        }
+        for note in no_preview_notes(read) {
             if !out.contains(&note) {
                 out.push(note);
             }
         }
     }
     out
+}
+
+fn add_image_note(warnings: &mut Vec<String>, link: &LinkInfo, img: &RasterImage) {
+    let Some(note) = &img.note else { return };
+    let note = named_note(link, note);
+    if !warnings.contains(&note) {
+        warnings.push(note);
+    }
 }
 
 /// The warnings for the spot plates of the DCS files in `reads` whose ink a swatch of `d` already
@@ -4532,7 +4573,7 @@ fn clear_markers(s: &mut Session, repaired: &[u64]) -> Result<()> {
 
 /// The format of the file image `im` of `d` shows: its link's extension, else its pixels' type.
 fn format_label(d: &Document, im: &ImageObject) -> &'static str {
-    if im.link.is_some() && d.images.get(&im.key).is_some_and(ImageBlob::is_separated) {
+    if im.link.is_some() && d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) {
         return "DCS";
     }
     im.link
@@ -4590,7 +4631,7 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             None => Some(b),
         });
         match &n.kind {
-            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(ImageBlob::is_separated) => {
+            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {
                 if let Some(b) = shown {
                     images.push((n.id, b, held || own));
                     // A transparent DCS image is an object with its own transparency for the
@@ -5127,7 +5168,7 @@ fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<Node
     }
     // A DCS file's plates print from its file.
     let separated = |id: &NodeId| match kind(id) {
-        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(ImageBlob::is_separated),
+        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()),
         _ => false,
     };
     if let Some(id) = ids.iter().find(|id| separated(id)) {
@@ -5242,7 +5283,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         // One showing its preview is a DCS file only its file tells.
-        if img.blob.is_separated() {
+        if img.blob.is_separated() && !img.blob.is_psd_separated() {
             return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
         // The reader's note is this file's own: another file with the same pixels can have none.
@@ -5260,14 +5301,25 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         if img.key != own_key {
             hidden.extend(hides(&g.ids, &own));
         }
-        done.extend(&g.ids);
-        reads.push((g.ids, img));
+        match Read::Image((link, img)).with_plate_names() {
+            Ok(read) => {
+                done.extend(&g.ids);
+                reads.push((g.ids, read));
+            }
+            Err(e) => {
+                warnings.push(e.to_string());
+                missing.extend(g.ids);
+            }
+        }
     }
+    warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
+    warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
-                for (ids, img) in reads {
+                for (ids, read) in reads {
+                    let Read::Image((_, img)) = read else { continue };
                     install_with(d, &ids, None, img, Some(Preserve::Bounds), None, false)?;
                 }
                 for id in &done {
@@ -5308,11 +5360,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha). The file
-/// carries the ICC profile the image embeds. GIF and BMP have no place for one, so an image with a
-/// profile is converted from it to sRGB there, and so is a gray one in JPEG, which is written in RGB.
-/// A `colorized` image keeps its numbers in every format: they are the tints of its paint.
-fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+/// Embedded image `blob` re-encoded in the format of extension `ext` (JPEG without alpha or
+/// metadata). The file carries the ICC profile the image embeds. GIF and BMP have no place for one,
+/// so an image with a profile is converted from it to sRGB there, and so is a gray one in JPEG,
+/// which is written in RGB. A `colorized` image keeps its numbers in every format: they are the
+/// tints of its paint. A CMYK image keeps its inks in a TIFF; the other formats get the colors the
+/// canvas shows, through the profile the image embeds with `cmyk_profile`
+/// ([`vectorcraft_render::cmyk_rgba`]), with the image's resolution, EXIF and XMP but not that
+/// profile. Where its inks can't be read whole, the pixels are the decoder's own, as on the canvas.
+fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
     use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
 
     let format = match ext.to_ascii_lowercase().as_str() {
@@ -5328,7 +5384,19 @@ fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Resul
     opts.limits.max_alloc = vectorcraft_doc::MAX_RASTER_ALLOC;
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
-    let img = vectorcraft_doc::decode::decode_stored(bytes, &opts).map_err(|e| e.to_string())?;
+    let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string());
+    let shown = if format == Format::Tiff { None } else { vectorcraft_render::cmyk_rgba(blob, cmyk_profile).map_err(|e| e.to_string())? };
+    let img = match shown {
+        Some((width, height, rgba)) => {
+            let mut img = Image::from_raw(width, height, ChannelLayout::Rgba, SampleType::U8, rgba).map_err(|e| e.to_string())?;
+            img.meta.dpi = vectorcraft_doc::ppi::resolution(&blob.bytes).map(|(x, y)| (x as f32, y as f32));
+            if let Ok(source) = decoded {
+                (img.meta.exif, img.meta.xmp, img.meta.text) = (source.meta.exif, source.meta.xmp, source.meta.text);
+            }
+            img
+        }
+        None => decoded?,
+    };
     let (width, height) = img.dimensions();
     let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
     let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
@@ -5395,9 +5463,9 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
 /// stored in that format, else converted ([`convert_image`]).
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext, colorized) }
+    if same { Ok(blob.bytes.to_vec()) } else { convert_image(blob, ext, colorized, cmyk_profile) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -5447,7 +5515,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         _ => stored.to_string(),
     };
     let colorized = n.extras().colorize.is_some();
-    let bytes = unembed_bytes(blob, &ext, colorized).map_err(|e| bad(C, e))?;
+    let bytes = unembed_bytes(blob, &ext, colorized, vectorcraft_render::shows_embedded_profile(&doc, n)).map_err(|e| bad(C, e))?;
     let Some(path) = path else {
         let name = n.display_name();
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
@@ -5515,7 +5583,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
             continue;
         }
         let blob = st.doc.images.get(&im.key).filter(|b| !b.is_proxy()).ok_or_else(|| bad(C, "the image's pixels aren't in the document"))?;
-        embedded.push((id, n.display_name(), blob, ShownInks::in_document(&st.doc, n.extras().embedded_profile)));
+        let inks = ShownInks::in_document(&st.doc, n.extras().embedded_profile);
+        embedded.push((id, n.display_name(), blob, inks, vectorcraft_render::shows_embedded_profile(&doc, n)));
     }
     match (embedded.is_empty(), skipped.first()) {
         (true, Some(id)) => return Err(bad(C, format!("image {} is linked already", id.0))),
@@ -5528,11 +5597,11 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     // read leave no file behind.
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
-    let wrote = embedded.iter().try_for_each(|(id, name, blob, inks)| {
+    let wrote = embedded.iter().try_for_each(|(id, name, blob, inks, profile)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
         // Its own format, or PNG: both keep the numbers and the profile.
-        let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
+        let bytes = unembed_bytes(blob, ext, true, *profile).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()), Some(inks))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -5974,8 +6043,8 @@ mod tests {
         let img = Image::from_u8(8, 8, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc.clone()));
         let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
         assert!(shown[0].abs_diff(numbers[0]) > 8 || shown[1].abs_diff(numbers[1]) > 8 || shown[2].abs_diff(numbers[2]) > 8, "{:?}", &shown[..4]);
-        let source = encode(&img, Format::Png, &Default::default()).unwrap();
-        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false).unwrap()).unwrap();
+        let source = vectorcraft_doc::ImageBlob::png(encode(&img, Format::Png, &Default::default()).unwrap());
+        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false, false).unwrap()).unwrap();
         for ext in ["png", "tif", "webp", "jpg"] {
             let out = written(ext);
             assert_eq!(out.icc.as_deref(), Some(&icc[..]), "{ext}");
@@ -6000,9 +6069,9 @@ mod tests {
         use vectorcraft_color::cms;
         let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
         let img = Image::from_u8(8, 8, ChannelLayout::Rgb, [200u8, 40, 90].repeat(64)).unwrap().with_icc(Some(icc));
-        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let source = vectorcraft_doc::ImageBlob::png(encode(&img, Format::Png, &Default::default()).unwrap());
         let [converted, kept] =
-            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized).unwrap()).unwrap());
+            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized, false).unwrap()).unwrap());
         assert_eq!(converted.layout(), ChannelLayout::Rgb);
         assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
         assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);

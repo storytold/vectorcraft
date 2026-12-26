@@ -339,6 +339,7 @@ pub fn print_preparing(
 ) -> Result<EpsOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job, prepare));
     let mut out = out?;
     if fallback {

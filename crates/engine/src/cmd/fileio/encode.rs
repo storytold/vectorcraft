@@ -1049,8 +1049,8 @@ enum MemberUse {
     /// Its box too, which a geometry effect and Crop Marks place their result by. The box of a symbol
     /// instance is there its placed 20 × 20 square ([`Node::geometric_bounds`]), whatever its art.
     Boxes,
-    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D or Vector
-    /// Halftone effect are made from.
+    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D, Vector
+    /// Halftone or Vector Bevel effect are made from.
     SymbolArt,
 }
 
@@ -1063,7 +1063,12 @@ impl MemberUse {
         use vectorcraft_cad::hpgl::write::{paints, paints_only_closed};
         use vectorcraft_render::effects;
         let combined = n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id));
-        let own = if combined || effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n) {
+        let own = if combined
+            || effects::has_revolve(n)
+            || effects::has_solid(n)
+            || effects::addons::halftone::has_halftone(n)
+            || effects::has_vector_bevel(n)
+        {
             Self::SymbolArt
         } else if effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n) {
             Self::Boxes
@@ -1729,8 +1734,9 @@ pub fn encode(doc: &Document, format: &str, p: &Value) -> Result<Vec<u8>> {
 
 /// Like [`encode`], also returning the encoder's warnings (PDF and SVG: options not applied yet,
 /// features approximated or left out; every format that draws type: fonts written in the fallback
-/// font; PDF, EPS, SVG, EMF, WMF and the raster formats: type that doesn't fit its frame), what
-/// the file loses first ([`note_texts`]).
+/// font; PDF, EPS, SVG, EMF, WMF and the raster formats: type that doesn't fit its frame, and type
+/// that runs over the edge of an artboard the export crops to), what the file loses first
+/// ([`note_texts`]).
 pub fn encode_with_warnings(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<String>)> {
     encode_with_notes(doc, format, p).map(|(bytes, notes)| (bytes, note_texts(&notes)))
 }
@@ -2115,7 +2121,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 return Err(bad(C, "the document has no artboard"));
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
-            enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
             if links_left_out {
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }

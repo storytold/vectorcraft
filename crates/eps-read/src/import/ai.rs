@@ -89,8 +89,9 @@ pub use read::{
     read_style_list, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
-    Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
+    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
+    read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
@@ -102,7 +103,7 @@ pub(crate) use read::{
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, settle_label_styles, with_parts};
+pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, linked_content_key, settle_label_styles, with_parts};
 pub use style::{
     MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number,
 };

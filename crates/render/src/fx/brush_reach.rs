@@ -39,8 +39,9 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
 
 /// What `f` returns, given the measure of [`brush_art_bounds`]. The objects it measures count as one
 /// measurement: they share the brushes read, the placement budget and the cached source bounds.
+/// Everything `f` measures leaves out the room for points ([`crate::brush_fx::without_points`]).
 pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    measured(symbols, |m| f(&|n| m.object(n)))
+    crate::brush_fx::without_points(|| measured(symbols, |m| f(&|n| m.object(n))))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster

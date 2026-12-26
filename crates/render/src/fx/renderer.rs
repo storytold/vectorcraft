@@ -1124,6 +1124,7 @@ impl Renderer {
             && !effects::has_solid(a)
             && !effects::has_pathfinder(a)
             && !effects::has_crop_marks(a)
+            && !effects::has_vector_bevel(a)
             && !effects::addons::halftone::has_halftone(a)
         {
             return self.draw_crossed_placed(ctx, f, p);
@@ -1192,10 +1193,10 @@ impl Renderer {
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
         let (symbols, three_d) = self.group_art_symbols(f, a, cache, separations.is_some(), whole_color);
         let mut art = self.fx_art(symbols, a, cache);
-        // The dots of Vector Halftone and the crop marks around the whole object are drawn as they
-        // are, in the object's own inks, so the visible plates map them here. The marks that copies
-        // carry go through the effects listed after the copies, as the copies do.
-        let drafted = effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a);
+        // The dots of Vector Halftone, the facets of Vector Bevel and the crop marks around the whole
+        // object are drawn as they are, in the object's own inks, so the visible plates map them here.
+        // The marks that copies carry go through the effects listed after the copies, as the copies do.
+        let drafted = effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a) || effects::has_vector_bevel(a);
         if let Some(proof) = separations
             && (!whole_color || drafted)
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
@@ -1719,6 +1720,7 @@ impl Renderer {
         let marked = effects::crop_marks_art(Some(doc), a);
         let marks_around = marked.is_some();
         let art = match marked
+            .or_else(|| effects::vector_bevel_art(doc, a))
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
                 let art = if self.three_d_draft {

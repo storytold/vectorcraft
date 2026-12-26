@@ -687,6 +687,8 @@ pub struct SaveJob {
     snapshot: Arc<Document>,
     /// The stroke trimming setting when the job's document was captured.
     trim_inner_lobes: bool,
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge when the job was made.
+    type_edges: bool,
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
     /// live document until the file is written).
     source: Arc<Document>,
@@ -1264,6 +1266,7 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
     }
     let mut snapshot = source.clone();
     let trim_inner_lobes = trims_inner_lobes();
+    let type_edges = s.prefs.warn_type_over_artboard_edge;
     if let Some(at) = stamped {
         stamp_doc_dates(Arc::make_mut(&mut own), at);
         stamp_doc_dates(Arc::make_mut(&mut snapshot), at);
@@ -1328,6 +1331,7 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
         recording_options,
         snapshot,
         trim_inner_lobes,
+        type_edges,
         source: source.clone(),
         link_paths,
         stamped,
@@ -1451,15 +1455,17 @@ impl SaveJob {
     fn encode_one(&self, doc: &Document) -> Result<Encoded> {
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let left_out = crate::cmd::rasterfx::LeftOut::so_far();
-        let mut enc = with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
-            "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
-            "eps" => super::eps::encode_save(doc, &self.params),
-            _ => super::encode::encode_all_with_base(
-                doc,
-                f.id,
-                &self.params,
-                crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
-            ),
+        let mut enc = crate::cmd::fonts::checking_type_edges(self.type_edges, || {
+            with_trim_inner_lobes(self.trim_inner_lobes, || match f.id {
+                "ai" | "ait" => encode_ai(cmd, f, doc, &self.params),
+                "eps" => super::eps::encode_save(doc, &self.params),
+                _ => super::encode::encode_all_with_base(
+                    doc,
+                    f.id,
+                    &self.params,
+                    crate::cmd::links::LinkBase::of_files(self.link_paths.0.as_deref(), self.link_paths.1.as_deref()),
+                ),
+            })
         })
         .map_err(|e| named_for_save(cmd, e))?;
         // Export gives the other formats this warning itself.

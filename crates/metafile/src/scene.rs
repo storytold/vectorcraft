@@ -227,9 +227,10 @@ pub(crate) struct Scene<'a> {
     outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
-    /// Decoded images by key and the color they are written in ([`ImageColor::key`]), if a fill
-    /// gives them one (`None`: can't be decoded, left out).
-    images: HashMap<(String, Option<String>), Option<Arc<Image>>>,
+    /// Decoded images by key, the color they are written in ([`ImageColor::key`]), if a fill gives
+    /// them one, and whether they show through the CMYK profile they embed (`None`: can't be
+    /// decoded, left out).
+    images: HashMap<(String, Option<String>, bool), Option<Arc<Image>>>,
     brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
@@ -1016,10 +1017,12 @@ impl<'a> Scene<'a> {
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
-    /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]).
+    /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]) and
+    /// each profile its own colors show through.
     fn image(&mut self, n: &Node, im: &ImageObject) {
         let color = ImageColor::of(self.doc, n, im);
-        let Some(img) = self.decoded(im, color) else { return };
+        let embedded = color.is_none() && vectorcraft_render::shows_embedded_profile(self.doc, n);
+        let Some(img) = self.decoded(im, color, embedded) else { return };
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
@@ -1035,9 +1038,10 @@ impl<'a> Scene<'a> {
 
     /// Image `im`'s pixels in `color`, or in their own colors without one, in sRGB, converted from
     /// the profile it embeds, as a metafile carries none (scaled down to what a metafile stores).
-    /// `None` with a warning when it has none or can't be decoded.
-    fn decoded(&mut self, im: &ImageObject, color: Option<ImageColor>) -> Option<Arc<Image>> {
-        let key = (im.key.clone(), color.map(ImageColor::key));
+    /// Without `color`, a CMYK image has the colors the canvas shows, through the CMYK profile its
+    /// file embeds with `embedded`. `None` with a warning when it has none or can't be decoded.
+    fn decoded(&mut self, im: &ImageObject, color: Option<ImageColor>, embedded: bool) -> Option<Arc<Image>> {
+        let key = (im.key.clone(), color.map(ImageColor::key), embedded);
         if let Some(i) = self.images.get(&key).cloned() {
             // Warnings can be cut back after an image was decoded (a pattern's tiles written
             // again), so a cached failure reports itself again.
@@ -1051,8 +1055,11 @@ impl<'a> Scene<'a> {
             .and_then(|b| match color {
                 Some(color) => color.pixels(b),
                 None => {
-                    let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
-                    image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i))
+                    let (w, h, rgba) = vectorcraft_render::cmyk_rgba(b, embedded).ok()?.or_else(|| {
+                        let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
+                        Some((i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
+                    })?;
+                    image::RgbaImage::from_raw(w, h, rgba)
                 }
             })
             .map(crate::dib::fitted)
