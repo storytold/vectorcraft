@@ -171,6 +171,22 @@ fn ink_style(ops: &str) -> u8 {
     }
 }
 
+/// Whether the wedges of pie graph `n`, or the axis lines of another graph on `edges`, are where the reader
+/// takes them to be: `children` are the graph's parts, and `series` how many series it has.
+fn drawn_where_read(n: &Node, children: &[std::sync::Arc<Node>], g: &GraphSpec, (edges, series): (Edges, usize)) -> bool {
+    if g.kind == GraphKind::Pie {
+        let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
+        return unmoved(n, g) && pie_layout(groups, g) == Some((g.pie_position, g.pie_sort));
+    }
+    let r = g.rect;
+    // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
+    g.angle.abs() < 90.0
+        && draws_axes(n, r, edges)
+        && !draws_any(n, r, edges_without_axis(g, series), &|c| c.extras().series_index.is_some())
+        && n.geometric_bounds()
+            .is_some_and(|placed| r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE)
+}
+
 /// The line that ends a graph's records, after its group.
 pub const END: &str = "%_GS";
 
@@ -231,16 +247,7 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form
     };
     defined.then_some(())?;
     let (tags, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, file_unit)?;
-    if g.kind == GraphKind::Pie {
-        let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
-        (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
-    } else {
-        // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
-        (g.angle.abs() < 90.0 && draws_axes(n, r, edges)).then_some(())?;
-        (!draws_any(n, r, edges_without_axis(g, series), &|c| c.extras().series_index.is_some())).then_some(())?;
-        let placed = n.geometric_bounds()?;
-        (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
-    }
+    drawn_where_read(n, children, g, (edges, series)).then_some(())?;
     let axis_line = match g.label_styles.axis_rows.as_ref().filter(|rows| !only_overprints(rows)) {
         None => None,
         Some(rows) => {
