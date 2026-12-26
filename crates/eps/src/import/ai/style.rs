@@ -215,10 +215,11 @@ pub(super) struct ArtStyle {
     /// paints: what a path or compound path is read with when each gradient and pattern is placed as
     /// its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
-    /// It is one Warp on the whole object, under fills and strokes that paint nothing and have no
-    /// effects of their own: what an image is read with when its live warp draws as its drawn look
-    /// (`read::ops`' `styled`).
-    pub image_warp: bool,
+    /// It is one Warp, or one or several Transforms (with copies too), on the whole object, alone or
+    /// with [`RASTER_EFFECTS`] in the order VectorCraft draws a blur in ([`style`]), over fills and
+    /// strokes that paint nothing and have no effects of their own: what an image is read with when
+    /// it draws with its Warp or its Transforms as its drawn look (`read::ops`' `styled`).
+    pub image_shape: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
     /// Each item's own visibility, transparency and effects, in the order of [`Self::items`].
@@ -524,7 +525,7 @@ fn closes(data: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`art_styles`] has parsed a section on this thread.
+    /// How many times [`art_styles_at`] has parsed a section on this thread.
     pub(crate) static ART_STYLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -539,11 +540,17 @@ fn blur_radius_per_unit(ppi: f64) -> f64 {
     2.0 * 72.0 / ppi
 }
 
-/// [`art_styles_in`], names read in the default encoding and [`DEFAULT_PPI`] the resolution.
+/// [`art_styles_at`] with [`DEFAULT_PPI`] the resolution.
+#[cfg(test)]
 pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
+    art_styles_at(data, DEFAULT_PPI)
+}
+
+/// [`art_styles_in`], names read in the default encoding.
+pub(super) fn art_styles_at(data: &[u8], ppi: f64) -> HashMap<String, ArtStyle> {
     #[cfg(test)]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default(), DEFAULT_PPI)
+    art_styles_in(data, &mut Names::default(), ppi)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
@@ -2132,6 +2139,19 @@ fn any_object_takes(e: &Effect) -> bool {
     }
 }
 
+/// The effects that leave an image's pixels and place as they are: an image with only these is read
+/// with them whatever its drawn look, which is drawn without them.
+pub(crate) const RASTER_EFFECTS: [&str; 5] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather", "blur.gaussian"];
+
+/// Are `effects` one Warp, or one or several Transforms, with any number of [`RASTER_EFFECTS`]?
+fn reshapes_images(effects: &[Effect]) -> bool {
+    let shapes: Vec<&Effect> = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).collect();
+    match shapes.as_slice() {
+        [e] if e.id.starts_with("warp.") => true,
+        shapes => !shapes.is_empty() && shapes.iter().all(|e| e.id == "distort.transform"),
+    }
+}
+
 /// Does every Bas Relief filter in `filters` have a settings block, so that it reads from its
 /// settings and not from its defaults standing in?
 fn bas_relief_read(filters: &[Filter]) -> bool {
@@ -2251,8 +2271,9 @@ fn style(filters: &[Filter]) -> ArtStyle {
         // one file a Scribble over a pattern fill drew unlike its look, its tiles placed as the
         // look's are (why isn't established).
         && (st.effects.is_empty() || !st.items.iter().any(|i| matches!(i, StyleItem::Pattern { .. })));
-    st.image_warp = st.plain
-        && matches!(st.effects.as_slice(), [e] if e.id.starts_with("warp."))
+    st.image_shape = st.plain
+        && blur_as_drawn
+        && reshapes_images(&st.effects)
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());
     st
