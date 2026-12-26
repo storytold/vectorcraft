@@ -643,11 +643,7 @@ fn pdf_keeps_a_clip_group_with_a_painted_clipping_path_one_knockout_element() {
     masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(around.clone(), true)));
     add(&mut in_mask, masked);
     let flat = crate::flatten_raster_effects(&in_mask);
-    let apart = flat
-        .as_ref()
-        .and_then(|d| d.node(masked_id))
-        .and_then(|n| n.extras().mask.as_ref())
-        .and_then(|m| m.art.children()?.first());
+    let apart = flat.as_ref().and_then(|d| d.node(masked_id)).and_then(|n| n.extras().mask.as_ref()).and_then(|m| m.art.children()?.first());
     assert_eq!(apart.map(|n| (n.clips(), n.knockout)), Some((false, Knockout::Off)), "in an opacity mask");
 
     add(&mut d, around);

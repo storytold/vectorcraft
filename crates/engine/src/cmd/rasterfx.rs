@@ -1092,11 +1092,8 @@ fn needs_shown(n: &Node, which: Which) -> bool {
 /// counts as the member it is in that effect, too.
 fn members_need(n: &Node, which: Which) -> bool {
     let Some((first, rest)) = n.children().and_then(|ch| ch.split_first()) else { return false };
-    let first_needs = if n.clips() {
-        clip_paint_needs(first, which) || (effects::has_pathfinder(n) && needs(first, which))
-    } else {
-        needs(first, which)
-    };
+    let first_needs =
+        if n.clips() { clip_paint_needs(first, which) || (effects::has_pathfinder(n) && needs(first, which)) } else { needs(first, which) };
     first_needs || rest.iter().any(|c| needs(c, which))
 }
 
