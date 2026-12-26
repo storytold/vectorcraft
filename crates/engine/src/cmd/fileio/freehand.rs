@@ -10,8 +10,8 @@ use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPai
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind};
+use vectorcraft_doc::text::{CHAR_SPACING, CharStyle, INLINE_MAX_SCALE, InlineArt, MAX_AKI, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Artboard, Document, ImageObject, Knockout, LayerColor, MAX_DEPTH, Node, NodeKind, Symbol};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image_shared};
@@ -47,6 +47,11 @@ struct Builder {
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
     arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
+    /// The symbols of shapes in lines of text by the address of the shape, `None` for one that was left
+    /// out. Each entry holds its shape, so no other shape can take the address.
+    shapes: HashMap<usize, (Arc<fh::TextShape>, Option<(String, Rect)>)>,
+    /// Addresses in `shapes` by the width and height of the shape.
+    shape_sizes: HashMap<(u64, u64), Vec<usize>>,
 }
 
 /// A decoded image file, or why it was left out.
@@ -66,7 +71,17 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0, arrows: HashMap::new() }
+        Self {
+            doc,
+            warnings: Vec::new(),
+            layer: 0,
+            images: HashMap::new(),
+            image_bytes: IMAGE_BYTES,
+            images_lost: 0,
+            arrows: HashMap::new(),
+            shapes: HashMap::new(),
+            shape_sizes: HashMap::new(),
+        }
     }
 
     fn warn(&mut self, w: &str) {
@@ -112,7 +127,7 @@ impl Builder {
             self.doc.layers.push(empty);
         }
         if unblend_deep(&mut self.doc.layers, 1) {
-            self.warn("blends nested too deep were drawn without their steps");
+            self.warn(UNBLENDED);
         }
     }
 
@@ -346,14 +361,18 @@ impl Builder {
     }
 
     fn text(&mut self, text: &fh::Text) -> Option<Arc<Node>> {
-        if text.runs.is_empty() {
-            return None;
+        let mut runs = Vec::with_capacity(text.runs.len());
+        for run in &text.runs {
+            match &run.shape {
+                Some(shape) => runs.extend(self.shape_run(run, shape)),
+                None => runs.push(TextRun::new(run.text.clone(), style_of(run))),
+            }
         }
-        let first = text.runs.first()?;
-        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
+        let first = runs.first()?;
+        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, first.style.clone());
         let [a, b, c, d] = text.axes;
         obj.xf = Affine::new([a, b, c, d, text.x, text.y]);
-        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
+        obj.runs = runs;
         if let Some(line) = &text.path {
             let line = FhPath { subpaths: vec![line.clone()], even_odd: false, fill: Fill::None, stroke: None };
             obj.kind = TextKind::OnPath { path: path_data(&line), start: 0.0, end: None };
@@ -362,7 +381,110 @@ impl Builder {
         }
         Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj)))))
     }
+
+    /// `shape` as an inline graphic in the style of `run`: its baseline on the baseline of the text,
+    /// at the size and with the room that the type size gives it.
+    fn shape_run(&mut self, run: &fh::TextRun, shape: &Arc<fh::TextShape>) -> Option<TextRun> {
+        let mut style = style_of(run);
+        let Some((symbol, bounds)) = self.shape_symbol(shape) else {
+            self.warn("shapes in a line of text that could not be drawn were left out");
+            return None;
+        };
+        let mut art = InlineArt::new(symbol);
+        art.scale = bounds.height() / shape.height;
+        art.bounds = Some(bounds);
+        seat(&mut art, &style);
+        // The text moves on by the space before the art, the art's own width and the tracking.
+        let em = 1000.0 / shape.height;
+        let before = bounds.x0 * em;
+        style.aki_left = before.clamp(0.0, MAX_AKI);
+        // A hundredth of the type size, which the edge of a thin stroke stays within.
+        if (style.aki_left - before).abs() > 10.0 {
+            self.warn("some shapes in a line of text start left of their place or far to its right and were moved");
+        }
+        let room = (shape.width - bounds.width()) * em - style.aki_left;
+        style.tracking = room.clamp(*CHAR_SPACING.start(), *CHAR_SPACING.end());
+        if style.tracking != room {
+            self.warn("the space after some shapes in a line of text is past the tracking limits and was changed");
+        }
+        Some(TextRun::inline(art, style))
+    }
+
+    /// The name of the symbol that draws `shape`, and the symbol's bounds. `None` when it is left out.
+    /// Shapes that are the same share a symbol.
+    fn shape_symbol(&mut self, shape: &Arc<fh::TextShape>) -> Option<(String, Rect)> {
+        /// How many shapes of one size a new one is compared with.
+        const COMPARED: usize = 8;
+        let address = Arc::as_ptr(shape) as usize;
+        if let Some((_, made)) = self.shapes.get(&address) {
+            return made.clone();
+        }
+        let size = (shape.width.to_bits(), shape.height.to_bits());
+        let alike = self.shape_sizes.get(&size).and_then(|others| {
+            let same = others.iter().filter_map(|other| self.shapes.get(other)).find(|(other, _)| other == shape);
+            same.map(|(_, made)| made.clone())
+        });
+        let made = alike.unwrap_or_else(|| {
+            let others = self.shape_sizes.entry(size).or_default();
+            if others.len() < COMPARED {
+                others.push(address);
+            }
+            self.draw_shape(shape)
+        });
+        self.shapes.insert(address, (Arc::clone(shape), made.clone()));
+        made
+    }
+
+    /// Add `shape` to the document as a symbol, unless it draws nothing or is too large for its text.
+    fn draw_shape(&mut self, shape: &fh::TextShape) -> Option<(String, Rect)> {
+        let mut nodes: Vec<_> = shape.items.iter().filter_map(|item| self.item(item)).collect();
+        if unblend_deep(&mut nodes, 1) {
+            self.warn(UNBLENDED);
+        }
+        let art = match nodes.pop() {
+            Some(only) if nodes.is_empty() => only,
+            last => {
+                nodes.extend(last);
+                Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: false }))
+            }
+        };
+        if draws_nothing(&art) {
+            return None;
+        }
+        let bounds = art.visual_bounds().filter(|b| b.is_finite() && b.height() > 1e-9 && b.height() / shape.height <= INLINE_MAX_SCALE)?;
+        let name = format!("Text shape {}", self.doc.symbols.len() + 1);
+        self.doc.symbols.push(Symbol { name: name.clone(), art, dynamic: false });
+        Some((name, bounds))
+    }
 }
+
+/// Shift `art`, a shape of the drawing in a run of `style`, so that its baseline (y = 0) is on the
+/// baseline of the text. The layout centers it on the middle of the capitals of the run's font.
+fn seat(art: &mut InlineArt, style: &CharStyle) {
+    let Some(bounds) = art.bounds.filter(|b| b.height() > 0.0) else { return };
+    // The face that the layout measures the graphic with, also when the font is missing.
+    let fonts = vectorcraft_text::FontDb::global();
+    let face = fonts.style_face(style).or_else(|| fonts.face_covering('a'));
+    let cap = face.map_or(0.7, |f| f.cap_height() / f.units_per_em()) * style.size;
+    art.baseline_shift = -bounds.center().y * art.scale * style.size / bounds.height() - cap / 2.0;
+}
+
+/// Put the shapes in the lines of text of `doc`, a FreeHand drawing just read, back on the baseline
+/// after its fonts were loaded.
+pub(super) fn seat_shapes(doc: &mut Document) {
+    for layer in &mut doc.layers {
+        crate::session::each_text_where(layer, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
+            for run in &mut text.runs {
+                if let Some(art) = &mut run.inline {
+                    seat(art, &run.style);
+                }
+            }
+        });
+    }
+}
+
+/// The warning for the blends that [`unblend_deep`] takes apart.
+const UNBLENDED: &str = "blends nested too deep were drawn without their steps";
 
 /// Put the objects of a blend in `nodes` (each `depth` deep) in its place when they reach past
 /// [`MAX_DEPTH`]. That gives them back the level the blend takes, so that the depth limit
@@ -582,6 +704,38 @@ mod tests {
         let mut ids: std::collections::HashSet<_> = builder.doc.artboards.iter().map(|board| board.id).collect();
         assert_eq!(ids.len(), drawing.pages.len());
         assert!(ids.insert(builder.doc.next_artboard_id()));
+    }
+
+    /// The art is 10 by 10 points and drawn at twice its size.
+    #[test]
+    fn a_shape_in_text_keeps_its_place_and_its_room_within_the_limits_of_spacing() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        for (x, width, warning) in [(3.0, 18.0, None), (-3.0, 18.0, Some("were moved")), (3.0, 1000.0, Some("tracking limits"))] {
+            let corners = [[x + 10.0, -10.0], [x + 10.0, 0.0], [x, 0.0]].map(|p| [p; 3]).to_vec();
+            let square = FhPath {
+                subpaths: vec![fh::Subpath { start: [x, -10.0], cubics: corners, closed: true }],
+                even_odd: false,
+                fill: Fill::Solid(red),
+                stroke: None,
+            };
+            let shape = Arc::new(fh::TextShape { items: vec![Item::Path(square)], width, height: 20.0 });
+            let run = |text: &str, shape| fh::TextRun { text: text.into(), font: String::new(), size: 40.0, color: red, shape };
+            let runs = vec![run("\u{FFFC}", Some(shape)), run("i", None)];
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let text = fh::Text { x: 0.0, y: 0.0, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None };
+            let node = builder.text(&text).unwrap();
+            let NodeKind::Text(text) = &node.kind else { panic!("{node:?}") };
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+            let [art] = laid.inlines.as_slice() else { panic!("{}", laid.inlines.len()) };
+            let corner = (art.bounds.x0, art.bounds.y1);
+            assert!((corner.0 - 2.0 * f64::max(x, 0.0)).abs() < 1e-6 && corner.1.abs() < 1e-6, "{corner:?}");
+            assert_eq!(builder.warnings.len(), usize::from(warning.is_some()), "{:?}", builder.warnings);
+            assert!(warning.is_none_or(|part| builder.warnings[0].contains(part)), "{:?}", builder.warnings);
+            if width == 18.0 {
+                let next = laid.glyphs.iter().find(|g| g.run == 1).expect("the letter");
+                assert!((next.xf.translation().x - 36.0).abs() < 1e-6, "{:?}", next.xf);
+            }
+        }
     }
 
     fn encoded(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {

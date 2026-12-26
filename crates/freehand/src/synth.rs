@@ -651,12 +651,23 @@ fn text_blok(text: &str) -> Vec<u8> {
 }
 
 fn paragraph(block: u32) -> Vec<u8> {
+    styled_paragraph(block, &[])
+}
+
+/// A paragraph with character styles, each from a UTF-16 position on.
+fn styled_paragraph(block: u32, runs: &[(u16, u32)]) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    w.u16(0);
-    w.u16(0);
+    let n = u16::try_from(runs.len()).unwrap_or(0);
+    w.u16(n);
+    w.u16(n);
     w.u16(0);
     w.id(0);
     w.id(block);
+    for (start, style) in runs {
+        w.u16(*start);
+        w.id(*style);
+        w.zeros(20);
+    }
     w.0
 }
 
@@ -724,6 +735,179 @@ fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let props = push(&mut records, "PropLst", prop_list(1, pages));
     let block_id = push(&mut records, "Block", block_at(layers, layer, version));
     pack_at(&records, block_id, props, version)
+}
+
+/// What is wrong with the first shape of [`shapes_in_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeDamage {
+    None,
+    /// The character style names no shape.
+    NoProperty,
+    /// The character style names a color as the holder of the shape.
+    WrongHolder,
+    /// The holder names the rectangle in the group instead of the group.
+    WrongGroup,
+    /// The holder stores no height.
+    NoHeight,
+    /// The holder stores a width of 0.
+    NoWidth,
+    /// The group has no objects.
+    NoArt,
+    /// The group also holds the text that the shape stands in.
+    HoldsText,
+    /// The stored height is far less than the art is tall.
+    TooLow,
+}
+
+/// The text "◆◆-12" at 20 points, where each ◆ is a shape, in the layout of FreeHand `version` (8, 9,
+/// 10 or 11). The two shapes are the same red square of 30 points, stored twice as 32 wide and 40
+/// high. Its group moves it to 0, 0. The text is in the box of [`one_line_box`], or on the path of
+/// [`text_on_path`].
+pub fn shapes_in_text(version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    shapes_in_text_of("", version, on_path, damage)
+}
+
+/// [`shapes_in_text`] in the font `font`, or without a font name when it is empty.
+pub fn shapes_in_text_of(font: &str, version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["fill", "pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let font = if font.is_empty() { vec![] } else { vec![(0x1739, push(&mut records, "MName", mname(font)))] };
+    let red = push(&mut records, "Color6", color6_at(65535, 0, 0, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(red));
+    let paint = push(&mut records, "ElemPropLst", elem_at(&[(1, fill)], version));
+    let to_zero = push(&mut records, "Xform", xform_at(-100.0, -200.0, version));
+    let plain = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &font));
+    let mut styles = [0; 2];
+    let mut first_art = 0;
+    for (style, damage) in styles.iter_mut().zip([damage, ShapeDamage::None]) {
+        let square = push(&mut records, "Rectangle", rectangle_at(paint, [100.0, 200.0, 130.0, 230.0], version));
+        let art = push(&mut records, "MList", list(if damage == ShapeDamage::NoArt { &[] } else { std::slice::from_ref(&square) }));
+        if first_art == 0 {
+            first_art = art;
+        }
+        let group = push(&mut records, "Group", group(art, to_zero));
+        let width = if damage == ShapeDamage::NoWidth { 0.0 } else { 32.0 };
+        let sizes = match damage {
+            ShapeDamage::NoHeight => vec![(0x1774, width)],
+            ShapeDamage::TooLow => vec![(0x1774, width), (0x177C, 0.125)],
+            _ => vec![(0x1774, width), (0x177C, 40.0)],
+        };
+        let shape = if damage == ShapeDamage::WrongGroup { square } else { group };
+        let holder = push(&mut records, "VMpObj", bag(&sizes, &[(0x16C9, shape)]));
+        let named: &[(u16, u32)] = match damage {
+            ShapeDamage::NoProperty => &[],
+            ShapeDamage::WrongHolder => &[(0x16C9, red)],
+            _ => &[(0x16C9, holder)],
+        };
+        *style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[&font, named].concat()));
+    }
+    let block = push(&mut records, "TextBlok", text_blok("\u{F005}\u{F005}-12"));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, styles[0]), (1, styles[1]), (2, plain)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let text = if on_path {
+        let placement = push(&mut records, "PathTextLineInfo", path_text_line_info(5));
+        let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+        let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+        push(&mut records, "TFOnPath", path_text_object(moved, story, placement, track))
+    } else {
+        one_line_column(&mut records, story, 6, version)
+    };
+    if damage == ShapeDamage::HoldsText
+        && let Some((_, art)) = usize::try_from(first_art).ok().and_then(|id| records.get_mut(id - 1))
+    {
+        // The square is the record before its list.
+        *art = list(&[first_art - 1, text]);
+    }
+    let layer_list = push(&mut records, "MList", list(&[text]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 3));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(2, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `text` at 20 points in the box that FreeHand `version` (8, 9, 10 or 11) draws around one line: as
+/// wide as the line and 21 points tall. On a page of 200 by 200, its top left corner is 100 points
+/// from the left and from the top, and the baseline is 16 points below the top. The stored line shows
+/// `shown` UTF-16 units, where the end of the paragraph is one more than the text has.
+pub fn one_line_box(text: &str, shown: u16, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[]));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, style)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let column = one_line_column(&mut records, story, shown, version);
+    let layer_list = push(&mut records, "MList", list(&[column]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// The text object of [`one_line_box`], stored after its line.
+fn one_line_column(records: &mut Vec<(String, Vec<u8>)>, story: u32, shown: u16, version: u8) -> u32 {
+    let mut table = Buf(Vec::new());
+    table.u16(5);
+    table.u16(1);
+    for value in [100.0, 84.0, 58.0] {
+        table.fixed(value);
+    }
+    table.u16(0);
+    table.u16(shown);
+    table.zeros(34);
+    // Versions 8 and 9 store the four rows that are not used too.
+    table.zeros(if version < 10 { 4 * 50 } else { 0 });
+    let table = push(records, "LineTable", table.0);
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(5);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(0);
+    w.id(story);
+    w.id(0);
+    for (id, value) in [(0x134C, 100.0), (0x13DC, 100.0), (0x140C, 58.0), (0x131C, 21.0)] {
+        w.u16(0);
+        w.u16(id);
+        w.fixed(value);
+    }
+    w.u16(2);
+    w.u16(0x1369);
+    w.id(table);
+    push(records, "TextColumn", w.0)
+}
+
+/// A property bag with numbers and record ids.
+fn bag(numbers: &[(u16, f64)], records: &[(u16, u32)]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u32(0);
+    w.u16(u16::try_from(numbers.len() + records.len()).unwrap_or(0));
+    w.u16(0);
+    for (id, value) in numbers {
+        w.u16(0);
+        w.u16(*id);
+        w.fixed(*value);
+    }
+    for (id, record) in records {
+        w.u16(2);
+        w.u16(*id);
+        w.id(*record);
+    }
+    w.0
 }
 
 /// The stored letter placement of a text on a path, with `rows` rows.
@@ -1202,6 +1386,9 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
+        ("one-line-box.fh".into(), one_line_box("One line", 9, 9)),
+        ("shapes-in-text.fh".into(), shapes_in_text(9, false, ShapeDamage::None)),
+        ("shape-with-its-text.fh".into(), shapes_in_text(9, true, ShapeDamage::HoldsText)),
         ("placed-image.fh".into(), placed_image(b"any image file", 9)),
         ("near-ids.fh".into(), far_ids(0, 10)),
         ("far-ids.fh".into(), far_ids(65_300, 9)),

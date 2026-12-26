@@ -1,0 +1,203 @@
+//! Shapes inside a line of text. The text holds [`MARK`] for each one, and the character style of
+//! that mark names the shape.
+
+use std::sync::Arc;
+
+use super::{Builder, Item, Matrix, Rec, TextRun, has_drawable, prop_num, prop_ref};
+use crate::Error;
+
+/// The character FreeHand stores where a shape stands. No font has a letter here: the letters of
+/// symbol fonts start at U+F020.
+pub(super) const MARK: char = '\u{F005}';
+
+/// The text of a run that is a shape, the object replacement character.
+const SHAPE_TEXT: char = '\u{FFFC}';
+
+/// Names the holder of the shape in a character style, and the group of the shape in the holder.
+const SHAPE: u16 = 0x16C9;
+const WIDTH: u16 = 0x1774;
+const HEIGHT: u16 = 0x177C;
+
+/// From FreeHand's y-up space of a shape to y-down points. The shape's own transform puts the lower
+/// left corner of its art at 0, 0.
+const UPRIGHT: Matrix = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+
+const UNREADABLE: &str = "shapes in a line of text that are missing, empty or damaged were left out";
+const HOLDS_TEXT: &str = "shapes in a line of text that hold text of their own were left out";
+
+/// Shapes that stand in a line of text like a letter, at the size they were drawn. Points are
+/// y-down. The baseline runs along y = 0, and the shapes start at x = 0. In a run of size `s` they
+/// are drawn `s / height` times as large.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextShape {
+    pub items: Vec<Item>,
+    /// How far the text moves on after the shapes. It is a little more than they are wide.
+    pub width: f64,
+    /// The type size at which the shapes have the size they were drawn. It is a third more than they
+    /// are tall in the drawings that were checked. Above 0.
+    pub height: f64,
+}
+
+/// Why a shape was left out, or the shape. Runs of one character style share it.
+pub(super) type Made = Result<Arc<TextShape>, &'static str>;
+
+impl Builder<'_> {
+    /// Add `text` in one font, size and color to `out`, each [`MARK`] in it as a run of its own with
+    /// the shape that `style` names. A mark without a usable shape is left out with a warning.
+    /// `false` when the text budget is spent.
+    pub(super) fn push_marked(&mut self, out: &mut Vec<TextRun>, style: u32, plain: &TextRun, text: &str) -> Result<bool, Error> {
+        for (i, piece) in text.split(MARK).enumerate() {
+            if i > 0 {
+                // The run of the shape and one after it, for the text or the line break that follows.
+                if !self.spend_text(2 * (size_of::<TextRun>() + plain.font.len() + SHAPE_TEXT.len_utf8())) {
+                    return Ok(false);
+                }
+                match self.text_shape(style)? {
+                    Ok(shape) => out.push(TextRun { text: SHAPE_TEXT.into(), shape: Some(shape), ..plain.clone() }),
+                    Err(why) => self.note(why),
+                }
+            }
+            if !piece.is_empty() {
+                out.push(TextRun { text: piece.to_owned(), ..plain.clone() });
+            }
+        }
+        Ok(true)
+    }
+
+    fn text_shape(&mut self, style: u32) -> Result<Made, Error> {
+        if let Some(made) = self.shapes.get(&style) {
+            return Ok(made.clone());
+        }
+        let made = self.build_shape(style)?;
+        self.shapes.insert(style, made.clone());
+        Ok(made)
+    }
+
+    fn build_shape(&mut self, style: u32) -> Result<Made, Error> {
+        let raw = self.raw;
+        let shape_of = |id: u32| match raw.get(id) {
+            Some(Rec::Props(props)) => prop_ref(props, SHAPE).map(|shape| (props, shape)),
+            _ => None,
+        };
+        let Some((holder, group)) = shape_of(style).and_then(|(_, holder)| shape_of(holder)) else { return Ok(Err(UNREADABLE)) };
+        let side = |id| prop_num(holder, id).filter(|v| v.is_finite() && *v > 0.0);
+        let (Some(width), Some(height), Some(Rec::Group { .. })) = (side(WIDTH), side(HEIGHT), raw.get(group)) else {
+            return Ok(Err(UNREADABLE));
+        };
+        // Every text in this style shares the shape, so it does not depend on where the first one
+        // stands: how deep it is, or whether it is part of a mask.
+        let stack = std::mem::take(&mut self.stack);
+        let mask_only = std::mem::replace(&mut self.mask_only, false);
+        (self.in_shape, self.shape_text) = (true, false);
+        let items = self.one(group, UPRIGHT);
+        self.in_shape = false;
+        self.mask_only = mask_only;
+        self.stack = stack;
+        let items = items?;
+        Ok(if self.shape_text {
+            Err(HOLDS_TEXT)
+        } else if has_drawable(&items) {
+            Ok(Arc::new(TextShape { items, width, height }))
+        } else {
+            Err(UNREADABLE)
+        })
+    }
+}
+
+/// Add the line breaks `breaks` at the end of `runs`.
+pub(super) fn end_with(runs: &mut Vec<TextRun>, breaks: &str) {
+    match runs.last_mut() {
+        Some(last) if last.shape.is_none() => last.text.push_str(breaks),
+        Some(last) => {
+            let next = TextRun { text: breaks.to_owned(), shape: None, ..last.clone() };
+            runs.push(next);
+        }
+        None => {}
+    }
+}
+
+/// Put the line breaks `breaks` before the first of `runs`.
+pub(super) fn start_with(runs: &mut Vec<TextRun>, breaks: &str) {
+    match runs.first_mut() {
+        Some(first) if first.shape.is_none() => first.text.insert_str(0, breaks),
+        Some(first) => {
+            let before = TextRun { text: breaks.to_owned(), shape: None, ..first.clone() };
+            runs.insert(0, before);
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::join_lines;
+    use super::*;
+    use crate::container::Limits;
+    use crate::records::{ColorRec, FillRec, Node3, ParaRec, Prop, RawFile};
+
+    /// Record 9 is a story of an empty paragraph and two paragraphs with one shape each, both in the
+    /// character style 5. The shape is a closed path of three segments.
+    fn story() -> RawFile {
+        let id = |id, num| Prop { kind: 2, id, num };
+        let number = |id, value: u32| Prop { kind: 0, id, num: value << 16 };
+        let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        let recs = vec![
+            Rec::Path { style: 10, closed: true, even_odd: false, nodes },
+            Rec::List { ids: vec![1] },
+            Rec::Group { style: 0, elements: 2, xform: 0, clip: false },
+            Rec::Props(vec![id(SHAPE, 3), number(WIDTH, 11), number(HEIGHT, 13)]),
+            Rec::Props(vec![id(SHAPE, 4), number(0x1734, 26)]),
+            Rec::Str(MARK.into()),
+            Rec::Paragraph(ParaRec { block: 6, runs: vec![(0, 5)] }),
+            Rec::Paragraph(ParaRec { block: 0, runs: vec![] }),
+            Rec::Story { paras: vec![8, 7, 7] },
+            Rec::Pairs { parent: 0, pairs: vec![(11, 12)] },
+            Rec::Str("fill".into()),
+            Rec::Fill(FillRec::Solid(13)),
+            Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
+        ];
+        let names = (1..=11).map(|id| if id == 11 { "MName" } else { "" }.into()).collect();
+        RawFile { version: 11, names, block_id: 0, props_id: 0, fallback: None, recs }
+    }
+
+    fn texts(runs: &[TextRun]) -> Vec<&str> {
+        runs.iter().map(|run| run.text.as_str()).collect()
+    }
+
+    #[test]
+    fn line_breaks_stand_next_to_shapes_and_one_style_builds_its_shape_once() {
+        let file = story();
+        let limits = Limits { max_geometry: 3, ..Limits::default() };
+        let mut builder = Builder::new(&file, &limits);
+        let runs = builder.runs(9, 0).unwrap();
+        assert_eq!(texts(&runs), ["\n", "\u{FFFC}", "\n", "\u{FFFC}"]);
+        let shapes: Vec<_> = runs.iter().filter_map(|run| run.shape.as_ref()).collect();
+        let [first, second] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert!(Arc::ptr_eq(first, second));
+        assert_eq!((first.width, first.height), (11.0, 13.0));
+        assert!(runs.iter().all(|run| run.size == 26.0));
+    }
+
+    #[test]
+    fn shapes_on_two_lines_are_joined_with_a_space() {
+        let file = story();
+        let mut builder = Builder::new(&file, &Limits::default());
+        let mut runs = builder.runs(9, 0).unwrap();
+        assert!(join_lines(&mut runs));
+        assert_eq!(texts(&runs), ["\u{FFFC}", " ", "\u{FFFC}"]);
+        assert_eq!(runs.iter().map(|run| run.shape.is_some()).collect::<Vec<_>>(), [true, false, true]);
+    }
+
+    /// A mask is built without its content fills, and a text can stand as deep as the depth limit.
+    #[test]
+    fn a_shape_does_not_depend_on_where_its_text_stands() {
+        let file = story();
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.mask_only = true;
+        // Record 14 and up do not exist, so none of these is part of the shape.
+        builder.stack = (14..14 + u32::from(builder.depth_cap)).collect();
+        let shapes = builder.runs(9, 0).unwrap().iter().filter(|run| run.shape.is_some()).count();
+        assert_eq!(shapes, 2);
+        assert!(builder.mask_only && builder.stack.len() == usize::from(builder.depth_cap) && !builder.in_shape);
+    }
+}

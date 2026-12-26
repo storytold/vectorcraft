@@ -2518,6 +2518,9 @@ fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Resu
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
     if fonts_loaded {
         db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+        if loaded.format.id == "freehand" {
+            super::freehand::seat_shapes(&mut loaded.doc);
+        }
     }
     for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
         if !loaded.warnings.contains(&note) {

@@ -1,6 +1,11 @@
 //! The drawing VectorCraft imports: pages, layers and paths in y-down points, with transforms
 //! already baked in. One FreeHand point is one document point (1/72 inch).
 
+mod frame;
+mod inline;
+
+pub use inline::TextShape;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,6 +15,7 @@ use crate::Error;
 use crate::arrow::Arrowhead;
 use crate::container::{self, Limits};
 use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
+use frame::Frame;
 
 /// Red, green, blue and alpha, each 0…1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,17 +84,21 @@ pub struct Path {
     pub stroke: Option<Stroke>,
 }
 
-/// One run of characters that share a font, a size and a colour.
+/// One run of characters that share a font, a size and a colour, or one shape in the line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRun {
     pub text: String,
     pub font: String,
     pub size: f64,
     pub color: Rgba,
+    /// The shape that stands here in place of a letter. `text` is then U+FFFC alone. Runs that name
+    /// one shape share it.
+    pub shape: Option<Arc<TextShape>>,
 }
 
-/// A text object. `x` and `y` are the top-left of the box in y-down points, or the start of the
-/// path the text runs along.
+/// A text object. `x` and `y` are the top-left of the box in y-down points, the start of the
+/// path the text runs along, or, with neither, the left end of the baseline of its first line.
+/// `width` and `height` are 0 without a box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Text {
     pub x: f64,
@@ -235,7 +245,8 @@ struct Builder<'a> {
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
-    frames: HashMap<u32, [f64; 4]>,
+    frames: HashMap<u32, Frame>,
+    baselines: HashMap<u32, Option<[f64; 2]>>,
     fonts: HashMap<u32, (&'a str, Option<f64>)>,
     style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
@@ -246,6 +257,12 @@ struct Builder<'a> {
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
     files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// Shapes in lines of text by the id of the character style that names them.
+    shapes: HashMap<u32, inline::Made>,
+    /// Whether the art of such a shape is being built.
+    in_shape: bool,
+    /// Whether that art holds text, which is not read.
+    shape_text: bool,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -284,6 +301,7 @@ impl<'a> Builder<'a> {
             blends: 0,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
+            baselines: HashMap::new(),
             fonts: HashMap::new(),
             style_parts: HashMap::new(),
             styles: HashMap::new(),
@@ -291,6 +309,9 @@ impl<'a> Builder<'a> {
             arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
+            shapes: HashMap::new(),
+            in_shape: false,
+            shape_text: false,
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -529,6 +550,11 @@ impl<'a> Builder<'a> {
                 out.extend(between);
                 out.extend(last);
                 Ok(out)
+            }
+            // Text in a shape could name the shape again.
+            Step::Text(_) if self.in_shape => {
+                self.shape_text = true;
+                Ok(Vec::new())
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
             Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
@@ -861,34 +887,36 @@ impl<'a> Builder<'a> {
         let on_path = self.raw.name(id) == "TFOnPath";
         if on_path {
             if let Some(line) = self.text_line(text)? {
-                return Ok(self.text_along(text, m, line));
+                return self.text_along(text, m, line);
             }
             if prop_num(&text.props, 0x134C).or_else(|| prop_num(&text.props, 0x13DC)).is_none() {
-                return Ok(self.unplaced_text(text));
+                return self.unplaced_text(text);
             }
         }
-        let [left, top, width, height] = *self.frames.entry(id).or_insert_with(|| {
-            [
-                prop_num(&text.props, 0x134C).unwrap_or(0.0),
-                prop_num(&text.props, 0x13DC).unwrap_or(0.0),
-                prop_num(&text.props, 0x140C).unwrap_or(0.0).abs(),
-                prop_num(&text.props, 0x131C).unwrap_or(0.0).abs(),
-            ]
-        });
-        let origin = apply(m, [left, top]);
+        let frame = *self.frames.entry(id).or_insert_with(|| Frame::of(&text.props));
+        let mut origin = apply(m, frame.corner);
         let axes = text_axes(m);
         if !origin.iter().chain(axes.iter()).all(|v| v.is_finite()) {
             self.note("non-finite text coordinates were left out");
             return Ok(None);
         }
-        let runs = self.runs(text.text, text.attrs);
+        let runs = self.runs(text.text, text.attrs)?;
         if runs.iter().all(|r| r.text.is_empty()) {
             return Ok(None);
+        }
+        let [mut width, mut height] = frame.size;
+        // Reading the text again here costs no more than `runs` has charged for it.
+        let raw = self.raw;
+        let baseline = *self.baselines.entry(id).or_insert_with(|| frame.baseline(raw, text.text, &text.props));
+        let one_line = !on_path && !runs.iter().any(|run| run.text.contains('\n'));
+        if let Some(start) = baseline.filter(|start| one_line && finite_pt(apply(m, *start))) {
+            origin = apply(m, start);
+            (width, height) = (0.0, 0.0);
         }
         if on_path {
             self.note("text whose path could not be read was placed at its stored frame");
         }
-        // Glyph and frame coordinates run downwards from the FreeHand box top.
+        // Glyph and frame coordinates run downwards from the FreeHand box top or the baseline.
         Ok(Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs, path: None })))
     }
 
@@ -904,18 +932,18 @@ impl<'a> Builder<'a> {
 
     /// Text along `line`. The letters stand on the left of the path's direction in FreeHand's y-up
     /// space, and flipping the path with them keeps them on that side.
-    fn text_along(&mut self, text: &TextRec, m: Matrix, mut line: Subpath) -> Option<Item> {
+    fn text_along(&mut self, text: &TextRec, m: Matrix, mut line: Subpath) -> Result<Option<Item>, Error> {
         let start = line.start;
         let axes = text_axes(m);
         let placed = std::iter::once(&start).chain(line.cubics.iter().flatten()).all(|p| finite_pt(apply(m, *p)));
         if !(placed && axes.iter().all(|v| v.is_finite())) {
             self.note("non-finite text coordinates were left out");
-            return None;
+            return Ok(None);
         }
-        let mut runs = self.runs(text.text, text.attrs);
+        let mut runs = self.runs(text.text, text.attrs)?;
         let joined = join_lines(&mut runs);
         if runs.is_empty() {
-            return None;
+            return Ok(None);
         }
         self.note(
             "text on a path was laid out again from the start of its path, without its stored letter positions, and letters past the end of the path are hidden",
@@ -928,65 +956,60 @@ impl<'a> Builder<'a> {
             *p = [p[0] - start[0], start[1] - p[1]];
         }
         let [x, y] = apply(m, start);
-        Some(Item::Text(Text { x, y, width: 0.0, height: 0.0, axes, runs, path: Some(line) }))
+        Ok(Some(Item::Text(Text { x, y, width: 0.0, height: 0.0, axes, runs, path: Some(line) })))
     }
 
     /// Text that has lost its path, upright with its first line at the top left of the first page.
-    fn unplaced_text(&mut self, text: &TextRec) -> Option<Item> {
-        let runs = self.runs(text.text, text.attrs);
+    fn unplaced_text(&mut self, text: &TextRec) -> Result<Option<Item>, Error> {
+        let runs = self.runs(text.text, text.attrs)?;
         if runs.iter().all(|r| r.text.is_empty()) {
-            return None;
+            return Ok(None);
         }
         self.note("text whose path could not be read was placed at the top left of the first page");
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
         let [x, y] = self.corner;
-        Some(Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None }))
+        Ok(Some(Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None })))
     }
 
-    fn runs(&mut self, story: u32, defaults: u32) -> Vec<TextRun> {
-        let Some(Rec::Story { paras }) = self.raw.get(story) else { return Vec::new() };
+    fn runs(&mut self, story: u32, defaults: u32) -> Result<Vec<TextRun>, Error> {
+        let Some(Rec::Story { paras }) = self.raw.get(story) else { return Ok(Vec::new()) };
         let mut out: Vec<TextRun> = Vec::new();
         for (i, &para) in paras.iter().enumerate() {
             if !self.spend_text(size_of::<u32>() + usize::from(i > 0)) {
                 self.note_once("text expansion exceeded the safety limit");
                 break;
             }
-            if i > 0
-                && let Some(last) = out.last_mut()
-            {
-                last.text.push('\n');
+            if i > 0 {
+                inline::end_with(&mut out, "\n");
             }
             let Some(Rec::Paragraph(p)) = self.raw.get(para) else { continue };
             let first_visible = out.is_empty();
             let block = self.raw.text(p.block);
             let complete = if p.runs.is_empty() {
-                block.is_empty() || self.push_run(&mut out, defaults, block.len(), || normalize_text(block.chars()))
+                block.is_empty() || self.push_run(&mut out, defaults, block.len(), || normalize_text(block.chars()))?
             } else {
-                self.styled_runs(&mut out, block, &p.runs, defaults)
+                self.styled_runs(&mut out, block, &p.runs, defaults)?
             };
             // Earlier empty paragraphs have no run to carry their separators.
             // Their newline bytes were already charged at the start of the loop.
-            if first_visible
-                && i > 0
-                && let Some(first) = out.first_mut()
-            {
-                first.text.insert_str(0, &"\n".repeat(i));
+            if first_visible && i > 0 {
+                inline::start_with(&mut out, &"\n".repeat(i));
             }
             if !complete {
                 self.note_once("text expansion exceeded the safety limit");
                 break;
             }
         }
-        out
+        Ok(out)
     }
 
-    fn styled_runs(&mut self, out: &mut Vec<TextRun>, block: &str, runs: &[(u16, u32)], defaults: u32) -> bool {
+    fn styled_runs(&mut self, out: &mut Vec<TextRun>, block: &str, runs: &[(u16, u32)], defaults: u32) -> Result<bool, Error> {
         // UTF-16 offsets are measured in the original paragraph. Encode it only once,
         // and allow for both the copied run table and the stable sort's scratch space.
         let count = runs.len().saturating_add(1);
         let scratch = block.len().saturating_mul(size_of::<u16>()).saturating_add(count.saturating_mul(2 * size_of::<(u16, u32)>()));
         if !self.spend_text(scratch) {
-            return false;
+            return Ok(false);
         }
         let units: Vec<u16> = block.encode_utf16().collect();
         // Before the first explicit style the column defaults apply. A real run
@@ -1006,25 +1029,28 @@ impl<'a> Builder<'a> {
                 // replacement for an unpaired surrogate at a run boundary.
                 if !self.push_run(out, style, span.len().saturating_mul(3), || {
                     normalize_text(char::decode_utf16(span.iter().copied()).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)))
-                }) {
-                    return false;
+                })? {
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
-    fn push_run(&mut self, out: &mut Vec<TextRun>, style: u32, text_bytes: usize, text: impl FnOnce() -> String) -> bool {
+    fn push_run(&mut self, out: &mut Vec<TextRun>, style: u32, text_bytes: usize, text: impl FnOnce() -> String) -> Result<bool, Error> {
         let (font, size, color) = self.text_style(style);
         if !self.spend_text(size_of::<TextRun>().saturating_add(font.len()).saturating_add(text_bytes)) {
-            return false;
+            return Ok(false);
         }
-        let text = text();
-        if text.is_empty() {
-            return true;
+        let mut run = TextRun { text: text(), font: font.to_owned(), size, color, shape: None };
+        if run.text.contains(inline::MARK) {
+            let text = std::mem::take(&mut run.text);
+            return self.push_marked(out, style, &run, &text);
         }
-        out.push(TextRun { text, font: font.to_owned(), size, color });
-        true
+        if !run.text.is_empty() {
+            out.push(run);
+        }
+        Ok(true)
     }
 
     fn text_style(&mut self, style: u32) -> (&'a str, f64, Rgba) {
@@ -1560,7 +1586,17 @@ fn mul(a: Matrix, b: Matrix) -> Matrix {
 /// there was more than one line.
 fn join_lines(runs: &mut Vec<TextRun>) -> bool {
     let (mut started, mut broken, mut joined) = (false, false, false);
-    for run in runs.iter_mut() {
+    let mut out = Vec::with_capacity(runs.len());
+    for mut run in std::mem::take(runs) {
+        if run.shape.is_some() {
+            if broken {
+                out.push(TextRun { text: " ".into(), shape: None, ..run.clone() });
+                joined = true;
+            }
+            (started, broken) = (true, false);
+            out.push(run);
+            continue;
+        }
         let mut line = String::with_capacity(run.text.len());
         for c in run.text.chars() {
             if c == '\n' {
@@ -1574,9 +1610,12 @@ fn join_lines(runs: &mut Vec<TextRun>) -> bool {
             (started, broken) = (true, false);
             line.push(c);
         }
-        run.text = line;
+        if !line.is_empty() {
+            run.text = line;
+            out.push(run);
+        }
     }
-    runs.retain(|run| !run.text.is_empty());
+    *runs = out;
     joined
 }
 
@@ -1972,7 +2011,7 @@ mod tests {
         };
         let limits = Limits::default();
         let mut builder = Builder::new(&file, &limits);
-        let runs = builder.runs(3, 0);
+        let runs = builder.runs(3, 0).unwrap();
         assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["a😀", "bc\n", "a😀", "bc"]);
     }
     #[test]
@@ -2454,7 +2493,7 @@ mod tests {
             ],
         };
         let mut builder = Builder::new(&file, &Limits::default());
-        let runs = builder.runs(5, 0);
+        let runs = builder.runs(5, 0).unwrap();
         assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), "\n\nABC\n\nABC");
         assert!(runs.first().unwrap().size < runs.last().unwrap().size);
     }
