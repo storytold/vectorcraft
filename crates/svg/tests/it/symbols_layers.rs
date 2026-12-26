@@ -2264,8 +2264,7 @@ fn art_hidden_with_important_imports_hidden() {
     }
 }
 
-/// Hidden art imports hidden where a rule with `display:none!important` matches it by a selector that only
-/// usvg reads (`:first-child`).
+/// Art hidden by an attribute and an important first-child rule still imports hidden.
 #[test]
 fn hidden_art_that_a_first_child_rule_hides_too_imports_hidden() {
     let sheet = "<style>g:first-child{display:none!important}</style>";
@@ -2309,8 +2308,7 @@ fn art_in_a_hidden_nested_svg_sets_its_own_opacity() {
     }
 }
 
-/// A rule that only usvg reads (`:first-child`) wins over the `inherit` of a hidden nested `<svg>` as it does
-/// over that of a shown one.
+/// A first-child rule wins over the `inherit` of a hidden nested `<svg>` as it does over that of a shown one.
 #[test]
 fn a_first_child_rule_wins_over_what_a_hidden_nested_svg_inherits() {
     for value in ["0.25", "0.25!important"] {
@@ -2318,6 +2316,55 @@ fn a_first_child_rule_wins_over_what_a_hidden_nested_svg_inherits() {
             let art = format!(r#"<g opacity="0.5"><svg opacity="inherit" {hidden}><rect width="9" height="9"/></svg><path d="M50 50H60V60Z"/></g>"#);
             let d = import(&beside_art(&format!("<style>g>svg:first-child{{opacity:{value}}}</style>{art}"))).unwrap();
             assert_eq!(opacities(&d), [1.0, 0.5, 0.25, 1.0, 1.0], "{value}: {art}");
+        }
+    }
+}
+
+/// A first-child rule can hide an object even when the element has no display attribute.
+#[test]
+fn art_hidden_only_by_a_first_child_rule_imports_hidden() {
+    for tag in ["g", "svg", "switch"] {
+        for value in ["none", "none!important"] {
+            let art = format!(r#"<g><{tag}><rect width="9" height="9"/></{tag}><path d="M50 50H60V60Z"/></g>"#);
+            let body = format!("<style>g>{tag}:first-child{{display:{value}}}</style>{art}");
+            let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+            assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag} {value}");
+        }
+    }
+}
+
+/// A first-child rule can show an object with a display attribute that hides it.
+#[test]
+fn art_shown_by_an_important_first_child_rule_imports_shown() {
+    for tag in ["g", "svg"] {
+        let art = format!(r#"<g><{tag} display="none"><rect width="9" height="9"/></{tag}><path d="M50 50H60V60Z"/></g>"#);
+        let body = format!("<style>g>{tag}:first-child{{display:inline!important}}</style>{art}");
+        let expected = ["Layer Layer 1", "  Group -", "    Path", "    Path", "  Path"];
+        assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag}");
+    }
+}
+
+/// A first-child rule after an XML comment in a `<style>` applies to nothing, so it shows no hidden art.
+#[test]
+fn art_stays_hidden_when_a_first_child_rule_follows_a_style_comment() {
+    let body = concat!(
+        "<style>circle{fill:red}<!-- -->g:first-child{display:inline}</style>",
+        r#"<g><g display="none"><rect width="9" height="9"/></g><path d="M50 50H60V60Z"/></g>"#,
+    );
+    let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+    assert_eq!(outline(&import(&beside_art(body)).unwrap()), expected);
+}
+
+/// A first-child rule outside the inheritance chain leaves the opacity inherited from the parent intact.
+#[test]
+fn an_unrelated_first_child_rule_preserves_inherited_opacity() {
+    for tag in ["svg", "switch"] {
+        for hidden in ["", r#"display="none""#] {
+            let art = format!(
+                r#"<g opacity="0.5"><path d="M50 50H60V60Z"/><{tag} opacity="inherit" {hidden}><rect width="9" height="9"/></{tag}></g>"#
+            );
+            let d = import(&beside_art(&format!("<style>rect.unrelated:first-child{{opacity:.25}}</style>{art}"))).unwrap();
+            assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0], "{art}");
         }
     }
 }

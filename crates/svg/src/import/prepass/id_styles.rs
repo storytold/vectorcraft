@@ -1,9 +1,12 @@
-use super::{Edits, SHOWN, UNCLIPPED, XNode, css_transform, roxmltree};
+use super::{Edits, HashMap, INHERITED, SHOWN, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
 use crate::import::budget;
 
 /// The most bytes of declarations written in `style` attributes in place of the style sheets of one SVG.
 pub(in crate::import) const MAX_STYLES: usize = crate::MAX_SVGZ as usize;
+
+/// The most element and rule pairs to match when resolving or moving style sheets.
+const MAX_MATCHES: usize = 1_000_000;
 
 struct Element<'a, 'input>(XNode<'a, 'input>);
 
@@ -27,6 +30,92 @@ impl simplecss::Element for Element<'_, '_> {
     fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
         matches!(class, simplecss::PseudoClass::FirstChild) && self.0.prev_sibling_element().is_none()
     }
+}
+
+fn style_elements<'a, 'input>(xml: &'a roxmltree::Document<'input>) -> impl Iterator<Item = XNode<'a, 'input>> {
+    xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css"))
+}
+
+pub(super) fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
+    style_elements(xml).map(|n| n.children().filter(XNode::is_text).filter_map(|n| n.text()).collect()).collect()
+}
+
+fn style_sheet(texts: &[String]) -> simplecss::StyleSheet<'_> {
+    let mut sheet = simplecss::StyleSheet::new();
+    for text in texts {
+        sheet.parse_more(text);
+    }
+    sheet
+}
+
+fn matches_within_limit(xml: &roxmltree::Document, sheet: &simplecss::StyleSheet) -> bool {
+    let elements = xml.descendants().filter(XNode::is_element).count();
+    elements.saturating_mul(sheet.rules.len()) <= MAX_MATCHES
+}
+
+fn outside_entities(xml: &roxmltree::Document) -> bool {
+    let root = xml.root_element();
+    root.descendants().all(|n| n.range().start >= root.range().start)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OwnValue<'a> {
+    pub(super) text: &'a str,
+    pub(super) important: bool,
+}
+
+type OwnValues<'a> = [Option<OwnValue<'a>>; 1 + INHERITED.len()];
+
+fn properties() -> impl Iterator<Item = &'static str> {
+    std::iter::once("display").chain(INHERITED.iter().copied())
+}
+
+/// Resolves the visibility and wrapper properties in usvg's declaration order.
+pub(super) struct Resolver<'a> {
+    sheet: simplecss::StyleSheet<'a>,
+    cache: HashMap<roxmltree::NodeId, OwnValues<'a>>,
+}
+
+impl<'a> Resolver<'a> {
+    /// Returns `None` for nodes in XML entity values, style sheets that exceed the parsing or
+    /// matching limits, or a `<style>` with multiple children, since usvg reads only its first child if it is text.
+    pub(super) fn new(xml: &roxmltree::Document, texts: &'a [String]) -> Option<Self> {
+        if !outside_entities(xml) || style_elements(xml).any(|style| style.children().nth(1).is_some()) {
+            return None;
+        }
+        let sheet = style_sheet(texts);
+        budget::check_whole(&sheet).ok()?;
+        matches_within_limit(xml, &sheet).then_some(Self { sheet, cache: HashMap::new() })
+    }
+
+    pub(super) fn own(&mut self, node: XNode<'a, '_>, name: &str) -> Option<OwnValue<'a>> {
+        let index = properties().position(|property| property == name)?;
+        self.cache.entry(node.id()).or_insert_with(|| resolve_own(node, &self.sheet))[index]
+    }
+}
+
+fn resolve_own<'a>(node: XNode<'a, '_>, sheet: &simplecss::StyleSheet<'a>) -> OwnValues<'a> {
+    let mut values = [None; 1 + INHERITED.len()];
+    for (slot, name) in values.iter_mut().zip(properties()) {
+        *slot = node.attribute(name).map(|value| OwnValue { text: value.trim(), important: false });
+    }
+    // The first important declaration wins. Otherwise each declaration replaces the previous one.
+    let mut put = |declaration: &simplecss::Declaration<'a>| {
+        if let Some(index) = properties().position(|name| name == declaration.name)
+            && values[index].is_none_or(|value| !value.important)
+        {
+            values[index] = Some(OwnValue { text: declaration.value.trim(), important: declaration.important });
+        }
+    };
+    for rule in sheet.rules.iter().filter(|rule| rule.selector.matches(&Element(node))) {
+        for declaration in &rule.declarations {
+            put(declaration);
+        }
+    }
+    for declaration in simplecss::DeclarationTokenizer::from(node.attribute("style").unwrap_or_default()) {
+        put(&declaration);
+    }
+    values
 }
 
 fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
@@ -55,7 +144,7 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
     let mut sheet = simplecss::StyleSheet::new();
     // This XML has already passed through the artwork pre-pass. Read the same stylesheet
     // text node as usvg, including its handling of comments within a style element.
-    for style in xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")) {
+    for style in style_elements(xml) {
         if let Some(text) = style.text() {
             sheet.parse_more(text);
         }
@@ -75,14 +164,11 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
     Ok(out)
 }
 
-/// Can [`preserve_matches`] move the style sheets of `xml` (the text `svg`)? Not when that takes too much
-/// matching or text, and not with elements or text from an XML entity, whose value what is written would be in.
+/// Checks whether [`preserve_matches`] can move the style sheets within the matching and size limits
+/// and without writing into XML entity values.
 pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
-    let root = xml.root_element();
     let mut warnings = vec![];
-    root.descendants().all(|n| n.range().start >= root.range().start)
-        && preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok()
-        && warnings.is_empty()
+    outside_entities(xml) && preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok() && warnings.is_empty()
 }
 
 /// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].
@@ -102,16 +188,10 @@ pub(super) fn preserve_within(
     warnings: &mut Vec<String>,
     remaining: &mut usize,
 ) -> Result<(), SvgError> {
-    let styles: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")).collect();
-    let texts: Vec<String> = styles.iter().map(|n| n.children().filter(XNode::is_text).filter_map(|n| n.text()).collect()).collect();
-    let mut sheet = simplecss::StyleSheet::new();
-    for text in &texts {
-        sheet.parse_more(text);
-    }
+    let texts = style_texts(xml);
+    let sheet = style_sheet(&texts);
     budget::check_whole(&sheet)?;
-    let element_count = xml.descendants().filter(XNode::is_element).count();
-    // Too much matching: the file opens without this pass (nothing is edited yet), as it did before it.
-    if element_count.checked_mul(sheet.rules.len()).is_none_or(|work| work > 1_000_000) {
+    if !matches_within_limit(xml, &sheet) {
         warnings.push("the style sheet is too large to match against every element: attribute selectors may not apply to linked objects".into());
         return Ok(());
     }
@@ -150,7 +230,7 @@ pub(super) fn preserve_within(
             edits.style(svg, node, &declarations);
         }
     }
-    for style in styles {
+    for style in style_elements(xml) {
         edits.list.extend(style.children().map(|child| (child.range(), String::new())));
     }
     Ok(())

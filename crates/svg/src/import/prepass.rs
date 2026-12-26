@@ -575,8 +575,9 @@ fn is_drawn(n: XNode) -> bool {
 fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, found: &mut Found, room: usize) {
     let linked: HashSet<&str> = xml.descendants().filter_map(href).filter_map(|h| h.strip_prefix('#')).collect();
     let root = xml.root_element();
-    let is_hidden = |n: XNode| css.own(n, "display").as_deref() == Some("none");
-    let mut showing = Showing::new(svg, xml, css);
+    let texts = (!css.has_not_rules() && css.of_rules(sets_hidden_properties).1.contains(&true)).then(|| id_styles::style_texts(xml));
+    let resolver = texts.as_deref().and_then(|texts| id_styles::Resolver::new(xml, texts));
+    let mut showing = Showing::new(svg, xml, css, resolver);
     // With each element, the room left for the `<g>`s in it, and whether it is in a nested `<svg>`.
     let mut todo: Vec<(XNode, usize, bool)> = root.children().filter(XNode::is_element).map(|n| (n, room, false)).collect();
     while let Some((n, mut room, nested)) = todo.pop() {
@@ -590,7 +591,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
         if in_entity && (nested || tag == "svg") {
             continue;
         }
-        if matches!(tag, "svg" | "switch") && is_hidden(n) {
+        if matches!(tag, "svg" | "switch") && showing.is_hidden(n) {
             if in_entity {
                 continue;
             }
@@ -600,7 +601,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
         if is_holder(n) {
             todo.extend(n.children().filter(XNode::is_element).map(|c| (c, room, nested || tag == "svg")));
         }
-        if OBJECTS.contains(&tag) && is_hidden(n) && showing.show(n, edits, found) {
+        if OBJECTS.contains(&tag) && showing.is_hidden(n) && showing.show(n, edits, found) {
             found.hidden.insert(edits.id(svg, n));
         }
     }
@@ -623,11 +624,12 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
 struct Showing<'a> {
     svg: &'a str,
     css: &'a css::Styles,
+    resolver: Option<id_styles::Resolver<'a>>,
     /// For each rule, does it set `display` with `!important`?
     important: Vec<bool>,
     /// Does a rule do so whose selector the cascade doesn't support, and which may match any element?
     unread_important: bool,
-    /// Those of [`INHERITED`] that no rule sets whose selector the cascade doesn't support.
+    /// The properties to resolve for a wrapper. Without a resolver, omit those set by unsupported selectors.
     inherited: Vec<&'static str>,
     /// The bytes left for the values that [`Showing::values_inherited`] finds ([`MAX_INHERITED`]).
     inherited_room: usize,
@@ -646,17 +648,21 @@ struct Showing<'a> {
 }
 
 impl<'a> Showing<'a> {
-    fn new(svg: &'a str, xml: &roxmltree::Document, css: &'a css::Styles) -> Self {
+    fn new(svg: &'a str, xml: &roxmltree::Document, css: &'a css::Styles, resolver: Option<id_styles::Resolver<'a>>) -> Self {
         let has_text = |n: XNode| n.children().filter(XNode::is_text).any(|t| t.text().is_some_and(|t| !t.trim().is_empty()));
         let has_sheet = xml.descendants().any(|n| n.tag_name().name() == "style" && has_text(n));
         let (important, unread) = css.of_rules(sets_display_important);
-        let is_read = |name: &&str| !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
+        let is_read = |name: &&str| {
+            resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true)
+        };
+        let inherited = INHERITED.iter().copied().filter(is_read).collect();
         Self {
             svg,
             css,
+            resolver,
             important,
             unread_important: unread.contains(&true),
-            inherited: INHERITED.iter().copied().filter(is_read).collect(),
+            inherited,
             inherited_room: MAX_INHERITED,
             has_sheet,
             can_move_rules: None,
@@ -668,16 +674,21 @@ impl<'a> Showing<'a> {
         }
     }
 
+    fn is_hidden(&mut self, n: XNode<'a, '_>) -> bool {
+        own_for_showing(self.css, self.resolver.as_mut(), n, "display").as_deref() == Some("none")
+    }
+
     fn can_move_rules(&mut self, xml: &roxmltree::Document) -> bool {
         let (svg, has_sheet) = (self.svg, self.has_sheet);
         *self.can_move_rules.get_or_insert_with(|| !has_sheet || id_styles::can_preserve(svg, xml))
     }
 
-    /// Shows element `n`, unless that takes moving rules that can't move. A `style` declaration wins over the
-    /// attribute and style sheet rules, but for an `!important` one, which [`id_styles::preserve_matches`]
-    /// leaves out.
-    fn show(&mut self, n: XNode, edits: &mut Edits, found: &mut Found) -> bool {
-        let is_important = css::style(n).is_some_and(|s| sets_display_important(&css::parse_decls(s)))
+    /// Shows element `n` with a `style` declaration. An important display declaration needs the rules to move
+    /// so [`id_styles::preserve_matches`] can leave it out. Leave the element out if the rules cannot move.
+    fn show(&mut self, n: XNode<'a, '_>, edits: &mut Edits, found: &mut Found) -> bool {
+        let resolved_important = self.resolver.as_mut().and_then(|r| r.own(n, "display")).is_some_and(|value| value.important);
+        let is_important = resolved_important
+            || css::style(n).is_some_and(|s| sets_display_important(&css::parse_decls(s)))
             || self.css.matches_any(n, |rule| self.important.get(rule) == Some(&true));
         if is_important && !self.can_move_rules(n.document()) {
             self.unstyled = true;
@@ -692,7 +703,7 @@ impl<'a> Showing<'a> {
     /// Shows the nested `<svg>` or `<switch>` `n` in a hidden `<g>` ([`Wrap`]), as usvg keeps no id for a
     /// `<switch>`, nor for a nested `<svg>` that doesn't clip. The part of `room` left for those in it, or
     /// `None` where it is left out. The rules move, as the `<g>` would change what they match.
-    fn wrap(&mut self, n: XNode, room: usize, edits: &mut Edits, found: &mut Found) -> Option<usize> {
+    fn wrap(&mut self, n: XNode<'a, '_>, room: usize, edits: &mut Edits, found: &mut Found) -> Option<usize> {
         if !self.drawing.get_or_insert_with(|| drawing_holders(n.document())).contains(&n.id()) {
             return None;
         }
@@ -722,17 +733,18 @@ impl<'a> Showing<'a> {
 
     /// The values of the [`INHERITED`] properties that element `n` takes from its parent by `inherit`,
     /// XML-escaped. `None`, with no room left, when they are too long.
-    fn values_inherited(&mut self, n: XNode) -> Option<Vec<(&'static str, String)>> {
-        let is_inherit = |value: &Option<String>| value.as_deref() == Some("inherit");
+    fn values_inherited(&mut self, n: XNode<'a, '_>) -> Option<Vec<(&'static str, String)>> {
+        let is_inherit = |value: &Option<Cow<'_, str>>| value.as_deref() == Some("inherit");
+        let mut own = |node: XNode<'a, '_>, name: &str| own_for_showing(self.css, self.resolver.as_mut(), node, name);
         let mut values = vec![];
         for name in &self.inherited {
-            if !is_inherit(&self.css.own(n, name)) {
+            if !is_inherit(&own(n, name)) {
                 continue;
             }
             if self.inherited_room == 0 {
                 return None;
             }
-            let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| self.css.own(a, name));
+            let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| own(a, name));
             if let Some(value) = set.find(|value| !is_inherit(value)).flatten() {
                 // Escaping only makes a value longer: one too long already isn't escaped.
                 let escaped = (value.len() <= self.inherited_room).then(|| crate::xml_escape(&value));
@@ -761,6 +773,13 @@ impl<'a> Showing<'a> {
     }
 }
 
+fn own_for_showing<'a>(css: &css::Styles, resolver: Option<&mut id_styles::Resolver<'a>>, n: XNode<'a, '_>, name: &str) -> Option<Cow<'a, str>> {
+    match resolver {
+        Some(resolver) => resolver.own(n, name).map(|value| Cow::Borrowed(value.text)),
+        None => css.own(n, name).map(Cow::Owned),
+    }
+}
+
 /// The properties that an element takes from its parent only by `inherit`, and that an `<svg>` or a `<switch>`
 /// is drawn with.
 const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
@@ -775,6 +794,11 @@ const SHOWN: &str = "display:inline";
 /// Do these declarations set `display` with `!important`?
 fn sets_display_important(declarations: &[(String, String, bool)]) -> bool {
     declarations.iter().any(|(name, _, important)| *important && name == "display")
+}
+
+/// Do these declarations affect whether an object is hidden or what a wrapper has to preserve?
+fn sets_hidden_properties(declarations: &[(String, String, bool)]) -> bool {
+    declarations.iter().any(|(name, _, _)| name == "display" || INHERITED.contains(&name.as_str()))
 }
 
 /// The elements that hold objects other than groups, themselves or in the holders in them.
