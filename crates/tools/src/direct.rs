@@ -819,7 +819,7 @@ impl<'a, 'd> Masks<'a, 'd> {
         let first = innermost_picked(self.cx, &chain).unwrap_or(0).max(inside);
         let counted = chain.get(first..)?;
         let key = counted.windows(2).rev().find_map(|pair| clipping_child(doc, pair))?;
-        // Outline view leaves none of them.
+        // Outline view leaves out the masks it does not draw, which can be all of them.
         let any = |masks: Rc<AncestorClips>| (!masks.is_empty()).then_some(masks);
         if let Some(masks) = self.prepared.borrow().get(&key) {
             return any(masks.clone());
