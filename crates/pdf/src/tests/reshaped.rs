@@ -727,7 +727,7 @@ fn outlines_and_knockout_warnings(report: &ImportReport) -> (usize, usize) {
 #[test]
 fn see_through_text_after_skipped_art_does_not_take_the_knockout_of_other_text() {
     for skipped in [SKIPPED_FORM, FORM_PAST_A_CURVE, FORM_PAST_CLIPPING_TEXT, FORM_PAST_TEXT_IN_A_KEPT_MODE, UNREAD_SHADING] {
-        let files: [(&[&str], usize); 12] = [
+        let files: [(&[&str], usize); _] = [
             (&[skipped, "/A", PATH, "/A", PATH], 3 + 3),
             (&[skipped, "/K", PATH, "/A", PATH], 1 + 3),
             (&[skipped, "/A", PATH, "/K", PATH], 3 + 1),
