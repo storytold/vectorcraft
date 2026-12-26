@@ -5747,11 +5747,11 @@ mod candidate_tests {
         node.appearance.set_fill(Paint::Solid { color: Color::cmyk(0.0, 1.0, 0.5, 0.0), swatch: Some("Red".into()), tint: 1.0 });
 
         let mut doc = Document::new(100.0, 100.0);
-        assert_eq!(copy_page_resources(&mut doc, &page, &[&node]), Ok(()));
+        assert_eq!(copy_page_resources(&mut doc, &mut PageResources::new(&page), &[&node]), Ok(()));
         assert_eq!(doc.swatch("Red"), Some(&theirs));
 
         *doc.swatch_mut("Red").unwrap() = own.clone();
-        assert!(copy_page_resources(&mut doc, &page, &[&node]).is_err());
+        assert!(copy_page_resources(&mut doc, &mut PageResources::new(&page), &[&node]).is_err());
         assert_eq!(doc.swatch("Red"), Some(&own));
     }
 

@@ -11,7 +11,7 @@ use super::super::textwrap_results::drop_costly_wraps;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    Plan, apply,apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::FileNotes;

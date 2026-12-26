@@ -190,7 +190,7 @@ impl Handed {
     pub(crate) fn take_back(inks: Option<InkSource>) {
         if let Some(inks) = inks {
             // The watch there left out the previews that this one doesn't count.
-            note(inks, false);
+            note(&inks, false);
         }
     }
 }

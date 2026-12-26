@@ -1860,7 +1860,7 @@ fn text_item_loss_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet
 #[test]
 fn untranslated_report_checks_text_item_losses() {
     let reported = reported_messages();
-    let saved ="the text item does not keep the {lost} of its object, groups and layers";
+    let saved = "the text item does not keep the {lost} of its object, groups and layers";
     assert!(reported.contains(saved), "the report skips {saved:?}");
     let added = "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.";
     assert!(reported.contains(added), "the report skips {added:?}");

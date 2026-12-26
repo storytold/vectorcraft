@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
@@ -583,7 +583,8 @@ fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rec
 pub fn drawing_place_bounds(doc: &Document) -> Option<Rect> {
     let drawn = doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
-    shown_bounds(&symbols, &art_of(layer_art(&doc.layers)))
+    let nodes: Vec<Node> = doc.layers.iter().flat_map(|l| layer_objects(l, false)).collect();
+    shown_bounds(&symbols, &nodes)
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
