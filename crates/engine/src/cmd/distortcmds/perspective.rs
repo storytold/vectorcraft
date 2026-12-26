@@ -3,7 +3,7 @@ use crate::history::Holds;
 use super::{
     Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes, Value, bad,
     bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids,
-    number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    number_or, ok, outermost, persp, point_param, project_node_with, refuse_symbol_part, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -156,6 +156,16 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
 }
 
+/// Named roots or the selection's perspective targets in paint order.
+fn edited_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    if named_ids(p)?.is_some() {
+        return roots(s, p);
+    }
+    refuse_symbol_part(s)?;
+    let st = s.doc()?;
+    Ok(st.doc.paint_order(grid_of(&st.doc).selection_targets(&st.doc, &st.selection.objects)))
+}
+
 /// Map `n` with `h` (type and symbols in perspective keep their art and are drawn through it),
 /// failing if any point would leave the plane's visible side or a projection would not be finite.
 /// `symbols` measures the symbol instances.
@@ -294,12 +304,13 @@ fn persp_edit(
     if ids.is_empty() {
         return Err(EngineError::Other("select the objects to transform in perspective".into()));
     }
-    let mut g = grid_of(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    for &id in ids {
+        d.node(id).ok_or(EngineError::NoNode(id))?;
+    }
+    let mut g = grid_of(d);
     // An object not in perspective yet attaches to `fallback` where that plane is now.
-    let attaches = {
-        let d = &s.doc()?.doc;
-        fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()))
-    };
+    let attaches = fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()));
     let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let before = s.doc()?.doc.clone();
     let symbols = before.symbol_boxes();
@@ -489,14 +500,59 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&targets))
 }
 
+/// Named edit targets or selection roots on the plane of the perspective box, as determined by
+/// [`PerspectiveGrid::resized_together`]. With no box, use all those targets or roots.
+fn roots_on_one_plane(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let named = named_ids(p)?;
+    let st = s.doc()?;
+    let d = &st.doc;
+    // The order named or selected gives the plane of the perspective box.
+    let g = grid_of(d);
+    if let Some(named) = named {
+        // Preserve unknown IDs so the transform rejects them.
+        if named.iter().any(|id| d.node(*id).is_none()) {
+            return roots(s, p);
+        }
+        return Ok(g.resized_together(d, &named).unwrap_or_else(|| g.edit_targets(d, &named)));
+    }
+    let ids = edited_roots(s, p)?;
+    let listed = g.selection_targets(d, &st.selection.objects);
+    let Some(kept) = g.resized_together(d, &listed) else { return Ok(ids) };
+    let kept: std::collections::HashSet<_> = kept.into_iter().collect();
+    Ok(ids.into_iter().filter(|id| kept.contains(id)).collect())
+}
+
 pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
+    apply_transform(s, p, false)
+}
+
+/// `perspective.transform`. With `repeat_edited_roots`, a transform on every plane takes [`edited_roots`]
+/// instead of [`roots`], as the drag or the nudge that Transform Again repeats did.
+fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Result<Value> {
     const C: &str = "perspective.transform";
     let m = matrix_param(p, "matrix").ok_or_else(|| bad(C, "missing matrix [a,b,c,d,e,f]"))?;
     let dz = number_or(p, "depth", 0.0, C)?;
     if !m.as_coeffs().iter().all(|v| v.is_finite()) || m.determinant().abs() < 1e-12 || !dz.is_finite() {
         return Err(bad(C, "matrix must be finite and invertible, depth finite"));
     }
-    let ids = roots(s, p)?;
+    // A scale of the selection leaves out the objects on other planes. The choice is recorded in the
+    // journal, and a saved step without it (recorded before scales did so) takes every object.
+    let [a, b, c, d, ..] = m.as_coeffs();
+    let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+    let one_plane = switch_or(p, "onePlane", scales_selection && !s.replaying(), C)?;
+    let ids = if one_plane {
+        let ids = roots_on_one_plane(s, p)?;
+        s.note_journal("onePlane", json!(true));
+        ids
+    } else if repeat_edited_roots {
+        let ids = edited_roots(s, p)?;
+        if !s.replaying() && ids != roots(s, p)? {
+            s.note_journal("onePlane", json!(false));
+        }
+        ids
+    } else {
+        roots(s, p)?
+    };
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
     let copy = switch_or(p, "copy", false, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
@@ -515,18 +571,21 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
-    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}), !still)?;
+    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy, "onePlane": one_plane}), !still)?;
     Ok(ids_json(&targets))
 }
 
-/// Object › Transform › Transform Again after a perspective move or scale: the same plane-space
-/// transform on the selection.
-pub(crate) fn transform_again(s: &mut Session, again: &Value) -> Result<Value> {
+/// Repeat a plane-space transform, using its `onePlane` choice unless overridden.
+pub(crate) fn transform_again(s: &mut Session, again: &Value, given: &Value) -> Result<Value> {
+    let one_plane = switch_or(given, "onePlane", again["onePlane"] == true, "object.transformAgain")?;
     let mut p = again.clone();
     if let Some(o) = p.as_object_mut() {
         o.remove("ids");
+        o.insert("onePlane".into(), json!(one_plane));
     }
-    persp_transform(s, &p)
+    // Saved repeats without a choice used ordinary selection roots on multiple planes.
+    let legacy_roots = s.replaying() && given.get("onePlane").is_none_or(Value::is_null);
+    apply_transform(s, &p, !legacy_roots)
 }
 
 pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
@@ -650,11 +709,14 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
-    let ids = selected_roots(s)?;
-    // The step is measured on the page at the centre of the selection's perspective box.
+    refuse_symbol_part(s)?;
+    // Measure the step on the page at the centre of the selection's perspective box. The objects
+    // at the plane and depth of the box come first so Transform Again repeats the move on its plane.
     let st = s.doc()?;
     let g = grid_of(&st.doc);
+    let mut ids = g.selection_targets(&st.doc, &st.selection.objects);
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
+    ids.sort_by_key(|id| g.attachment_of(&st.doc, *id) != Some((plane, depth)));
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
     let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
     // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,

@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform in Perspective",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?} transform objects within their own planes (Perspective Selection tool handles; unattached objects attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
+            "{ids?|id?, matrix: [a,b,c,d,e,f] (affine map in plane coordinates, points: u along the plane, v up or away), depth?: pt to move along the plane's normal (default 0), copy?: bool, plane?, onePlane?: bool (transform only the objects on the plane of the first object in perspective with measurable bounds on its plane, or every target if none has measurable bounds; default: on without ids and id for a matrix that does more than move, otherwise off; a saved step without it transforms them all)} transform objects within their own planes (Perspective Selection tool handles; unattached objects that `onePlane` does not leave out attach to `plane`/the active plane first); Transform Again repeats it → {ids}",
             has_doc,
             persp_transform
         ),

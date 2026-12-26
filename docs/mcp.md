@@ -26959,6 +26959,23 @@ the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
+In a selection on several planes, a resize with the handles, and Transform Again after it, change only the objects on
+the plane of the bounding box. The box uses the plane of the first selected object in perspective whose bounds can
+be measured on its plane, skipping empty groups. Selected objects on other planes, and objects not in perspective,
+keep their size and place. A selected path of a compound path in perspective counts as its compound path, also when
+it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
+selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
+by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
+measure their step on the plane of the box.
+`perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
+`onePlane: true` transforms every target. Without the option, `perspective.transform`
+turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
+of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
+selected object. The journal keeps `onePlane: true`. For Transform Again across planes, it records `onePlane: false`
+when the targets differ from the ordinary selection roots. With no object IDs, `perspective.move` and a saved
+`perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
+compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
+planes.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}
@@ -26970,11 +26987,13 @@ Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid 
 
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
-they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` in `perspective.transform`; `big`, `fine`
-and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
+`onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
+`big`, `fine` and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
-`affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is read as
-a key left out.
+`affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is refused
+the same way, except for `visible`, where it toggles the grid as the key left out does. A saved step reads a null as
+the key left out.
 
 Planes move along their normals: `perspective.plane.move {plane, offset | by, objects}` (`leftOffset`,
 `rightOffset`, `groundOffset` in the grid). The plane widgets (a diamond on each plane, drawn while the grid shows)

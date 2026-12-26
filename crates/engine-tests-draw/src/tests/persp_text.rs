@@ -1806,6 +1806,39 @@ fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
     s.execute("perspective.move", &json!({"ids": [repeat.0], "from": [500, 380], "to": [505, 380]})).unwrap();
 }
 
+/// An envelope squeezes the art of an instance in it into its own shape, so only that shape counts in
+/// perspective. "Long" would reach past the plane's horizon without the envelope, and the origin of
+/// "Art" lies far from the envelope. A move takes the center of that shape by the move's distance on
+/// the plane, and the shape around it by the projection near that center.
+#[test]
+fn an_envelope_around_an_instance_counts_as_its_own_shape_in_perspective() {
+    for (symbol, at) in [("Long", (500.0, 380.0)), ("Art", (250.0, 60.0))] {
+        let mut s = art_session();
+        let id = insert(&mut s, |d| instance(d, symbol, craft_geom::Affine::translate(at)));
+        let shape = insert(&mut s, |d| box_path(d, PLACED));
+        s.execute("select.set", &json!({"ids": [id.0, shape.0]})).unwrap();
+        let envelope = NodeId(s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let own_box = |s: &Session| node(s, envelope).geometric_bounds().unwrap();
+        assert_same_box(own_box(&s), PLACED, symbol);
+        s.execute("perspective.attach", &json!({"ids": [envelope.0], "plane": "right"})).unwrap();
+        let g = grid(&s);
+        let center = |s: &Session| g.to_plane(Plane::Right, own_box(s).center()).unwrap();
+        let (before, size) = (center(&s), own_box(&s).size());
+        s.execute("perspective.move", &json!({"ids": [envelope.0], "from": [500, 380], "to": [505, 380], "snap": false})).unwrap();
+        assert_eq!(attached(&s, envelope), Some((Plane::Right, 0.0)), "{symbol}");
+        let offset = g.plane_delta(Plane::Right, 0.0, Point::new(500.0, 380.0), Point::new(505.0, 380.0)).unwrap();
+        assert!(offset.hypot() > 1.0, "{offset:?}");
+        let moved = center(&s) - before;
+        assert!((moved - offset).hypot() < 1e-6, "{symbol}: moved by {moved:?}, not {offset:?}");
+        // The move goes toward the vanishing point, so the envelope gets smaller on the page.
+        let after = own_box(&s).size();
+        assert!(after.width < size.width - 0.1 && after.height < size.height - 0.1, "{symbol}: {after:?}, from {size:?}");
+        let (_, _, got) = g.plane_bounds(&s.doc().unwrap().doc, &[envelope]).unwrap();
+        let hi = g.homography(Plane::Right).unwrap().inverse().unwrap();
+        assert_same_box(got, hi.map_rect_bbox(own_box(&s)).unwrap(), symbol);
+    }
+}
+
 /// The guides cut the triangle of a mask and place its patterned rectangle whole by the middle cell.
 /// The corners end where the two shapes overlap, not where their boxes do, which share the whole
 /// height of 10 pt.
