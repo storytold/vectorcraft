@@ -741,24 +741,54 @@ fn raster_effects_after_the_transform_export_around_the_placed_image() {
     rasterized(d, d.node(r).unwrap());
 }
 
-/// A red path without a stroke, or an instance of a symbol that holds one, with the effect `row` on its
-/// fill.
-fn red_with_fill_effect(instance: bool, row: vectorcraft_doc::Effect) -> (Session, NodeId) {
+/// A red path without a stroke, an instance of a symbol or a group that holds one, the letter R or an
+/// image, as `kind` names it, with the effects `row` on its fill. The fill of the instance has no paint,
+/// and the fill of the image paints its frame below it.
+fn red_with_fill_effects(kind: &str, row: &[vectorcraft_doc::Effect]) -> (Session, NodeId) {
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, Symbol};
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, ImageBlob, ImageObject, Node, Symbol};
     let mut s = session();
     let mut made = NodeId(0);
     s.edit("Place", |d, _| {
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.5, 50.25, 90.5, 80.25));
-        let art = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let art = Node::path(d.alloc_id(), square, Appearance::basic(red.clone(), Paint::None, 0.0));
         made = d.alloc_id();
-        let mut n = Node { id: made, ..art.clone() };
-        if instance {
-            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: std::sync::Arc::new(art) });
-            n = Node::new(made, NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
-            n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
+        let mut fill = FillLayer::new(red);
+        let node = match kind {
+            "path" => art.kind.clone(),
+            "instance" => {
+                d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: std::sync::Arc::new(art) });
+                fill.paint = Paint::None;
+                NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY }
+            }
+            "group" => NodeKind::Group { children: vec![std::sync::Arc::new(art)], clip: false },
+            "letter" => {
+                let style = CharStyle { size: 40.0, ..Default::default() };
+                NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(50.5, 80.25), "R", style)))
+            }
+            "image" => {
+                let mut png = vec![];
+                image::RgbImage::from_fn(5, 5, |x, y| image::Rgb([90, x as u8 * 50, y as u8 * 20]))
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .unwrap();
+                let blob = ImageBlob::new("image/png", png);
+                let key = blob.content_key();
+                d.images.insert(key.clone(), blob);
+                fill.effects.push(Effect { id: "path.outlineObject".into(), params: json!({}), visible: true });
+                let xf = craft_geom::Affine::translate((50.5, 50.25)) * craft_geom::Affine::scale(6.0);
+                let placed = ImageObject { key, width: 5, height: 5, xf, link: None, placement: Default::default(), pixels: None };
+                NodeKind::Image(Box::new(placed))
+            }
+            other => panic!("no such object: {other}"),
+        };
+        let mut n = Node::new(made, node);
+        fill.effects.extend_from_slice(row);
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        if kind == "image" {
+            n.appearance.set_contents_at(1);
         }
-        n.appearance.fill_mut().unwrap().effects.push(row);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
         Ok(())
@@ -780,15 +810,30 @@ fn a_rasterize_image_holds_the_shadow_of_a_fill_and_moves_by_a_part_of_a_pixel()
         visible: true,
     };
     let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
-    for (instance, moved) in [(false, false), (false, true), (true, true)] {
-        let what = format!("instance {instance}, moved {moved}");
-        let (mut o, _) = red_with_fill_effect(instance, shadow());
-        let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
-        let od = &o.doc().unwrap().doc;
-        let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
-        assert!(w > 44 && h > 34, "{what}: room for the shadow, {w} × {h}");
+    // The Transform effect of a group moves its members, not the image.
+    let cases = [("path", false), ("path", true), ("instance", true), ("letter", true), ("image", true), ("group", false)];
+    for (kind, moved) in cases {
+        let what = format!("{kind}, moved {moved}");
+        let object = |row: &[vectorcraft_doc::Effect]| {
+            let (mut o, _) = red_with_fill_effects(kind, row);
+            let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
+            let od = &o.doc().unwrap().doc;
+            rasterized(od, od.node(made).unwrap())
+        };
+        let (w, h, xf, png, _) = object(&[shadow()]);
+        let (plain_w, plain_h, ..) = object(&[]);
+        assert!(w > plain_w && h > plain_h, "{what}: room for the shadow, {w} × {h}, {plain_w} × {plain_h} without it");
+        let pixels = craft_image_codecs::decode(&png).unwrap().to_rgba8();
+        let pixels = pixels.as_chunks::<4>().0;
+        assert!(
+            pixels.iter().enumerate().any(|(i, p)| i % w as usize >= plain_w as usize && p[2] > p[0]),
+            "{what}: the image shows the blue shadow beyond the plain image"
+        );
+        if kind == "image" {
+            assert!(pixels.iter().any(|p| p[1] > p[0] && p[1] > p[2]), "{what}: the image retains its green pixels");
+        }
 
-        let (mut s, n) = red_with_fill_effect(instance, shadow());
+        let (mut s, n) = red_with_fill_effects(kind, &[shadow()]);
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [n.0], "item": null})).unwrap();
         if moved {
             let params = json!({"moveH": 0.3, "moveV": 0.4});
@@ -831,7 +876,7 @@ fn a_rasterize_image_of_two_fills_keeps_the_opacity_of_one_with_its_own_rasteriz
     use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
     let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
     let made = || {
-        let (mut s, n) = red_with_fill_effect(false, Effect { id: "rasterize".into(), params: bitmap.clone(), visible: true });
+        let (mut s, n) = red_with_fill_effects("path", &[Effect { id: "rasterize".into(), params: bitmap.clone(), visible: true }]);
         s.edit("Fills", |d, _| {
             let items = &mut d.node_mut(n).unwrap().appearance.items;
             let mut upper = items.iter().find(|i| i.is_fill()).unwrap().clone();
@@ -874,7 +919,7 @@ fn a_blur_after_rasterize_exports_with_the_document_settings_beside_a_fill_effec
             params: json!({"blur": 3.5, "opacity": 90, "mode": "normal", "color": "#00c040"}),
             visible: true,
         };
-        let (mut s, n) = red_with_fill_effect(false, glow);
+        let (mut s, n) = red_with_fill_effects("path", &[glow]);
         s.execute(C, &json!({"colorModel": "grayscale"})).unwrap();
         let mut listed = vec![("rasterize", json!({"colorModel": "document", "background": "white"}))];
         if moved {
