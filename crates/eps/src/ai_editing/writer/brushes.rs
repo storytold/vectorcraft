@@ -167,7 +167,8 @@ pub(super) struct Brushes {
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
     /// Whether a brush, by name, colors its art on a stroke of a paint as it is drawn once both are
-    /// read back ([`Writer::shades_as_drawn`]), by the brush's name and the paint.
+    /// read back ([`Writer::shades_as_drawn`]), by the brush's name, and the stroke's own colorization
+    /// and the paint.
     as_drawn: HashMap<(String, String), bool>,
 }
 
@@ -746,22 +747,29 @@ impl Writer<'_> {
     }
 
     /// Do the live brushes on the strokes of `n` color their art, once the file is read back, as they
-    /// are drawn in the document ([`ArtColors::shades_kept`])? Worked out once for each brush and paint,
-    /// while there are at most [`MAX_AS_DRAWN`] of them. A path that is one point shows none of a brush's art.
+    /// are drawn in the document ([`ArtColors::shades_kept`]), by the stroke's own colorization where it
+    /// has one? Worked out once for each brush, colorization and paint, while there are at most
+    /// [`MAX_AS_DRAWN`] of them. A path that is one point shows none of a brush's art.
     pub(super) fn shades_as_drawn(&mut self, n: &Node) -> bool {
         if self.doc.color_mode != ColorMode::Cmyk || is_point(n) {
             return true;
         }
         self.brush_set();
         super::visible_items(n).into_iter().all(|i| {
-            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), paint, .. }) = i else { return true };
-            let key = (name.clone(), format!("{paint:?}"));
+            let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), brush_options, paint, .. }) = i else { return true };
+            let own = brush_options.get("colorization");
+            let key = (name.clone(), format!("{own:?} {paint:?}"));
             if let Some(&kept) = self.brush_set.as_drawn.get(&key) {
                 return kept;
             }
-            let kept = self.live_brush(name).is_none_or(|b| match (&b.brush.kind, &b.art) {
-                (BrushKind::Art(a), Some(art)) => b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, a.colorization, paint),
-                _ => true,
+            let kept = self.live_brush(name).is_none_or(|b| {
+                let (BrushKind::Art(a), Some(art)) = (&b.brush.kind, &b.art) else { return true };
+                let stroked = own.and_then(|_| b.brush.with_stroke_options(brush_options).ok());
+                let mode = match stroked.as_ref().map(|b| &b.kind) {
+                    Some(BrushKind::Art(own)) => own.colorization,
+                    _ => a.colorization,
+                };
+                b.colors.get_or_init(|| ArtColors::of(self.doc, art)).shades_kept(self.doc, mode, paint)
             });
             if self.brush_set.as_drawn.len() >= MAX_AS_DRAWN {
                 self.brush_set.as_drawn.clear();

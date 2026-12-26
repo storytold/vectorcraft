@@ -22505,6 +22505,39 @@ fn a_cmyk_documents_shaded_brush_stays_where_it_draws_the_same_colors() {
     });
 }
 
+/// In a CMYK document the colorization of the stroke's own, not the brush's, says whether a path keeps
+/// its brush: an RGB red's shades are written as the brush's art, and art that keeps its own colors stays.
+#[test]
+fn a_cmyk_documents_brush_stays_by_the_strokes_own_colorization() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    let shades = Colorization::TintsAndShades;
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        for (colorization, own, live) in [(Colorization::None, shades, false), (shades, Colorization::None, true)] {
+            let gray = Appearance::basic(solid(Color::rgb(0.25, 0.25, 0.25)), Paint::None, 0.0);
+            let block = Node::path(vectorcraft_doc::NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 8.0)), gray);
+            let art = Node::group(vectorcraft_doc::NodeId(1), vec![Arc::new(block)]);
+            let brush = Brush { name: "Shaded".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..ArtBrush::default() }) };
+            let mut doc = Document::new(300.0, 200.0);
+            doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            vectorcraft_brush::store(&mut doc, &[brush]);
+            brushed(&mut doc, "Shaded", (20.0, 50.0), (280.0, 60.0), 1.0);
+            let id = doc.layers[0].children().unwrap()[0].id;
+            let options = serde_json::json!({ "colorization": own });
+            let stroke = doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+            stroke.paint = solid(Color::rgb(1.0, 0.0, 0.0));
+            stroke.brush_options = options.as_object().unwrap().clone();
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(!out.warnings.iter().any(|w| w == writer::STROKES), live, "{own:?}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let n = &back.layers[0].children().unwrap()[0];
+            assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), live.then_some("Shaded"), "{own:?}: {n:#?}");
+        }
+    });
+}
+
 /// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
 fn many_shades(name: &str) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
