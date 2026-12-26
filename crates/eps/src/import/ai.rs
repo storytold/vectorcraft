@@ -53,15 +53,16 @@ pub(crate) use envelope::DASH_CHECKS_MADE;
 pub(crate) use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(test)]
 pub(crate) use envelope::MAX_COPY_CHECKS;
+pub(crate) use envelope::Spent as WarpedTypeSpent;
 pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{CopyChecks, MAX_CHECKED, MAX_DASH_CHECKS, copies as transform_copies, last_copy_shows};
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
-pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, WarpedTypeSave, bends_path, warps};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub(crate) use image_look::image_draws_as;
+pub(crate) use image_look::{image_draws_as, stores_too_many};
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
@@ -88,7 +89,7 @@ pub(crate) use style::ART_STYLE_PARSES;
 pub(crate) use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, path_row_takes, pathfinder_command, warp_number};
 
 #[cfg(test)]
 pub(super) mod tests;

@@ -60,8 +60,6 @@ pub(super) struct Brushes {
     left_out: bool,
     /// The art of one of them held more objects than there was room for.
     pub lacked_objects: bool,
-    /// How many objects were written with a brush on their stroke.
-    pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
@@ -530,7 +528,8 @@ impl Writer<'_> {
         Some(format!("%AI8_BeginBrushPattern\n{}\n{text}%AI8_EndBrushPattern\n", ps::bytes(name.as_bytes())))
     }
 
-    /// The written brush named `name` that a path can be written with live.
+    /// The written brush named `name` that a path, or type for a Calligraphic brush, can be written
+    /// with live.
     pub(super) fn live_brush(&self, name: &str) -> Option<&BrushOut> {
         self.brush_set.written.iter().find(|b| b.live && b.brush.name == name)
     }
@@ -608,7 +607,7 @@ impl Writer<'_> {
     /// out.
     pub(in crate::ai_editing) fn brush_blocks(&mut self) -> (String, String) {
         let stored = self.doc.unknown.contains_key(vectorcraft_brush::DOC_KEY);
-        if !stored && self.brush_set.live_written == 0 {
+        if !stored && !self.styles.brush_used() {
             return (String::new(), String::new());
         }
         self.brush_set();
