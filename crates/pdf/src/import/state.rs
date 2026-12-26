@@ -3,9 +3,9 @@ use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::stretched::same_ctm;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine,
-    TypeStroke,
+    Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
+    LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
@@ -78,6 +78,78 @@ impl Painted {
     /// May some of the art be in `r`?
     pub(super) fn meets(&self, r: Rect) -> bool {
         self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
+    }
+}
+
+/// What a copy of a soft mask holds: its objects, with those of the masks in its art, and their points.
+#[derive(Clone, Copy)]
+pub(super) struct MaskCopy {
+    pub(super) objects: usize,
+    pub(super) points: usize,
+}
+
+/// The text object that an object drawn through a soft mask is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum OfText {
+    /// It is no line of type.
+    No,
+    /// A line of type whose text object is not told from the others.
+    Untold,
+    /// A line of type of the text object with this number.
+    Object(usize),
+}
+
+impl OfText {
+    /// May the two be of one text object, whose type is one element, in which nothing shows through (ISO
+    /// 32000-1, 9.3.8)?
+    pub(super) fn may_be_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => self != Self::No && other != Self::No,
+        }
+    }
+}
+
+/// The objects drawn one after another through a soft mask of the graphics state that get one mask
+/// together ([`Builder::push_masked`]).
+#[derive(Default)]
+pub(super) struct MaskedRun {
+    pub(super) art: Vec<Arc<Node>>,
+    /// Boxes that hold all the first `measured` of `art` paint, each with the text object it is of.
+    boxes: Vec<(Rect, OfText)>,
+    measured: usize,
+}
+
+impl MaskedRun {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    pub(super) const MAX_BOXES: usize = 1024;
+
+    /// The objects not measured yet.
+    pub(super) fn unmeasured(&self) -> &[Arc<Node>] {
+        self.art.get(self.measured..).unwrap_or_default()
+    }
+
+    /// Takes the boxes of all the objects not measured yet.
+    pub(super) fn measure(&mut self, boxes: Vec<(Rect, OfText)>) {
+        self.measured = self.art.len();
+        for (r, text) in boxes {
+            match self.boxes.get_mut(Self::MAX_BOXES - 1) {
+                Some((last, of)) => {
+                    *last = last.union(r);
+                    if *of != text {
+                        *of = OfText::No;
+                    }
+                }
+                None => self.boxes.push((r, text)),
+            }
+        }
+    }
+
+    /// May an object that is of `text` and paints in `r` paint over a measured one that is not of its text
+    /// object? Not where they only touch, within a hundredth of a point.
+    pub(super) fn meets(&self, r: Rect, text: OfText) -> bool {
+        let over = |a: &Rect| a.x0 + 0.01 < r.x1 && r.x0 + 0.01 < a.x1 && a.y0 + 0.01 < r.y1 && r.y0 + 0.01 < a.y1;
+        self.boxes.iter().any(|(a, of)| over(a) && !of.may_be_with(text))
     }
 }
 
@@ -422,12 +494,21 @@ pub(super) struct PatternReading {
     pub(super) size: Option<f64>,
     /// How often the pattern was read and drew this art.
     pub(super) times: u32,
+    /// The blend mode that all of the art has ([`Builder::tiling`]), or Normal.
+    pub(super) blend: BlendMode,
+    /// Whether the objects painted with the swatch have that blend mode rather than its art.
+    pub(super) lifted: bool,
 }
 
 impl PatternReading {
     /// Is its art as it would be drawn for a pattern shown `enlarged` times larger?
     pub(super) fn fits(&self, enlarged: f64) -> bool {
         self.size.is_none_or(|s| s == enlarged)
+    }
+
+    /// The blend mode of an object painted with the swatch.
+    pub(super) fn object_blend(&self) -> BlendMode {
+        if self.lifted { self.blend } else { BlendMode::Normal }
     }
 }
 
@@ -492,16 +573,22 @@ impl Builder<'_> {
     }
 }
 
+/// The node of a filled path, its outline, and the optional content group it was drawn in.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>);
+
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
     pub(super) stack: Vec<Frame>,
     pub(super) root_groups: Vec<Option<usize>>,
     pub(super) blend: BlendMode,
     pub(super) mask: Option<Arc<MaskSpec>>,
+    pub(super) masked: MaskedRun,
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
     pub(super) open_groups: OpenGroups,
+    /// `None` for the reading of a type 3 glyph, which draws on the page.
+    pub(super) last_fill: Option<LastFill>,
 }
 
 pub(super) struct Builder<'p> {
@@ -575,6 +662,8 @@ pub(super) struct Builder<'p> {
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
+    /// Whether this app wrote the file ([`crate::file_info::written_here`]).
+    pub(super) written_here: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
@@ -616,12 +705,20 @@ pub(super) struct Builder<'p> {
     pub(super) versions: HashMap<u128, Option<String>>,
     /// The soft mask of the graphics state, the art drawn through it so far, and the masks read.
     pub(super) mask: Option<Arc<MaskSpec>>,
-    pub(super) masked: Vec<Arc<Node>>,
+    pub(super) masked: MaskedRun,
+    /// The masks read that are not only black and white, by their art ([`Builder::note_gray`]).
+    pub(super) gray_masks: HashSet<NodeId>,
+    /// What a copy of each mask holds, by its art ([`Builder::fresh_mask`]).
+    pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
     /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
     pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
-    /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
+    /// Pattern swatches made, and per (pattern, stroke) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
     pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
+    /// The swatches of `patterns` whose cells blend with what is below the pattern.
+    pub(super) cell_blends: CellBlends,
+    /// The swatches of `patterns` whose art hides what is below each of its objects.
+    pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
@@ -630,6 +727,8 @@ pub(super) struct Builder<'p> {
     pub(super) objects_left: usize,
     /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
     pub(super) clip_anchors_left: usize,
+    /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
+    pub(super) mask_points_left: usize,
     /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
     pub(super) cover_corners_left: usize,
     /// How many more open frames may be looked through ([`Builder::art_below`]).
@@ -666,8 +765,13 @@ pub(super) struct Builder<'p> {
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
     pub(super) white_images: bool,
-    /// The last filled path: its node and its outline (a stroke of the same outline joins it).
-    pub(super) last_fill: Option<(NodeId, BezPath)>,
+    /// Reading the art of a soft mask whose colors are then changed object by object: an alpha mask turns
+    /// white, and a transfer function maps each color. The cells of patterns, which stay as they are,
+    /// keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
+    pub(super) keeps_cells: bool,
+    /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
+    /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
+    pub(super) last_fill: Option<LastFill>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
     /// Which page each object is on, and which are clipped to it.

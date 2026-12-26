@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Symbol Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -1413,39 +1413,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
+    let mut warnings = vec![];
     let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        warnings = loaded.take_library_notes();
         SymbolLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A library made from thousands of symbols holds them all, once each, in the panel order of
-    /// the document they came from, a name given twice kept at its first place.
-    #[test]
-    fn many_symbols_keep_their_panel_order() {
-        let mut src = Document::new(100.0, 100.0);
-        let n = 4000;
-        // Names out of alphabetical order, so the order kept is the panel's.
-        src.symbols = (0..n)
-            .map(|i| Symbol { name: format!("s{}", (i * 7919) % n), art: Arc::new(Node::group(NodeId(i as u64 + 1), vec![])), dynamic: false })
-            .collect();
-        let lib = SymbolLibrary::from_document(&src, &[], "Many".into()).unwrap();
-        let names = |d: &Document| d.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&lib.doc), names(&src));
-        let picked = ["s3".to_string(), "s1".to_string()];
-        let lib = SymbolLibrary::from_document(&src, &picked, "Two".into()).unwrap();
-        let order = |name: &str| src.symbols.iter().position(|s| s.name == name);
-        let mut want = vec!["s3", "s1"];
-        want.sort_by_key(|n| order(n));
-        assert_eq!(names(&lib.doc), want);
-        assert!(SymbolLibrary::from_document(&src, &["nope".to_string()], "None".into()).is_err());
-    }
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }

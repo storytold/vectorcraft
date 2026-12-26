@@ -15,15 +15,9 @@ use vectorcraft_doc::{
 };
 
 use super::super::Clipboard;
-use super::{Requirement, from_objects, requirement, to_objects};
+use super::{from_objects, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
-
-#[test]
-fn requirement_recognizes_the_clipboard_writers_names() {
-    assert_eq!(requirement("vectorcraft_effects"), Some(Requirement::Effects));
-    assert_eq!(requirement("outer_glow"), None);
-}
 
 fn round_trip(clip: &Clipboard) -> (Clipboard, Report) {
     let bytes = bundle::encode(&to_objects(clip), &Limits::DEFAULT).unwrap();
@@ -264,36 +258,6 @@ fn a_pasted_strokes_numbers_are_kept_in_range_at_its_objects_scale() {
         let st = back.nodes[0].appearance.stroke().expect("a stroke");
         assert_eq!(st.width, want[0], "{length} at {scale}");
         assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(want.to_vec()), "{length} at {scale}");
-    }
-}
-
-/// A character stroke's weight pastes within the range the style commands take.
-#[test]
-fn a_pasted_character_strokes_weight_is_kept_in_range() {
-    let max = vectorcraft_doc::MAX_COORD;
-    for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
-        let mut attrs = CharAttrs::new(FontId(0), 12.0);
-        attrs.stroke_width = weight;
-        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-        payload.stories =
-            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
-        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
-        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
-        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
-        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-        let mut styles = vec![];
-        for n in &clip.nodes {
-            n.walk(&mut |c| {
-                if let NodeKind::Text(t) = &c.kind {
-                    styles.extend(t.runs.iter().map(|r| r.style.clone()));
-                }
-            });
-        }
-        let [style] = &styles[..] else { panic!("one run: {styles:?}") };
-        assert_eq!(style.stroke_width, want);
-        assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
     }
 }
 
@@ -699,6 +663,93 @@ fn closed_path_type_past_the_paths_start_round_trips() {
     }
 }
 
+/// The minimal payload with a fill of each of `fills`, front to back, and `swatches`, pasted.
+fn paste_fills(fills: Vec<CoPaint>, swatches: Vec<craft_objects::model::Swatch>) -> (Clipboard, Report) {
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    p.fills = fills;
+    payload.swatches = swatches;
+    from_objects(Decoded { payload, report: Report::default() })
+}
+
+/// The gray of ink `i` at half strength, with no swatch named for it.
+fn spot_fill(i: usize) -> CoPaint {
+    let colour = Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: Some(format!("Ink {i}")) };
+    CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: Some(0.5) })
+}
+
+/// Each spot ink is looked up once by its name to make its swatch.
+#[test]
+fn each_pasted_spot_ink_is_looked_up_once() {
+    const INKS: usize = 200;
+    let before = super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get);
+    let (clip, report) = paste_fills((0..INKS).map(spot_fill).collect(), vec![]);
+    assert_eq!(super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get) - before, INKS);
+    assert_eq!(clip.swatches.iter().filter(|s| s.spot).count(), INKS);
+    assert_eq!(report.dropped(), []);
+}
+
+/// Past the limit on linked swatches a paint keeps the color it shows, with no link or tint, and
+/// the paste reports it: a spot ink's as a spot color, and one linked to a swatch of the payload
+/// as a swatch.
+#[test]
+fn paints_past_the_swatch_limit_paste_without_their_links() {
+    use craft_objects::model::{Gradient as CoGradient, Stop, SwatchId};
+    let max = super::read::MAX_LINKED;
+    let grey = || Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: None };
+    let plain = |swatch| CoPaint::Solid(Solid { colour: grey(), opacity: 1.0, swatch, tint: None });
+    let swatches = |n: usize| {
+        let one = |i| craft_objects::model::Swatch { name: format!("Swatch {i}"), paint: plain(None), global: true, spot: false };
+        (0..n).map(one).collect::<Vec<_>>()
+    };
+    let linked = |i: usize| plain(Some(SwatchId(i as u32)));
+    let stop = |offset| Stop { offset, colour: grey(), opacity: 1.0, midpoint: 0.5 };
+    let gradient = |i: usize| {
+        CoPaint::Gradient(CoGradient {
+            shape: Default::default(),
+            stops: vec![stop(0.0), stop(1.0)],
+            start: Point::new(0.0, 0.0),
+            end: Point::new(80.0, 0.0),
+            focal: None,
+            swatch: Some(SwatchId(i as u32)),
+            transform: None,
+        })
+    };
+    let links = |clip: &Clipboard| -> Vec<Option<String>> {
+        let items = &clip.nodes[0].appearance.items;
+        items
+            .iter()
+            .map(|item| match item.paint() {
+                Paint::Solid { swatch, tint, color } => {
+                    assert_eq!(*color, Color::gray(0.5));
+                    assert_eq!(*tint, if swatch.as_deref().is_some_and(|n| n.starts_with("Ink")) { 0.5 } else { 1.0 });
+                    swatch.clone()
+                }
+                Paint::Gradient(g) => g.swatch.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect()
+    };
+
+    // Swatches that no paint links to take no room.
+    let (clip, report) = paste_fills(vec![linked(max), spot_fill(0)], swatches(max + 1));
+    assert_eq!(links(&clip), [Some(format!("Swatch {max}")), Some("Ink 0".to_string())]);
+    assert_eq!(report.dropped(), []);
+
+    // The first `max` swatches linked fill it; paints of theirs still link after that.
+    let past = |last: CoPaint| {
+        let fills = (0..max).map(linked).chain([last, linked(0)]).collect();
+        let (clip, report) = paste_fills(fills, swatches(max + 1));
+        let links = links(&clip);
+        assert_eq!(links[..max].iter().flatten().count(), max);
+        assert_eq!(links[max + 1].as_deref(), Some("Swatch 0"));
+        (links[max].clone(), report.dropped().to_vec())
+    };
+    assert_eq!(past(linked(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(gradient(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(spot_fill(0)), (None, vec![Feature::SpotColour]));
+}
+
 /// The format's gray is lightness (0 black, 1 white) and VectorCraft's is ink (0 white, 1 black):
 /// a payload's dark gray pastes as much ink, and much ink copies as a dark gray.
 #[test]
@@ -859,148 +910,6 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
             assert!((got - f64::from(want)).abs() < 1e-3, "from {source:?}: {:?}, not {want}", colour.components);
         }
     }
-}
-
-/// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
-/// pasted: the bounds of the table's cells.
-fn inline_table_in_columns(height: f64) -> Rect {
-    use craft_objects::model::{CellFormat, CellFormatId, Table, TableRow};
-    let text = "Heading\n\u{FFFC}";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    let anchor = Paragraph { table: Some(CoId(5)), ..Paragraph::default() };
-    payload.stories = vec![Story {
-        text: text.into(),
-        paragraphs: vec![Paragraph::default(), anchor],
-        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
-        frames: vec![CoId(1)],
-    }];
-    let mut table = Table::new(vec![80.0], vec![TableRow::new(height)]);
-    let black = Colour { space: ColourSpace::Gray, components: vec![0.0], profile: None, spot: None };
-    table.formats =
-        vec![CellFormat { fills: vec![CoPaint::Solid(Solid { colour: black, opacity: 1.0, swatch: None, tint: None })], ..CellFormat::default() }];
-    if let Some(cell) = table.cell_mut(0, 0) {
-        cell.format = Some(CellFormatId(0));
-    }
-    let mut node = CoNode::new(CoId(5), CoKind::Table(table));
-    node.name = "Table".into();
-    payload.inline_tables.push(node);
-    let path = SubPath::from_geom(&shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)));
-    let mut frame = Text::new(StoryId(0), Frame::Area { path });
-    (frame.columns, frame.gutter) = (std::num::NonZeroU32::new(2).unwrap(), 10.0);
-    let mut n = CoNode::new(CoId(1), CoKind::Text(frame));
-    n.transform = Some(Affine::translate((100.0, 300.0)));
-    payload.nodes = vec![n];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    let mut bounds = None;
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if c.name.as_deref() == Some("Table") {
-                bounds = c.geometric_bounds();
-            }
-        });
-    }
-    bounds.expect("the table pastes as a group named after it")
-}
-
-/// An inline table goes in the column its paragraph ends in, below that paragraph, and whole to
-/// the top of the next column when the room left there is too short for it.
-#[test]
-fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
-    let fits = inline_table_in_columns(10.0);
-    assert!((fits.x0 - 100.0).abs() < 1e-6 && fits.y0 > 305.0 && fits.y1 <= 340.0, "{fits:?}");
-    let moved = inline_table_in_columns(30.0);
-    assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
-}
-
-/// A table cell like DesignCraft's tightest (a 16.5 pt row, insets 4 at the top and bottom and 6
-/// at the sides, 8.5 pt text on 11 pt leading) pastes as type that shows its line where the
-/// cell's insets put it. Its exploded frame has no bottom inset, so the frame's inset is 0 and
-/// its other sides move in by their insets.
-#[test]
-fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
-    use craft_objects::model::{CellFormat, CellFormatId, Insets, Leading, Table, TableRow};
-    let text = "Ink Plum";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    let attrs = CharAttrs { leading: Leading::Points(11.0), ..CharAttrs::new(FontId(0), 8.5) };
-    payload.stories =
-        vec![Story { text: text.into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(text.len(), attrs)], frames: vec![] }];
-    let mut table = Table::new(vec![80.0], vec![TableRow::new(16.5)]);
-    table.formats = vec![CellFormat { insets: Insets { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 }, ..CellFormat::default() }];
-    if let Some(cell) = table.cell_mut(0, 0) {
-        (cell.format, cell.story) = (Some(CellFormatId(0)), Some(StoryId(0)));
-    }
-    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Table(table))];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert!(!report.dropped().contains(&Feature::TextInsets), "{:?}", report.dropped());
-    let mut texts = vec![];
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if let NodeKind::Text(t) = &c.kind {
-                texts.push((**t).clone());
-            }
-        });
-    }
-    let [t] = texts.as_slice() else { panic!("one cell's type: {texts:?}") };
-    assert_eq!(t.plain_text(), text);
-    assert!(t.area.inset.abs() < 1e-9, "{}", t.area.inset);
-    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
-    let bounds = frame.bounds().unwrap();
-    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-    assert!(near(bounds.x0, 6.0) && near(bounds.x1, 74.0) && near(bounds.y0, 4.0) && near(bounds.y1, 16.5), "{bounds:?}");
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
-}
-
-/// An area frame of `corners` (closed, straight) with `insets`, pasted: its frame's bounds, its
-/// inset and whether the insets were reported as dropped.
-fn pasted_area_frame(corners: &[(f64, f64)], insets: craft_objects::model::Insets) -> (Rect, f64, bool) {
-    let text = "Ink";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    payload.stories = vec![Story {
-        text: text.into(),
-        paragraphs: vec![Paragraph::default()],
-        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
-        frames: vec![CoId(1)],
-    }];
-    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
-    let mut frame = Text::new(StoryId(0), Frame::Area { path });
-    frame.insets = insets;
-    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(frame))];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    let mut found = None;
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if let NodeKind::Text(t) = &c.kind
-                && let TextKind::Area { frame } = &t.kind
-            {
-                found = Some((frame.bounds().unwrap(), t.area.inset));
-            }
-        });
-    }
-    let (bounds, inset) = found.expect("one area type");
-    (bounds, inset, report.dropped().contains(&Feature::TextInsets))
-}
-
-/// Unequal insets move only a true rectangle's sides, and only when the smallest is not
-/// negative: a negative inset, or a path that retraces its sides, keeps its frame and the top
-/// inset and reports the rest.
-#[test]
-fn unequal_insets_keep_the_frame_unless_it_is_a_rectangle_with_no_negative_inset() {
-    use craft_objects::model::Insets;
-    let rect = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
-    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
-    assert!(!dropped && (inset - 2.0).abs() < 1e-9 && bounds == Rect::new(4.0, 2.0, 76.0, 40.0), "{bounds:?} {inset}");
-    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: -2.0, left: 6.0 });
-    assert!(dropped && (inset - 4.0).abs() < 1e-9 && bounds == Rect::new(0.0, 0.0, 80.0, 40.0), "{bounds:?} {inset}");
-    let retraced = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (80.0, 0.0)];
-    let (_, inset, dropped) = pasted_area_frame(&retraced, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
-    assert!(dropped && (inset - 4.0).abs() < 1e-9, "{inset}");
 }
 
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the

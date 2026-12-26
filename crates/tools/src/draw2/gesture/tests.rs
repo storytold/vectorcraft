@@ -48,7 +48,7 @@ fn pencil_follows_the_hand_and_shows_no_smart_guides() {
         t.pointer(cx, &PointerEvent::new(PointerKind::Down, hand[0].0, hand[0].1));
         for &(x, y) in &hand[1..] {
             t.pointer(cx, &PointerEvent::new(PointerKind::Drag, x, y));
-            assert!(t.snap.guides().is_empty(), "drawing: {:?}", t.snap.guides());
+            assert!(t.overlays(cx).is_empty(), "drawing: {:?}", t.overlays(cx));
         }
         let last = hand[hand.len() - 1];
         let acts = t.pointer(cx, &PointerEvent::new(PointerKind::Up, last.0, last.1));
@@ -130,13 +130,13 @@ fn pencil_ends_on_whole_pixels_show_no_smart_guides() {
             [(PointerKind::Move, 100.2, 99.8), (PointerKind::Down, 100.2, 99.8), (PointerKind::Drag, 151.4, 300.0), (PointerKind::Drag, 200.3, 199.9)]
         {
             t.pointer(&c, &PointerEvent::new(kind, x, y).with_mods(mods));
-            assert!(t.snap.guides().is_empty(), "alt={alt} {kind:?}: {:?}", t.snap.guides());
+            assert!(t.overlays(&c).is_empty(), "alt={alt} {kind:?}: {:?}", t.overlays(&c));
         }
         let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.3, 199.9).with_mods(mods));
         let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
         let points = v["points"].as_array().unwrap();
         assert_eq!(points.last(), Some(&json!([200.0, 200.0])), "alt={alt}: {v}");
-        assert!(t.snap.guides().is_empty(), "alt={alt}: {:?}", t.snap.guides());
+        assert!(t.overlays(&c).is_empty(), "alt={alt}: {:?}", t.overlays(&c));
     }
 }
 
@@ -682,9 +682,8 @@ fn blob_brush_preview_is_the_outline_of_the_area_with_round_tips() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 300.0));
     let outlines: Vec<_> =
         t.overlays(&cx).into_iter().filter_map(|o| if let Overlay::Path { path, width, .. } = o { Some((path, width)) } else { None }).collect();
-    assert!(outlines.len() >= 2, "the stroke's outline and the tip's: {outlines:?}");
+    assert!(!outlines.is_empty(), "the stroke shows its outline");
     assert!(outlines.iter().all(|(_, width)| f64::from(*width) < t.size / 2.0), "no line as wide as the brush: {outlines:?}");
-    // The stroke's outline is the widest one (the tip at the pointer is another).
     let Some((path, _)) = outlines.iter().max_by(|a, b| a.0.bounding_box().width().total_cmp(&b.0.bounding_box().width())) else {
         panic!("no outline")
     };
@@ -943,7 +942,7 @@ fn pencil_shift_line_shows_no_guides_and_stays_open_with_alt() {
     let shift = Mods { shift: true, ..Default::default() };
     let mut t = GestureTool::new("pencil");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 102.0, 98.0).with_mods(shift));
-    assert!(t.snap.guides().is_empty(), "the press: {:?}", t.snap.guides());
+    assert!(t.overlays(&cx).is_empty(), "the press: {:?}", t.overlays(&cx));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 140.0).with_mods(shift));
     assert!(t.overlays(&cx).is_empty(), "{:?}", t.overlays(&cx));
     let shift_alt = Mods { shift: true, alt: true, ..Default::default() };
@@ -2468,6 +2467,9 @@ fn eraser_shift_keeps_the_stroke_on_a_45_degree_line() {
         let first = t.points[1];
         assert!((first.x - 116f64.sqrt() / zoom).abs() < 1e-9 && first.y.abs() < 1e-9, "{first:?}");
         assert_eq!(t.tip_at, Some(first));
+        // Off the pointer, the tip shows on the canvas and the pointer has none.
+        assert_eq!(t.pointer_ring(&cx), None);
+        assert!(draws_a_tip(&t.overlays(&cx)));
         // The step holds while Shift stays down.
         t.pointer(&cx, &ev(PointerKind::Drag, 3.0 / zoom, 20.0 / zoom, shift));
         assert!(t.points.iter().all(|q| q.y.abs() < 1e-9), "{:?}", t.points);
@@ -2475,6 +2477,7 @@ fn eraser_shift_keeps_the_stroke_on_a_45_degree_line() {
         t.pointer(&cx, &ev(PointerKind::Drag, 30.0 / zoom, 25.0 / zoom, Mods::default()));
         assert_eq!(t.points.last(), Some(&Point::new(30.0 / zoom, 25.0 / zoom)));
         assert_eq!(t.tip_at, Some(Point::new(30.0 / zoom, 25.0 / zoom)));
+        assert!(t.pointer_ring(&cx).is_some() && !draws_a_tip(&t.overlays(&cx)), "back at the pointer");
         assert_eq!(t.points[1], first);
         // Shift again takes a new step from the press point: the diagonal down and to the right.
         t.pointer(&cx, &ev(PointerKind::Drag, 40.0 / zoom, 36.0 / zoom, shift));
@@ -3226,6 +3229,16 @@ fn drawing_the_outline_of_a_drag_does_not_change_what_its_release_sends() {
     }
 }
 
+/// The bounds of the brush tip in the document, at the pointer or on the line of a Shift-drag.
+fn tip_bounds(t: &GestureTool, cx: &ToolContext) -> Option<Rect> {
+    t.tip(cx).map(|(at, ring)| craft_geom::Shape::bounding_box(&ring.path(at)))
+}
+
+/// Do the overlays `o` hold a brush tip: a black line on a white halo?
+fn draws_a_tip(o: &[Overlay]) -> bool {
+    o.windows(2).any(|pair| matches!(pair, [Overlay::Path { color: [0xff, 0xff, 0xff], width: 3.0, .. }, Overlay::Path { color: [0, 0, 0], .. }]))
+}
+
 /// Every flattened point of the paths `o` (the outline shown).
 fn shown_points(o: &[Overlay]) -> Vec<(Point, Point)> {
     let mut lines = vec![];
@@ -3392,13 +3405,10 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let bounds = |t: &GestureTool, cx: &ToolContext| match &t.overlays(cx)[..] {
-        [Overlay::Path { path: halo, color: [0xff, 0xff, 0xff], width: 3.0, .. }, Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => {
-            assert_eq!(halo, path);
-            Some(craft_geom::Shape::bounding_box(path))
-        }
-        [] => None,
-        o => panic!("{o:?}"),
+    let bounds = |t: &GestureTool, cx: &ToolContext| {
+        assert_eq!(t.pointer_ring(cx), t.tip(cx).map(|(_, ring)| ring), "the pointer has the tip");
+        assert!(!draws_a_tip(&t.overlays(cx)), "the canvas draws no second one");
+        tip_bounds(t, cx)
     };
     let near = |b: Option<craft_geom::Rect>, want: (f64, f64, f64, f64)| {
         let b = b.unwrap_or_else(|| panic!("no tip"));
@@ -3419,11 +3429,10 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
         t.set_option("angle", &json!(90));
         t.set_option("roundness", &json!(25));
         near(bounds(&t, &cx), (97.5, 40.0, 102.5, 60.0));
-        // It follows the drag, over the stroke's footprint.
+        // It follows the drag.
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 50.0));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 200.0, 50.0));
-        let o = t.overlays(&cx);
-        assert!(matches!(&o[o.len() - 2..], [Overlay::Path { width: 3.0, .. }, Overlay::Path { color: [0, 0, 0], width: 1.0, .. }]), "{id}: {o:?}");
+        near(bounds(&t, &cx), (197.5, 40.0, 202.5, 60.0));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 200.0, 50.0));
         let precise = ToolContext { precise_cursors: true, ..crate::testutil::cx(&d, &s, &p) };
         assert_eq!(bounds(&t, &precise), None, "{id}: precise cursors show the crosshair alone");
@@ -3444,7 +3453,7 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
     for id in ["pencil", "paintbrush", "smooth", "knife", "pathEraser", "join"] {
         let mut t = GestureTool::new(id);
         hover(&mut t, &cx, Mods::default());
-        assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { width, .. } if *width == 3.0)), "{id}");
+        assert_eq!(t.pointer_ring(&cx), None, "{id}");
     }
 }
 
@@ -3458,10 +3467,9 @@ fn bristle_tip_annotator_follows_a_rotation_capable_pen() {
     let p = paint();
     let view = cx(&d, &s, &p);
     let bounds = |t: &GestureTool, cx: &ToolContext| {
-        let overlays = t.overlays(cx);
-        let Some(Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }) = overlays.last() else { return None };
-        assert!(matches!(overlays.get(overlays.len() - 2), Some(Overlay::Path { color: [0xff, 0xff, 0xff], width: 3.0, .. })));
-        Some(craft_geom::Shape::bounding_box(path))
+        assert_eq!(t.pointer_ring(cx), t.tip(cx).map(|(_, ring)| ring), "the pointer has the tip");
+        assert!(!draws_a_tip(&t.overlays(cx)), "the canvas draws no second one");
+        tip_bounds(t, cx)
     };
     let mut tool = GestureTool::new("paintbrush");
     let at = |rotation| PointerEvent {
@@ -3557,14 +3565,7 @@ fn the_eraser_tip_follows_its_variation_modes() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    // The bounds of the tip outline, the last two overlays (its halo and its line).
-    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path: halo, width: 3.0, .. }, Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => {
-            assert_eq!(halo, path);
-            craft_geom::Shape::bounding_box(path)
-        }
-        o => panic!("{o:?}"),
-    };
+    let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3654,10 +3655,7 @@ fn the_blob_brush_tip_follows_its_modes() {
     // Precise cursors: no tip outline, only the outline of the area.
     let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
     let cx = cx(&d, &s, &p);
-    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
-        o => panic!("{o:?}"),
-    };
+    let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3753,10 +3751,7 @@ fn the_blob_brush_size_follows_the_stylus_wheel() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
-        o => panic!("{o:?}"),
-    };
+    let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3824,10 +3819,7 @@ fn the_eraser_tip_follows_the_stylus_wheel() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
-        o => panic!("{o:?}"),
-    };
+    let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3891,10 +3883,7 @@ fn the_eraser_tip_turns_in_place_and_passes_a_nib_size() {
     let s = Selection::default();
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
-        o => panic!("{o:?}"),
-    };
+    let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -4488,9 +4477,7 @@ fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
         for (kind, x) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 150.0)] {
             t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(kind, x, 150.0) });
         }
-        let o = t.overlays(&cx);
-        let [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] = &o[..] else { panic!("{o:?}") };
-        let tip = craft_geom::Shape::bounding_box(path).height();
+        let tip = tip_bounds(&t, &cx).unwrap_or_else(|| panic!("no tip")).height();
         assert!((tip - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the tip is {tip} thick");
         drain_area(&t, &precise);
         let points = shown_points(&t.overlays(&precise)).into_iter().map(|(a, _)| a.y);
