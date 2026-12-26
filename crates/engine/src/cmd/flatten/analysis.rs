@@ -1753,6 +1753,7 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: b
                 return Some(Node { knockout: Knockout::Off, ..carry(doc, n, art, false) });
             }
             art.set_clipping_path(n.is_clipping_path());
+            art.take_text_wrap(n);
             return Some(art);
         }
     }

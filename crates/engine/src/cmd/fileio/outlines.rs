@@ -190,6 +190,7 @@ impl TypeOutliner {
                 self.past_limit[shows] |= self.work.graphics_budget()[shows] == 0;
             }
             texts.retain(|id| !stayed.contains(id));
+            // An image or link that the outlines added is not shown any more, and is not saved.
             doc.layers = before;
             doc.drop_lookup_cache();
             self.work.set_graphics_budget(left);

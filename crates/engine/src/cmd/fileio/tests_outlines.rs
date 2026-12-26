@@ -756,6 +756,25 @@ fn type_past_the_graphics_limit_leaves_the_limit_to_other_type() {
     }
 }
 
+/// The outlines of type with a text wrap on a perspective plane, turned by a shape effect, have the wrap,
+/// also when the type has an inline graphic.
+#[test]
+fn outlines_of_wrapped_type_on_a_plane_keep_the_wrap() {
+    for graphic in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let word = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+        let mut word = turned_on_a_plane(with_graphics(word, if graphic { &["Dot"] } else { &[] }));
+        word.extras_mut().wrap = Some(TextWrap::default());
+        add(&mut d, word);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), 0, "with a graphic: {graphic}, {warnings:?}");
+        assert_eq!(count(&out, |n| n.extras().wrap.is_some()), 1, "with a graphic: {graphic}");
+    }
+}
+
 /// When no objects are left for inline graphics, type with one on a perspective plane, turned by a shape
 /// effect, becomes a region where it is a clipping path whose characters paint nothing. With a fill, the
 /// letters that paint stay type.
