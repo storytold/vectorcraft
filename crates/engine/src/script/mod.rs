@@ -229,11 +229,13 @@ pub fn refused_to_scripts(id: &str) -> bool {
 /// Whether a script may not run the command `id` with `params`: one [`refused_to_scripts`] names, or
 /// one that only reads what is outside the documents with some params and changes it with these:
 /// `edit.colorSettings` given a setting, and `text.spelling.importDictionary` without `preview`. A
-/// null setting changes nothing: a saved step reads it as left out, and other calls refuse it.
+/// null setting changes nothing: a saved step reads it as left out, and other calls refuse it. The
+/// same goes for a key that the command's params description does not name.
 pub(crate) fn refused_call(id: &str, params: &Value) -> bool {
+    let is_setting = |key: &str| crate::find_command(id).is_some_and(|spec| cmd::params::takes_key(spec.params, key));
     refused_to_scripts(id)
         || match id {
-            "edit.colorSettings" => params.as_object().is_some_and(|p| p.values().any(|v| !v.is_null())),
+            "edit.colorSettings" => params.as_object().is_some_and(|p| p.iter().any(|(key, v)| !v.is_null() && is_setting(key))),
             "text.spelling.importDictionary" => params["preview"] != true,
             _ => false,
         }
