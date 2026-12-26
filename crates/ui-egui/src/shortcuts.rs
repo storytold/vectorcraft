@@ -23,8 +23,13 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
-/// through run.
+/// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Option types characters on macOS, and AltGr, which comes as Ctrl+Alt, on Windows and Linux.
+    let types = fired.mods.alt || !(fired.mods.cmd || fired.mods.ctrl);
+    if app.canvas.typed_first_text && fired.source == FireSource::Key && fired.phase != FirePhase::Release && types {
+        return;
+    }
     // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
     // hold of its key.
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
@@ -294,16 +299,18 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     let chord = craft::keymap::Chord::new(Mods::CMD, craft::keymap::Key::Comma);
-    let bound = || {
-        craft::ui::runtime::commands::keymap(ctx)
-            .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
-    };
     if pressed
-        && !bound()
+        && !is_shortcut(ctx, chord)
         && let Err(e) = app.run("edit.preferences", json!({}))
     {
         app.status(e);
     }
+}
+
+/// Whether a command's shortcut has `chord` wherever the focus is, in the shortcut set in use.
+pub(crate) fn is_shortcut(ctx: &egui::Context, chord: craft::keymap::Chord) -> bool {
+    craft::ui::runtime::commands::keymap(ctx)
+        .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to

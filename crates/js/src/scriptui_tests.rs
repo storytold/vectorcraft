@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use super::*;
 
+mod handlers;
+
 /// What the host was given: each description, and each `end`'s result and whether it was normal.
 #[derive(Default)]
 struct Seen {
@@ -951,8 +953,8 @@ fn update_in_the_script_s_own_code_gives_the_controls_only_when_the_host_draws_t
 }
 
 #[test]
-fn update_in_a_handler_neither_asks_to_draw_the_palette_nor_gives_its_controls() {
-    let (mut r, calls) = palette_realm_with(vec![palette_event(1.0, click(2))], Vec::new(), vec![true; 3]);
+fn update_in_a_handler_gives_the_controls_each_time_the_host_draws_the_palette() {
+    let (mut r, calls) = palette_realm_with(vec![palette_event(1.0, click(2))], Vec::new(), vec![true, false, true]);
     r.run(
         "var p = new Window('palette'); var bar = p.add('progressbar', undefined, 0, 3); var b = p.add('button', undefined, 'Go'); \
          b.onClick = function () { for (var k = 1; k <= 3; k++) { bar.value = k; p.update(); } }; p.show();",
@@ -961,10 +963,24 @@ fn update_in_a_handler_neither_asks_to_draw_the_palette_nor_gives_its_controls()
     let before = count(&calls, "paletteUpdate");
     r.start("Window.__vcPaletteEvent();").unwrap();
     while r.advance(1_000_000).unwrap() == Progress::Paused {}
-    assert_eq!(count(&calls, "paletteDraw"), 0, "a handler cannot pause, so its update() is not drawn");
-    assert_eq!(count(&calls, "paletteUpdate"), before, "the handler's update() calls give the host no controls");
-    r.refresh_script_ui().unwrap();
-    assert_eq!(count(&calls, "paletteUpdate") - before, 1, "the controls go to the host once the run ends");
+    assert_eq!(count(&calls, "paletteDraw"), 3, "each update() in the handler asks whether the palette is drawn");
+    assert_eq!(count(&calls, "paletteUpdate") - before, 2, "only the update() calls the host draws give the controls");
+}
+
+#[test]
+fn update_in_a_handler_that_an_update_runs_does_not_ask_to_draw_the_palette() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], vec![true; 3]);
+    r.start(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0; \
+         b.onClick = function () { clicks++; p.update(); p.update(); }; p.show(); p.update(); clicks",
+    )
+    .unwrap();
+    let mut out = r.advance(1_000_000).unwrap();
+    while out == Progress::Paused {
+        out = r.advance(1_000_000).unwrap();
+    }
+    assert_eq!(out, Progress::Done(JsValue::Number(1.0)));
+    assert_eq!(count(&calls, "paletteDraw"), 1, "only the script's own update() asks");
 }
 
 #[test]

@@ -4,10 +4,10 @@
 //! outlines a member's drawn look holds do: with the look in the member's place, the group is read
 //! with its effect where it draws as its own drawn look.
 
-use super::ops::{draws_as_shown, moves_alike, outlines_only, show_members, stand_for, strokes};
+use super::ops::{draws_as_shown, moves_alike, outlines_only, stand_for, strokes};
 use super::types::MAX_DEPTH;
 use super::{Appearance, AppearanceItem, Arc, BlendMode, HashMap, HashSet, Node, NodeId, NodeKind, Paint};
-use crate::import::ai::envelope::WeighedStroke;
+use crate::import::ai::envelope::{WeighedStroke, show_members};
 
 /// The most work one reading of a file's editing data does to put looks back in groups, all its
 /// groups together: one for each object, subpath and point that is looked at, and [`CHECK_WORK`] for

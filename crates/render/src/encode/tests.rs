@@ -687,10 +687,12 @@ fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
 }
 
 /// The bounds with brush art of a filled open path leave out the shadow of its fill while Don't Fill
-/// Open Paths is on, and hold it while it is off.
+/// Open Paths is on, and hold it while it is off. A shadow takes as much room on every side as on its
+/// farthest.
 #[test]
 fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
-    for (on, right) in [(false, 150.0), (true, 60.0)] {
+    // The fill has the line's box, (50, 40) to (50, 60), and the nib reaches 10 pt past the line.
+    for (on, expected) in [(false, Rect::new(-50.0, -60.0, 150.0, 160.0)), (true, Rect::new(40.0, 30.0, 60.0, 70.0))] {
         let mut d = nib_doc();
         d.setup.dont_fill_open_paths = on;
         let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
@@ -699,8 +701,8 @@ fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
         let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
         fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
         let b = crate::drawn_bounds_with_brush_art(&d, &line).unwrap();
-        assert!((b.x0 - 40.0).abs() < 0.5, "setting on: {on}, the brush art starts at x 40: {b:?}");
-        assert!(if on { (b.x1 - right).abs() < 0.5 } else { b.x1 >= right }, "setting on: {on}, the right edge: {b:?}");
+        let off = [b.x0 - expected.x0, b.y0 - expected.y0, b.x1 - expected.x1, b.y1 - expected.y1];
+        assert!(off.iter().all(|o| o.abs() < 0.5), "setting on: {on}, {b:?} instead of {expected:?}");
     }
 }
 

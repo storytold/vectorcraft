@@ -960,7 +960,7 @@ fn grid_frame_measured(
     shared: Option<&dyn Fn(u64) -> Option<()>>,
 ) -> Option<(Affine, BezPath)> {
     use craft_geom::kurbo::Shape;
-    if !grid.valid() || !boundary_has_area_measured(boundary, rule, shared)? {
+    if !grid.valid() || !boundary_has_area_measured(boundary, rule, shared, false)? {
         return None;
     }
     let to_local = Affine::rotate(-grid.angle.to_radians());
@@ -998,10 +998,22 @@ pub fn fit_scale(grid: &RepeaterGrid, source: Rect) -> Option<f64> {
 /// Whether a boundary has a filled region under its fill rule. Work in a unit box so tiny
 /// positive rectangles and ordinary rectangles receive the same validation.
 pub fn boundary_has_area(path: &BezPath, rule: FillRule) -> bool {
-    boundary_has_area_measured(path, rule, None).unwrap_or(false)
+    boundary_has_area_measured(path, rule, None, false).unwrap_or(false)
 }
 
-fn boundary_has_area_measured(path: &BezPath, rule: FillRule, shared: Option<&dyn Fn(u64) -> Option<()>>) -> Option<bool> {
+/// The longest path, in elements, that [`may_fill_area`] measures.
+const MAX_FILL_CHECK: usize = 1_000;
+
+/// Whether `path` filled by `rule` covers an area, where [`boundary_has_area`] can tell. `true` for a
+/// path it can't measure or one of more than [`MAX_FILL_CHECK`] elements.
+pub(crate) fn may_fill_area(path: &BezPath, rule: FillRule) -> bool {
+    path.elements().len() > MAX_FILL_CHECK || boundary_has_area_measured(path, rule, None, true).unwrap_or(true)
+}
+
+/// [`boundary_has_area`] within the work allowance `shared`, `None` when that runs out. With `careful`,
+/// regions thinner than a hundredth of the path's size count, and the answer is `true` for a path whose
+/// contours can't be resolved.
+fn boundary_has_area_measured(path: &BezPath, rule: FillRule, shared: Option<&dyn Fn(u64) -> Option<()>>, careful: bool) -> Option<bool> {
     use craft_geom::kurbo::{ParamCurve, Shape};
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
     work.prepare(path.elements().len())?;
@@ -1045,9 +1057,11 @@ fn boundary_has_area_measured(path: &BezPath, rule: FillRule, shared: Option<&dy
     // The checked API bounds arrangement complexity and reports refused geometry.
     let segments = normalized.elements().len();
     work.prepare(segments.saturating_mul(segments))?;
-    match craft_pathops::try_normalize(&craft_geom::PathData::from_bezpath(&normalized), rule) {
-        Ok(filled) => has_interior_witness(&filled.to_bezpath(), &mut work),
-        Err(_) => Some(false),
+    // The sweep drops contours thinner than a hundredth of a point.
+    let size = if careful { 1e4 } else { 1.0 };
+    match craft_pathops::try_normalize(&craft_geom::PathData::from_bezpath(&(Affine::scale(size) * &normalized)), rule) {
+        Ok(filled) => has_interior_witness(&(Affine::scale(1.0 / size) * filled.to_bezpath()), &mut work),
+        Err(_) => Some(careful),
     }
 }
 
@@ -2327,6 +2341,19 @@ mod tests {
         cancelled.extend(cancelled.clone());
         assert!(!boundary_has_area(&cancelled, FillRule::EvenOdd));
         assert!(boundary_has_area(&cancelled, FillRule::NonZero));
+        assert!(!may_fill_area(&cancelled, FillRule::EvenOdd));
+        assert!(may_fill_area(&cancelled, FillRule::NonZero));
+        // Two thin lobes on either side of a chord that crosses the middle of the curve.
+        let mut lobes = BezPath::new();
+        lobes.move_to((0.0, 0.0));
+        lobes.curve_to((35.0, 30.0), (65.0, 70.0), (100.0, 100.0));
+        lobes.close_path();
+        assert!(may_fill_area(&lobes, FillRule::NonZero));
+        // A path past the limit isn't measured.
+        while cancelled.elements().len() <= MAX_FILL_CHECK {
+            cancelled.extend(cancelled.clone());
+        }
+        assert!(may_fill_area(&cancelled, FillRule::EvenOdd));
     }
 
     #[test]

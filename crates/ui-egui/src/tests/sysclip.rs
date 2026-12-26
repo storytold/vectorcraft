@@ -56,6 +56,10 @@ pub(super) struct Board {
     copy_before_bitmap_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of text alone.
     copy_before_text_read: Option<Vec<Flavour>>,
+    /// Another app copies this right after the app's next read that gives this type.
+    copy_after_type: Option<(&'static str, Vec<Flavour>)>,
+    /// The work of every read prepared for later reads what the clipboard holds when it runs.
+    defer_reads: bool,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
@@ -167,6 +171,12 @@ impl ClipboardBackend for Fake {
                 b.copy_elsewhere(copied);
             }
         }
+        if let Some(f) = &found {
+            let mut b = self.board();
+            if let Some((_, copied)) = b.copy_after_type.take_if(|(mime, _)| *mime == f.mime) {
+                b.copy_elsewhere(copied);
+            }
+        }
         Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
@@ -188,14 +198,15 @@ impl ClipboardBackend for Fake {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
         }
-        let defer = self.board().defer_public_reads;
-        if defer && (mimes == PUBLIC_ORDER || mimes == [TEXT]) {
-            if self.find(mimes).is_none() {
-                return Ok(None);
-            }
-            let order = if mimes == PUBLIC_ORDER { PUBLIC_ORDER } else { &[TEXT] };
+        let defer = {
+            let b = self.board();
+            b.defer_reads || (b.defer_public_reads && (mimes == PUBLIC_ORDER || mimes == [TEXT]))
+        };
+        if defer {
+            let held = self.find(mimes).is_some();
             let mut backend = Fake(Arc::clone(&self.0));
-            return Ok(Some(Box::new(move || backend.read(order, limit))));
+            let mimes: Vec<String> = mimes.iter().map(|m| (*m).to_string()).collect();
+            return Ok(held.then(|| -> TryLaterRead { Box::new(move || backend.read(&mimes.iter().map(String::as_str).collect::<Vec<_>>(), limit)) }));
         }
         Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
     }
@@ -341,6 +352,17 @@ pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others:
     let mut b = board.lock().unwrap();
     b.partial = true;
     b.partial_keeps_others = keep_others;
+}
+
+/// Another app copies `flavours` right after the app's next read that gives data of type `mime`.
+pub(super) fn copy_after_read_of(board: &Arc<Mutex<Board>>, mime: &'static str, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_after_type = Some((mime, flavours));
+}
+
+/// With `defer`, the reads the app prepares for later give what the clipboard holds as they run.
+pub(super) fn defer_reads(board: &Arc<Mutex<Board>>, defer: bool) {
+    board.lock().unwrap().defer_reads = defer;
 }
 
 /// Another app copies `data` of type `mime` while the app's next write tries to open the
