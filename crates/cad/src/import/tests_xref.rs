@@ -149,6 +149,19 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
 }
 
 #[test]
+fn fitting_after_a_scale_refusal_reads_the_reference_once() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let read = |stored: &str, from: Option<&str>, max: u64| disk.read(stored, from, max);
+    let xrefs = Xrefs { path: Some("/x/host.dxf"), read: &read, ..Xrefs::none() };
+    let o = ImportOptions { scale: Some(1e-6), ..points() };
+    let (imported, refused) = import_or_fitted(&host("4"), &o, &xrefs).unwrap();
+
+    assert!(refused.is_some());
+    assert_eq!(names(&imported.document), ["Plan"]);
+    assert_eq!(disk.asked.borrow().len(), 1);
+}
+
+#[test]
 fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
     const REGION: &[(i32, &str)] = &[(0, "REGION"), (5, "2A"), (8, "0"), (100, "AcDbModelerGeometry"), (290, "0")];
     let with_region = |blocks: &[(i32, &str)], entities: &[(i32, &str)], size: f64| {
@@ -209,6 +222,58 @@ fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
             assert!((child_width - 10.0).abs() < 1e-9, "{name}: {child_width}");
             assert!((host_width - 40.0).abs() < 1e-9, "host: {host_width}");
         }
+    }
+}
+
+#[test]
+fn referenced_leaders_use_their_drawings_blocks_and_points_the_hosts_style() {
+    // Block record A1 is `Dot` in the reference and `HostDot` in the host.
+    let record = |name: &'static str| vec![(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A1"), (2, name), (0, "ENDTAB")];
+    let block = |name: &'static str| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")];
+        b.extend([(0, "LINE"), (8, "0"), (10, "-1"), (20, "0"), (11, "0"), (21, "0"), (0, "ENDBLK")]);
+        b
+    };
+    let style = |mode: &'static str| vec![(9, "$PDMODE"), (70, mode), (9, "$PDSIZE"), (40, "4")];
+    let mut art = vec![(0, "LEADER"), (8, "0"), (10, "0"), (20, "0"), (10, "100"), (20, "0")];
+    art.extend([(1001, "ACAD"), (1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "10"), (1070, "341"), (1005, "A1"), (1002, "}")]);
+    // The reference hides its points; the host shows a plus reaching 4 each way.
+    art.extend([(0, "POINT"), (8, "0"), (10, "50"), (20, "50")]);
+    let child = drawing(&style("1"), &record("Dot"), &block("Dot"), &art);
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(block("HostDot"));
+    let host = drawing(&style("2"), &record("HostDot"), &blocks, &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let mut names = names(&r.document);
+    names.sort_unstable();
+    assert_eq!(names, ["Plan", "Plan|Dot"]);
+    let plan = symbol(&r.document, "Plan").children().unwrap();
+    let [_, plus] = &plan[..] else { panic!("{} objects", plan.len()) };
+    let b = plus.geometric_bounds().unwrap();
+    assert!((b.width() - 8.0).abs() < 1e-9 && (b.height() - 8.0).abs() < 1e-9, "{b:?}");
+}
+
+#[test]
+fn the_names_a_references_multilines_copy_count_its_own_name() {
+    // 40 multilines of two lines in a reference with a name of 500 bytes, which goes before the
+    // layer (but layer 0) and the linetype (but the keywords) of every part: up to 5 a multiline,
+    // so about 100 KB of names against the 64 KB that tests allow.
+    let long: &'static str = "P".repeat(500).leak();
+    for (layer, linetype, over) in [("Walls", "BYLAYER", true), ("0", "Dashed", true), ("0", "BYLAYER", false)] {
+        let mut one = vec![(0, "MLINE"), (8, layer), (6, linetype), (2, "Wall"), (70, "1"), (71, "1")];
+        for x in ["0", "100"] {
+            one.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+            one.extend([(74, "2"), (41, "5"), (41, "0"), (75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+        }
+        let child = drawing(&[], &[], &[], &one.repeat(40));
+        let host = drawing(&[], &[], &xref_block(long, "plan.dxf", "4"), &insert(long, "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let warned = r.warnings.iter().any(|w| w.contains("layer and linetype names"));
+        assert_eq!(warned, over, "{layer} {linetype}: {:?}", r.warnings);
+        let drawn = symbol(&r.document, long).children().unwrap().len();
+        assert_eq!(drawn < 40, over, "{drawn} on {layer} in {linetype}");
+        assert!(drawn > 1, "the first ones come in");
     }
 }
 

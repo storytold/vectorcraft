@@ -803,6 +803,23 @@ fn a_text_item_is_added_and_placed_from_the_panel() {
     assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
 }
 
+/// Text in the Add Content menu says in the status bar that the item lacks its object's URL.
+#[test]
+fn adding_type_with_a_url_from_the_panel_says_what_the_item_lacks() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = sale(&mut app);
+    app.run("attributes.set", json!({"ids": [id.0], "url": "https://example.com/"})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.click("Add Content");
+    panel.click_menu_item("Text");
+    assert_eq!(panel.app().session.libraries.all()[0].1.texts.len(), 1);
+    let said = "The text item does not keep its object's attributes (such as a URL or note). Add it as a graphic to keep its look and settings.";
+    assert_eq!(panel.app().ui.status, said);
+}
+
 /// The panel with library `Brand` holding text item `Sale`, over a new document without type.
 fn with_sale() -> Harness {
     let mut app = app();
