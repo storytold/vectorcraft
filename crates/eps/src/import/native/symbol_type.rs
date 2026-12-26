@@ -17,8 +17,8 @@ use super::slots::{
     Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, path_glyph_box,
     private_use, words,
 };
-use super::symbols_left_out::{LeftOut, Waiting, box_slots, shown_symbols, shows, with_users};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
+use super::symbols_left_out::{LeftOut, Look, PaintsSet, Waiting, box_slots, shown_symbols, with_users};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, Story, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
 const MAX_NESTING: usize = 16;
@@ -434,46 +434,88 @@ fn slot_boxes(
     Ok(Some(boxes))
 }
 
-/// Adds the ids of the text slots in `n` that show, those at 0% opacity too when `ignore_opacity`.
-fn shown_slot_ids(n: &Node, ignore_opacity: bool, ids: &mut HashSet<NodeId>) {
-    if !shows(n, true) && !(ignore_opacity && n.visible) {
+/// Adds the ids of the text slots in `n` that show with `look`.
+fn shown_slot_ids(n: &Node, look: &Look, ids: &mut HashSet<NodeId>) {
+    if !look.shows(n) {
         return;
     }
     if ai::slot_of(n.name.as_deref()).is_some() {
         ids.insert(n.id);
     } else if !matches!(n.kind, NodeKind::Compound { .. }) {
-        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, ignore_opacity, ids));
+        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, look, ids));
     }
 }
 
-/// The names of the symbols the page draws with a shown slot whose story is nonblank, missing, or over budget.
+/// Which of the looks that show a text slot paint its type.
+#[derive(Default)]
+struct SlotPaint {
+    /// One paints it whatever its story's paints are.
+    any: bool,
+    /// One leaves the story's fills, and takes the strokes.
+    fills: bool,
+    /// One leaves the story's strokes, and takes the fills.
+    strokes: bool,
+}
+
+impl SlotPaint {
+    /// Counts a look that sets `paints` on the slot.
+    fn add(&mut self, paints: PaintsSet) {
+        match paints {
+            [Some(false), Some(false)] => {}
+            [None, Some(false)] => self.fills = true,
+            [Some(false), None] => self.strokes = true,
+            _ => self.any = true,
+        }
+    }
+
+    /// Does one of the looks paint the type of `story`?
+    fn paints(&self, story: &Story) -> bool {
+        self.any || (self.fills && story.is_filled()) || (self.strokes && story.is_stroked())
+    }
+}
+
+/// The text slots in `art`, a symbol's, that one of `looks` shows, with which of those looks paint them.
+fn painted_slots(art: &Node, looks: &HashSet<Look>) -> HashMap<NodeId, SlotPaint> {
+    let mut slots: HashMap<NodeId, SlotPaint> = HashMap::new();
+    for look in looks {
+        let mut ids = HashSet::new();
+        shown_slot_ids(art, look, &mut ids);
+        for id in ids {
+            let paints = look.paints(id);
+            if paints != [Some(false); 2] {
+                slots.entry(id).or_default().add(paints);
+            }
+        }
+    }
+    slots
+}
+
+/// The names of the symbols the page draws with a slot that an instance shows, as its overrides leave it
+/// ([`Look`]), and whose story is nonblank, missing, or over budget.
 fn showing_type(doc: &Document, waiting: &Waiting<'_>, read: &mut StoryReads<'_>, frames: &Frames) -> BTreeSet<String> {
     let shown = shown_symbols(doc, waiting);
     let mut budget = MAX_TEXT;
     let mut names = BTreeSet::new();
     for symbol in &doc.symbols {
-        let Some(&overrides_opacity) = shown.get(&symbol.name) else { continue };
-        let mut ids = HashSet::new();
-        shown_slot_ids(&root_shown(&symbol.art), overrides_opacity, &mut ids);
-        if ids.is_empty() {
+        let Some(looks) = shown.get(&symbol.name) else { continue };
+        let slots = painted_slots(&root_shown(&symbol.art), looks);
+        if slots.is_empty() {
             continue;
         }
         let mut infos = vec![];
         collect_slots(std::slice::from_ref(&symbol.art), true, &mut infos);
-        infos.retain(|i| ids.contains(&i.id));
+        infos.retain(|i| slots.contains_key(&i.id));
+        let draws = |(info, story): (&SlotInfo, &Option<Arc<Story>>)| {
+            story.as_ref().is_none_or(|story| !story.is_blank() && slots.get(&info.id).is_none_or(|slot| slot.paints(story)))
+        };
         if infos.iter().any(|i| read.size(i).is_none())
             || charge(&infos, read, frames, &mut budget).is_err()
-            || read.stories(&infos).iter().any(|story| story.as_ref().is_none_or(|story| !story.is_blank()))
+            || infos.iter().zip(&read.stories(&infos)).any(draws)
         {
             names.insert(symbol.name.clone());
         }
     }
     names
-}
-
-/// Does `n` or any of its members have zero opacity?
-fn has_zero_opacity(n: &Node) -> bool {
-    n.opacity == 0.0 || n.children().into_iter().flatten().any(|c| has_zero_opacity(c))
 }
 
 /// Takes the symbols `names` out of `doc` ([`LeftOut::take`]). Measures those the page draws first by
@@ -495,20 +537,20 @@ fn leave_out(
     let (mut frames, mut unmeasured) = (vec![], BTreeSet::new());
     let images = &mut doc.images;
     for symbol in doc.symbols.iter_mut().filter(|s| names.contains(&s.name)) {
-        let drawn = shown.get(&symbol.name).copied();
+        let drawn = shown.get(&symbol.name);
         if drawn.is_some() {
             symbol.art = root_shown(&symbol.art);
         }
         let mut infos = vec![];
         collect_slots(std::slice::from_ref(&symbol.art), true, &mut infos);
         frames.extend(infos.iter().filter_map(|i| Some((i.story?, i.frame))));
-        let Some(overrides_opacity) = drawn else { continue };
-        if overrides_opacity && has_zero_opacity(&symbol.art) {
+        let Some(looks) = drawn else { continue };
+        if looks.iter().any(|look| look.raises_opacity(&symbol.art)) {
             unmeasured.insert(symbol.name.clone());
             continue;
         }
         let mut ids = HashSet::new();
-        shown_slot_ids(&symbol.art, false, &mut ids);
+        shown_slot_ids(&symbol.art, &Look::default(), &mut ids);
         infos.retain(|i| ids.contains(&i.id));
         match slot_boxes(infos, read, source.placed, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
             Some(boxes) => box_slots(&mut symbol.art, &boxes),
@@ -532,6 +574,13 @@ fn fill_symbol_type(
     let (mut regions, mut made, mut filled) = (HashMap::new(), vec![], HashMap::new());
     for Planned { at, art, mut content, infos, .. } in planned {
         let boxes = if place { type_regions(&content, &infos) } else { vec![] };
+        // The overrides of a dynamic symbol's instances name its objects by their places, so an empty
+        // group keeps the place of a slot that takes nothing.
+        if doc.symbols.get(at).is_some_and(|s| s.dynamic) {
+            for c in content.iter_mut().filter(|c| matches!(c, Content::Empty)) {
+                *c = Content::Page(vec![Arc::new(Node::group(doc.alloc_id(), vec![]))]);
+            }
+        }
         // The art takes the layers' place while its text objects' frames are painted. A symbol
         // whose type clips its group is left out when it is read.
         let layers = std::mem::replace(&mut doc.layers, vec![art]);

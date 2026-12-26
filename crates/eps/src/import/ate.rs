@@ -2389,7 +2389,34 @@ impl Story {
 
     /// Is the story's text nothing but spaces and line ends (`\r`, and `\x03`, a line break)?
     pub(super) fn is_blank(&self) -> bool {
-        self.text.chars().all(|c| c.is_whitespace() || c == '\x03')
+        !self.text.chars().any(Self::draws_character)
+    }
+
+    /// Do any of the story's drawable characters have a fill?
+    pub(super) fn is_filled(&self) -> bool {
+        self.paints_characters(|s| s.fill.is_some())
+    }
+
+    /// Do any of the story's drawable characters have a stroke?
+    pub(super) fn is_stroked(&self) -> bool {
+        self.paints_characters(|s| s.stroke.is_some() && s.stroke_width > 0.0)
+    }
+
+    fn draws_character(c: char) -> bool {
+        !c.is_whitespace() && c != '\x03'
+    }
+
+    fn paints_characters(&self, paints: impl Fn(&Style) -> bool) -> bool {
+        let Some(((_, last), earlier)) = self.runs.split_last() else { return false };
+        let mut chars = self.text.strip_suffix('\r').unwrap_or(&self.text).chars();
+        for (count, style) in earlier {
+            let painted = paints(style);
+            if chars.by_ref().take(*count).any(|c| painted && Self::draws_character(c)) {
+                return true;
+            }
+        }
+        // The last style covers any remaining characters, as in `made_node`.
+        paints(last) && chars.any(Self::draws_character)
     }
 
     /// The scale the text object made from frame `frame` takes from that frame's own matrix, before
@@ -2977,6 +3004,24 @@ pub(crate) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stroked_final_marker_does_not_make_filled_letters_stroked() {
+        let mut story = story("Letters\r", &[], &Para::default());
+        let (count, style) = &mut story.runs[0];
+        *count -= 1;
+        let marker = Style { fill: None, stroke: Some(Color::BLACK), stroke_width: 1.0, ..style.clone() };
+        story.runs.push((1, marker));
+
+        assert!(story.is_filled());
+        assert!(!story.is_stroked());
+
+        story.runs[0].1.stroke = Some(Color::BLACK);
+        for width in [0.0, -1.0, 1.0] {
+            story.runs[0].1.stroke_width = width;
+            assert_eq!(story.is_stroked(), width > 0.0, "stroke width {width}");
+        }
+    }
 
     #[test]
     fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {

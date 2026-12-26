@@ -2513,6 +2513,139 @@ fn a_faded_group_with_a_bad_symbol_takes_the_page_art_of_the_good_one_too() {
     assert_eq!((paths, instances), (2, 0), "{w:?}");
 }
 
+/// A yellow bar of `page`, a page made by [`pdf_part`], that isn't on it yet.
+fn page_bar(page: &mut Document, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> Node {
+    let mut bar = page.layers[0].children().unwrap()[0].as_ref().clone();
+    bar.id = page.alloc_id();
+    let NodeKind::Path { path, .. } = &mut bar.kind else { panic!("a path: {:?}", bar.kind) };
+    *path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, y0, x1, y1));
+    bar
+}
+
+/// A multi-layer mask over an instance of a bad symbol and a path whose pattern the file doesn't have
+/// comes in whole as the page's art, which its clipping group holds, with the reason for each. The square
+/// outside of the mask stays the layers'. So does it with the two in a group inside the mask.
+#[test]
+fn a_clipping_group_with_a_bad_symbol_and_another_unread_object_is_replaced_once() {
+    let pattern = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}\n", square_path(80, 20));
+    let members = pattern + &placed_symbol("Bad", 20, 50);
+    for (what, members) in [("on the layer", members.clone()), ("in a group", format!("u\n{members}U\n"))] {
+        let masked = format!("Mb\n12 5 m\n95 5 L\n95 60 L\n12 60 L\n12 5 L\nh\nW\nn\nMd\n{members}MB\n");
+        let art = native_with_a_bad_symbol(&symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)), 2.0, &masked);
+        let mut page = pdf_part(10.0, 16.0);
+        let [mut clip, dot, tile] =
+            [(12.0, 40.0, 95.0, 95.0), (18.0, 48.0, 22.0, 52.0), (80.0, 76.0, 84.0, 80.0)].map(|bar| page_bar(&mut page, bar));
+        let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path: {:?}", clip.kind) };
+        *clipping = true;
+        clip.appearance = vectorcraft_doc::Appearance::default().into();
+        let mut group = Node::group(page.alloc_id(), vec![Arc::new(clip), Arc::new(dot), Arc::new(tile)]);
+        let NodeKind::Group { clip, .. } = &mut group.kind else { panic!("a group: {:?}", group.kind) };
+        *clip = true;
+        let front = page.layers[0].id;
+        page.insert(Some(front), 1, group).unwrap();
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{what}: {w:?}");
+        assert_eq!(names(&d), ["Art"], "{what}: {w:?}");
+        assert_eq!(symbol_names(&d), ["Good"], "{what}: {w:?}");
+        for reason in ["pattern fills (1)", "symbols (1)"] {
+            assert_eq!(w.iter().map(|w| w.matches(reason).count()).sum::<usize>(), 1, "{what}, {reason}: {w:?}");
+        }
+        let objects = d.layers[0].children().unwrap();
+        assert_eq!(objects.len(), 2, "{what}: {w:?}");
+        assert!(matches!(objects[0].kind, NodeKind::Path { .. }), "{what}: {:?}", objects[0].kind);
+        let (mut clips, mut paths, mut instances) = (0, 0, 0);
+        objects[1].walk(&mut |n| match n.kind {
+            NodeKind::Path { clipping: true, .. } => clips += 1,
+            NodeKind::Path { .. } => paths += 1,
+            NodeKind::SymbolInstance { .. } => instances += 1,
+            _ => {}
+        });
+        assert_eq!((clips, paths, instances), (1, 2, 0), "{what}: {w:?}");
+    }
+}
+
+/// With type asked for as outlines, a dynamic symbol whose instances all hide its type, at no opacity or
+/// without paint, keeps its type and its instances. One instance that shows the type, for want of an
+/// override or with one that leaves it on, has the symbol left out.
+#[test]
+fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_outlines() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::SymbolOverride;
+    let on_type = |change: SymbolOverride| SymbolOverride { path: vec![1], ..change };
+    let clear = on_type(SymbolOverride { opacity: Some(0.0), ..Default::default() });
+    let half = on_type(SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    let unfilled = on_type(SymbolOverride { fill: Some(Paint::None), ..Default::default() });
+    let outlined = on_type(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..unfilled.clone() });
+    let placed = |x: u32, change: &Option<SymbolOverride>| {
+        let instance = placed_symbol("Label", x, 50);
+        let Some(change) = change else { return instance };
+        let hex: String = serde_json::to_vec(&[change]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{instance}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n", crate::ai_editing::OVERRIDES_KEY)
+    };
+    let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
+    let label = symbol_def("Label", &(yellow + &text_object(0)), 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
+    for (what, first, second, stays) in [
+        ("both clear", Some(&clear), Some(&clear), true),
+        ("clear and unpainted", Some(&clear), Some(&unfilled), true),
+        ("one with no override", Some(&clear), None, false),
+        ("one at half opacity", Some(&clear), Some(&half), false),
+        ("one with a stroke for its fill", Some(&clear), Some(&outlined), false),
+        ("no overrides", None, None, false),
+    ] {
+        let (first, second) = (first.cloned(), second.cloned());
+        let layers = layer("Art", true, &format!("{}\n{}{}", square(10, 10), placed(20, &first), placed(60, &second)));
+        let art = native_with_text(&format!("{}{layers}", typed_symbol_defs_and(&label)), &symbol_text_document(false));
+        // The square of each instance, and the outlines of "Point" where it shows.
+        let mut page = pdf_part(10.0, 86.0);
+        let front = page.layers[0].id;
+        for (x, change) in [(20.0, &first), (60.0, &second)] {
+            let shows = change.as_ref().is_none_or(|c| *c == half || *c == outlined);
+            let drawn = [Some((x - 2.0, 48.0, x + 2.0, 52.0)), shows.then_some((x + 7.0, 57.0, x + 20.0, 61.0))];
+            for bar in drawn.into_iter().flatten() {
+                let bar = page_bar(&mut page, bar);
+                page.insert(Some(front), usize::MAX, bar).unwrap();
+            }
+        }
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
+        assert!(read, "{what}: {w:?}");
+        assert_eq!(symbol_names(&d).iter().any(|name| name == "Label"), stays, "{what}: {w:?}");
+        assert_eq!(left_out_symbols(&w).len(), usize::from(!stays), "{what}: {w:?}");
+        let objects = d.layers[0].children().unwrap();
+        assert_eq!(objects.len(), 3, "{what}: {w:?}");
+        let instances = objects.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(instances, if stays { 2 } else { 0 }, "{what}: {w:?}");
+        if stays {
+            let mut texts = vec![];
+            symbol_texts(&d.symbols.iter().find(|s| s.name == "Label").unwrap().art, &mut texts);
+            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
+        }
+    }
+}
+
+/// A text object of a dynamic symbol whose story is blank leaves an empty group, so the overrides of an
+/// instance, which name objects by their places, are on the type after it.
+#[test]
+fn blank_type_in_a_dynamic_symbol_keeps_its_place() {
+    let frames = ["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>"; 2].map(String::from);
+    let doc = document_of(&frames, &[story(" \\r", &[0], "/0 0", "/1 8.0"), story("Point\\r", &[1], "/0 0", "/1 8.0")]);
+    let art = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0) + &text_object(1);
+    let fixed = symbol_def("Fixed", &art, 5);
+    let dynamic = symbol_def("Dynamic", &art, 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
+    let defs = format!("%AI5_Begin_NonPrinting\n{fixed}{dynamic}%AI5_End_NonPrinting--\n");
+    let r = import(&eps(&page_square(10, 10), &native_with_text(&format!("{defs}{}", layer("Art", true, &square(10, 10))), &doc))).unwrap();
+    assert_eq!(symbol_names(&r.document), ["Fixed", "Dynamic"], "{:?}", r.warnings);
+    let kinds = |at: usize| -> Vec<String> {
+        let kind = |n: &Arc<Node>| match &n.kind {
+            NodeKind::Text(t) => t.plain_text(),
+            NodeKind::Group { children, .. } => format!("a group of {}", children.len()),
+            _ => "art".to_string(),
+        };
+        r.document.symbols[at].art.children().unwrap().iter().map(kind).collect()
+    };
+    assert_eq!(kinds(0), ["art", "Point"], "{:?}", r.warnings);
+    assert_eq!(kinds(1), ["art", "a group of 0", "Point"], "{:?}", r.warnings);
+}
+
 /// With type asked for as outlines, an instance that shows of a symbol with type comes in as the page's
 /// outlines, and the symbol goes, with one that holds an instance of it. A symbol with type that no
 /// instance uses keeps it as type, and one whose type is hidden or at no opacity keeps its instances.

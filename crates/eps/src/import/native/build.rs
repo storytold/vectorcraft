@@ -730,7 +730,7 @@ pub(super) fn build_weighing(
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
-    warnings.extend(left_out.settle(page_objects, &mut unread, &mut hidden_unread)?);
+    warnings.extend(left_out.settle(page_objects, &unread_elsewhere, &mut unread, &mut hidden_unread)?);
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
