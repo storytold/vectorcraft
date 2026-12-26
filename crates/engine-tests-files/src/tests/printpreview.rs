@@ -697,6 +697,144 @@ fn the_type_of_a_members_brush_is_named_where_the_effect_of_its_group_makes_room
     }
 }
 
+/// Crop Marks draw the group beside its marks, and a 3D effect on a fill of a group draws nothing of its
+/// own, so the type of a member's brush is still named where the effect of the group makes room for it.
+#[test]
+fn the_type_of_a_members_brush_is_named_in_a_group_with_crop_marks_or_a_solid_on_its_fill() {
+    for other in ["crop marks", "solid on the fill"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let member = brushed_rectangle(&mut s, "Words");
+        let group = NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        s.edit("Change the weight", |d, _| {
+            d.node_mut(member).unwrap().appearance.stroke_mut().unwrap().width = 200.0;
+            let paint = &mut d.node_mut(group).unwrap().appearance;
+            if other == "crop marks" {
+                paint.effects.push(effect("cropMarks", json!({})));
+            } else {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.effects.push(effect("threeD.extrude", json!({"depth": 20})));
+                paint.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(preview_fallback(&mut s, json!({})), Vec::<String>::new(), "{other}: no room without the effect");
+        s.edit("Add an effect", |d, _| {
+            d.node_mut(group).unwrap().appearance.effects.push(effect("path.offsetPath", json!({"offset": 500})));
+            Ok(())
+        })
+        .unwrap();
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), 1, "{other}: {warnings:?}");
+    }
+}
+
+/// An export that writes hidden art names the type of a brush when an enclosing layer's effect makes
+/// room for it, including when the effect is on the hidden sublayer that holds the brush.
+#[test]
+fn an_export_with_hidden_art_names_the_type_of_a_brush_that_an_effect_makes_room_for() {
+    let pdf = json!({"format": "pdf", "createLayers": true});
+    let svg = json!({"format": "svg", "outlineText": true, "hiddenLayers": true});
+    for hidden in ["object", "sublayer", "brushed sublayer", "effect on brushed sublayer"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let plain = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+        let member = brushed_rectangle(&mut s, "Words");
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let effect_owner = s
+            .edit("Hide", |d, _| {
+                d.node_mut(member).unwrap().appearance.stroke_mut().unwrap().width = 200.0;
+                if hidden == "object" {
+                    d.node_mut(plain).unwrap().visible = false;
+                    return Ok(layer);
+                }
+                let moved = if hidden == "sublayer" { plain } else { member };
+                let mut sublayer = vectorcraft_doc::Node::layer(d.alloc_id(), "Hidden", vectorcraft_doc::LayerColor::Preset(1));
+                let effect_owner = if hidden == "effect on brushed sublayer" { sublayer.id } else { layer };
+                sublayer.visible = false;
+                let members = d.node_mut(layer).unwrap().children_mut().unwrap();
+                let at = members.iter().position(|c| c.id == moved).unwrap();
+                sublayer.children_mut().unwrap().push(members.remove(at));
+                members.push(std::sync::Arc::new(sublayer));
+                Ok(effect_owner)
+            })
+            .unwrap();
+        let named = |s: &mut Session, settings: &Value| fallback_warnings(&s.execute("document.serialize", settings).unwrap()).len();
+        assert_eq!([&pdf, &svg].map(|settings| named(&mut s, settings)), [0, 0], "{hidden}: no room without the effect");
+        s.edit("Add an effect", |d, _| {
+            let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 500}), visible: true };
+            d.node_mut(effect_owner).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!([&pdf, &svg].map(|settings| named(&mut s, settings)), [1, 1], "{hidden}");
+    }
+}
+
+/// In a PDF that writes hidden layers, the brush of a visible member beside a hidden sublayer is named only
+/// when the page shows it.
+#[test]
+fn a_layered_pdf_names_a_reshaped_brush_only_on_the_page_that_shows_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+    let shape = s.execute("shape.rectangle", &json!({"x": 1000, "y": 40, "width": 200, "height": 100})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Words", "ids": [shape["id"]]})).unwrap();
+    let member = NodeId(shape["id"].as_u64().unwrap());
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.edit("Add a hidden sublayer and offset the layer", |d, _| {
+        d.node_mut(member).unwrap().appearance.stroke_mut().unwrap().width = 1.0;
+        let mut sublayer = vectorcraft_doc::Node::layer(d.alloc_id(), "Hidden", vectorcraft_doc::LayerColor::Preset(1));
+        sublayer.visible = false;
+        let layer = d.node_mut(layer).unwrap();
+        layer.children_mut().unwrap().push(std::sync::Arc::new(sublayer));
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+        Ok(())
+    })
+    .unwrap();
+
+    let pdf = json!({"format": "pdf", "createLayers": true});
+    assert!(fallback_warnings(&s.execute("document.serialize", &pdf).unwrap()).is_empty());
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 950, "y": 0, "width": 300, "height": 200})).unwrap();
+    assert_eq!(fallback_warnings(&s.execute("document.serialize", &pdf).unwrap()).len(), 1);
+}
+
+#[test]
+fn a_layered_pdf_names_pathfinder_type_only_on_the_page_that_shows_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    type_in(&mut s, 1000.0, 60.0, "Nonexistent Sans Probe");
+    s.execute("shape.rectangle", &json!({"x": 1100, "y": 40, "width": 60, "height": 40})).unwrap();
+    let shape = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    let id = NodeId(shape["id"].as_u64().unwrap());
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.edit("Add a hidden sublayer and reshape the layer", |d, _| {
+        let mut sublayer = vectorcraft_doc::Node::layer(d.alloc_id(), "Hidden", vectorcraft_doc::LayerColor::Preset(1));
+        sublayer.visible = false;
+        let layer = d.node_mut(layer).unwrap();
+        let members = layer.children_mut().unwrap();
+        let at = members.iter().position(|c| c.id == id).unwrap();
+        sublayer.children_mut().unwrap().push(members.remove(at));
+        members.push(std::sync::Arc::new(sublayer));
+        layer.appearance.effects = vec![
+            vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true },
+            vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true },
+        ];
+        Ok(())
+    })
+    .unwrap();
+
+    let pdf = json!({"format": "pdf", "createLayers": true});
+    assert!(fallback_warnings(&s.execute("document.serialize", &pdf).unwrap()).is_empty());
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 950, "y": 0, "width": 300, "height": 200})).unwrap();
+    assert_eq!(fallback_warnings(&s.execute("document.serialize", &pdf).unwrap()).len(), 1);
+}
+
 #[test]
 fn moving_one_strokes_rasterized_image_keeps_the_page_check_of_its_brushed_sibling() {
     let mut s = Session::new();

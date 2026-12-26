@@ -1044,12 +1044,7 @@ impl<'a> Printed<'a> {
     }
 
     fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
-        let written = match self.hidden {
-            HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
-            HiddenArtwork::Included => true,
-        };
-        if (!n.visible && !force_root && !written) || n.is_template() {
+        if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
             return;
         }
         let painting = self.painting;
@@ -1167,9 +1162,7 @@ impl<'a> Printed<'a> {
             _ => None,
         };
         let open = !moved && container_clip == Some(false);
-        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
-            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
-            .flatten();
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.written_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
@@ -1266,19 +1259,7 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 if let Some(art) = &reshaped {
-                    // The brushes of the members are where the effects leave them. The rest of the
-                    // members is taken from the members themselves.
-                    let previous = self.brushes_only.clone();
-                    self.brushes_only.get_or_insert_with(|| {
-                        let mut source_ids = HashSet::new();
-                        n.walk(&mut |source| {
-                            source_ids.insert(source.id);
-                        });
-                        Rc::new(ReshapedBrushes { room: vectorcraft_render::BrushRoom::default(), source_ids })
-                    });
-                    self.node_contents(art, areas, true);
-                    self.brushes_only = previous;
-                    self.unbrushed = true;
+                    self.reshaped_brushes(n, art, areas);
                 }
                 let offset = print_move(n);
                 // A hidden clipping path still clips, with its type's glyph outlines.
@@ -1405,28 +1386,78 @@ impl<'a> Printed<'a> {
 
     /// The members of group or layer `n` as its geometry and Pathfinder effects leave them, without the
     /// art of its own fills and strokes. `None` without such effects, when nothing in `n` can have a
-    /// brush, when `n` only shapes a clipping region, when it holds hidden objects and the output writes
-    /// some of those, and for an object that the output draws through other art: a compound shape, or a
-    /// group or layer in perspective, with a 3D effect, Crop Marks or a Vector Halftone.
+    /// brush, when `n` only shapes a clipping region, and for an object that the output draws through
+    /// other art: a compound shape, or a group or layer in perspective, with a 3D effect or a Vector
+    /// Halftone. Crop Marks draw these members beside the marks.
     fn reshaped_members(&self, n: &Node) -> Option<Node> {
         use vectorcraft_render::effects;
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if !container || self.region_only || !(effects::has_geometry(&n.appearance.effects) || effects::has_pathfinder(n)) {
             return None;
         }
-        let three_d = effects::has_solid(n) || effects::has_revolve(n);
-        let marked = effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n);
-        if three_d || marked || n.is_compound_shape() || n.projection().is_some() || !vectorcraft_render::can_hold_brush(n) {
+        let other_art = effects::exports_three_d(n) || effects::addons::halftone::has_halftone(n);
+        if other_art || n.is_compound_shape() || n.projection().is_some() || !vectorcraft_render::can_hold_brush(n) {
             return None;
         }
-        if self.hidden != HiddenArtwork::Omitted {
-            let mut hides = false;
-            n.walk(&mut |c| hides |= !c.visible && c.id != n.id);
-            if hides {
-                return None;
+        let evaluated = |n: &Node| effects::measuring_three_d_members(|| effects::evaluate_container_rows(Some(self.d), n, |_| false));
+        if effects::has_crop_marks(n) {
+            let mut object = n.clone();
+            object.appearance.effects.retain(|e| e.id != effects::CROP_MARKS);
+            return evaluated(&object);
+        }
+        evaluated(n)
+    }
+
+    /// Adds the art of the brushes in `art`, the members of group or layer `n` as its effects leave them
+    /// ([`Printed::reshaped_members`]), hidden ones that the output writes too. The walk of the members
+    /// themselves then leaves their brushes out.
+    fn reshaped_brushes(&mut self, n: &Node, art: &Node, areas: Option<&PrintAreas<'_>>) {
+        let previous = self.brushes_only.clone();
+        self.brushes_only.get_or_insert_with(|| {
+            let mut source_ids = HashSet::new();
+            n.walk(&mut |source| {
+                source_ids.insert(source.id);
+            });
+            Rc::new(ReshapedBrushes { room: vectorcraft_render::BrushRoom::default(), source_ids })
+        });
+        self.node_contents(art, areas, true);
+        self.brushes_only = previous;
+        self.unbrushed = true;
+    }
+
+    /// Whether the output writes `n` when it is hidden.
+    fn writes_when_hidden(&self, n: &Node) -> bool {
+        match self.hidden {
+            HiddenArtwork::Omitted => false,
+            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::Included => true,
+        }
+    }
+
+    /// `n` with the hidden objects that the output writes made visible, `n` itself among them. `None` when
+    /// it holds none. Only the branches that hold one are copied.
+    /// When an operation replaces the members, its result leaves out hidden members.
+    fn with_written_art_visible(&self, n: &Node) -> Option<Node> {
+        if n.is_template() {
+            return None;
+        }
+        let mut shown = (!n.visible && self.writes_when_hidden(n)).then(|| {
+            let mut node = n.clone();
+            node.visible = true;
+            node
+        });
+        if !vectorcraft_render::effects::cuts_members(n)
+            && let Some(children) = n.children()
+        {
+            for (index, child) in children.iter().enumerate() {
+                if let Some(visible) = self.with_written_art_visible(child)
+                    && let Some(slot) = shown.get_or_insert_with(|| n.clone()).children_mut().and_then(|c| c.get_mut(index))
+                {
+                    *slot = Arc::new(visible);
+                }
             }
         }
-        effects::measuring_three_d_members(|| effects::evaluate_container_rows(Some(self.d), n, |_| false))
+        shown
     }
 
     fn rasterized_placement(&mut self, p: &vectorcraft_doc::PlacedDocument, depth: usize) {
@@ -1836,9 +1867,23 @@ impl<'a> Printed<'a> {
         effects::preview::clip_region_box(shown.children().filter(|_| shown.clips())?.first()?)
     }
 
+    /// The bounds of what `n` paints in the output, with the hidden objects that the output writes. The
+    /// effects of a layer measure it without its hidden members, so the bounds with and without them
+    /// are united.
+    fn written_bounds(&self, n: &Node) -> Option<Rect> {
+        let measure = |node: &Node| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), node);
+        let bounds = measure(n);
+        if self.hidden != HiddenArtwork::Omitted
+            && let Some(shown) = self.with_written_art_visible(n)
+        {
+            return craft_geom::union_opt(bounds, measure(&shown));
+        }
+        bounds
+    }
+
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
     fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
+        self.written_bounds(n).is_some_and(|b| areas.meets(b))
     }
 }
 
