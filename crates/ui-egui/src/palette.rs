@@ -1342,7 +1342,7 @@ mod tests {
                 })
             }),
             ("edit.findReplace", |app| app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()))),
-            ("object.path.smooth", crate::dialogs::smooth_slider::showing),
+            ("object.path.smooth", |app| crate::dialogs::smooth_slider::showing(app)),
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))

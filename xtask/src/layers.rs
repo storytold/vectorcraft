@@ -77,6 +77,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-tests-paint", Class::Testkit),
     ("engine-tests-files", Class::Testkit),
     ("engine-tests-session", Class::Testkit),
+    ("ui-dialogs", Class::Layer(6)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -102,6 +103,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // Dialogs that reach the app through a trait, which the egui front end implements.
+    &["ui-dialogs", "ui-egui"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
