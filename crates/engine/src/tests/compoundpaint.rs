@@ -1017,7 +1017,8 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
 /// Expand Brush Strokes on a compound shape with a live-effect plug-in that is not installed, on the
 /// shape beside a shadow that its copies carry, on the shape alone or on a member, is refused and
 /// leaves the shape as it was: the brush art would be made without the effect. With the effect hidden
-/// the shape expands. A brushed stroke that draws nothing is removed, and the effect stays.
+/// the shape expands. With a brushed stroke at an opacity of 0, which draws nothing, the shape expands
+/// too: it stays editable with the effect, beside art at that opacity unless its copies carry a shadow.
 #[test]
 fn expanding_a_compound_refuses_brush_art_without_an_effect_that_did_not_run() {
     use vectorcraft_doc::{Effect, Node};
@@ -1063,8 +1064,12 @@ fn expanding_a_compound_refuses_brush_art_without_an_effect_that_did_not_run() {
             let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
             assert!(!brushed(group), "{place}, silent: {silent}");
             if silent {
-                let [kept] = group.children().unwrap().as_slice() else { panic!("{place}: the group holds the shape alone") };
-                assert!(kept.is_compound_shape() && holds(kept), "{place}: the editable shape keeps the effect");
+                let (shapes, art): (Vec<&Node>, Vec<&Node>) =
+                    group.children().unwrap().iter().map(AsRef::as_ref).partition(|c| c.is_compound_shape());
+                assert!(shapes.len() == 1 && holds(shapes[0]), "{place}: the editable shape keeps the effect");
+                // The stroke on copies that carry the shadow leaves no art.
+                assert_eq!(art.is_empty(), place == "beside copies with a shadow", "{place}");
+                assert!(art.iter().all(|c| c.opacity <= 0.0), "{place}: the art of the stroke stays at its opacity of 0");
             } else {
                 // The group itself, or the first of its copies.
                 let art: &Node = if place == "beside copies with a shadow" { &group.children().unwrap()[0] } else { group };
