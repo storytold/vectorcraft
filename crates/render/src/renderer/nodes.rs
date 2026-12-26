@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use vectorcraft_doc::symbol_overrides::{instance_art, with_kept_paints};
+use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
     Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
@@ -1282,8 +1282,10 @@ impl Renderer {
                     });
                     if let Some((art, kept)) = placed {
                         let original = f.source_symbol(symbol).map(|sym| {
-                            // The document does not hold an instance in brush art.
-                            let own = f.unseparated_node(n.id).map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
+                            // A brush copy can share an ID with an edited page instance. A page
+                            // instance restores the same paints it kept from its own source node.
+                            let source = (!keeps_plate_paints(n)).then(|| f.unseparated_node(n.id)).flatten();
+                            let own = source.map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
                             instance_art(&sym.art, &own)
                         });
                         let source = original.as_ref().map(crate::frame::SourceArt::new);

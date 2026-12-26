@@ -8645,19 +8645,16 @@ fn rebase_leaves(n: &mut Node, before: &mut std::vec::IntoIter<Option<Rect>>) {
 /// mapped with them.
 pub(crate) fn follow_boxes(ap: &mut Appearance, from: Rect, to: Rect) {
     for i in &mut ap.items {
-        match i {
-            AppearanceItem::Fill(f) => {
-                if let vectorcraft_doc::color::Paint::Gradient(g) = &mut f.paint {
-                    g.transform(box_map(from, to));
-                }
-            }
+        let (paint, source, map) = match i {
+            AppearanceItem::Fill(f) => (&mut f.paint, &mut f.plate_source, box_map(from, to)),
             AppearanceItem::Stroke(s) => {
                 let m = box_map(s.paint_bounds(from), s.paint_bounds(to));
-                for paint in std::iter::once(&mut s.paint).chain(s.plate_source.as_deref_mut()) {
-                    if let vectorcraft_doc::color::Paint::Gradient(g) = paint {
-                        g.transform(m);
-                    }
-                }
+                (&mut s.paint, &mut s.plate_source, m)
+            }
+        };
+        for paint in std::iter::once(paint).chain(source.as_deref_mut()) {
+            if let vectorcraft_doc::color::Paint::Gradient(g) = paint {
+                g.transform(map);
             }
         }
     }
@@ -11345,20 +11342,23 @@ mod row_effect_transfer_tests {
         }
     }
 
-    /// The gradient that a brushed stroke keeps on a separation plate moves with the one it shows.
+    /// Kept gradients move with the fill or stroke that carries them.
     #[test]
-    fn the_kept_gradient_of_a_stroke_follows_its_box() {
+    fn kept_gradients_follow_their_paint_boxes() {
         use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
         let from = Rect::new(0.0, 0.0, 10.0, 10.0);
         let mut gradient = GradientPaint::new(Gradient::default());
         gradient.geom = Some(GradientGeom::fit(GradientKind::Linear, from, 0.0));
         let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(gradient.clone())), 0.0);
-        stroke.plate_source = Some(Box::new(Paint::Gradient(Box::new(gradient))));
-        let mut ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        stroke.plate_source = Some(Box::new(Paint::Gradient(Box::new(gradient.clone()))));
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.plate_source = Some(Box::new(Paint::Gradient(Box::new(gradient))));
+        let mut ap = Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() };
         follow_boxes(&mut ap, from, Rect::new(100.0, 0.0, 120.0, 10.0));
         let stroke = ap.stroke().unwrap();
-        for paint in [&stroke.paint, stroke.plate_source.as_deref().unwrap()] {
+        let fill = ap.fill().unwrap();
+        for paint in [&stroke.paint, stroke.plate_source.as_deref().unwrap(), fill.plate_source.as_deref().unwrap()] {
             let Paint::Gradient(g) = paint else { panic!("the paint stays a gradient") };
             let geom = g.geom.unwrap();
             assert!((geom.start.x - 100.0).abs() < 1e-6 && (geom.end.x - 120.0).abs() < 1e-6, "{geom:?}");

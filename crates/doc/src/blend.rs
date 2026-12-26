@@ -1080,6 +1080,12 @@ fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
     f.plate_source.as_deref().unwrap_or(&f.paint)
 }
 
+/// Blend the source paints of two fills when both kept their paint before separation.
+fn lerp_fill_source(a: &crate::FillLayer, b: &crate::FillLayer, t: f32, boxes: Option<&StepBoxes>) -> Option<Box<Paint>> {
+    let (a, b) = (a.plate_source.as_deref()?, b.plate_source.as_deref()?);
+    Some(Box::new(lerp_paint_on(a, b, t, boxes)))
+}
+
 /// The paint an appearance item was given ([`fill_source`], [`source_paint`]).
 fn item_source(i: &AppearanceItem) -> &Paint {
     match i {
@@ -1653,7 +1659,9 @@ fn lerp_appearance_prepared(
                         None => {
                             o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
                             o.opacity = lerp_f32(x.opacity, y.opacity, tf);
-                            if let Some(source) = o.plate_source.as_deref_mut() {
+                            if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
+                                o.plate_source = Some(source);
+                            } else if let Some(source) = o.plate_source.as_deref_mut() {
                                 move_paint(source, boxes, near);
                             }
                         }
@@ -1684,7 +1692,6 @@ fn lerp_appearance_prepared(
     if let Some(boxes) = boxes {
         out.refit_gradients(boxes.key(near), boxes.step);
     }
-    let (fa, fb) = (a.fill_paint(), b.fill_paint());
     match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
         Some(side) => {
             let painted = if side == Side::A { a } else { b };
@@ -1709,14 +1716,7 @@ fn lerp_appearance_prepared(
                 }
             }
         }
-        None if !(fa.is_none() && fb.is_none()) => {
-            out.set_fill(lerp_paint_on(&fa, &fb, tf, boxes));
-            // The top fills' opacities change as in stacks that match.
-            if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
-                f.opacity = lerp_f32(x.opacity, y.opacity, tf);
-            }
-        }
-        None => {}
+        None => lerp_unmatched_fill(&mut out, a, b, tf, boxes),
     }
     let profile = profiles.first().and_then(|p| p.as_ref());
     let top_interpolated = lerp_unmatched_stroke(&mut out, (a, b), t, closure, profile, boxes, fractions);
@@ -1730,6 +1730,23 @@ fn lerp_appearance_prepared(
         }
     }
     out
+}
+
+/// Blend the top fills of unmatched stacks, keeping an undrawn fill's source for generated art.
+fn lerp_unmatched_fill(out: &mut Appearance, a: &Appearance, b: &Appearance, t: f32, boxes: Option<&StepBoxes>) {
+    let (fa, fb) = (a.fill_paint(), b.fill_paint());
+    let drawn = !(fa.is_none() && fb.is_none());
+    if drawn {
+        out.set_fill(lerp_paint_on(&fa, &fb, t, boxes));
+    }
+    if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
+        if drawn {
+            f.opacity = lerp_f32(x.opacity, y.opacity, t);
+        }
+        if let Some(source) = lerp_fill_source(x, y, t, boxes) {
+            f.plate_source = Some(source);
+        }
+    }
 }
 
 /// Blend the top strokes of unmatched stacks. Return whether the top row's pen samples were interpolated.
@@ -1809,7 +1826,7 @@ fn blend_retains_interpolated_brush_plate_paint() {
     b.stroke_mut().unwrap().plate_source = Some(Box::new(magenta.clone()));
     b.set_fill(Paint::solid(Color::BLACK));
     assert_eq!(source_at(&a, &b), expected, "the top stroke blends even when the stacks differ");
-    let ordinary = make(magenta, None);
+    let ordinary = make(magenta.clone(), None);
     assert!(source_at(&ordinary, &ordinary).is_none());
     // Against a key with no stroke, a front key's stroke is copied with its plate source, and a
     // back key's stroke is not drawn.
@@ -1817,6 +1834,24 @@ fn blend_retains_interpolated_brush_plate_paint() {
     assert_eq!(source_at(&unpaired, &a).as_ref(), Some(&cyan));
     let hidden = lerp_appearance(&a, &unpaired, 0.25);
     assert!(hidden.stroke_paint().is_none() && hidden.stroke().is_some_and(|s| s.plate_source.is_none()));
+
+    let (mut a, mut b) = (a, b);
+    a.set_fill(Paint::None);
+    a.fill_mut().unwrap().plate_source = Some(Box::new(cyan.clone()));
+    b.set_fill(Paint::None);
+    b.fill_mut().unwrap().plate_source = Some(Box::new(magenta));
+    let source_at = |a: &Appearance, b: &Appearance| lerp_appearance(a, b, 0.25).fill().unwrap().plate_source.as_deref().cloned();
+    assert_eq!(source_at(&a, &b), expected);
+    b.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(Paint::None)));
+    assert_eq!(source_at(&a, &b), expected, "the top fill blends even when the stacks differ");
+
+    b.set_fill(Paint::solid(Color::BLACK));
+    b.fill_mut().unwrap().plate_source = None;
+    assert_eq!(source_at(&a, &b).as_ref(), Some(&cyan), "unmatched stacks keep the near fill's source");
+    assert!(source_at(&b, &a).is_none());
+    b.items.remove(0);
+    assert_eq!(source_at(&a, &b).as_ref(), Some(&cyan), "matching stacks keep the near fill's source");
+    assert!(source_at(&b, &a).is_none());
 }
 
 // =====================================================================================

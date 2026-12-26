@@ -640,6 +640,7 @@ impl Renderer {
         let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
         let mut all = cache;
         let mut other_definitions = None;
+        let mut discard_white = None;
         let made = arts
             .iter()
             .map(|art| {
@@ -675,7 +676,8 @@ impl Renderer {
                 } else {
                     Some(&*other_definitions.get_or_insert_with(|| ThreeDDefinitions::of(doc)))
                 };
-                let made = crate::proof::generated_three_d(doc, f.opts, art, false, definitions);
+                let discard_white = discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc));
+                let made = crate::proof::generated_three_d(doc, discard_white, f.opts, art, false, definitions);
                 if cache {
                     let bytes = lru::node_bytes(art) + lru::node_bytes(&made);
                     all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);

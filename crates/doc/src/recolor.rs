@@ -63,16 +63,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     {
         changed += v.paint(paint) as usize;
     }
-    for it in &mut n.appearance.items {
-        match it {
-            AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
-            AppearanceItem::Stroke(l) if reach.stroke => {
-                let source = l.plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
-                changed += (v.paint(&mut l.paint) || source) as usize;
-            }
-            _ => {}
-        }
-    }
+    changed += recolor_items(&mut n.appearance.items, reach, v);
     if reach.fill
         && let Some(stain) = n.extras_if_any().and_then(|e| e.plate_stain.as_deref_mut())
     {
@@ -94,16 +85,8 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
                     changed += (v.paint(&mut r.style.stroke) || source) as usize;
                 }
             }
-            let path = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths());
-            for it in path.into_iter().flat_map(|a| &mut a.items) {
-                match it {
-                    AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
-                    AppearanceItem::Stroke(l) if reach.stroke => {
-                        let source = l.plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
-                        changed += (v.paint(&mut l.paint) || source) as usize;
-                    }
-                    _ => {}
-                }
+            if let Some(path) = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths()) {
+                changed += recolor_items(&mut path.items, reach, v);
             }
         }
         NodeKind::Mesh(m) if reach.fill => {
@@ -154,6 +137,21 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     changed
 }
 
+/// Recolor each reached row and count it once if either paint changes.
+fn recolor_items(items: &mut [AppearanceItem], reach: Reach, v: &mut dyn ColorVisitor) -> usize {
+    let mut changed = 0;
+    for item in items {
+        let (paint, source) = match item {
+            AppearanceItem::Fill(l) if reach.fill => (&mut l.paint, &mut l.plate_source),
+            AppearanceItem::Stroke(l) if reach.stroke => (&mut l.paint, &mut l.plate_source),
+            _ => continue,
+        };
+        let source = source.as_deref_mut().is_some_and(|p| v.paint(p));
+        changed += usize::from(v.paint(paint) || source);
+    }
+    changed
+}
+
 /// Apply `f` to the solid colour or gradient stops of a paint, with their swatch link and tint
 /// ([`Paint::map_links`]); a gradient that changes is no longer its gradient swatch's. Returns
 /// whether anything changed.
@@ -177,4 +175,45 @@ pub fn map_paint(p: &mut Paint, f: &dyn Fn(Color) -> Color) -> bool {
         *link = None;
         true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Appearance, CharStyle, NodeId, text::TextObject};
+
+    #[test]
+    fn recolor_reaches_kept_fills_in_appearance_and_type_path_rows() {
+        struct ReplaceBlack;
+        impl ColorVisitor for ReplaceBlack {
+            fn paint(&mut self, paint: &mut Paint) -> bool {
+                map_paint(paint, |color| self.color(color))
+            }
+            fn color(&mut self, color: Color) -> Color {
+                if color == Color::BLACK { Color::WHITE } else { color }
+            }
+            fn image(&mut self, _: &str, _: bool, _: bool) -> Option<String> {
+                None
+            }
+            fn type_paths(&self) -> bool {
+                true
+            }
+        }
+
+        let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        appearance.fill_mut().unwrap().plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        let style = CharStyle { fill: Paint::None, stroke: Paint::None, ..CharStyle::default() };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "Text", style);
+        text.type_path_paint = Some(Box::new(appearance.clone()));
+        let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        node.appearance = appearance.into();
+
+        assert_eq!(recolor_node(&mut node, Reach::ALL, &mut ReplaceBlack), 2);
+        let NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        for ap in [&*node.appearance, text.type_path_paint.as_deref().unwrap()] {
+            let fill = ap.fill().unwrap();
+            assert!(fill.paint.is_none());
+            assert_eq!(fill.plate_source.as_deref(), Some(&Paint::solid(Color::WHITE)));
+        }
+    }
 }

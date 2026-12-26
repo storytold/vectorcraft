@@ -331,6 +331,7 @@ pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mu
 /// stands for is not one of those.
 pub(crate) fn generated_three_d(
     doc: &Document,
+    discard_white: &DiscardWhite,
     opts: &RenderOptions,
     art: &Arc<Node>,
     made: bool,
@@ -338,8 +339,7 @@ pub(crate) fn generated_three_d(
 ) -> Arc<Node> {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
     let c = cms::active();
-    let discard_white = DiscardWhite::of(doc);
-    let how = How::separating(doc, &discard_white, (&c, proof, visible));
+    let how = How::separating(doc, discard_white, (&c, proof, visible));
     if let Some(definitions) = definitions {
         let _ = how.three_d.set(Cow::Borrowed(definitions));
     }

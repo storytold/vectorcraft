@@ -526,7 +526,7 @@ pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
 }
 
 /// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
-/// source paints that brushed strokes keep mix towards: they become that paint itself, with its
+/// kept source paints mix towards: they become that paint itself, with its
 /// swatch, under a full stain. With `own_ink`, a full stain also keeps the swatch on visible
 /// solid paints so they can be separated afterward.
 fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, own_ink: bool) {
@@ -548,7 +548,10 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     };
     for it in &mut n.appearance.items {
         match it {
-            AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
+            AppearanceItem::Fill(f) => {
+                f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
+                mix(&mut f.paint, &mut f.source_inks);
+            }
             AppearanceItem::Stroke(s) => {
                 s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut s.paint, &mut s.source_inks);
@@ -610,6 +613,15 @@ pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
     if let Some(color) = extras.repeater_color.clone() {
         extras.plate_repeater_color = Some(color);
     }
+}
+
+/// Whether this instance kept source paints for separation.
+pub fn keeps_plate_paints(n: &Node) -> bool {
+    let extras = n.extras();
+    extras.plate_stain.is_some()
+        || extras.plate_override_fills.is_some()
+        || extras.plate_override_strokes.is_some()
+        || extras.plate_repeater_color.is_some()
 }
 
 /// Instance `n` with the source stain, fill and stroke overrides, and Repeater color restored
@@ -737,13 +749,16 @@ mod tests {
         stroke.brush = Some("Pen".into());
         stroke.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
         let mut path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
-        path.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let mut fill = crate::FillLayer::new(Paint::solid(Color::WHITE));
+        fill.plate_source = Some(Box::new(Paint::solid(Color::BLACK)));
+        path.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
 
         for (opacity, expected) in [(1.0, Color::WHITE), (0.0, Color::BLACK)] {
             let outer = stain(1, Color::WHITE, Color::WHITE, opacity);
             let nested = instance_art(&inner, &outer);
             let art = instance_art(&path, &nested);
             assert_eq!(art.appearance.stroke().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
+            assert_eq!(art.appearance.fill().unwrap().plate_source.as_deref(), Some(&Paint::solid(expected)));
         }
         assert_eq!(inner.extras().plate_stain.as_deref(), Some(&Paint::solid(Color::BLACK)));
     }

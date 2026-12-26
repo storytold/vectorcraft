@@ -1156,7 +1156,9 @@ impl Renderer {
                 }
                 None if three_d => {
                     let placed = crate::placed_document::shown_resources(symbols, a);
-                    crate::proof::generated_three_d(placed.as_deref().unwrap_or(f.doc), f.opts, &art, true, None)
+                    let doc = placed.as_deref().unwrap_or(f.doc);
+                    let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
+                    crate::proof::generated_three_d(doc, &discard_white, f.opts, &art, true, None)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),

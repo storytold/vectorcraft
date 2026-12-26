@@ -134,6 +134,15 @@ fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_in_brush_art(
 
 #[test]
 fn separations_preview_keeps_the_fill_override_of_a_color_glyph_in_brush_art() {
+    check_brush_glyph_fill_override(false);
+}
+
+#[test]
+fn separations_preview_uses_the_brush_glyph_override_when_the_page_instance_has_the_same_id() {
+    check_brush_glyph_fill_override(true);
+}
+
+fn check_brush_glyph_fill_override(page_instance: bool) {
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_doc::{Appearance, Symbol, SymbolOverride};
 
@@ -145,13 +154,19 @@ fn separations_preview_keeps_the_fill_override_of_a_color_glyph_in_brush_art() {
 
     let _adding = crate::tests_fontchange::adding_fonts();
     vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
-    let mut doc = Document::new(160.0, 160.0);
+    let mut doc = Document::new(320.0, 160.0);
     let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
     let text = TextObject::point(Point::new(-40.0, 40.0), &COLOUR_CHAR.to_string(), style);
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
     doc.symbols.push(Symbol { name: "Glyph".into(), art: Arc::new(text), dynamic: true });
     let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Glyph".into(), xf: Affine::translate((60.0, 80.0)) });
     instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), ..Default::default() });
+    if page_instance {
+        let mut page = instance.clone();
+        page.transform(Affine::translate((160.0, 0.0)), vectorcraft_doc::Scaling::default());
+        page.extras_mut().symbol_overrides[0].fill = Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        doc.insert(doc.default_layer(), 0, page).unwrap();
+    }
     // The unpainted square centers the single scatter copy at (60, 80), matching the reference baseline.
     let square = craft_geom::shapes::rectangle(Rect::new(20.0, 40.0, 100.0, 120.0));
     let size = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -163,13 +178,18 @@ fn separations_preview_keeps_the_fill_override_of_a_color_glyph_in_brush_art() {
     doc.insert(doc.default_layer(), 0, line).unwrap();
 
     // A solo plate renders 100% ink as black and 0% ink as white.
-    let pixel_on_plate = |plate: &str| {
+    let render_plate = |plate: &str| {
         let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
         let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
-        Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts).pixel(x, y)
+        Renderer::new().render(&doc, 320, 160, Affine::IDENTITY, &opts)
     };
-    assert!(pixel_on_plate("Cyan")[0] < 5, "the foreground prints solid Cyan");
-    assert!(pixel_on_plate("Black")[0] > 250, "the foreground has no Black ink");
+    assert!(render_plate("Cyan").pixel(x, y)[0] < 5, "the foreground prints solid Cyan");
+    assert!(render_plate("Black").pixel(x, y)[0] > 250, "the foreground has no Black ink");
+    if page_instance {
+        let magenta = render_plate("Magenta");
+        assert!(magenta.pixel(x, y)[0] > 250, "the brush foreground has no Magenta ink");
+        assert!(magenta.pixel(x + 160, y)[0] < 5, "the page foreground prints solid Magenta");
+    }
 }
 
 /// The foreground of a color glyph beside a 3D object is separated once in a blend's step, whose art
