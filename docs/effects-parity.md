@@ -89,7 +89,7 @@ steps, and paints each resulting piece in the average colour that falls into it,
 coverage, works in document units at any Document Raster Effects resolution, and uses the generic effect dialog
 with live preview. Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`,
 the `artistic_*` and `cutout_*` tests in `crates/effects/src/pixel/tests.rs`, and
-`artistic_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`.
+`artistic_settings_survive_a_save_and_open` in `crates/engine-tests-paint/src/tests/rasterfilters.rs`.
 
 Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpainting (`artistic.coloredPencil`,
 `artistic.neonGlow`, `artistic.plasticWrap`, `artistic.posterEdges`, `artistic.roughPastels`,
@@ -247,7 +247,7 @@ The public help pages name each control but publish no numeric defaults or slide
 follow those control names and the halftone behaviour described there, while dialog defaults are chosen
 for VectorCraft and are not verified against proprietary defaults. Evidence: `crates/effects/src/pixel/sketch.rs`,
 `halftone_*` in `crates/effects/src/pixel/tests.rs`, `SKETCH` and
-`halftone_pattern_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`, and
+`halftone_pattern_settings_survive_a_save_and_open` in `crates/engine-tests-paint/src/tests/rasterfilters.rs`, and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
 Effect › Sketch › Conté Crayon (`sketch.conteCrayon`; `pixel/sketch.rs`) redraws the object in a dense

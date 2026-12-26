@@ -91,9 +91,10 @@ impl Writer<'_> {
 
     /// A mesh over box `area` whose points take the colors freeform gradient `g` has there: mixed
     /// in the model its points share, in inks when they differ in a CMYK document, as the canvas
-    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's.
-    /// On a side where `area` reaches more than [`EDGE_PAST`] past the box `g` is placed on, the mesh
-    /// has a line where the colors start to run on, so none from farther in show past it.
+    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's, and so
+    /// are RGB colors in a CMYK document. On a side where `area` reaches more than [`EDGE_PAST`] past
+    /// the box `g` is placed on, the mesh has a line where the colors start to run on, so none from
+    /// farther in show past it.
     fn freeform_mesh(&self, area: Rect, g: &GradientPaint) -> Option<GradientMesh> {
         let on = g.geom.map_or(area, |at| Rect::from_points(at.start, at.end));
         let shape = painted_box(area)?;
@@ -129,8 +130,12 @@ impl Writer<'_> {
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
         Some(GradientMesh::from_grid(&us, &vs, &place, &|_, _, p| {
             let (color, opacity) = field.sample(p);
-            let lab = matches!(color, Color::Lab { .. });
-            (if lab { cms.convert(&color, model, intent) } else { color }, opacity)
+            let other = match color {
+                Color::Lab { .. } => true,
+                Color::Rgb { .. } => self.doc.color_mode == ColorMode::Cmyk,
+                _ => false,
+            };
+            (if other { cms.convert(&color, model, intent) } else { color }, opacity)
         }))
     }
 
