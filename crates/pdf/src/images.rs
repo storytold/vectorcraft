@@ -37,7 +37,7 @@ use krilla::image::{BitsPerComponent, CustomImage, Image, ImageColorspace};
 
 use vectorcraft_color::cms::{IccProfile, Intent};
 use vectorcraft_doc::ImageBlob;
-use vectorcraft_doc::cmyk::{Inks, jpeg_components};
+use vectorcraft_doc::cmyk::{Inks, Patched, jpeg_components};
 pub(crate) use vectorcraft_doc::cmyk::{MAX_ICC, valid_icc};
 use vectorcraft_doc::resample::{Resample, premultiply, resized, unpremultiply};
 
@@ -92,6 +92,14 @@ fn icc_for(icc: Option<Vec<u8>>, space: ImageColorspace) -> Option<Arc<Vec<u8>>>
         ImageColorspace::Cmyk | ImageColorspace::DeviceN => return None,
     };
     icc.filter(|icc| valid_icc(icc, want)).map(Arc::new)
+}
+
+/// The reader of image `bytes`, in the format they are in. A TIFF's reads the image the file is
+/// shown as ([`vectorcraft_doc::cmyk::shown_image`]).
+fn image_reader(bytes: &[u8]) -> image::ImageResult<ImageReader<Patched<'_>>> {
+    let insufficient = || image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory));
+    let shown = vectorcraft_doc::cmyk::shown_image(bytes).ok_or_else(insufficient)?;
+    Ok(ImageReader::new(shown).with_guessed_format()?)
 }
 
 /// The ICC profile image `bytes` carries: a TIFF's tag 34675 (read by the TIFF decoder itself, up
@@ -1266,7 +1274,7 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
         let le = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
         return Some(RecodeHeader { dims: (le(6)?, le(8)?), color: C::Rgba8, profile: gif_extension_bytes(bytes, GIF_ICC) > 0 });
     }
-    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let reader = image_reader(bytes).ok()?;
     let decoder = reader.into_decoder().ok()?;
     Some(RecodeHeader { dims: decoder.dimensions(), color: decoder.color_type(), profile: true })
 }
@@ -1768,7 +1776,7 @@ fn decoded(bytes: &[u8]) -> Option<DynamicImage> {
 /// `bytes` decoded like [`decoded`]; on failure, whether the decoder stopped at [`limits`]
 /// (`true`) rather than at data it can't read (`false`).
 fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
-    let mut r = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| false)?;
+    let mut r = image_reader(bytes).map_err(|e| matches!(e, image::ImageError::Limits(_)))?;
     r.limits(limits());
     r.decode().map_err(|e| matches!(e, image::ImageError::Limits(_)))
 }
@@ -1926,7 +1934,7 @@ fn reread_recode(bytes: &[u8], decoded_bytes: u64, codec_bytes: u64, codec_alloc
         let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), codec_limits)?;
         return decode_recode(decoder, decoded_bytes);
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut reader = image_reader(bytes)?;
     let mut codec_limits = limits();
     // TIFF limits its private output and compressed chunks; decoded JPEG chunks bypass the limits.
     let max_alloc = match reader.format() {
@@ -1960,7 +1968,7 @@ pub(crate) fn mask_alpha(blob: &ImageBlob, width: u32, height: u32, clip: bool) 
     }
     // The size from the header first: a mask of another size, or too large to hold as RGBA, is
     // not decoded at all.
-    let reader = ImageReader::new(Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?;
+    let reader = image_reader(&blob.bytes).ok()?;
     if reader.into_dimensions().ok()? != (width, height) || u64::from(width) * u64::from(height) * 4 > MAX_DECODE {
         return None;
     }
@@ -1979,7 +1987,7 @@ pub(crate) fn image_alpha(blob: &ImageBlob, width: u32, height: u32) -> Option<V
     if blob.is_cmyk() {
         return None;
     }
-    let reader = ImageReader::new(Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?;
+    let reader = image_reader(&blob.bytes).ok()?;
     if reader.into_dimensions().ok()? != (width, height) || u64::from(width) * u64::from(height) * 4 > MAX_DECODE {
         return None;
     }
@@ -2120,6 +2128,51 @@ mod tests {
         invalid[5..7].copy_from_slice(&[0, 1]);
         assert!(recode_header(&invalid).is_none());
         assert!(recode_header(b"not an image").is_none());
+    }
+
+    /// An RGB TIFF stored with a reduced copy as its first image is measured and written as the full
+    /// image after it.
+    #[test]
+    fn a_tiff_after_a_reduced_copy_is_read_as_the_full_image() {
+        let rgb = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(rgb).write_to(&mut out, ImageFormat::Tiff).unwrap();
+        let mut tiff = out.into_inner();
+        assert!(tiff.starts_with(b"II"));
+        // A directory at the end of the file, before the image's in the chain: a reduced copy of
+        // one gray pixel, the byte at offset 8.
+        if tiff.len() % 2 == 1 {
+            tiff.push(0);
+        }
+        let copy = u32::try_from(tiff.len()).unwrap();
+        let full: Vec<u8> = tiff.splice(4..8, copy.to_le_bytes()).collect();
+        let entries = [
+            (254u16, 4u16, 1u32),
+            (256, 4, 1),
+            (257, 4, 1),
+            (258, 3, 8),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, 8),
+            (277, 3, 1),
+            (278, 4, 1),
+            (279, 4, 1),
+        ];
+        tiff.extend(u16::try_from(entries.len()).unwrap().to_le_bytes());
+        for (tag, kind, value) in entries {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(1u32.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend(full);
+        let first = ImageReader::new(Cursor::new(&tiff)).with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert_eq!(first, (1, 1), "the image decoder opens the copy");
+        let header = recode_header(&tiff).unwrap();
+        assert_eq!((header.dims, header.color), ((2, 1), image::ColorType::Rgb8));
+        let read = reread_recode(&tiff, 6, 0, 1 << 20).unwrap();
+        assert_eq!((read.width(), read.into_rgb8().into_raw()), (2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(image_alpha(&ImageBlob::new("image/tiff", tiff), 2, 1), Some(vec![255, 255]));
     }
 
     /// The profile and XMP of a GIF are measured without the decoder that puts them together: the

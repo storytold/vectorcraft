@@ -413,7 +413,7 @@ pub fn stored(
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-pub const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub const CLIP_KEYWORD: &str = vectorcraft_doc::cmyk::CLIP_KEYWORD;
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
 pub const MAX_PNG_CLIP: usize = 16 << 20;
@@ -520,7 +520,7 @@ pub fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
         return None;
     }
     use tiff::tags::{Tag, Type, ValueBuffer};
-    let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(blob.bytes.as_slice())).ok()?;
+    let mut d = tiff::decoder::Decoder::new(vectorcraft_doc::cmyk::shown_image(&blob.bytes)?).ok()?;
     let mut ifd = d.image_ifd();
     let entry = ifd.find_entry(Tag::ImageDescription)?;
     if entry.field_type() != Type::ASCII || entry.count() > (MAX_PNG_CLIP + CLIP_KEYWORD.len() + 2) as u64 {
