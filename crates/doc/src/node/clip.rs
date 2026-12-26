@@ -413,6 +413,8 @@ impl Node {
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// A stroke of no weight paints when an effect of its own creates pixels without painted input
+    /// ([`crate::AppearanceItem::paints_without_input`]).
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -424,7 +426,9 @@ impl Node {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
             AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
-            AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
+            AppearanceItem::Stroke(s) => {
+                !fill && (s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0 || i.paints_without_input())
+            }
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {
@@ -461,8 +465,14 @@ impl Node {
             })
         };
         let (fill, stroke) = (part(true), part(false));
-        let background =
-            self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
+        let background = self
+            .type_path_shape()
+            .filter(|frame| {
+                self.visible
+                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i))
+                        || frame.appearance.effects.iter().any(crate::Effect::paints_without_input))
+            })
+            .map(|mut frame| {
                 if !self.effects_on_pieces().is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
                     outer.take_effects_on_pieces(self);
