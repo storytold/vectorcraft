@@ -2104,11 +2104,8 @@ fn closest_character(glyphs: &[GlyphMatch]) -> Option<&GlyphMatch> {
 /// Keep at most eight distinct glyphs per face and letter in match order, including the closest character.
 fn keep_letter_fits(glyphs: &mut Vec<GlyphMatch>) {
     glyphs.sort_by_key(|m| m.face.id());
-    let mut closest = glyphs
-        .chunk_by(|a, b| a.face.id() == b.face.id())
-        .map(|matches| closest_character(matches).map(|m| m.gid))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let mut closest =
+        glyphs.chunk_by(|a, b| a.face.id() == b.face.id()).map(|matches| closest_character(matches).map(|m| m.gid)).collect::<Vec<_>>().into_iter();
     let mut face = None;
     let mut reserved = None;
     let mut gids = Vec::with_capacity(8);
@@ -2189,11 +2186,7 @@ fn complete_installed_letters(
         return Ok(());
     }
     vectorcraft_doc::cancel::check()?;
-    let faces: Vec<_> = installed
-        .faces
-        .iter()
-        .filter(|f| !beside.iter().any(|ix| ix.faces().iter().any(|loaded| loaded.id() == f.id())))
-        .collect();
+    let faces: Vec<_> = installed.faces.iter().filter(|f| !beside.iter().any(|ix| ix.faces().iter().any(|loaded| loaded.id() == f.id()))).collect();
     let sample = |face| installed.letter_matches.iter().find(|entry| installed.letter_tolerance == tolerance && entry.face == face);
     let mut letters: Vec<_> = paths.iter().map(|&path| (path, Vec::new())).collect();
     add_verified_letters(&mut letters, installed, tolerance);
@@ -2401,9 +2394,11 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         // candidates.
         let without_fits = |index: &RetypeIndex, installed: &installed::Installed| {
             let covered = |f: &Arc<vectorcraft_text::FontFace>| installed.covers_letters(f.id(), image_tolerance);
-            index.faces().iter().any(covered).then(|| {
-                RetypeIndex::build_near(db, index.faces().iter().filter(|f| !covered(f)).cloned(), &image_wanted, &near_wanted)
-            })
+            index
+                .faces()
+                .iter()
+                .any(covered)
+                .then(|| RetypeIndex::build_near(db, index.faces().iter().filter(|f| !covered(f)).cloned(), &image_wanted, &near_wanted))
         };
         let raster = handed.as_ref().and_then(|found| without_fits(&index, found));
         let raster = raster.as_ref().map(|ix| [ix]);
@@ -2891,8 +2886,12 @@ fn letters_to_search<'a>(pieces: &'a [Piece], left: &[&Piece], tolerance: f64) -
     let samples = pieces.iter().filter(|pc| pc.image.is_some()).enumerate().filter_map(|(slot, pc)| {
         let image = searched(pc)?;
         let &(total, remaining) = counts.get(&image)?;
-        (left.contains(&std::ptr::from_ref(pc)) && (total == 1 || remaining >= 2))
-            .then_some(installed::Sample { slot, path: &pc.path, image, only: total == 1 })
+        (left.contains(&std::ptr::from_ref(pc)) && (total == 1 || remaining >= 2)).then_some(installed::Sample {
+            slot,
+            path: &pc.path,
+            image,
+            only: total == 1,
+        })
     });
     installed::Letters::sample(samples, tolerance, false)
 }

@@ -1609,9 +1609,7 @@ fn installed_letter_hits_qualify_and_cover_letters_in_their_own_image() {
     let mut pieces = slanted_letters("yp");
     pieces.iter_mut().for_each(|pc| pc.image = Some(NodeId(1)));
     pieces.extend(second_image());
-    let db = FontDb::with_font_dirs(vec![
-        slanted_dir("letters-cover", &[("Retype Slant yp", "yp", SLANT), ("Retype Slant ypT", "ypT", SLANT)]).0,
-    ]);
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-cover", &[("Retype Slant yp", "yp", SLANT), ("Retype Slant ypT", "ypT", SLANT)]).0]);
     let left: Vec<_> = pieces.iter().collect();
     let letters = super::super::letters_to_search(&pieces, &left, tolerance);
     let found = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
@@ -2000,13 +1998,8 @@ fn an_image_line_can_continue_in_a_face_with_cached_fits() {
         let entry = entries.iter_mut().find(|entry| entry.face == face.id()).unwrap();
         entry.glyphs.extend(glyphs.into_iter().map(|glyph| (slot, glyph)));
     }
-    found.installed = super::Installed {
-        faces: all,
-        letter_matches: entries,
-        letter_tolerance: tolerance,
-        letters_complete: true,
-        ..Default::default()
-    };
+    found.installed =
+        super::Installed { faces: all, letter_matches: entries, letter_tolerance: tolerance, letters_complete: true, ..Default::default() };
     found.hand_in(&mut s);
 
     let converted = s.execute("type.retype", &params).unwrap();

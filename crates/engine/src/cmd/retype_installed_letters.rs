@@ -229,12 +229,8 @@ impl<'a> Letters<'a> {
             // A face `listed` turns down (another version shadows it) is not compared ahead of others.
             if listed(&face) {
                 remember(db, &face);
-                let glyphs = self
-                    .chosen
-                    .iter()
-                    .zip(hits)
-                    .flat_map(|((sample, _), hit)| hit.into_iter().map(move |glyph| (sample.slot, glyph)))
-                    .collect();
+                let glyphs =
+                    self.chosen.iter().zip(hits).flat_map(|((sample, _), hit)| hit.into_iter().map(move |glyph| (sample.slot, glyph))).collect();
                 let incomplete = checked.len() < self.chosen.len();
                 out.letter_matches.push(LetterMatches { face: face.id(), checked, incomplete, glyphs });
                 if !out.faces.iter().any(|f| f.id() == face.id()) {
